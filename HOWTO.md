@@ -79,3 +79,11 @@ Logs: `logs/runner.log`, per item `logs/<id>/`, reviews `reviews/`, costs `costs
 - `bqueue labels` creates or updates the labels in every repo, syncs queue PRs and prints `UNLABELED` for open PRs with no status label.
 - `state/<id>/cleared` is T3's note that a blocker is resolved without an owner decision (for example the follow-up is queued, or another PR fixed it). It is never used for a product, money, waiver or gate decision.
 - Critical Claude items get a second reviewer from the other Claude model: `settings.json` → `second_review` (`{"<id glob>": "opus"}`).
+
+## Lanes, priority and the Fable fallback (owner 8 Dec 2026 23:10)
+
+- **Claude lanes: 5** (`claude_slots`). Server check 8 Dec 23:15: 16 CPUs, 31 GB RAM (21 GB free). The limit is CPU during builds, tests and CI runs, and the 5-hour Claude window; memory is not. Claude starts hold only above load 1.5 per CPU (`claude_max_load_per_cpu`).
+- **OpenCode lanes: 4**, started in the order hard (Kimi), standard (Qwen), simple (MiniMax). New OpenCode starts hold while the 1-minute load is above 1.0 per CPU (`max_load_per_cpu`), so Claude work keeps its speed.
+- **Fable fallback (owner 8 Dec 11:51, confirmed 23:10):** while `state/pause-fable` is in the future, every Fable item (implement, review, fix) runs the same prompt on Opus 5.5 high. The file is set when a Fable call fails with a usage limit (reset time read from the message), or by T3 when `/usage` shows the Fable week is used up. Review headers and `costs/all.tsv` name the model that really ran. Only an Opus limit pauses the Claude pool.
+- A usage limit counts only when the agent run failed. A successful answer that mentions limits is not one.
+- `state/commit-scope-areas.tsv` (item id and areas) is rewritten on every `bqueue add` / `release`; bark-recon gate 11 reads it in CI (owner pick A7).
