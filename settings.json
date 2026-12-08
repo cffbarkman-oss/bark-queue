@@ -67,7 +67,9 @@
     "fold-11*": "opus",
     "gate-11b-*": "opus",
     "gate-39b-*": "opus",
-    "gate-rows-*": "fable"
+    "gate-rows-*": "fable",
+    "prog-01-*": "opus",
+    "gate-licence-*": "fable"
   },
   "claude_max_load_per_cpu": 1.5,
   "overlap_ignore_running": [
