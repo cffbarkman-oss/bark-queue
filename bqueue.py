@@ -722,7 +722,7 @@ def render_status(items, reason, workers, brake):
         if ready:
             L += ["## Merge now (clean review: out of draft, labeled `ready-to-merge`)", ""] + \
                  [f"- {id}: {url}" + (" (still draft: run `bqueue labels`)" if info and info.get("isDraft") else "") for id, url, info in ready] + [""]
-        L += ["Only merge PRs that are out of draft and labeled `ready-to-merge`. Ignore the red `gates` checks ('FAIL handoff index') until ci-01 merges.", ""]
+        L += ["Only merge PRs that are out of draft and labeled `ready-to-merge`. The `gates` checks are red on every bark-recon PR until #46 (history gate fix) merges: a trunk problem, not the PR's.", ""]
     except Exception as e:
         L += [f"(merge-now list unavailable: {str(e)[:120]})", ""]
     ask = [(it["id"], sget(it["id"], "pr")) for it in items if sget(it["id"], "pr") and not sget(it["id"], "owner-approved") and not sget(it["id"], "cleared")
@@ -875,7 +875,7 @@ def cmd_status(a):
             print("## Merge now (clean review: out of draft, labeled `ready-to-merge`)\n")
             for id, url, info in ready: print(f"- {id}: {url}" + (" (still draft)" if info.get("isDraft") else ""))
             print()
-        print("Only merge PRs that are out of draft and labeled `ready-to-merge`. Ignore the red `gates` checks ('FAIL handoff index') until ci-01 merges.\n")
+        print("Only merge PRs that are out of draft and labeled `ready-to-merge`. The `gates` checks are red on every bark-recon PR until #46 (history gate fix) merges: a trunk problem, not the PR's.\n")
     except Exception as e:
         print(f"(merge-now list unavailable: {str(e)[:120]})")
     print(open(P("STATUS.md")).read() if os.path.exists(P("STATUS.md")) else "(runner has not written STATUS.md yet)")
