@@ -29,6 +29,10 @@
     ],
     "fold-*": [
       "*"
+    ],
+    "gate-11b-*": [
+      11,
+      12
     ]
   },
   "claude_slots": 5,
@@ -49,7 +53,9 @@
     "devnet-02-*": "opus",
     "fold-12*": "opus",
     "queue-*": "fable",
-    "fold-11*": "opus"
+    "fold-11*": "opus",
+    "gate-11b-*": "opus",
+    "gate-39b-*": "opus"
   },
   "claude_max_load_per_cpu": 1.5
 }
