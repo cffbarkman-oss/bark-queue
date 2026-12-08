@@ -28,14 +28,7 @@
       12
     ],
     "fold-*": [
-      11,
-      12,
-      13,
-      14,
-      18,
-      20,
-      21,
-      32
+      "*"
     ]
   },
   "claude_slots": 3,
@@ -45,5 +38,15 @@
     "12": [
       "docs/audit/protected-changes.md"
     ]
+  },
+  "second_review": {
+    "gate-r1-*": "opus",
+    "gate-11-*": "opus",
+    "gate-g2-*": "opus",
+    "exec-01-*": "opus",
+    "exec-*": "opus",
+    "recovery-01-*": "opus",
+    "devnet-02-*": "opus",
+    "fold-12*": "opus"
   }
 }

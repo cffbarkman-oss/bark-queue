@@ -445,7 +445,14 @@ def reviewers_for(it, runner):
             op = resolve_model("opus")
             if op and op.get("model") != revs[0].get("model"): revs.append(op)
         return revs
-    return [resolve_model(runner.get("review", "opus")) or resolve_model("opus")]
+    revs = [resolve_model(runner.get("review", "opus")) or resolve_model("opus")]
+    # CRITICAL Claude items get a second, different-model reviewer (owner 6 Dec #17 B, 8 Dec G10/N5/R6): settings.second_review = {id glob: model key}
+    for pat, key in SETTINGS.get("second_review", {}).items():
+        if fnmatch.fnmatch(it["id"], pat):
+            x = resolve_model(key)
+            if x and x.get("model") != revs[0].get("model"): revs.append(x)
+            break
+    return revs
 def reviewer_for(it, runner): return reviewers_for(it, runner)[0]
 
 def run_research(it, base, wt, runner, item_prompt, research_t, resume):
@@ -548,12 +555,16 @@ def _run_item(it):
 # needs-attention (red): done-blocked / failed with a PR -> label + one short PR comment
 # in-progress (grey): item has a PR and is still working (or queued again after an interruption)
 MERGE_LABELS = {
-    "ready-to-merge": ("0E8A16", "Queue item finished with a clean review: Charlie may merge"),
-    "needs-attention": ("D73A4A", "Queue item finished blocked or failed: do not merge until resolved"),
-    "in-progress": ("C5C8CD", "Queue item still implementing, reviewing or fixing"),
+    "ready-to-merge": ("0E8A16", "Charlie: merge this (clean review, or approved by an owner decision)"),
+    "needs-owner-decision": ("B60205", "Charlie: answer the question in the queue comment. Do not merge yet"),
+    "in-progress": ("FBCA04", "Agents are working on it. Nothing for Charlie to do"),
+    "needs-attention": ("D93F0B", "Blocked or failed: T3 or an agent must fix it. Nothing for Charlie to do; do not merge"),
+    "on-hold": ("6E7781", "Parked on purpose (waits on another PR, or kept for history). Do not merge"),
 }
-def merge_signal_for(st):
+OWNER_NOTE_RE = re.compile(r"needs Charlie's decision|blocking=0 high=0 owner-decision=[1-9]")
+def merge_signal_for(st, note=""):
     if st == "done": return "ready-to-merge"
+    if st == "done-blocked" and OWNER_NOTE_RE.search(note or ""): return "needs-owner-decision"
     if st in ("done-blocked", "failed"): return "needs-attention"
     return "in-progress"
 def pr_info(url):
@@ -567,9 +578,9 @@ def sync_merge_label(id, want=None):
     url = sget(id, "pr")
     if not url: return None
     st = status(id) or "queued"
-    if not want and st in ("done", "done-blocked") and sget(id, "owner-approved"):
+    if not want and st in ("done", "done-blocked") and (sget(id, "owner-approved") or sget(id, "cleared")):
         want = "ready-to-merge"  # Charlie approved this PR despite the blocked review (state/<id>/owner-approved names the decision)
-    want = want or merge_signal_for(st)
+    want = want or merge_signal_for(st, sget(id, "note") or "")
     info = pr_info(url)
     if info is None: log(f"{id}: merge-label: cannot read {url}"); return None
     if info.get("state") != "OPEN": return "closed"
@@ -586,24 +597,35 @@ def sync_merge_label(id, want=None):
         r = sh(["gh", "pr", "ready", url], timeout=60)
         if r.returncode != 0: log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}")
         else: log(f"{id}: PR marked ready for review {url}")
-    if want == "needs-attention" and not sget(id, "attention-commented"):
+    if want in ("needs-attention", "needs-owner-decision") and not sget(id, "attention-commented"):
         note = sget(id, "note") or st
         cf = P("state", id, "attention-comment.md")
-        open(cf, "w").write(f"**Queue: needs-attention** (item `{id}`, status `{st}`).\n\nWhat blocks it: {note}\n\n"
-                            "Do not merge this PR until the blocker is resolved. The red `gates` checks ('FAIL handoff index') are a known "
-                            "base-branch failure and are not the blocker.\n")
+        who = ("Charlie: the question(s) are under \"Needs Charlie's decision\" in the review comment on this PR. Answer in chat with T3; "
+               "T3 then marks the PR `ready-to-merge` or queues the follow-up." if want == "needs-owner-decision"
+               else "Nothing for Charlie to do: T3 or an agent fixes this and the label changes when it is resolved.")
+        open(cf, "w").write(f"**Queue: {want}** (item `{id}`, status `{st}`).\n\nWhat blocks it: {note}\n\n{who}\n\n"
+                            "Do not merge this PR until the label is `ready-to-merge`.\n")
         r = sh(["gh", "pr", "comment", url, "--body-file", cf], timeout=60)
         if r.returncode == 0: sset(id, "attention-commented", now_s())
-        else: log(f"{id}: needs-attention comment failed on {url}: {r.stderr.strip()[:200]}")
+        else: log(f"{id}: {want} comment failed on {url}: {r.stderr.strip()[:200]}")
     return want
 def ensure_merge_labels():
+    """Create or update the five status labels in every repo (owner 2026-12-08 22:18: every open PR carries one)."""
     for repo, r in REPOS.items():
         slug = r["slug"]
-        have = sh(["gh", "label", "list", "-R", slug, "--limit", "200", "--json", "name", "--jq", ".[].name"], timeout=60).stdout.split()
         for name, (color, desc) in MERGE_LABELS.items():
-            if name in have: continue
-            c = sh(["gh", "label", "create", name, "-R", slug, "--color", color, "--description", desc], timeout=60)
-            log(f"label {name} on {slug}: {'created' if c.returncode == 0 else 'create failed: ' + c.stderr.strip()[:150]}")
+            c = sh(["gh", "label", "create", name, "-R", slug, "--color", color, "--description", desc, "--force"], timeout=60)
+            if c.returncode != 0: log(f"label {name} on {slug}: create failed: {c.stderr.strip()[:150]}")
+def unlabeled_prs():
+    """Open PRs in any repo that carry none of the status labels (T3 labels these by hand)."""
+    out = []
+    for repo, r in REPOS.items():
+        q = sh(["gh", "pr", "list", "-R", r["slug"], "--state", "open", "--limit", "200", "--json", "url,labels,title"], timeout=60)
+        try: prs = json.loads(q.stdout or "[]")
+        except Exception: prs = []
+        for p in prs:
+            if not ({l["name"] for l in p.get("labels", [])} & set(MERGE_LABELS)): out.append((p["url"], p.get("title", "")[:70]))
+    return out
 def ready_items(items):
     out = []
     for it in items:
@@ -656,7 +678,7 @@ def item_reason(it, items, running, openprs_by_repo):
     for pat, nums in SETTINGS.get("overlap_ignore_by_item", {}).items():
         if fnmatch.fnmatch(id, pat): ignore |= set(nums)
     for pr in prs:
-        if pr["url"] == own or pr["number"] in ignore: continue
+        if pr["url"] == own or pr["number"] in ignore or "*" in ignore: continue
         # skip PRs that neither target the item's base nor propose merging the item's base elsewhere (PR #10's head is round3b)
         if pr.get("base") and pr["base"] != base_of(it) and pr.get("head") != base_of(it): continue  # PRs on other bases (old stacks) cannot conflict with a PR into this base
         skip_files = set(SETTINGS.get("overlap_ignore_files", {}).get(str(pr["number"]), []))  # e.g. #12's own protected-changes rows (owner 2026-12-08 N6/N8)
@@ -703,10 +725,15 @@ def render_status(items, reason, workers, brake):
         L += ["Only merge PRs that are out of draft and labeled `ready-to-merge`. Ignore the red `gates` checks ('FAIL handoff index') until ci-01 merges.", ""]
     except Exception as e:
         L += [f"(merge-now list unavailable: {str(e)[:120]})", ""]
+    ask = [(it["id"], sget(it["id"], "pr")) for it in items if sget(it["id"], "pr") and not sget(it["id"], "owner-approved") and not sget(it["id"], "cleared")
+           and merge_signal_for(status(it["id"]) or "queued", sget(it["id"], "note") or "") == "needs-owner-decision"]
+    if ask: L += ["## Waiting for Charlie's decision (labeled `needs-owner-decision`; the question is in the PR's review comment)", ""] + [f"- {i}: {u}" for i, u in ask] + [""]
     L += ["| ID | Status | Model | PR | Note |", "|---|---|---|---|---|"]
     for it in items:
         id = it["id"]; st = status(id) or "queued"
         note = sget(id, "waiting") if st == "queued" else sget(id, "note")
+        if sget(id, "owner-approved"): note = "owner-approved: " + (sget(id, "owner-approved") or "").splitlines()[0][:90]
+        elif sget(id, "cleared") and st == "done-blocked": note = "blocker cleared: " + (sget(id, "cleared") or "").splitlines()[0][:90]
         L.append(f"| {id} | {st} | {model_label(it)} | {sget(id,'pr') or '-'} | {(note or '')[:120]} |")
     open(P("STATUS.md.tmp"), "w").write("\n".join(L) + "\n"); os.replace(P("STATUS.md.tmp"), P("STATUS.md"))
 
@@ -866,6 +893,7 @@ def cmd_labels(a):
         try: res = sync_merge_label(id)
         except Exception as e: res = f"error: {str(e)[:150]}"
         print(f"{id}\t{status(id) or 'queued'}\t{res}\t{sget(id, 'pr')}")
+    for url, title in unlabeled_prs(): print(f"UNLABELED\t{url}\t{title}")
 
 def main():
     ap = argparse.ArgumentParser(prog="bqueue"); sp = ap.add_subparsers(dest="c", required=True)

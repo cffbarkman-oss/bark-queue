@@ -1,0 +1,5 @@
+#id	repo	base	model	prompt_file	areas	depends	commit_subject	title	adopt	kind
+rev-12d-programs-web-review	bark-recon	@trunk	fable	rev-12d-programs-web-review.md	programs/,apps/web/	-	-	Review #12 (Astra round 4): on-chain programs and apps/web (coverage gap rev-12b w-005)	-	research
+rev-46-gate-r1-second-review	bark-recon	@trunk	opus	rev-46-gate-r1-second-review.md	scripts/check-protected.mjs,scripts/register-self-row.mjs,scripts/audit-status.mjs	-	-	Second (Opus) review of #46: merge-aware gates 39/40 (CRITICAL needs two reviewers)	-	research
+rev-bq-01-runner-pr1-review	bark-queue	@trunk	opus	rev-bq-01-runner-pr1-review.md	bqueue.py,settings.json,HOWTO.md	-	-	Fresh review of bark-queue PR #1 (runner changes of 8 Dec; owner pick Q1)	-	research
+rpc-01d-reply-id-match	bark-recon	@trunk	opus	rpc-01d-reply-id-match.md	packages/solana/src/rpc.ts,packages/solana/test/rpc.test.ts,packages/cli/test/account-validation.synthetic.test.ts,packages/venues/test/account-validation.synthetic.test.ts	rpc-01b-rpc-allowlist-strict	fix(review-<id>): <summary>	SolanaRpc: compare reply id with request id; allow-list guard in callOnce (follow-up to #41)	-	
