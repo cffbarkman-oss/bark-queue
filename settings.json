@@ -31,9 +31,9 @@
       "*"
     ]
   },
-  "claude_slots": 3,
+  "claude_slots": 5,
   "opencode_slots": 4,
-  "max_load_per_cpu": 2.0,
+  "max_load_per_cpu": 1.0,
   "overlap_ignore_files": {
     "12": [
       "docs/audit/protected-changes.md"
@@ -47,6 +47,9 @@
     "exec-*": "opus",
     "recovery-01-*": "opus",
     "devnet-02-*": "opus",
-    "fold-12*": "opus"
-  }
+    "fold-12*": "opus",
+    "queue-*": "fable",
+    "fold-11*": "opus"
+  },
+  "claude_max_load_per_cpu": 1.5
 }

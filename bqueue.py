@@ -191,19 +191,31 @@ def opencode_usage_note():
         log(f"opencode usage check failed: {e}")
 
 # ---------- rate limits ----------
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 def parse_reset(text):
-    m = re.search(r"resets (?:(\w{3}) )?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^)]+)\)", text, re.I)
+    """Reset time from a limit message: 'resets 9:10pm (Europe/Stockholm)', 'resets Wed 7am (...)' or 'resets Dec 10, 7am (...)'."""
+    m = re.search(r"resets (?:(\w{3})\w* (?:(\d{1,2}),? (?:at )?)?)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^)]+)\)", text, re.I)
     if not m: return None
-    wd, hh, mm, ap, tz = m.groups()
+    word, day, hh, mm, ap, tz = m.groups()
     try: z = ZoneInfo(tz)
     except Exception: z = datetime.datetime.now().astimezone().tzinfo
     h = int(hh) % 12 + (12 if ap.lower() == "pm" else 0)
     n = datetime.datetime.now(z)
     t = n.replace(hour=h, minute=int(mm or 0), second=0, microsecond=0)
-    if wd:
-        days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-        t += datetime.timedelta(days=(days.index(wd.lower()[:3]) - t.weekday()) % 7)
-    while t <= n: t += datetime.timedelta(days=1 if not wd else 7)
+    w = (word or "").lower()[:3]
+    days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    try:
+        if w in MONTHS and day:
+            t = t.replace(month=MONTHS.index(w) + 1, day=int(day))
+            if t <= n: t = t.replace(year=t.year + 1)
+            return t.timestamp()
+        if w in days:
+            t += datetime.timedelta(days=(days.index(w) - t.weekday()) % 7)
+            while t <= n: t += datetime.timedelta(days=7)
+            return t.timestamp()
+    except Exception: return None
+    if word: return None  # an unknown word before the time: let the caller fall back to 30 minutes
+    while t <= n: t += datetime.timedelta(days=1)
     return t.timestamp()
 def pause_file(provider):
     return P("state", "pause-until") if provider == "claude" else P("state", f"pause-{provider}")
@@ -221,10 +233,12 @@ def wait_pause(id=None, provider="claude"):
 def provider_of(runner): return "opencode" if runner and runner.get("runner") == "opencode" else "claude"
 def item_provider(it): return provider_of(resolve_model(it["model"]))
 LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|usage[_ ]limit|weekly limit|rate[ _-]?limit|quota|too many requests|\b429\b|limit (?:reached|exceeded)|insufficient (?:balance|credits?)|credits? (?:exhausted|depleted)", re.I)
-def is_limit_error(d, text, err_text=""):
-    blob = " ".join([str(text or ""), str(err_text or ""), str(d.get("api_error") or ""), str(d.get("api_error_type") or "")])
-    if d.get("is_error") and LIMIT_RE.search(blob): return True
-    return bool(re.search(r"(?:hit your [^\n]{0,40}limit|usage[_ ]limit_reached|(?:weekly|5-hour|daily|monthly) limit (?:reached|exceeded)|(?:exceeded|reached) your (?:weekly|5-hour|daily|monthly) limit|quota (?:exceeded|exhausted))", blob, re.I))
+def is_limit_error(d, text, err_text="", rc=0):
+    """A usage limit counts only when the run failed. A successful answer that merely mentions limits (for example a review of
+    rate-limit code) is not one (glitch 2026-12-08 22:54: such a review paused the Claude pool for 30 minutes; rev-bq-01 bq1-007)."""
+    if not (d.get("is_error") or rc != 0): return False
+    blob = " ".join([str(text or "")[:600], str(err_text or "")[-1500:], str(d.get("api_error") or ""), str(d.get("api_error_type") or "")])
+    return bool(LIMIT_RE.search(blob))
 
 # ---------- agent invocation ----------
 CLAUDE = os.path.expanduser("~/.local/bin/claude")
@@ -292,6 +306,7 @@ def dry_agent(id, role, json_out, attempt):
         d["result"] = f"DONE {id}"
     json.dump(d, open(json_out, "w"))
     return 0
+LAST_EFF = {}  # item id -> the runner entry its last agent call actually used (differs from the item's model during the Fable fallback)
 def run_agent(id, role, runner, wt, prompt, tag, resume_note):
     """Returns (ok, result_text). Handles usage-limit pauses by waiting and retrying (not counted as a fix round)."""
     json_out = os.path.join(sdir(id), f"{tag}.json"); os.makedirs(LOGS, exist_ok=True)
@@ -302,7 +317,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
         p = prompt if attempt == 0 else prompt + "\n\n" + resume_note
         eff = runner
         if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable"):
-            eff = dict(runner, model="opus", effort="high")  # owner 2026-12-08: Fable limit -> Opus 5.5 high
+            eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
         if DRY:
             rc = dry_agent(id, role, json_out, attempt)
@@ -319,11 +334,12 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
                    "--archived", "--title", f"{id}", p]
             rc = run_cmd(cmd, wt, json_out, env_extra={"PATH": guard + ":" + os.environ["PATH"], "BQ_GUARD": "1"})
         d = read_opencode(json_out) if runner["runner"] == "opencode" and not DRY else read_result(json_out)
-        log_cost(id, tag, runner["model"], d)
+        LAST_EFF[id] = eff
+        log_cost(id, tag, eff["model"] + (" (fable fallback)" if eff.get("fallback") else ""), d)
         text = str(d.get("result", ""))
         try: err_text = open(json_out[:-5] + ".err", encoding="utf-8", errors="replace").read()[-3000:]
         except Exception: err_text = ""
-        if is_limit_error(d, text, err_text):
+        if is_limit_error(d, text, err_text, rc):
             ep = d.get("__fake_reset_epoch") or parse_reset(text + " " + err_text)
             ep = (ep + 120) if ep and not d.get("__fake_reset_epoch") else (ep or time.time() + 1800)
             if provider == "claude" and "fable" in str(eff.get("model")):
@@ -435,7 +451,7 @@ def parse_review(text):
     m = REVIEW_RE.findall(text or "")
     return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2] or 0)) if m else None
 
-MONEY_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
+MONEY_RE = re.compile(r"bqueue\.py|guard/|templates/|settings\.json|models\.json|wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
 def reviewers_for(it, runner):
     """Fresh reviewers, in order. Claude items: the same Claude model. OpenCode items: Gemini Argon (go-review); if the item
     touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus)."""
@@ -450,7 +466,8 @@ def reviewers_for(it, runner):
     for pat, key in SETTINGS.get("second_review", {}).items():
         if fnmatch.fnmatch(it["id"], pat):
             x = resolve_model(key)
-            if x and x.get("model") != revs[0].get("model"): revs.append(x)
+            if x and x.get("model") == revs[0].get("model"): x = resolve_model("fable" if "opus" in str(x.get("model")) else "opus")
+            if x: revs.append(x)
             break
     return revs
 def reviewer_for(it, runner): return reviewers_for(it, runner)[0]
@@ -525,7 +542,9 @@ def _run_item(it):
             os.makedirs(REVIEWS, exist_ok=True)
             rf = P("reviews", f"{id}.round{rnd}" + ("" if ri == 0 else f".r{ri+1}") + ".md")
             hdr = (f"**Fresh-session review, round {rnd}" + ("" if len(rev_runners) == 1 else f", reviewer {ri+1} of {len(rev_runners)}") +
-                   f"** by `{rev_runner['model']}` ({rev_runner.get('effort','default')}) of an item implemented by `{runner['key']}`. "
+                   f"** by `{(LAST_EFF.get(id) or rev_runner)['model']}` ({rev_runner.get('effort','default')})" +
+                   (" **running as the Fable-limit fallback (owner 8 Dec 11:51)**" if (LAST_EFF.get(id) or {}).get("fallback") else "") +
+                   f" of an item implemented by `{runner['key']}`. "
                    "Same-model or cross-model AI review is not an independent or human audit.\n\n")
             open(rf, "w").write(hdr + (text if v else (text or "(no review output)") + "\n\nREVIEW OUTPUT UNPARSABLE"))
             pr_comment(pr, rf)
@@ -568,7 +587,7 @@ def merge_signal_for(st, note=""):
     if st in ("done-blocked", "failed"): return "needs-attention"
     return "in-progress"
 def pr_info(url):
-    r = sh(["gh", "pr", "view", url, "--json", "state,isDraft,labels"], timeout=60)
+    r = sh(["gh", "pr", "view", url, "--json", "state,isDraft,labels,headRefOid"], timeout=60)
     if r.returncode != 0: return None
     try: return json.loads(r.stdout)
     except Exception: return None
@@ -577,14 +596,29 @@ def sync_merge_label(id, want=None):
     if DRY: return None
     url = sget(id, "pr")
     if not url: return None
+    if any(x["id"] == id and kind_of(x) == "research" for x in parse_tsv(QUEUE_TSV)): return None  # research items never label a PR (bq1-015)
     st = status(id) or "queued"
-    if not want and st in ("done", "done-blocked") and (sget(id, "owner-approved") or sget(id, "cleared")):
-        want = "ready-to-merge"  # Charlie approved this PR despite the blocked review (state/<id>/owner-approved names the decision)
-    want = want or merge_signal_for(st, sget(id, "note") or "")
+    note = sget(id, "note") or ""
+    if not want and st in ("done", "done-blocked"):
+        # owner-approved lifts anything. cleared (T3's note) never lifts an item that waits on Charlie's decision (rev-bq-01 bq1-001).
+        if sget(id, "owner-approved") or (sget(id, "cleared") and not OWNER_NOTE_RE.search(note)): want = "ready-to-merge"
+    want = want or merge_signal_for(st, note)
     info = pr_info(url)
     if info is None: log(f"{id}: merge-label: cannot read {url}"); return None
     if info.get("state") != "OPEN": return "closed"
     have = {l["name"] for l in info.get("labels", [])}
+    if "on-hold" in have or sget(id, "on-hold"): return "on-hold"  # a manual on-hold always wins; the runner never relabels or readies it (bq1-006)
+    head = info.get("headRefOid") or ""
+    if want == "ready-to-merge" and head:
+        # the green label is bound to the commit it was given for; later pushes need a fresh look (bq1-002). T3 deletes state/<id>/ready-sha after re-checking.
+        seen = sget(id, "ready-sha")
+        if not seen: sset(id, "ready-sha", head)
+        elif seen != head:
+            want = "needs-attention"
+            if sget(id, "attention-reason") != head:
+                sset(id, "attention-reason", head); sset(id, "note", f"new commits since the review or approval (was {seen[:8]}, now {head[:8]}): needs a fresh review before merge")
+                try: os.remove(os.path.join(sdir(id), "attention-commented"))
+                except Exception: pass
     cmd = ["gh", "pr", "edit", url]
     if want not in have: cmd += ["--add-label", want]
     for other in MERGE_LABELS:
@@ -764,6 +798,9 @@ def run_loop():
         pool_used = {"claude": 0, "opencode": 0}
         for i in workers: pool_used[item_provider(running[i])] += 1
         load_high = load_per_cpu() > SETTINGS["max_load_per_cpu"]
+        claude_load_high = load_per_cpu() > SETTINGS.get("claude_max_load_per_cpu", 1.5)
+        tier_rank = {"hard": 1, "standard": 2, "simple": 3}
+        pending.sort(key=lambda x: 0 if item_provider(x) == "claude" else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2))  # stable: queue order within a tier
         if not reason:
             opencode_usage_note()
             for it in pending:
@@ -773,7 +810,9 @@ def run_loop():
                 if time.time() < pause_until(pool):
                     r = f"{pool} usage-limit pause until " + datetime.datetime.fromtimestamp(pause_until(pool)).astimezone().strftime("%H:%M %Z")
                 elif pool == "opencode" and load_high:
-                    r = f"server load high ({load_per_cpu():.1f} per CPU); holding OpenCode starts"
+                    r = f"server load high ({load_per_cpu():.1f} per CPU); holding OpenCode starts so Claude work keeps its speed"
+                elif pool == "claude" and claude_load_high:
+                    r = f"server load very high ({load_per_cpu():.1f} per CPU); holding Claude starts"
                 elif brake and kind_of(it) != "research":
                     r = f"brake: {bc} queue-opened PRs unmerged (limit {SETTINGS['brake_open_prs']})"
                 else:
