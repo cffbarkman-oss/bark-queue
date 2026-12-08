@@ -12,3 +12,4 @@ STATUS.md
 *.env
 .env*
 queue*.tsv.bak-*
+*.bak-*
