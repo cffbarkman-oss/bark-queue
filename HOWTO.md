@@ -64,3 +64,18 @@ Logs: `logs/runner.log`, per item `logs/<id>/`, reviews `reviews/`, costs `costs
 - `in-progress` (grey): the item is still implementing, reviewing or fixing. Do not merge.
 - Ignore the red `gates (22)` / `gates (24)` checks ("FAIL handoff index") until `ci-01-handoff-index-gate` merges: that failure is on the base branch too.
 - `bqueue status` starts with a "Merge now" list of the open ready-to-merge PRs. `bqueue labels` re-syncs the labels of all queue PRs with their item status.
+
+## Status labels (owner 8 Dec 2026 22:18): every open PR in every Bark repo carries one
+
+| Label | Who acts | Meaning |
+| --- | --- | --- |
+| `ready-to-merge` | Charlie | Merge it. Clean review, or approved by an owner decision (`state/<id>/owner-approved`), or the blocker was resolved (`state/<id>/cleared`). |
+| `needs-owner-decision` | Charlie | Answer the question under "Needs Charlie's decision" in the PR's review comment. Do not merge yet. |
+| `in-progress` | agents | Still implementing, reviewing or fixing. |
+| `needs-attention` | T3 or an agent | Blocked or failed. Do not merge. |
+| `on-hold` | nobody now | Parked on purpose (waits on another PR, or kept for history). Do not merge. |
+
+- The runner sets the label for queue PRs. A session that opens a PR by hand labels it and keeps the label current.
+- `bqueue labels` creates or updates the labels in every repo, syncs queue PRs and prints `UNLABELED` for open PRs with no status label.
+- `state/<id>/cleared` is T3's note that a blocker is resolved without an owner decision (for example the follow-up is queued, or another PR fixed it). It is never used for a product, money, waiver or gate decision.
+- Critical Claude items get a second reviewer from the other Claude model: `settings.json` → `second_review` (`{"<id glob>": "opus"}`).
