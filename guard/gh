@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Guard for non-Claude runners: no merging/creating/commenting/closing PRs, no repo/secret/release changes, no write API calls.
+a=" $* "
+case "$a" in
+  *" pr merge "*|*" pr create "*|*" pr comment "*|*" pr close "*|*" pr edit "*|*" pr ready "*|*" repo "*|*" secret "*|*" release "*|*" -X "*|*" --method "*)
+    echo "bqueue guard: 'gh $*' is not allowed in queue sessions." >&2; exit 126;;
+esac
+exec /usr/bin/gh "$@"

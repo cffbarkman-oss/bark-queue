@@ -1,0 +1,13 @@
+#id	repo	base	model	prompt_file	areas	depends	commit_subject	title	adopt	kind
+research-01-test-gap-money-packages	bark-recon	@trunk	hard	research-01-test-gap-money-packages.md	packages/frontier-ledger/,packages/frontier-curve/,packages/frontier-fees/,packages/launch/	-	-	Research/audit: Test-gap audit of the money packages in bark-recon (frontier-ledger, frontier-cu	-	research
+research-02-test-gap-execution-orders	bark-recon	@trunk	standard	research-02-test-gap-execution-orders.md	packages/execution/,packages/orders/,packages/runner/	-	-	Research/audit: Test-gap audit of execution, orders and runner in bark-recon	-	research
+research-03-test-gap-pump-decoders	bark-recon	@trunk	standard	research-03-test-gap-pump-decoders.md	packages/pumpfun/,packages/pumpswap/,packages/integration/	-	-	Research/audit: Test-gap audit of the pump	-	research
+research-04-dependency-security-audit	bark-recon	@trunk	standard	research-04-dependency-security-audit.md	package.json,package-lock.json,docs/sbom.md,docs/dev-dependencies.md	-	-	Research/audit: Dependency and supply-chain audit of bark-recon without contacting external serv	-	research
+research-05-doc-vs-code-drift	bark-recon	@trunk	standard	research-05-doc-vs-code-drift.md	docs/,README.md	-	-	Research/audit: Doc-vs-code drift audit in bark-recon	-	research
+research-06-backlog-grooming-proposal	BLOOM	@trunk	standard	research-06-backlog-grooming-proposal.md	-	-	-	Research/audit: Backlog grooming proposal	-	research
+research-07-ci-gate-inventory	bark-recon	@trunk	simple	research-07-ci-gate-inventory.md	scripts/,.github/	-	-	Research/audit: Inventory of bark-recon CI and local gates	-	research
+research-08-secret-and-env-handling-audit	bark-recon	@trunk	standard	research-08-secret-and-env-handling-audit.md	scripts/secret-scan.mjs,docs/env.md,.gitignore	-	-	Research/audit: Audit how bark-recon handles secrets and environment configuration	-	research
+research-09-localnet-harness-audit	bark-recon	@trunk	standard	research-09-localnet-harness-audit.md	packages/frontier-localnet/,programs/	-	-	Research/audit: Audit the localnet harness and on-chain program tests in bark-recon (packages/fr	-	research
+research-10-bloom-import-readiness	bark-recon	@trunk	hard	research-10-bloom-import-readiness.md	-	-	-	Research/audit: BLOOM import readiness audit	-	research
+research-11-competitor-api-docs-survey	BLOOM	@trunk	research	research-11-competitor-api-docs-survey.md	-	-	-	Research/audit: Public competitor/API documentation survey for Bark's backend (trading terminals	-	research
+research-12-queue-throughput-review	BLOOM	@trunk	simple	research-12-queue-throughput-review.md	-	-	-	Research/audit: Review the Bark queue runner itself (/home/bark/code/bark-queue	-	research

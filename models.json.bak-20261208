@@ -1,0 +1,49 @@
+{
+  "fable": {
+    "runner": "claude",
+    "model": "fable",
+    "effort": "xhigh",
+    "review": "fable"
+  },
+  "opus": {
+    "runner": "claude",
+    "model": "opus",
+    "effort": "xhigh",
+    "review": "opus"
+  },
+  "volume": {
+    "runner": "opencode",
+    "model": "opencode-go/kimi-k3.1-pro",
+    "review": "go-review",
+    "tier": "hard"
+  },
+  "hard": {
+    "runner": "opencode",
+    "model": "opencode-go/kimi-k3.1-pro",
+    "review": "go-review",
+    "tier": "hard"
+  },
+  "standard": {
+    "runner": "opencode",
+    "model": "opencode-go/qwen4-max",
+    "review": "go-review",
+    "tier": "standard"
+  },
+  "simple": {
+    "runner": "opencode",
+    "model": "opencode-go/minimax-m4",
+    "review": "go-review",
+    "tier": "simple"
+  },
+  "research": {
+    "runner": "opencode",
+    "model": "opencode-go/qwen4-max",
+    "review": "go-review",
+    "tier": "research"
+  },
+  "go-review": {
+    "runner": "opencode",
+    "model": "opencode-go/gemini-4-argon",
+    "tier": "review"
+  }
+}

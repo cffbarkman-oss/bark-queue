@@ -1,0 +1,13 @@
+# runtime state and transcripts (never committed: may hold session output)
+logs/
+state/
+costs/
+reviews/
+reports/
+dry-wt/
+__pycache__/
+STOP
+STATUS.md
+*.err
+*.env
+.env*

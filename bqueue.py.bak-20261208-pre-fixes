@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""Bark queue runner. Reads prompt items from queue.tsv, runs at most N at once, fresh-session
+review, max 2 fix rounds, one DRAFT PR per item. Never merges, never pushes to trunk/main, never
+generates new prompts. See HOWTO.md."""
+import os, sys, json, re, time, subprocess, threading, fnmatch, shutil, datetime, fcntl, argparse, urllib.request
+from zoneinfo import ZoneInfo
+
+HOME = os.environ.get("BQ_HOME", "/home/bark/code/bark-queue")
+DRY = os.environ.get("BQ_DRY") == "1"
+P = lambda *a: os.path.join(HOME, *a)
+QUEUE_TSV, HELD_TSV = P("queue.tsv"), P("queue-held.tsv")
+PROMPTS, STATE, LOGS, REVIEWS = P("prompts"), P("state"), P("logs"), P("reviews")
+STOPFILE, PAUSEFILE = P("STOP"), P("state", "pause-until")
+QUEUE_MD = os.environ.get("BQ_QUEUE_MD", "/home/bark/bark-context/QUEUE.md")
+COLS = ["id", "repo", "base", "model", "prompt_file", "areas", "depends", "commit_subject", "title", "adopt", "kind"]
+TERMINAL_OK = {"done", "done-blocked"}
+TERMINAL = TERMINAL_OK | {"failed", "no-changes"}
+MD_BEGIN, MD_END = "<!-- bqueue:begin -->", "<!-- bqueue:end -->"
+LOCK = threading.RLock()
+
+def load_json(name, default):
+    try:
+        return json.load(open(P(name)))
+    except Exception:
+        return default
+SETTINGS = {"max_parallel": 3, "brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds": 120,
+            "wait_for_processes": ["review-fixes/run.sh"], "overlap_ignore_prs": [], "overlap_ignore_by_item": {}, "max_fix_rounds": 2,
+            "rate_limit_max_retries": 8, "agent_timeout_min": 300,
+            "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0, "opencode_usage_pause_pct": 90}
+SETTINGS.update(load_json("settings.json", {}))
+if os.environ.get("BQ_MAX_PARALLEL"): SETTINGS["max_parallel"] = int(os.environ["BQ_MAX_PARALLEL"])
+if os.environ.get("BQ_POLL"): SETTINGS["poll_seconds"] = int(os.environ["BQ_POLL"]); SETTINGS["gh_poll_seconds"] = int(os.environ["BQ_POLL"])
+REPOS = load_json("repos.json", {})
+MODELS = load_json("models.json", {})
+
+def now_s(): return datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+def log(msg):
+    line = f"{datetime.datetime.now().astimezone().strftime('%F %T %Z')} {msg}"
+    print(line, flush=True)
+    os.makedirs(LOGS, exist_ok=True)
+    with open(P("logs", "runner.log"), "a") as f: f.write(line + "\n")
+
+# ---------- items and state ----------
+def parse_tsv(path):
+    items = []
+    if not os.path.exists(path): return items
+    for n, line in enumerate(open(path, encoding="utf-8"), 1):
+        line = line.rstrip("\n")
+        if not line.strip() or line.startswith("#"): continue
+        f = line.split("\t")
+        f += ["-"] * (len(COLS) - len(f))
+        it = dict(zip(COLS, f[:len(COLS)])); it["_line"] = n
+        items.append(it)
+    return items
+def areas_of(it): return [a.strip() for a in it["areas"].split(",") if a.strip() and a.strip() != "-"]
+def kind_of(it):
+    k = (it.get("kind") or "-").strip().lower()
+    return "research" if k in ("research", "audit") else "code"
+def deps_of(it): return [a.strip() for a in it["depends"].split(",") if a.strip() and a.strip() != "-"]
+def sdir(id): d = P("state", id); os.makedirs(d, exist_ok=True); return d
+def sget(id, key, default=None):
+    try: return open(os.path.join(P("state", id), key)).read().strip()
+    except Exception: return default
+def sset(id, key, val):
+    with open(os.path.join(sdir(id), key), "w") as f: f.write(str(val) + "\n")
+def status(id): return sget(id, "status")
+def setstatus(id, st, note=None):
+    sset(id, "status", st)
+    if note is not None: sset(id, "note", note)
+    sync_md()
+    try: sync_merge_label(id)
+    except Exception as e: log(f"{id}: merge-label sync failed: {str(e)[:200]}")
+
+# ---------- areas / overlap ----------
+def is_glob(a): return any(c in a for c in "*?[")
+def lit(a):
+    m = re.search(r"[*?\[]", a)
+    return a[:m.start()] if m else a
+def area_overlap(a, b):
+    if is_glob(a) or is_glob(b):
+        x, y = lit(a), lit(b)
+        return x.startswith(y) or y.startswith(x)
+    x, y = a.rstrip("/"), b.rstrip("/")
+    return x == y or x.startswith(y + "/") or y.startswith(x + "/")
+def any_overlap(A, B): return [(a, b) for a in A for b in B if area_overlap(a, b)]
+def file_in_area(f, a):
+    if is_glob(a): return fnmatch.fnmatch(f, a) or f.startswith(lit(a).rstrip("/") + "/") and a.endswith("/")
+    a = a.rstrip("/"); return f == a or f.startswith(a + "/")
+
+# ---------- GitHub (cached) ----------
+_prcache = {}
+def sh(cmd, cwd=None, env=None, timeout=300, input=None):
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
+def fixture():
+    p = os.environ.get("BQ_FIXTURE_PRS")
+    return json.load(open(p)) if p else None
+def open_prs(repo):
+    """[{number,url,files}] for open PRs of repo. Cached SETTINGS['gh_poll_seconds']."""
+    fx = fixture()
+    if fx is not None: return fx.get("prs", {}).get(repo, [])
+    c = _prcache.get(repo)
+    if c and time.time() - c[0] < SETTINGS["gh_poll_seconds"]: return c[1]
+    slug = REPOS[repo]["slug"]
+    r = sh(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName"])
+    if r.returncode != 0:
+        log(f"gh pr list failed for {repo}: {r.stderr.strip()[:200]}")
+        return c[1] if c else None  # None = unknown; callers must not start anything on unknown
+    out = []
+    for pr in json.loads(r.stdout):
+        key = (repo, pr["number"], pr["headRefOid"])
+        if key not in _prcache:
+            f = sh(["gh", "api", f"repos/{slug}/pulls/{pr['number']}/files", "--paginate", "--jq", ".[].filename"])
+            _prcache[key] = (0, f.stdout.split() if f.returncode == 0 else None)
+        files = _prcache[key][1]
+        if files is None: return c[1] if c else None
+        out.append({"number": pr["number"], "url": pr["url"], "base": pr["baseRefName"], "head": pr["headRefName"], "files": files})
+    _prcache[repo] = (time.time(), out)
+    return out
+def pr_merged(url):
+    fx = fixture()
+    if fx is not None: return fx.get("states", {}).get(url) == "MERGED"
+    r = sh(["gh", "pr", "view", url, "--json", "state", "--jq", ".state"])
+    return r.returncode == 0 and r.stdout.strip() == "MERGED"
+
+# ---------- QUEUE.md (shared claim list) ----------
+def manual_claims():
+    """Rows of the 'Claims' table in QUEUE.md written by other sessions: (item, status, who, areas)."""
+    rows = []
+    try: txt = open(QUEUE_MD).read()
+    except Exception: return rows
+    m = re.search(r"^## Claims.*?$(.*?)(?=^## |\Z)", txt, re.S | re.M)
+    if not m: return rows
+    for line in m.group(1).splitlines():
+        c = [x.strip() for x in line.strip().strip("|").split("|")]
+        if len(c) >= 4 and c[0] and not set(c[0]) <= set("-: ") and c[0].lower() not in ("item", "id"):
+            rows.append((c[0], c[1].lower(), c[2], [a.strip() for a in c[3].split(",") if a.strip()]))
+    return rows
+def sync_md():
+    with LOCK:
+        items = parse_tsv(QUEUE_TSV); held = parse_tsv(HELD_TSV)
+        lines = [MD_BEGIN, "", f"_Generated by `bqueue` at {now_s()}. Do not edit inside this block; add manual claims in the Claims table above._", "",
+                 "| ID | Status | Claimed by | Areas | PR | Task |", "|---|---|---|---|---|---|"]
+        for it in items + held:
+            id = it["id"]; st = status(id) or ("held" if it in held else "queued")
+            w = sget(id, "waiting"); st_disp = st + (f" ({w})" if st == "queued" and w else "")
+            who = sget(id, "claimed") or "-"
+            who = f"claimed by {who}" if who != "-" else "-"
+            if st in TERMINAL and who != "-": who = who.replace("claimed by", "done, claimed by", 1)
+            lines.append(f"| {id} | {st_disp} | {who} | {it['areas']} | {sget(id,'pr') or '-'} | {it['title'][:110]} |")
+        lines += ["", MD_END]
+        block = "\n".join(lines)
+        try: txt = open(QUEUE_MD).read()
+        except Exception: txt = "# Pipeline queue\n"
+        if MD_BEGIN in txt and MD_END in txt:
+            txt = re.sub(re.escape(MD_BEGIN) + r".*?" + re.escape(MD_END), lambda m: block, txt, flags=re.S)
+        else:
+            txt = txt.rstrip("\n") + "\n\n## Bark queue (bark-recon / BLOOM backend, run by `bqueue`)\n\n" + block + "\n"
+        tmp = QUEUE_MD + ".tmp"
+        with open(tmp, "w") as f: f.write(txt)
+        os.replace(tmp, QUEUE_MD)
+
+# ---------- models / runners ----------
+def resolve_model(spec):
+    if spec in MODELS: return dict(MODELS[spec], key=spec)
+    m = re.match(r"^(claude|opencode):(.+)$", spec)
+    if m:
+        r = {"runner": m.group(1), "model": m.group(2), "review": "opus"}
+        if m.group(1) == "claude": r["effort"] = "xhigh"
+        return dict(r, key=spec)
+    return None
+_ocache = [0, None]
+def opencode_ready():
+    if DRY: return os.environ.get("BQ_OPENCODE_READY") == "1"
+    if time.time() - _ocache[0] < 60: return _ocache[1]
+    r = sh([os.path.expanduser("~/.opencode/bin/opencode"), "auth", "list"])
+    out = (r.stdout + r.stderr).lower()
+    ok = r.returncode == 0 and "no authenticated" not in out and out.strip() != ""
+    _ocache[0], _ocache[1] = time.time(), ok
+    return ok
+def opencode_usage_note():
+    key = os.environ.get("OPENCODE_GO_API_KEY")
+    if not key or DRY: return
+    try:
+        req = urllib.request.Request("https://opencode.ai/inference/go/v1/usage", headers={"Authorization": f"Bearer {key}"})
+        data = urllib.request.urlopen(req, timeout=15).read().decode()
+        open(P("state", "opencode-usage.json"), "w").write(data)
+    except Exception as e:
+        log(f"opencode usage check failed: {e}")
+
+# ---------- rate limits ----------
+def parse_reset(text):
+    m = re.search(r"resets (?:(\w{3}) )?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^)]+)\)", text, re.I)
+    if not m: return None
+    wd, hh, mm, ap, tz = m.groups()
+    try: z = ZoneInfo(tz)
+    except Exception: z = datetime.datetime.now().astimezone().tzinfo
+    h = int(hh) % 12 + (12 if ap.lower() == "pm" else 0)
+    n = datetime.datetime.now(z)
+    t = n.replace(hour=h, minute=int(mm or 0), second=0, microsecond=0)
+    if wd:
+        days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        t += datetime.timedelta(days=(days.index(wd.lower()[:3]) - t.weekday()) % 7)
+    while t <= n: t += datetime.timedelta(days=1 if not wd else 7)
+    return t.timestamp()
+def pause_file(provider):
+    return P("state", "pause-until") if provider == "claude" else P("state", f"pause-{provider}")
+def pause_until(provider="claude"):
+    try: return float(open(pause_file(provider)).read().strip())
+    except Exception: return 0.0
+def set_pause(epoch, provider="claude"):
+    with LOCK:
+        os.makedirs(STATE, exist_ok=True)
+        if epoch > pause_until(provider): open(pause_file(provider), "w").write(f"{epoch}\n")
+def wait_pause(id=None, provider="claude"):
+    while time.time() < pause_until(provider):
+        if id: sset(id, "waiting", f"{provider} usage limit until " + datetime.datetime.fromtimestamp(pause_until(provider)).astimezone().strftime("%H:%M %Z"))
+        time.sleep(min(30, max(1, pause_until(provider) - time.time())))
+def provider_of(runner): return "opencode" if runner and runner.get("runner") == "opencode" else "claude"
+def item_provider(it): return provider_of(resolve_model(it["model"]))
+LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|usage[_ ]limit|weekly limit|rate[ _-]?limit|quota|too many requests|\b429\b|limit (?:reached|exceeded)|insufficient (?:balance|credits?)|credits? (?:exhausted|depleted)", re.I)
+def is_limit_error(d, text, err_text=""):
+    blob = " ".join([str(text or ""), str(err_text or ""), str(d.get("api_error") or ""), str(d.get("api_error_type") or "")])
+    if d.get("is_error") and LIMIT_RE.search(blob): return True
+    return bool(re.search(r"(?:hit your [^\n]{0,40}limit|usage[_ ]limit_reached|(?:weekly|5-hour|daily|monthly) limit (?:reached|exceeded)|(?:exceeded|reached) your (?:weekly|5-hour|daily|monthly) limit|quota (?:exceeded|exhausted))", blob, re.I))
+
+# ---------- agent invocation ----------
+CLAUDE = os.path.expanduser("~/.local/bin/claude")
+DENY_COMMON = ["Bash(gh pr merge:*)", "Bash(gh pr create:*)", "Bash(gh pr comment:*)", "Bash(gh pr edit:*)", "Bash(gh pr ready:*)", "Bash(gh pr close:*)",
+               "Bash(git push:*)", "Bash(git reset --hard:*)", "WebFetch", "WebSearch"]
+def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False):
+    env = dict(os.environ); env.update(env_extra or {})
+    if use_token:
+        cmd = ["bash", "-c", 'set -a; [ -f "$HOME/.config/bark/claude.env" ] && . "$HOME/.config/bark/claude.env"; set +a; exec "$@"', "_"] + cmd
+    with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
+        try: return subprocess.run(cmd, cwd=wt, env=env, stdout=out, stderr=err, timeout=SETTINGS["agent_timeout_min"] * 60).returncode
+        except subprocess.TimeoutExpired: return 124
+def read_result(json_out):
+    try: raw = open(json_out, encoding="utf-8", errors="replace").read()
+    except Exception: return {}
+    try: d = json.loads(raw)
+    except Exception:
+        d = {}
+        for line in raw.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try: d = json.loads(line)
+                except Exception: pass
+        if not d: return {"result": raw[-4000:]}
+    return d if isinstance(d, dict) else {"result": raw[-4000:]}
+def read_opencode(json_out):
+    """opencode --format json emits one JSON event per line; fold it into {result,is_error,usage}."""
+    text, err, tok = [], None, {}
+    try: lines = open(json_out, encoding="utf-8", errors="replace").read().splitlines()
+    except Exception: lines = []
+    for l in lines:
+        try: e = json.loads(l)
+        except Exception: continue
+        t = e.get("type"); part = e.get("part") or {}
+        if t == "text": text.append(part.get("text", ""))
+        elif t == "error": err = json.dumps(e.get("error") or e)[:400]
+        elif t == "step_finish":
+            k = part.get("tokens") or {}
+            tok["input_tokens"] = tok.get("input_tokens", 0) + k.get("input", 0); tok["output_tokens"] = tok.get("output_tokens", 0) + k.get("output", 0)
+    d = {"result": "".join(text) or (err or ""), "usage": tok}
+    if err: d["is_error"] = True
+    return d
+def log_cost(id, phase, who, d):
+    u = d.get("usage") or {}
+    os.makedirs(P("costs"), exist_ok=True)
+    f = P("costs", "all.tsv"); new = not os.path.exists(f)
+    with open(f, "a") as fh:
+        if new: fh.write("time\titem\tphase\tmodel\tinput\toutput\tcache_read\tcost_usd\n")
+        fh.write("\t".join(str(x) for x in [now_s(), id, phase, who, u.get("input_tokens", ""), u.get("output_tokens", ""),
+                 u.get("cache_read_input_tokens", ""), d.get("total_cost_usd", "")]) + "\n")
+def dry_agent(id, role, json_out, attempt):
+    time.sleep(float(os.environ.get("BQ_STUB_SECONDS", "2")))
+    d = {"is_error": False, "total_cost_usd": 0, "usage": {}}
+    if "rl" in id.split("-") and role == "implement" and attempt == 0:
+        d.update(is_error=True, api_error="usage_limit_reached", result="You've hit your 5-hour limit · resets 9:10pm (Europe/Stockholm)",
+                 __fake_reset_epoch=time.time() + float(os.environ.get("BQ_FAKE_RESET_SECONDS", "6")))
+    elif role == "research":
+        open(report_path(id), "w").write("# dry-run research report for " + id + "\n" + "x" * 300)
+        d["result"] = f"REPORT {id}"
+    elif role == "review":
+        n = int(sget(id, "dry-reviews", "0")); sset(id, "dry-reviews", n + 1)
+        blk = 1 if ("fix" in id.split("-") and n == 0) else 0
+        d["result"] = f"# review (dry run)\nREVIEW {id} blocking={blk} residual-high=0 note=dry"
+    else:
+        d["result"] = f"DONE {id}"
+    json.dump(d, open(json_out, "w"))
+    return 0
+def run_agent(id, role, runner, wt, prompt, tag, resume_note):
+    """Returns (ok, result_text). Handles usage-limit pauses by waiting and retrying (not counted as a fix round)."""
+    json_out = os.path.join(sdir(id), f"{tag}.json"); os.makedirs(LOGS, exist_ok=True)
+    os.makedirs(P("logs", id), exist_ok=True); json_out = P("logs", id, f"{tag}.json")
+    provider = provider_of(runner)
+    for attempt in range(SETTINGS["rate_limit_max_retries"]):
+        wait_pause(id, provider)
+        p = prompt if attempt == 0 else prompt + "\n\n" + resume_note
+        eff = runner
+        if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable"):
+            eff = dict(runner, model="opus", effort="high")  # owner 2026-12-08: Fable limit -> Opus 5.5 high
+            log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
+        if DRY:
+            rc = dry_agent(id, role, json_out, attempt)
+        elif runner["runner"] == "claude":
+            deny = list(DENY_COMMON) + (["Edit", "Write"] if role == "review" else [])
+            tools = ["Read", "Grep", "Glob", "Bash"] + ([] if role == "review" else ["Edit", "Write"])
+            cmd = [CLAUDE, "-p", p, "--model", eff["model"], "--effort", eff.get("effort", "high"),
+                   "--permission-mode", "acceptEdits", "--allowedTools"] + tools + ["--disallowedTools"] + deny + \
+                  ["--add-dir", HOME, "--add-dir", "/home/bark/bark-context", "--output-format", "json"]
+            rc = run_cmd(cmd, wt, json_out, use_token=True)
+        else:  # opencode volume runner
+            guard = P("guard")
+            cmd = [os.path.expanduser("~/.opencode/bin/opencode"), "run", "--model", runner["model"], "--auto", "--format", "json",
+                   "--archived", "--title", f"{id}", p]
+            rc = run_cmd(cmd, wt, json_out, env_extra={"PATH": guard + ":" + os.environ["PATH"], "BQ_GUARD": "1"})
+        d = read_opencode(json_out) if runner["runner"] == "opencode" and not DRY else read_result(json_out)
+        log_cost(id, tag, runner["model"], d)
+        text = str(d.get("result", ""))
+        try: err_text = open(json_out[:-5] + ".err", encoding="utf-8", errors="replace").read()[-3000:]
+        except Exception: err_text = ""
+        if is_limit_error(d, text, err_text):
+            ep = d.get("__fake_reset_epoch") or parse_reset(text + " " + err_text)
+            ep = (ep + 120) if ep and not d.get("__fake_reset_epoch") else (ep or time.time() + 1800)
+            if provider == "claude" and "fable" in str(eff.get("model")):
+                set_pause(ep, "fable")
+                log(f"{id}: Fable limit hit during {tag}; switching Fable work to opus (high) until {datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z')}")
+                continue
+            set_pause(ep, provider)
+            log(f"{id}: {provider} usage limit hit during {tag}; pausing the {provider} pool until {datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z')} ({(text or err_text)[:90]})")
+            setstatus(id, "rate-limited", f"{provider} usage limit; will resume automatically")
+            continue
+        if rc != 0 or d.get("is_error"):
+            return False, text or f"rc={rc}"
+        return True, text if text else ""
+    return False, "gave up after repeated usage limits"
+
+# ---------- git helpers ----------
+def git(wt, *a, check=False): 
+    r = sh(["git", "-C", wt] + list(a))
+    if check and r.returncode != 0: raise RuntimeError(f"git {' '.join(a)}: {r.stderr.strip()[:300]}")
+    return r
+def prepare_wt(it, base, resume):
+    id, repo = it["id"], REPOS[it["repo"]]
+    date = datetime.date.today().isoformat()
+    if it["adopt"] not in ("-", ""):
+        wt, branch = it["adopt"].split("|", 1)
+    else:
+        wt, branch = f"/home/bark/code/wt/bq-{id}", f"queue/{id}-{date}"
+    if DRY:
+        os.makedirs(wt if wt.startswith(HOME) else P("dry-wt", id), exist_ok=True); return (wt if wt.startswith(HOME) else P("dry-wt", id)), branch
+    git(repo["path"], "fetch", "-q", "origin", base, check=True)
+    if not os.path.isdir(wt):
+        git(repo["path"], "worktree", "add", "-q", "-b", branch, wt, f"origin/{base}", check=True)
+    if repo.get("setup"):
+        r = sh(["bash", P(repo["setup"]), wt]);
+        if r.returncode != 0: raise RuntimeError("worktree setup failed: " + (r.stderr or r.stdout)[-300:])
+    return wt, branch
+def commits_ahead(wt, base):
+    if DRY: return 1
+    r = git(wt, "rev-list", "--count", f"origin/{base}..HEAD")
+    return int(r.stdout.strip() or 0) if r.returncode == 0 else 0
+def is_dirty(wt):
+    if DRY: return False
+    return bool(git(wt, "status", "--porcelain", "--untracked-files=no").stdout.strip())
+def push(it, wt, branch):
+    if DRY: return True
+    r = sh(["git", "-C", wt, "push", "-u", "origin", branch]); 
+    if r.returncode != 0: log(f"{it['id']}: push failed: {r.stderr.strip()[:300]}")
+    return r.returncode == 0
+_prn = [900]
+def open_pr(it, wt, branch, base, model_key):
+    id = it["id"]
+    body = (f"Draft PR from the Bark queue runner (`bqueue`), item `{id}`.\n\n- Model: {model_key}\n- Areas: {it['areas']}\n- Base: {base}\n"
+            f"- Commit subject convention: `{it['commit_subject']}`\n\nDraft only. Charlie merges. A fresh-session review is posted below; "
+            "same-model review is not an independent or human audit. Devnet/localnet only.\n")
+    if DRY:
+        _prn[0] += 1; return f"https://example.invalid/{it['repo']}/pull/{_prn[0]}"
+    bf = P("state", id, "pr-body.md"); open(bf, "w").write(body)
+    r = sh(["gh", "pr", "create", "-R", REPOS[it["repo"]]["slug"], "--draft", "--base", base, "--head", branch,
+            "--title", f"queue: {id} - {it['title'][:90]}", "--body-file", bf])
+    if r.returncode != 0: log(f"{id}: pr create failed: {r.stderr.strip()[:300]}"); return None
+    return r.stdout.strip().splitlines()[-1]
+def pr_comment(url, text_file):
+    if DRY or not url: return
+    r = sh(["gh", "pr", "comment", url, "--body-file", text_file])
+    if r.returncode != 0: log(f"pr comment failed on {url}: {r.stderr.strip()[:200]}")
+
+# ---------- prompts ----------
+def tpl(name, **kw):
+    s = open(P("templates", name), encoding="utf-8").read()
+    for k, v in kw.items(): s = s.replace("{" + k + "}", str(v))
+    return s
+def build_prompts(it, base, wt, branch, runner):
+    item_prompt = open(os.path.join(PROMPTS, it["prompt_file"]), encoding="utf-8").read()
+    kw = dict(id=it["id"], repo=it["repo"], base=base, areas=it["areas"], subject=it["commit_subject"].replace("<id>", it["id"]),
+              wt=wt, branch=branch, title=it["title"], model=runner["key"], check=REPOS[it["repo"]].get("check", "see CLAUDE.md / AGENTS.md"))
+    kw["reportdir"] = report_dir()
+    return item_prompt, tpl("implement.md", **kw), tpl("review.md", **kw), tpl("fix.md", **kw), tpl("research.md", **kw)
+def report_dir():
+    d = P("reports", datetime.date.today().isoformat()); os.makedirs(d, exist_ok=True); return d
+def report_path(id): return os.path.join(report_dir(), f"{id}.md")
+
+REVIEW_RE = re.compile(r"REVIEW\s+\S+\s+blocking=(\d+)\s+residual-high=(\d+)")
+def parse_review(text):
+    m = REVIEW_RE.findall(text or "")
+    return (int(m[-1][0]), int(m[-1][1])) if m else None
+
+MONEY_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow", re.I)
+def reviewer_for(it, runner):
+    """Fresh reviewer. Claude items: same model. OpenCode (volume) items: a different strong Go model, unless the item touches
+    money/wallet/on-chain/auth paths, then Opus xhigh via Claude."""
+    if runner["runner"] == "opencode":
+        if it["model"] == "fable" or MONEY_RE.search(it["areas"] + " " + it["title"]):
+            return resolve_model("opus")
+        return resolve_model(runner.get("review", "go-review")) or resolve_model("opus")
+    return resolve_model(runner.get("review", "opus")) or resolve_model("opus")
+
+def run_research(it, base, wt, runner, item_prompt, research_t, resume):
+    """Research/audit item: the model writes a Markdown report under reports/<date>/; nothing is committed, pushed or opened as a PR."""
+    id = it["id"]; rp = report_path(id)
+    setstatus(id, "researching"); log(f"{id}: research with {runner['key']} -> {rp}")
+    prompt = research_t.replace("{report}", rp) + "\n\n---\n\n# ITEM PROMPT\n\n" + item_prompt
+    ok, text = run_agent(id, "research", runner, wt, prompt, "research", "")
+    if os.path.exists(rp) and os.path.getsize(rp) > 200:
+        setstatus(id, "done", f"report: {rp}"); log(f"{id}: report written {rp}")
+    elif ok and len(text) > 400:  # fallback: the model put the report in its final answer
+        open(rp, "w").write(text); setstatus(id, "done", f"report (from final answer): {rp}")
+    else:
+        setstatus(id, "failed", "no report produced" + ("" if ok else f": {text[:120]}"))
+
+# ---------- the worker ----------
+def run_item(it):
+    id = it["id"]
+    try: _run_item(it)
+    except Exception as e:
+        log(f"{id}: worker crashed: {e}")
+        setstatus(id, "failed", f"worker error: {str(e)[:200]}")
+    finally:
+        sset(id, "end", now_s()); sync_md()
+def _run_item(it):
+    id = it["id"]; repo = REPOS[it["repo"]]
+    base = repo["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
+    runner = resolve_model(it["model"])
+    resume = os.path.exists(P("state", id, "wt-started"))
+    setstatus(id, "preparing"); sset(id, "start", now_s())
+    wt, branch = prepare_wt(it, base, resume); sset(id, "wt-started", wt)
+    item_prompt, impl_t, rev_t, fix_t, research_t = build_prompts(it, base, wt, branch, runner)
+    if kind_of(it) == "research":
+        return run_research(it, base, wt, runner, item_prompt, research_t, resume)
+    resume_note = ("NOTE: an earlier run of this item was interrupted (usage limit or restart). The worktree may already contain partial work: "
+                   "run `git status` and `git diff` first and continue from it instead of starting over.")
+    if resume: impl_t_full = impl_t + "\n\n" + resume_note + "\n\n" + item_prompt
+    else: impl_t_full = impl_t + "\n\n---\n\n# ITEM PROMPT\n\n" + item_prompt
+    # implement (skip if a previous run already left commits and a PR exists)
+    pr = sget(id, "pr")
+    if not (pr and commits_ahead(wt, base)):
+        setstatus(id, "implementing"); log(f"{id}: implement with {runner['key']}")
+        ok, text = run_agent(id, "implement", runner, wt, impl_t_full, "implement", resume_note)
+        if not ok and commits_ahead(wt, base) == 0:
+            setstatus(id, "failed", f"implement failed: {text[:160]}"); return
+    n = commits_ahead(wt, base)
+    if n == 0:
+        setstatus(id, "no-changes" if not is_dirty(wt) else "failed", "no commits made" + ("; uncommitted changes left in " + wt if is_dirty(wt) else "")); return
+    if is_dirty(wt): sset(id, "warn", "worktree had uncommitted tracked changes after implement; only commits are pushed")
+    if not push(it, wt, branch): setstatus(id, "failed", "push failed"); return
+    pr = sget(id, "pr") or open_pr(it, wt, branch, base, runner["key"])
+    if not pr: setstatus(id, "failed", "draft PR creation failed"); return
+    sset(id, "pr", pr); sync_md(); log(f"{id}: draft PR {pr}")
+    try: sync_merge_label(id)
+    except Exception as e: log(f"{id}: merge-label sync failed: {str(e)[:200]}")
+    # review + up to N fix rounds (fresh sessions; reviewer on claude per runner['review'])
+    rev_runner = reviewer_for(it, runner)
+    rounds = SETTINGS["max_fix_rounds"]; verdict = None; last_review = ""
+    for rnd in range(0, rounds + 1):
+        for attempt in range(2):  # one retry if the verdict line is missing
+            setstatus(id, "reviewing" if rnd == 0 else f"re-review-{rnd}")
+            prompt = rev_t + f"\n\nReview round: {rnd}.\n\n---\n\n# ITEM PROMPT (what was asked)\n\n" + item_prompt
+            ok, text = run_agent(id, "review", rev_runner, wt, prompt, f"review{rnd}" + ("" if attempt == 0 else "b"), resume_note)
+            verdict = parse_review(text) if ok else None
+            if verdict: break
+        os.makedirs(REVIEWS, exist_ok=True)
+        rf = P("reviews", f"{id}.round{rnd}.md")
+        hdr = (f"**Fresh-session review, round {rnd}** by `{rev_runner['model']}` ({rev_runner.get('effort','xhigh')}) of an item implemented by `{runner['key']}`. "
+               "Same-model or cross-model AI review is not an independent or human audit.\n\n")
+        open(rf, "w").write(hdr + (text if verdict else (text or "(no review output)") + "\n\nREVIEW OUTPUT UNPARSABLE"))
+        pr_comment(pr, rf); last_review = text
+        if not verdict:
+            setstatus(id, "done-blocked", "review output unparsable; PR left draft for a human"); return
+        blocking, high = verdict
+        if blocking == 0 and high == 0:
+            setstatus(id, "done", f"clean after review round {rnd}"); return
+        if rnd == rounds: break
+        setstatus(id, f"fix-{rnd+1}"); log(f"{id}: fix round {rnd+1} (blocking={blocking} high={high})")
+        fprompt = fix_t + f"\n\nFix round {rnd+1} of {rounds}.\n\n# REVIEW FINDINGS TO FIX\n\n{text}\n\n---\n\n# ITEM PROMPT\n\n{item_prompt}"
+        before = commits_ahead(wt, base)
+        ok, ftext = run_agent(id, "fix", runner, wt, fprompt, f"fix{rnd+1}", resume_note)
+        if not ok and commits_ahead(wt, base) == before:
+            setstatus(id, "done-blocked", f"fix round {rnd+1} failed: {ftext[:120]}"); return
+        if not push(it, wt, branch): setstatus(id, "failed", "push failed after fix"); return
+    setstatus(id, "done-blocked", f"review still blocking after {rounds} fix rounds (blocking={verdict[0]} high={verdict[1]}); PR left draft")
+
+# ---------- merge signals (labels + ready) for Charlie (owner 2026-12-08 10:35) ----------
+# ready-to-merge (green): item status done (clean review) -> PR marked ready + label
+# needs-attention (red): done-blocked / failed with a PR -> label + one short PR comment
+# in-progress (grey): item has a PR and is still working (or queued again after an interruption)
+MERGE_LABELS = {
+    "ready-to-merge": ("0E8A16", "Queue item finished with a clean review: Charlie may merge"),
+    "needs-attention": ("D73A4A", "Queue item finished blocked or failed: do not merge until resolved"),
+    "in-progress": ("C5C8CD", "Queue item still implementing, reviewing or fixing"),
+}
+def merge_signal_for(st):
+    if st == "done": return "ready-to-merge"
+    if st in ("done-blocked", "failed"): return "needs-attention"
+    return "in-progress"
+def pr_info(url):
+    r = sh(["gh", "pr", "view", url, "--json", "state,isDraft,labels"], timeout=60)
+    if r.returncode != 0: return None
+    try: return json.loads(r.stdout)
+    except Exception: return None
+def sync_merge_label(id, want=None):
+    """Make the PR's merge-signal label (and draft state) match the item status. Never raises on gh errors; logs them."""
+    if DRY: return None
+    url = sget(id, "pr")
+    if not url: return None
+    st = status(id) or "queued"
+    want = want or merge_signal_for(st)
+    info = pr_info(url)
+    if info is None: log(f"{id}: merge-label: cannot read {url}"); return None
+    if info.get("state") != "OPEN": return "closed"
+    have = {l["name"] for l in info.get("labels", [])}
+    cmd = ["gh", "pr", "edit", url]
+    if want not in have: cmd += ["--add-label", want]
+    for other in MERGE_LABELS:
+        if other != want and other in have: cmd += ["--remove-label", other]
+    if len(cmd) > 4:
+        r = sh(cmd, timeout=60)
+        if r.returncode != 0: log(f"{id}: merge-label edit failed on {url}: {r.stderr.strip()[:200]}")
+        else: log(f"{id}: merge label -> {want} on {url}")
+    if want == "ready-to-merge" and info.get("isDraft"):
+        r = sh(["gh", "pr", "ready", url], timeout=60)
+        if r.returncode != 0: log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}")
+        else: log(f"{id}: PR marked ready for review {url}")
+    if want == "needs-attention" and not sget(id, "attention-commented"):
+        note = sget(id, "note") or st
+        cf = P("state", id, "attention-comment.md")
+        open(cf, "w").write(f"**Queue: needs-attention** (item `{id}`, status `{st}`).\n\nWhat blocks it: {note}\n\n"
+                            "Do not merge this PR until the blocker is resolved. The red `gates` checks ('FAIL handoff index') are a known "
+                            "base-branch failure and are not the blocker.\n")
+        r = sh(["gh", "pr", "comment", url, "--body-file", cf], timeout=60)
+        if r.returncode == 0: sset(id, "attention-commented", now_s())
+        else: log(f"{id}: needs-attention comment failed on {url}: {r.stderr.strip()[:200]}")
+    return want
+def ensure_merge_labels():
+    for repo, r in REPOS.items():
+        slug = r["slug"]
+        have = sh(["gh", "label", "list", "-R", slug, "--limit", "200", "--json", "name", "--jq", ".[].name"], timeout=60).stdout.split()
+        for name, (color, desc) in MERGE_LABELS.items():
+            if name in have: continue
+            c = sh(["gh", "label", "create", name, "-R", slug, "--color", color, "--description", desc], timeout=60)
+            log(f"label {name} on {slug}: {'created' if c.returncode == 0 else 'create failed: ' + c.stderr.strip()[:150]}")
+def ready_items(items):
+    out = []
+    for it in items:
+        id = it["id"]; url = sget(id, "pr")
+        if url and status(id) == "done" and kind_of(it) != "research":
+            info = pr_info(url)
+            if info is not None and info.get("state") == "OPEN": out.append((id, url, info))
+    return out
+
+# ---------- scheduler ----------
+def gate_reason():
+    for pat in SETTINGS["wait_for_processes"]:
+        if not DRY and subprocess.run(["pgrep", "-f", pat], capture_output=True).returncode == 0:
+            return f"waiting for {pat} to finish"
+        if DRY and os.environ.get("BQ_GATE_BLOCK") == "1": return f"waiting for {pat} to finish (dry)"
+    return None
+def queue_pr_urls(items): return {sget(i["id"], "pr") for i in items if sget(i["id"], "pr")}
+def global_reason(items):
+    if os.path.exists(STOPFILE): return "STOP file present"
+    g = gate_reason()
+    if g: return g
+    return None
+def load_per_cpu():
+    try: return os.getloadavg()[0] / (os.cpu_count() or 1)
+    except Exception: return 0.0
+def brake_count(items, openurls):
+    return len([u for u in queue_pr_urls(items) if u in openurls])
+def base_of(it):
+    r = REPOS[it["repo"]]
+    return r["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
+def item_reason(it, items, running, openprs_by_repo):
+    id = it["id"]
+    if not os.path.exists(os.path.join(PROMPTS, it["prompt_file"])): return "prompt file missing"
+    if it["repo"] not in REPOS: return f"unknown repo {it['repo']}"
+    rn = resolve_model(it["model"])
+    if not rn: return f"unknown model {it['model']}"
+    if rn["runner"] == "opencode" and not opencode_ready(): return "volume model not ready (opencode not logged in)"
+    prs = openprs_by_repo.get(it["repo"])
+    if prs is None: return "GitHub PR list unavailable"
+    for d in deps_of(it):
+        if status(d) not in TERMINAL_OK: return f"depends on {d} (not done)"
+        u = sget(d, "pr")
+        if u and not pr_merged(u): return f"depends on {d}: PR not merged yet"
+    A = areas_of(it)
+    if not A and kind_of(it) != "research": return "no areas declared"
+    if it["repo"] == "BLOOM" and kind_of(it) != "research" and any(not a.startswith("docs/") for a in A): return "held: BLOOM code work is blocked until the recon import (owner 2026-12-08); build it in bark-recon"
+    if kind_of(it) == "research": return None  # read-only research never conflicts (owner 2026-12-08)
+    own = sget(id, "pr")
+    ignore = set(SETTINGS["overlap_ignore_prs"])
+    for pat, nums in SETTINGS.get("overlap_ignore_by_item", {}).items():
+        if fnmatch.fnmatch(id, pat): ignore |= set(nums)
+    for pr in prs:
+        if pr["url"] == own or pr["number"] in ignore: continue
+        # skip PRs that neither target the item's base nor propose merging the item's base elsewhere (PR #10's head is round3b)
+        if pr.get("base") and pr["base"] != base_of(it) and pr.get("head") != base_of(it): continue  # PRs on other bases (old stacks) cannot conflict with a PR into this base
+        for f in pr["files"]:
+            if any(file_in_area(f, a) for a in A): return f"areas overlap open PR #{pr['number']} ({f})"
+    for rid, rit in running.items():
+        if rit["repo"] == it["repo"] and any_overlap(A, areas_of(rit)): return f"areas overlap running item {rid}"
+    for who, st, by, areas in manual_claims():
+        if st in ("claimed", "running") and any_overlap(A, areas): return f"areas overlap manual claim {who} ({by}) in QUEUE.md"
+    return None
+
+def acquire_runner_lock():
+    os.makedirs(STATE, exist_ok=True)
+    fh = open(P("state", "runner.lock"), "w")
+    try: fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: print("bqueue runner already running"); sys.exit(0)
+    fh.write(str(os.getpid())); fh.flush(); return fh
+
+def model_label(it):
+    rn = resolve_model(it["model"]) or {}
+    k = " [research]" if kind_of(it) == "research" else ""
+    return (it["model"] if rn.get("model", it["model"]) == it["model"] else f"{it['model']} ({rn['model'].split('/')[-1]})") + k
+def render_status(items, reason, workers, brake):
+    L = ["# Bark queue status", "", f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
+         "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
+         f"- Global: {reason or 'running'}", f"- Brake: {brake[0]} of {brake[1]} queue-opened PRs unmerged (no new starts at {brake[1]}+)",
+         f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
+    try:
+        ready = ready_items(items)
+        if ready:
+            L += ["## Merge now (clean review: out of draft, labeled `ready-to-merge`)", ""] + \
+                 [f"- {id}: {url}" + (" (still draft: run `bqueue labels`)" if info and info.get("isDraft") else "") for id, url, info in ready] + [""]
+        L += ["Only merge PRs that are out of draft and labeled `ready-to-merge`. Ignore the red `gates` checks ('FAIL handoff index') until ci-01 merges.", ""]
+    except Exception as e:
+        L += [f"(merge-now list unavailable: {str(e)[:120]})", ""]
+    L += ["| ID | Status | Model | PR | Note |", "|---|---|---|---|---|"]
+    for it in items:
+        id = it["id"]; st = status(id) or "queued"
+        note = sget(id, "waiting") if st == "queued" else sget(id, "note")
+        L.append(f"| {id} | {st} | {model_label(it)} | {sget(id,'pr') or '-'} | {(note or '')[:120]} |")
+    open(P("STATUS.md.tmp"), "w").write("\n".join(L) + "\n"); os.replace(P("STATUS.md.tmp"), P("STATUS.md"))
+
+def run_loop():
+    lock = acquire_runner_lock()
+    for d in (PROMPTS, STATE, LOGS, REVIEWS): os.makedirs(d, exist_ok=True)
+    log(f"bqueue runner start pid={os.getpid()} dry={DRY}")
+    # items left mid-run by a dead runner resume from their worktree
+    for it in parse_tsv(QUEUE_TSV):
+        st = status(it["id"])
+        if st and st not in TERMINAL: log(f"{it['id']}: was '{st}' when the runner stopped; will resume"); 
+        if st and st not in TERMINAL: os.remove(P("state", it["id"], "status"))
+    workers = {}; running = {}
+    while True:
+        for id in [i for i, t in workers.items() if not t.is_alive()]: workers.pop(id); running.pop(id, None)
+        items = parse_tsv(QUEUE_TSV)
+        pending = [it for it in items if status(it["id"]) is None]
+        if not pending and not workers:
+            log("queue empty; stopping. No new prompts are generated automatically."); sync_md()
+            render_status(items, "finished (list empty)", workers, (0, SETTINGS["brake_open_prs"])); break
+        reason = global_reason(items)   # STOP file / wait-for-process gate only (applies to every pool)
+        prs_by_repo = {r: open_prs(r) for r in {it["repo"] for it in pending if it["repo"] in REPOS}}
+        openurls = {p["url"] for ps in prs_by_repo.values() if ps for p in ps}
+        bc = brake_count(items, openurls) if all(v is not None for v in prs_by_repo.values()) else 0
+        bc += len([i for i in workers if not sget(i, "pr") and kind_of(running[i]) != "research"])  # running code items will open a PR
+        brake = bc >= SETTINGS["brake_open_prs"]
+        pool_used = {"claude": 0, "opencode": 0}
+        for i in workers: pool_used[item_provider(running[i])] += 1
+        load_high = load_per_cpu() > SETTINGS["max_load_per_cpu"]
+        if not reason:
+            opencode_usage_note()
+            for it in pending:
+                pool = item_provider(it)
+                cap = SETTINGS["opencode_slots"] if pool == "opencode" else SETTINGS["claude_slots"]
+                if pool_used[pool] >= cap: continue
+                if time.time() < pause_until(pool):
+                    r = f"{pool} usage-limit pause until " + datetime.datetime.fromtimestamp(pause_until(pool)).astimezone().strftime("%H:%M %Z")
+                elif pool == "opencode" and load_high:
+                    r = f"server load high ({load_per_cpu():.1f} per CPU); holding OpenCode starts"
+                elif brake and kind_of(it) != "research":
+                    r = f"brake: {bc} queue-opened PRs unmerged (limit {SETTINGS['brake_open_prs']})"
+                else:
+                    r = item_reason(it, items, running, prs_by_repo)
+                if r:
+                    if sget(it["id"], "waiting") != r: sset(it["id"], "waiting", r); log(f"{it['id']}: waiting - {r}")
+                    continue
+                sset(it["id"], "waiting", ""); sset(it["id"], "claimed", f"queue-runner {now_s()}")
+                setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool)")
+                t = threading.Thread(target=run_item, args=(it,), daemon=True); workers[it["id"]] = t; running[it["id"]] = it; t.start()
+                pool_used[pool] += 1
+                time.sleep(2)
+        render_status(items, reason, workers, (bc, SETTINGS["brake_open_prs"])); sync_md()
+        time.sleep(SETTINGS["poll_seconds"])
+
+# ---------- CLI ----------
+def validate_rows(rows, existing_ids, src_dir, strict=True):
+    errs, warns = [], []
+    seen = set()
+    for it in rows:
+        id = it["id"]; loc = f"{id or '?'} (line {it['_line']})"
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", id): errs.append(f"{loc}: bad id")
+        if id in existing_ids or id in seen: errs.append(f"{loc}: duplicate id")
+        seen.add(id)
+        if it["repo"] not in REPOS: errs.append(f"{loc}: unknown repo {it['repo']} (known: {', '.join(REPOS)})")
+        if not resolve_model(it["model"]): errs.append(f"{loc}: unknown model {it['model']} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m>)")
+        if it["model"] == "sonnet" or it["model"].endswith(":sonnet"): errs.append(f"{loc}: sonnet is not used (owner decision 7 Dec 20:24)")
+        if not areas_of(it) and kind_of(it) != "research": errs.append(f"{loc}: areas required")
+        if not find_prompt(src_dir, it["prompt_file"]): errs.append(f"{loc}: prompt file {it['prompt_file']} not found")
+        if it["commit_subject"] == "-" and kind_of(it) != "research": errs.append(f"{loc}: commit_subject required")
+        if it["adopt"] not in ("-", "") and "|" not in it["adopt"]: errs.append(f"{loc}: adopt must be worktree|branch or -")
+    for d in [dd for it in rows for dd in deps_of(it)]:
+        if d not in existing_ids and d not in seen: errs.append(f"depends on unknown id {d}")
+    allrows = parse_tsv(QUEUE_TSV) + rows
+    for i, a in enumerate(rows):
+        for b in allrows:
+            if a is b or b["id"] == a["id"] or a["repo"] != b["repo"]: continue
+            if b["id"] in deps_of(a) or a["id"] in deps_of(b): continue
+            ov = any_overlap(areas_of(a), areas_of(b))
+            if ov: warns.append(f"{a['id']} and {b['id']} declare overlapping areas {ov[0][0]} / {ov[0][1]} (the runner will serialise them)")
+    return errs, warns
+def find_prompt(sd, name):
+    for d in (sd, os.path.join(sd, "prompts"), PROMPTS):
+        if os.path.exists(os.path.join(d, name)): return os.path.join(d, name)
+    return None
+def write_rows(path, rows_text):
+    with open(path + ".tmp", "w") as f: f.write(rows_text)
+    os.replace(path + ".tmp", path)
+HEADER = "#" + "\t".join(COLS) + "\n"
+def cmd_add(a):
+    src = os.path.abspath(a.tsv); sd = os.path.dirname(src)
+    rows = parse_tsv(src)
+    existing = {i["id"] for i in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)}
+    errs, warns = validate_rows(rows, existing, sd)
+    for w in warns: print("warn:", w)
+    if errs:
+        for e in errs: print("error:", e)
+        print("nothing added"); sys.exit(2)
+    os.makedirs(PROMPTS, exist_ok=True)
+    for it in rows:
+        s = find_prompt(sd, it["prompt_file"])
+        if s and os.path.abspath(s) != os.path.abspath(os.path.join(PROMPTS, it["prompt_file"])): shutil.copy(s, os.path.join(PROMPTS, it["prompt_file"]))
+    dest = HELD_TSV if a.hold else QUEUE_TSV
+    with open(src, encoding="utf-8") as f: lines = [l for l in f.read().splitlines() if l.strip() and not l.startswith("#")]
+    old = open(dest).read() if os.path.exists(dest) else HEADER
+    if os.path.exists(dest): shutil.copy(dest, dest + f".bak-{int(time.time())}")
+    write_rows(dest, old.rstrip("\n") + "\n" + "\n".join(lines) + "\n")
+    sync_md()
+    print(f"added {len(rows)} item(s) to {'held list' if a.hold else 'queue'}: {', '.join(r['id'] for r in rows[:6])}{' ...' if len(rows)>6 else ''}")
+def cmd_release(a):
+    held_lines = [l for l in open(HELD_TSV).read().splitlines()] if os.path.exists(HELD_TSV) else []
+    keep, move = [], []
+    for l in held_lines:
+        if not l.strip() or l.startswith("#"): keep.append(l); continue
+        id = l.split("\t")[0]
+        (move if a.all or id in a.ids or any(id.startswith(g) for g in (a.group or [])) else keep).append(l)
+    if not move: print("nothing matched"); return
+    shutil.copy(HELD_TSV, HELD_TSV + f".bak-{int(time.time())}")
+    old = open(QUEUE_TSV).read() if os.path.exists(QUEUE_TSV) else HEADER
+    write_rows(QUEUE_TSV, old.rstrip("\n") + "\n" + "\n".join(move) + "\n"); write_rows(HELD_TSV, "\n".join(keep) + "\n"); sync_md()
+    print(f"released {len(move)} item(s) to the queue")
+def cmd_start(a):
+    if subprocess.run(["tmux", "has-session", "-t", "bqueue"], capture_output=True).returncode == 0: print("runner already running (tmux session bqueue)"); return
+    if os.path.exists(P("state", "runner.lock")):
+        pass
+    subprocess.run(["tmux", "new-session", "-d", "-s", "bqueue", f"cd {HOME} && ./bqueue run 2>&1 | tee -a logs/runner-tmux.log"], check=True)
+    print("runner started (tmux session bqueue). Status: bqueue status")
+def cmd_status(a):
+    items = parse_tsv(QUEUE_TSV)
+    counts = {}
+    for it in items: counts[status(it["id"]) or "queued"] = counts.get(status(it["id"]) or "queued", 0) + 1
+    print("counts:", counts, "| held:", len(parse_tsv(HELD_TSV)), "| STOP:", os.path.exists(STOPFILE), "| pause-until:", datetime.datetime.fromtimestamp(pause_until()).astimezone().strftime("%F %H:%M %Z") if pause_until() > time.time() else "-")
+    try:
+        ready = ready_items(items)
+        if ready:
+            print("## Merge now (clean review: out of draft, labeled `ready-to-merge`)\n")
+            for id, url, info in ready: print(f"- {id}: {url}" + (" (still draft)" if info.get("isDraft") else ""))
+            print()
+        print("Only merge PRs that are out of draft and labeled `ready-to-merge`. Ignore the red `gates` checks ('FAIL handoff index') until ci-01 merges.\n")
+    except Exception as e:
+        print(f"(merge-now list unavailable: {str(e)[:120]})")
+    print(open(P("STATUS.md")).read() if os.path.exists(P("STATUS.md")) else "(runner has not written STATUS.md yet)")
+def cmd_pause(a):
+    h, m = a.hhmm.split(":"); n = datetime.datetime.now().astimezone()
+    t = n.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
+    if t <= n: t += datetime.timedelta(days=1)
+    os.makedirs(STATE, exist_ok=True); open(PAUSEFILE, "w").write(f"{t.timestamp()}\n"); print("no new starts until", t.strftime("%F %H:%M %Z"))
+def cmd_labels(a):
+    """Create the merge-signal labels (if missing) and sync every queue item's PR label with its status."""
+    ensure_merge_labels()
+    for it in parse_tsv(QUEUE_TSV):
+        id = it["id"]
+        if not sget(id, "pr") or kind_of(it) == "research": continue
+        try: res = sync_merge_label(id)
+        except Exception as e: res = f"error: {str(e)[:150]}"
+        print(f"{id}\t{status(id) or 'queued'}\t{res}\t{sget(id, 'pr')}")
+
+def main():
+    ap = argparse.ArgumentParser(prog="bqueue"); sp = ap.add_subparsers(dest="c", required=True)
+    s = sp.add_parser("add"); s.add_argument("tsv"); s.add_argument("--hold", action="store_true"); s.set_defaults(f=cmd_add)
+    s = sp.add_parser("release"); s.add_argument("ids", nargs="*"); s.add_argument("--all", action="store_true"); s.add_argument("--group", action="append"); s.set_defaults(f=cmd_release)
+    sp.add_parser("start").set_defaults(f=cmd_start); sp.add_parser("run").set_defaults(f=lambda a: run_loop())
+    sp.add_parser("status").set_defaults(f=cmd_status)
+    sp.add_parser("labels").set_defaults(f=cmd_labels)
+    sp.add_parser("stop").set_defaults(f=lambda a: (open(STOPFILE, "w").write(now_s() + "\n"), print("STOP set: no new starts; running items finish")))
+    sp.add_parser("resume").set_defaults(f=lambda a: (os.path.exists(STOPFILE) and os.remove(STOPFILE), print("STOP removed")))
+    s = sp.add_parser("pause"); s.add_argument("hhmm"); s.set_defaults(f=cmd_pause)
+    a = ap.parse_args(); a.f(a)
+if __name__ == "__main__": main()

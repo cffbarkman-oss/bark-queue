@@ -1,0 +1,50 @@
+# Bark queue: how to use it
+
+The Bark queue runs prompts for you on the netcup server, unattended, with Claude (Fable 5.2 / Opus 5.5 at xhigh) and the OpenCode Go "volume" model. It is **not autonomous**: it only runs the list you (or T3) give it. When the list is empty it stops and does not invent new prompts. Charlie is the only merger; every item ends as one **draft PR**.
+
+Path: `~/code/bark-queue/` · command: `bqueue` · status file: `~/code/bark-queue/STATUS.md` · shared claim list: `~/bark-context/QUEUE.md`.
+
+## The sentences Charlie can type in a T3 Code session on the server
+
+- `Add these prompts to the Bark queue:` (then paste the prompts, or name the files)
+- `Write the next 15 prompts from BACKLOG.md and add them to the Bark queue`
+- `Show me the Bark queue status`
+- `Stop the Bark queue` (new starts stop, running items finish) / `Resume the Bark queue`
+- `Release the held items <ids or group> into the Bark queue`
+
+The session must read this file, do the steps below, and answer in plain words (what was added, what is held and why, what runs first).
+
+## What a session does for "add prompts" (steps)
+
+1. Read `~/bark-context/QUEUE.md` (claims) and the open PRs (`gh pr list -R cffbarkman-oss/<repo>`). Do not queue anything already claimed or whose files an open PR touches.
+2. For each prompt write a self-contained file `<id>.md`: goal and why, exact files/areas, numbered steps, non-goals, concrete DONE criteria (exact commands), the commit subject. Do **not** repeat the generic rules (no merge, no push, no secrets, devnet-only): the runner adds them. Do not tell it to push or open a PR.
+3. Write a TSV (tab-separated, one header line starting with `#`) with exactly these 10 columns, `-` for empty:
+   `id  repo  base  model  prompt_file  areas  depends  commit_subject  title  adopt`
+   - `id`: `[a-z0-9-]+`, max 48 chars, group-number-slug (e.g. `ledger-03-replay-idempotency`).
+   - `repo`: `bark-recon` or `BLOOM`. `base`: `@trunk` (resolved per repo in `repos.json`; edit that one line when the trunk changes).
+   - `model`: `fable` (money, wallet, on-chain, authority; xhigh) · `opus` (specs, design, hard cross-module work; xhigh) · `volume` (routine work: OpenCode Go `opencode-go/kimi-k3.1-pro`). Never sonnet. Any item can also name `claude:<model>` or `opencode:<provider/model>`.
+   - `areas`: comma-separated path prefixes (end with `/`), exact files or globs the item may touch. Precise areas matter: they decide what can run in parallel. One owner per file.
+   - `depends`: ids that must be done **and merged** first (items never stack), or `-`.
+   - `commit_subject`: e.g. `fix(review-<id>): <summary>`. **bark-recon's commit-scope gate only accepts** `fix(review-<slug>): `, `review(<x>): `, `ci(<x>): ` or Sol/Astra prompt commits, so new feature work in bark-recon cannot pass today: put it in the held list (step 5) or build it in BLOOM, and ask Charlie.
+   - `adopt`: `-` (only used to resume an existing worktree: `<worktree>|<branch>`).
+4. `bqueue add <file.tsv>`: validates (ids, repo, model, areas, prompt files, no sonnet), copies prompts, appends to `queue.tsv` and QUEUE.md. It prints warnings for overlapping areas (the runner serialises those).
+5. Items that need an owner decision or a gate change: `bqueue add --hold <file.tsv>` (parks them in `queue-held.tsv`; they do not run). `bqueue release <id...>` / `--all` / `--group <prefix>` moves them into the queue after Charlie decides.
+6. `bqueue start` (safe to repeat: does nothing if the runner is already running). Then tell Charlie the status.
+
+## Rules the runner enforces
+
+- Starts only when `review-fixes/run.sh` is not running, at most **3** items at once, each in its own worktree from the **current trunk head**, no stacking.
+- Skips (and shows why in STATUS.md) any item whose areas overlap an open PR, a running item, or a manual claim in QUEUE.md, or whose `depends` PR is not merged.
+- Per item: implement (model above) → fresh-session reviewer (Fable for fable items, Opus xhigh otherwise) → max **2** fix rounds with re-review → one **draft PR** with the review posted as comments. Never merges, never pushes to trunk/main.
+- **Brakes**: no new starts while **10 or more** queue-opened PRs are unmerged; no new starts while the file `~/code/bark-queue/STOP` exists (`bqueue stop` / `bqueue resume`). Charlie tells T3 when weekly Claude usage passes about 75% and T3 (or any session) runs `bqueue stop`.
+- Claude 5-hour or weekly limit: the whole queue pauses until the stated reset time, then resumes the interrupted item from its worktree (it is not counted as a fix round).
+- `volume` items wait while `opencode auth list` shows no login.
+- Claims: the runner writes `claimed by queue-runner <time>` and the PR link into the generated block of QUEUE.md. Other sessions claim by adding a row to the **Claims** table in QUEUE.md.
+
+## Commands
+
+```
+bqueue status | add <tsv> [--hold] | release <ids|--all|--group p> | start | stop | resume | pause HH:MM
+```
+
+Logs: `logs/runner.log`, per item `logs/<id>/`, reviews `reviews/`, costs `costs/all.tsv`, per-item state `state/<id>/`.

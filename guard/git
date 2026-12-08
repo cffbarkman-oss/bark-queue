@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Guard for non-Claude runners (opencode --auto): refuse publishing commands. The runner pushes and opens draft PRs.
+a=" $* "
+case "$a" in
+  *" push "*|*" reset --hard "*) echo "bqueue guard: 'git $*' is not allowed in queue sessions." >&2; exit 126;;
+esac
+exec /usr/bin/git "$@"

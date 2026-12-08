@@ -1,0 +1,26 @@
+{
+  "max_parallel": 3,
+  "brake_open_prs": 10,
+  "poll_seconds": 30,
+  "gh_poll_seconds": 120,
+  "wait_for_processes": [
+    "review-fixes/run.sh"
+  ],
+  "overlap_ignore_prs": [
+    14,
+    10
+  ],
+  "max_fix_rounds": 2,
+  "rate_limit_max_retries": 8,
+  "agent_timeout_min": 300,
+  "overlap_ignore_by_item": {
+    "rf-*": [
+      11,
+      12,
+      14
+    ]
+  },
+  "claude_slots": 3,
+  "opencode_slots": 4,
+  "max_load_per_cpu": 2.0
+}

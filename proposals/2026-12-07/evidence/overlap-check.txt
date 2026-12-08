@@ -1,0 +1,191 @@
+# Overlap check, proposal 2026-12-07
+current queue items: 6; proposed READY: 17; proposed HOLD: 21
+settings: overlap_ignore_prs=[14] overlap_ignore_by_item={'rf-*': [11, 12, 14]}
+
+## 1. Format
+format problems: none
+
+## 2. Area overlaps between items (same repo)
+- rf-ledger-curve x prot-03-launch-validators: packages/launch/src/ / packages/launch/src/config.ts -> direct depends
+- rf-ledger-curve x prot-04-rewards-cashback-basis: packages/rewards/src/ / packages/rewards/src/cashback-precise.ts -> direct depends
+- rf-ledger-curve x prot-09-frontier-journal-lows: packages/frontier-ledger/ / packages/frontier-ledger/src/session.ts -> direct depends
+- rf-programs-wallet x mainnet-01-read-gating: docs/env.md / docs/env.md -> direct depends
+- rf-programs-wallet x prot-05-auth-key-hardening: packages/authenticity/src/ / packages/authenticity/src/claims.ts -> direct depends
+- rf-programs-wallet x prot-10-localnet-harness-lows: programs/bark-liquidity-controller/ / programs/bark-liquidity-controller/controller.localnet.c -> direct depends
+- rf-programs-wallet x gates-01-decisions-register: packages/frontier-gates/ / packages/frontier-gates/src/decisions.ts -> direct depends
+- rf-venue-quotes x mainnet-01-read-gating: packages/pumpfun/ / packages/pumpfun/src/watch.ts -> direct depends
+- rf-execution x prot-01-execution-state-lows: packages/execution/ / packages/execution/src/order-state.ts -> direct depends
+- rf-execution x prot-11-verify-chain-evidence: scripts/verify-chain.mjs / scripts/verify-chain.mjs -> direct depends
+- rf-lexical-filter x routes-01-body-reverify-time: packages/server/src/routes/ / packages/server/src/routes/social/http.ts -> direct depends
+- rf-lexical-filter x intel-01-sentiment-lookalike: packages/market-intel/src/ / packages/market-intel/src/sentiment.ts -> direct depends
+- rf-messaging-gates x prot-01-execution-state-lows: packages/execution/ / packages/execution/src/order-state.ts -> direct depends
+- pnl-01-quote-denomination x server-01-ratelimit-history-routes: packages/server/src/server.ts / packages/server/src/server.ts -> direct depends
+- pnl-01-quote-denomination x prot-01-execution-state-lows: packages/server/src/server.ts / packages/server/src/server.ts -> direct depends
+- server-01-ratelimit-history-routes x prot-01-execution-state-lows: packages/server/src/server.ts / packages/server/src/server.ts -> direct depends
+- cli-01-display-units-sanitize x mainnet-01-read-gating: packages/cli/src/commands/watch.ts / packages/cli/src/commands/watch.ts -> direct depends
+- cli-01-display-units-sanitize x prot-07-jupiter-v2-binding: packages/cli/src/providers.ts / packages/cli/src/providers.ts -> direct depends
+- mainnet-01-read-gating x prot-01-execution-state-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- mainnet-01-read-gating x prot-02-txbuilder-simulate-guards: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- mainnet-01-read-gating x prot-05-auth-key-hardening: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- mainnet-01-read-gating x prot-07-jupiter-v2-binding: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- mainnet-01-read-gating x prot-03-launch-validators: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- mainnet-01-read-gating x prot-04-rewards-cashback-basis: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- mainnet-01-read-gating x prot-09-frontier-journal-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- mainnet-01-read-gating x prot-10-localnet-harness-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- mainnet-01-read-gating x prot-06-wallet-embedded-defaults: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- mainnet-01-read-gating x prot-08-ws-robustness: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- mainnet-01-read-gating x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- mainnet-01-read-gating x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-01-execution-state-lows x prot-02-txbuilder-simulate-guards: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- prot-01-execution-state-lows x prot-05-auth-key-hardening: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-01-execution-state-lows x prot-07-jupiter-v2-binding: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-01-execution-state-lows x prot-03-launch-validators: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-01-execution-state-lows x prot-04-rewards-cashback-basis: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-01-execution-state-lows x prot-09-frontier-journal-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-01-execution-state-lows x prot-10-localnet-harness-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-01-execution-state-lows x prot-06-wallet-embedded-defaults: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-01-execution-state-lows x prot-08-ws-robustness: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-01-execution-state-lows x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-01-execution-state-lows x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-02-txbuilder-simulate-guards x prot-05-auth-key-hardening: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- prot-02-txbuilder-simulate-guards x prot-07-jupiter-v2-binding: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-02-txbuilder-simulate-guards x prot-03-launch-validators: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-02-txbuilder-simulate-guards x prot-04-rewards-cashback-basis: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-02-txbuilder-simulate-guards x prot-09-frontier-journal-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-02-txbuilder-simulate-guards x prot-10-localnet-harness-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-02-txbuilder-simulate-guards x prot-06-wallet-embedded-defaults: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-02-txbuilder-simulate-guards x prot-08-ws-robustness: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-02-txbuilder-simulate-guards x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-02-txbuilder-simulate-guards x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-05-auth-key-hardening x prot-07-jupiter-v2-binding: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- prot-05-auth-key-hardening x prot-03-launch-validators: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-05-auth-key-hardening x prot-04-rewards-cashback-basis: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-05-auth-key-hardening x prot-09-frontier-journal-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-05-auth-key-hardening x prot-10-localnet-harness-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-05-auth-key-hardening x prot-06-wallet-embedded-defaults: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-05-auth-key-hardening x prot-08-ws-robustness: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-05-auth-key-hardening x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-05-auth-key-hardening x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-07-jupiter-v2-binding x prot-03-launch-validators: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- prot-07-jupiter-v2-binding x prot-04-rewards-cashback-basis: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-07-jupiter-v2-binding x prot-09-frontier-journal-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-07-jupiter-v2-binding x prot-10-localnet-harness-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-07-jupiter-v2-binding x prot-06-wallet-embedded-defaults: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-07-jupiter-v2-binding x prot-08-ws-robustness: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-07-jupiter-v2-binding x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-07-jupiter-v2-binding x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-03-launch-validators x prot-04-rewards-cashback-basis: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- prot-03-launch-validators x prot-09-frontier-journal-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-03-launch-validators x prot-10-localnet-harness-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-03-launch-validators x prot-06-wallet-embedded-defaults: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-03-launch-validators x prot-08-ws-robustness: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-03-launch-validators x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-03-launch-validators x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-04-rewards-cashback-basis x prot-09-frontier-journal-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- prot-04-rewards-cashback-basis x prot-10-localnet-harness-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-04-rewards-cashback-basis x prot-06-wallet-embedded-defaults: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-04-rewards-cashback-basis x prot-08-ws-robustness: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-04-rewards-cashback-basis x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-04-rewards-cashback-basis x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-09-frontier-journal-lows x prot-10-localnet-harness-lows: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- prot-09-frontier-journal-lows x prot-06-wallet-embedded-defaults: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-09-frontier-journal-lows x prot-08-ws-robustness: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-09-frontier-journal-lows x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-09-frontier-journal-lows x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-10-localnet-harness-lows x prot-06-wallet-embedded-defaults: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- prot-10-localnet-harness-lows x prot-08-ws-robustness: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-10-localnet-harness-lows x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-10-localnet-harness-lows x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-06-wallet-embedded-defaults x prot-08-ws-robustness: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- prot-06-wallet-embedded-defaults x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-06-wallet-embedded-defaults x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-08-ws-robustness x prot-11-verify-chain-evidence: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+- prot-08-ws-robustness x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> transitive depends (runner warns, still serialised)
+- prot-11-verify-chain-evidence x gates-01-decisions-register: docs/audit/protected-changes.md / docs/audit/protected-changes.md -> direct depends
+uncovered overlaps: 0
+
+## 3. Open PRs that would block each item (runner item_reason rule)
+- [current] rf-ledger-curve: now=['#10 (28 files, e.g. packages/frontier-curve/package.json)'] | if #10 ignored=none
+- [current] rf-programs-wallet: now=['#10 (32 files, e.g. docs/env.md)'] | if #10 ignored=none
+- [current] rf-venue-quotes: now=['#10 (5 files, e.g. packages/pumpfun/src/index-trades.ts)'] | if #10 ignored=none
+- [current] rf-execution: now=['#10 (19 files, e.g. packages/execution/package.json)'] | if #10 ignored=none
+- [current] rf-lexical-filter: now=['#10 (53 files, e.g. packages/api/src/views/r1/discovery.ts)'] | if #10 ignored=none
+- [current] rf-messaging-gates: now=['#10 (26 files, e.g. packages/execution/package.json)'] | if #10 ignored=none
+- [READY] rpc-01-solana-rpc-read-only: now=['#10 (2 files, e.g. packages/venues/src/helius.ts)'] | if #10 ignored=none
+- [READY] import-01-recon-import-plan: now=none | if #10 ignored=none
+- [READY] import-02-gate-inventory: now=none | if #10 ignored=none
+- [READY] quote-01-disclosure-bounds: now=none | if #10 ignored=none
+- [READY] pnl-01-quote-denomination: now=['#10 (3 files, e.g. packages/pnl/src/pnl.ts)'] | if #10 ignored=none
+- [READY] venues-01-quote-risk-decode: now=['#10 (1 files, e.g. packages/cli/src/commands/basis.ts)'] | if #10 ignored=none
+- [READY] decisions-01-question-answer-map: now=none | if #10 ignored=none
+- [READY] fees-01-zero-fee-inventory: now=none | if #10 ignored=none
+- [READY] runner-01-history-unpriced-reader: now=['#10 (2 files, e.g. packages/runner/src/history-read.ts)'] | if #10 ignored=none
+- [READY] server-01-ratelimit-history-routes: now=['#10 (5 files, e.g. packages/api/src/limit-policy.ts)'] | if #10 ignored=none
+- [READY] cli-01-display-units-sanitize: now=['#10 (5 files, e.g. packages/cli/src/commands/launchlab.ts)'] | if #10 ignored=none
+- [READY] venues-02-provider-ids-decimals: now=none | if #10 ignored=none
+- [READY] embed-01-signed-framing: now=none | if #10 ignored=none
+- [READY] webhooks-01-delivery-retention: now=['#10 (2 files, e.g. packages/webhooks/src/service.ts)'] | if #10 ignored=none
+- [READY] routes-01-body-reverify-time: now=['#10 (3 files, e.g. packages/server/src/routes/market/http.ts)'] | if #10 ignored=none
+- [READY] import-03-open-findings-register: now=none | if #10 ignored=none
+- [READY] devnet-01-e2e-rehearsal-spec: now=none | if #10 ignored=none
+- [HOLD] recovery-01-task004-fixtures: now=none | if #10 ignored=none
+- [HOLD] mainnet-01-read-gating: now=['#10 (8 files, e.g. README.md)', '#11 (2 files, e.g. docs/env.md)', '#12 (3 files, e.g. README.md)'] | if #10 ignored=['#11 (2 files, e.g. docs/env.md)', '#12 (3 files, e.g. README.md)']
+- [HOLD] prot-01-execution-state-lows: now=['#10 (12 files, e.g. docs/audit/protected-changes.md)', '#12 (5 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (5 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] prot-02-txbuilder-simulate-guards: now=['#10 (6 files, e.g. docs/audit/protected-changes.md)', '#12 (1 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (1 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] prot-05-auth-key-hardening: now=['#10 (11 files, e.g. docs/audit/protected-changes.md)', '#12 (1 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (1 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] prot-07-jupiter-v2-binding: now=['#10 (5 files, e.g. docs/audit/protected-changes.md)', '#12 (1 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (1 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] prot-03-launch-validators: now=['#10 (7 files, e.g. docs/audit/protected-changes.md)', '#12 (3 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (3 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] prot-04-rewards-cashback-basis: now=['#10 (3 files, e.g. docs/audit/protected-changes.md)', '#12 (1 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (1 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] prot-09-frontier-journal-lows: now=['#10 (12 files, e.g. docs/audit/protected-changes.md)', '#12 (12 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (12 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] prot-10-localnet-harness-lows: now=['#10 (10 files, e.g. docs/audit/protected-changes.md)', '#12 (6 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (6 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] prot-06-wallet-embedded-defaults: now=['#10 (4 files, e.g. docs/audit/protected-changes.md)', '#12 (1 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (1 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] prot-08-ws-robustness: now=['#10 (3 files, e.g. docs/audit/protected-changes.md)', '#12 (1 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (1 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] prot-11-verify-chain-evidence: now=['#10 (1 files, e.g. docs/audit/protected-changes.md)', '#12 (1 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (1 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] gates-01-decisions-register: now=['#10 (6 files, e.g. docs/audit/protected-changes.md)', '#12 (6 files, e.g. docs/audit/protected-changes.md)'] | if #10 ignored=['#12 (6 files, e.g. docs/audit/protected-changes.md)']
+- [HOLD] gates-02-root-test-wiring: now=['#10 (2 files, e.g. .github/workflows/ci.yml)', '#11 (1 files, e.g. package.json)'] | if #10 ignored=['#11 (1 files, e.g. package.json)']
+- [HOLD] devnet-02-e2e-rehearsal-script: now=none | if #10 ignored=none
+- [HOLD] project-01-identity-text-controls: now=none | if #10 ignored=none
+- [HOLD] intel-01-sentiment-lookalike: now=['#10 (2 files, e.g. packages/community/src/abuse.ts)'] | if #10 ignored=none
+- [HOLD] honesty-01-empty-metrics-cost: now=none | if #10 ignored=none
+- [HOLD] harness-01-vacuous-assertions: now=none | if #10 ignored=none
+- [HOLD] cli-03-operator-status-handoffs: now=['#10 (2 files, e.g. packages/cli/src/operator-status.ts)'] | if #10 ignored=none
+
+## 4. Do-not-touch files and protected paths
+- [READY] cli-01-display-units-sanitize: do-not-touch=- whole-path=- region-files=['packages/cli/src/providers.ts']
+- [HOLD] mainnet-01-read-gating: do-not-touch=['docs/audit/protected-changes.md'] whole-path=- region-files=['packages/cli/src/main.ts', 'packages/pumpfun/src/watch.ts']
+- [HOLD] prot-01-execution-state-lows: do-not-touch=['docs/audit/protected-changes.md'] whole-path=['packages/execution/'] region-files=['packages/execution/src/order-state.ts', 'packages/execution/src/settlement.ts']
+- [HOLD] prot-02-txbuilder-simulate-guards: do-not-touch=['docs/audit/protected-changes.md'] whole-path=['packages/simulate/', 'packages/txbuilder/'] region-files=['packages/simulate/src/honeypot.ts', 'packages/txbuilder/src/instructions.ts']
+- [HOLD] prot-05-auth-key-hardening: do-not-touch=['docs/audit/protected-changes.md'] whole-path=['packages/auth/'] region-files=['packages/auth/src/binding-store-file.ts', 'packages/auth/src/keys.ts', 'packages/auth/src/telegram-binding.ts', 'packages/auth/src/wallet-proof.ts', 'packages/auth/test/telegram-binding.test.ts', 'packages/authenticity/src/claims.ts', 'packages/authenticity/test/claims.test.ts']
+- [HOLD] prot-07-jupiter-v2-binding: do-not-touch=['docs/audit/protected-changes.md'] whole-path=- region-files=['packages/cli/src/providers.ts', 'packages/venues/src/jupiter-swap-v2.ts', 'packages/venues/test/providers.test.ts']
+- [HOLD] prot-03-launch-validators: do-not-touch=['docs/audit/protected-changes.md'] whole-path=['packages/launch/'] region-files=['packages/launch/src/config.ts', 'packages/launch/src/fee-schedule.ts', 'packages/launch/src/migration.ts', 'packages/launch/test/launch.test.ts', 'packages/launch/test/migration.test.ts']
+- [HOLD] prot-04-rewards-cashback-basis: do-not-touch=['docs/audit/protected-changes.md'] whole-path=['packages/rewards/'] region-files=-
+- [HOLD] prot-09-frontier-journal-lows: do-not-touch=['docs/audit/protected-changes.md'] whole-path=['packages/frontier-ledger/', 'packages/frontier-migration/', 'packages/frontier-reconcile/', 'packages/frontier-settlement/'] region-files=-
+- [HOLD] prot-10-localnet-harness-lows: do-not-touch=['docs/audit/protected-changes.md'] whole-path=['packages/frontier-liquidity/', 'packages/frontier-localnet/', 'programs/bark-liquidity-controller/'] region-files=-
+- [HOLD] prot-06-wallet-embedded-defaults: do-not-touch=['docs/audit/protected-changes.md'] whole-path=['packages/embedded/', 'packages/wallet/'] region-files=['packages/wallet/src/standard.ts']
+- [HOLD] prot-08-ws-robustness: do-not-touch=['docs/audit/protected-changes.md'] whole-path=- region-files=['packages/solana/src/ws.ts']
+- [HOLD] prot-11-verify-chain-evidence: do-not-touch=['docs/audit/protected-changes.md'] whole-path=- region-files=['scripts/verify-chain.mjs']
+- [HOLD] gates-01-decisions-register: do-not-touch=['docs/frontier/owner/decisions.json', 'docs/audit/protected-changes.md'] whole-path=['packages/frontier-gates/'] region-files=-
+- [HOLD] gates-02-root-test-wiring: do-not-touch=['.github/workflows/ci.yml', 'package.json'] whole-path=- region-files=-
+
+## 5. Exact-file areas missing at trunk (expected only for files the item creates)
+- gates-01-decisions-register: docs/frontier/owner/decisions.json (new file or created by a dependency)
+- devnet-02-e2e-rehearsal-script: scripts/frontier/devnet-e2e-rehearsal.mjs (new file or created by a dependency)
+- import-01-recon-import-plan: docs/bark/recon-import/IMPORT-PLAN.md (new file or created by a dependency)
+- import-02-gate-inventory: docs/bark/recon-import/GATE-INVENTORY.md (new file or created by a dependency)
+- decisions-01-question-answer-map: docs/bark/recon-import/QUESTION-ANSWER-MAP.md (new file or created by a dependency)
+- fees-01-zero-fee-inventory: docs/bark/backend/ZERO-FEE-CONFIG-INVENTORY.md (new file or created by a dependency)
+- import-03-open-findings-register: docs/bark/recon-import/OPEN-FINDINGS.md (new file or created by a dependency)
+- devnet-01-e2e-rehearsal-spec: docs/bark/backend/DEVNET-E2E-REHEARSAL.md (new file or created by a dependency)
+
+## 6. Files in areas with pinned lines in generated docs (prompts carry the line rules)
+- pnl-01-quote-denomination: packages/server/src/server.ts (env), packages/server/test/server.test.ts (env)
+- runner-01-history-unpriced-reader: packages/runner/src/store.ts (todo)
+- server-01-ratelimit-history-routes: packages/server/src/server.ts (env), packages/server/test/server.test.ts (env)
+- cli-01-display-units-sanitize: packages/cli/src/read-cmd.ts (env), packages/cli/test/read-cmd.synthetic.test.ts (env+todo)
+- webhooks-01-delivery-retention: packages/webhooks/src/service.ts (todo), packages/webhooks/test/service.synthetic.test.ts (env+todo)
+- routes-01-body-reverify-time: packages/server/test/social-http.synthetic.test.ts (env)
+
+## Result
+problems: none
+totals: ready=17 hold=21
+132 other: []

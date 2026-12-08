@@ -1,0 +1,9 @@
+AGENTS.md
+CLAUDE.md
+docs/bark/context/DECISIONS.md
+docs/bark/context/QUEUE.md
+docs/bark/context/README.md
+docs/bark/context/ROLES.md
+docs/bark/context/STATE.md
+docs/bark/context/primers/IMPLEMENTER.txt
+docs/bark/context/primers/REVIEW-SOL.txt
