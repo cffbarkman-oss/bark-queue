@@ -11,8 +11,8 @@
     10
   ],
   "max_fix_rounds": 2,
-  "rate_limit_max_retries": 8,
-  "agent_timeout_min": 300,
+  "rate_limit_max_retries": 48,
+  "agent_timeout_min": 180,
   "overlap_ignore_by_item": {
     "rf-*": [
       11,
@@ -65,5 +65,8 @@
     "gate-11b-*": "opus",
     "gate-39b-*": "opus"
   },
-  "claude_max_load_per_cpu": 1.5
+  "claude_max_load_per_cpu": 1.5,
+  "overlap_ignore_running": [
+    "fold-*"
+  ]
 }
