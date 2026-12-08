@@ -435,7 +435,7 @@ def parse_review(text):
     m = REVIEW_RE.findall(text or "")
     return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2] or 0)) if m else None
 
-MONEY_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow", re.I)
+MONEY_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
 def reviewers_for(it, runner):
     """Fresh reviewers, in order. Claude items: the same Claude model. OpenCode items: Gemini Argon (go-review); if the item
     touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus)."""
@@ -567,6 +567,8 @@ def sync_merge_label(id, want=None):
     url = sget(id, "pr")
     if not url: return None
     st = status(id) or "queued"
+    if not want and st in ("done", "done-blocked") and sget(id, "owner-approved"):
+        want = "ready-to-merge"  # Charlie approved this PR despite the blocked review (state/<id>/owner-approved names the decision)
     want = want or merge_signal_for(st)
     info = pr_info(url)
     if info is None: log(f"{id}: merge-label: cannot read {url}"); return None

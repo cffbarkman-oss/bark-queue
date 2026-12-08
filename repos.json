@@ -1,6 +1,22 @@
 {
-  "bark-recon": {"path": "/home/bark/code/bark-recon", "slug": "cffbarkman-oss/bark-recon", "trunk": "frontier/round3b-2026-12",
-                 "setup": "hooks/setup-bark-recon.sh", "check": "npm run check (plus the targeted tests named in the prompt)"},
-  "BLOOM":      {"path": "/home/bark/code/BLOOM", "slug": "cffbarkman-oss/BLOOM", "trunk": "main", "setup": null,
-                 "check": "the checks named in BLOOM's CLAUDE.md/AGENTS.md (Bark workflow contract and handoff, Bark accepted runtime contracts, Static artifact integrity)"}
+  "bark-recon": {
+    "path": "/home/bark/code/bark-recon",
+    "slug": "cffbarkman-oss/bark-recon",
+    "trunk": "frontier/round3b-2026-12",
+    "setup": "hooks/setup-bark-recon.sh",
+    "check": "npm run check (plus the targeted tests named in the prompt)"
+  },
+  "BLOOM": {
+    "path": "/home/bark/code/BLOOM",
+    "slug": "cffbarkman-oss/BLOOM",
+    "trunk": "main",
+    "setup": null,
+    "check": "the checks named in BLOOM's CLAUDE.md/AGENTS.md (Bark workflow contract and handoff, Bark accepted runtime contracts, Static artifact integrity)"
+  },
+  "bark-queue": {
+    "path": "/home/bark/code/bark-queue",
+    "slug": "cffbarkman-oss/bark-queue",
+    "trunk": "main",
+    "check": "python3 -m py_compile bqueue.py && for t in tests/*.py; do python3 -I \"$t\" || exit 1; done"
+  }
 }
