@@ -41,6 +41,9 @@
     "rpc-*": [
       11,
       12
+    ],
+    "spec-66-*": [
+      66
     ]
   },
   "claude_slots": 5,
@@ -63,7 +66,8 @@
     "queue-*": "fable",
     "fold-11*": "opus",
     "gate-11b-*": "opus",
-    "gate-39b-*": "opus"
+    "gate-39b-*": "opus",
+    "gate-rows-*": "fable"
   },
   "claude_max_load_per_cpu": 1.5,
   "overlap_ignore_running": [
