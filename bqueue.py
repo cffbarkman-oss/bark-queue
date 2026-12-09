@@ -143,13 +143,31 @@ def manual_claims():
         if len(c) >= 4 and c[0] and not set(c[0]) <= set("-: ") and c[0].lower() not in ("item", "id"):
             rows.append((c[0], c[1].lower(), c[2], [a.strip() for a in c[3].split(",") if a.strip()]))
     return rows
+PUBLISHED_AREAS_FILE = "/srv/bark-queue/commit-scope-areas.tsv"
+_areas_last = None
 def write_areas_file():
     """state/commit-scope-areas.tsv: item id -> declared areas, for bark-recon gate 11 (owner pick A7, 8 Dec 2026 23:10).
     CI on this server reads it; a PR cannot edit it. Written atomically; contains ids and paths only."""
     try:
         rows = ["#id\tareas"] + [f"{it['id']}\t{it['areas']}" for it in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)]
         os.makedirs(STATE, exist_ok=True); tmp = P("state", "commit-scope-areas.tsv.tmp")
-        open(tmp, "w").write("\n".join(rows) + "\n"); os.replace(tmp, P("state", "commit-scope-areas.tsv"))
+        text = "\n".join(rows) + "\n"
+        open(tmp, "w").write(text); os.replace(tmp, P("state", "commit-scope-areas.tsv"))
+        # CI runs as user bark-ci (9 Dec 2026), which can read but not write this copy. The runner
+        # services set BARK_COMMIT_SCOPE_AREAS_FILE to it. A copy that differs from what the runner
+        # last wrote means someone else edited it: log it loudly, then restore it.
+        pub = PUBLISHED_AREAS_FILE
+        if os.path.isdir(os.path.dirname(pub)):
+            global _areas_last
+            try: cur = open(pub).read()
+            except OSError: cur = None
+            if cur is not None and _areas_last is not None and cur != _areas_last:
+                log(f"WARNING: {pub} was changed outside the runner; restoring it (agent or CI tampering?)")
+                try: open(P("state", "areas-tamper.log"), "a").write(f"{now_s()} {pub} differed from the last written copy\n")
+                except OSError: pass
+            if cur != text:
+                ptmp = pub + ".tmp"; open(ptmp, "w").write(text); os.chmod(ptmp, 0o644); os.replace(ptmp, pub)
+            _areas_last = text
     except Exception as e: log(f"areas file not written: {e}")
 def sync_md():
     write_areas_file()
@@ -251,6 +269,7 @@ def parse_reset(text):
 def pause_file(provider):
     return P("state", "pause-until") if provider == "claude" else P("state", f"pause-{provider}")
 def pause_until(provider="claude"):
+    if provider == "haiku": provider = "claude"   # Haiku shares the Claude account limits
     try: return float(open(pause_file(provider)).read().strip())
     except Exception: return 0.0
 def set_pause(epoch, provider="claude"):
@@ -262,7 +281,10 @@ def wait_pause(id=None, provider="claude"):
         if id: sset(id, "waiting", f"{provider} usage limit until " + datetime.datetime.fromtimestamp(pause_until(provider)).astimezone().strftime("%H:%M %Z"))
         time.sleep(min(30, max(1, pause_until(provider) - time.time())))
 def provider_of(runner): return "opencode" if runner and runner.get("runner") == "opencode" else "claude"
-def item_provider(it): return provider_of(resolve_model(it["model"]))
+def item_provider(it):
+    """The lane pool an item runs in. Haiku items have their own pool (owner 9 Dec 2026), so they never take an Opus/Fable lane."""
+    r = resolve_model(it["model"]) or {}
+    return r.get("pool") or provider_of(r)
 LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|usage[_ ]limit|weekly limit|rate[ _-]?limit|quota|too many requests|\b429\b|limit (?:reached|exceeded)|insufficient (?:balance|credits?)|credits? (?:exhausted|depleted)", re.I)
 STRICT_LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|reached your [^\n]{0,30}limit|out of [^\n]{0,20}usage|usage limit reached|limit reached\s*[|\u00b7\u2219]|limit[^\n]{0,40}\bresets (?:in|at|tomorrow|\d|[A-Z][a-z]{2})|provider\.go-limit|UsageLimitError|rate_limit_error|usage_limit_reached", re.I)
 def is_limit_error(d, text, err_text="", rc=0):
@@ -568,6 +590,8 @@ def reviewers_for(it, runner):
             if op and op.get("model") != revs[0].get("model"): revs.append(op)
         return revs
     revs = [resolve_model(runner.get("review", "opus")) or resolve_model("opus")]
+    if runner.get("pool") == "haiku" and MONEY_RE.search(it["areas"] + " " + it["title"]):
+        revs.append(resolve_model("opus"))   # Haiku items on money/wallet/on-chain/auth/runner paths: extra Opus review (same rule as OpenCode, 8 Dec 19:10)
     # CRITICAL Claude items get a second, different-model reviewer (owner 6 Dec #17 B, 8 Dec G10/N5/R6): settings.second_review = {id glob: model key}
     for pat, key in SETTINGS.get("second_review", {}).items():
         if fnmatch.fnmatch(it["id"], pat):
@@ -965,24 +989,24 @@ def _loop_once(workers, running):
         bc = brake_count(items, openurls) if all(v is not None for v in prs_by_repo.values()) else 0
         bc += len([i for i in workers if not sget(i, "pr") and kind_of(running[i]) != "research"])  # running code items will open a PR
         brake = bc >= SETTINGS["brake_open_prs"]
-        pool_used = {"claude": 0, "opencode": 0}
+        pool_used = {"claude": 0, "opencode": 0, "haiku": 0}
         for i in workers: pool_used[item_provider(running[i])] += 1
         load_high = load_per_cpu() > SETTINGS["max_load_per_cpu"]
         claude_load_high = load_per_cpu() > SETTINGS.get("claude_max_load_per_cpu", 1.5)
         tier_rank = {"hard": 1, "standard": 2, "simple": 3}
-        pending.sort(key=lambda x: 0 if item_provider(x) == "claude" else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2))  # stable: queue order within a tier
+        pending.sort(key=lambda x: 0 if item_provider(x) in ("claude", "haiku") else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2))  # stable: queue order within a tier
         if not reason:
             opencode_usage_note()
             started = set()
             for it in pending:
                 pool = item_provider(it)
-                cap = SETTINGS["opencode_slots"] if pool == "opencode" else SETTINGS["claude_slots"]
+                cap = SETTINGS.get(f"{pool}_slots", SETTINGS["claude_slots"])
                 full = pool_used[pool] >= cap or pool in started   # one start per pool per loop, so the load reading stays true (bq2-006)
                 if time.time() < pause_until(pool):
                     r = f"{pool} usage-limit pause until " + datetime.datetime.fromtimestamp(pause_until(pool)).astimezone().strftime("%H:%M %Z")
                 elif pool == "opencode" and load_high:
                     r = f"server load high ({load_per_cpu():.1f} per CPU); holding OpenCode starts so Claude work keeps its speed"
-                elif pool == "claude" and claude_load_high:
+                elif pool in ("claude", "haiku") and claude_load_high:
                     r = f"server load very high ({load_per_cpu():.1f} per CPU); holding Claude starts"
                 elif brake and kind_of(it) != "research":
                     r = f"brake: {bc} queue-opened PRs unmerged (limit {SETTINGS['brake_open_prs']})"

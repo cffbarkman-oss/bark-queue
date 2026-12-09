@@ -74,5 +74,6 @@
   "claude_max_load_per_cpu": 1.5,
   "overlap_ignore_running": [
     "fold-*"
-  ]
+  ],
+  "haiku_slots": 3
 }
