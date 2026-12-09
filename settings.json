@@ -143,5 +143,16 @@
   "known_trunk_red_gates": [
     "protected-regions"
   ],
-  "worktree_keep_days": 7
+  "worktree_keep_days": 7,
+  "etherscan_items": [
+    "res-evm-*",
+    "res-base-*",
+    "res-bnb-*",
+    "res-bsc-*",
+    "res-fourmeme-*",
+    "res-openfour-*",
+    "rev-fourmeme-*",
+    "rev-fable-fourmeme-*",
+    "spec-evm-*"
+  ]
 }

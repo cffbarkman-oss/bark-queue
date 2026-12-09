@@ -349,8 +349,21 @@ def kill_leftover_agents():
         try: os.remove(f)
         except Exception: pass
 def item_tmpdir(id): return f"/tmp/bq-{id}"
+ETHERSCAN_ENV = os.path.expanduser("~/.config/bark/etherscan.env")
+ETHERSCAN_NOTE = ("\n\nEtherscan (owner pick B3, 9 Dec): `ETHERSCAN_API_KEY` is set in your environment. Use it only read-only with the Etherscan "
+                  "API v2 (`https://api.etherscan.io/v2/api?chainid=<id>&...&apikey=$ETHERSCAN_API_KEY`). On the free plan BNB Chain (56) and Base "
+                  "(8453) answer only the contract source-code/ABI calls; other calls there return 'Free API access is not supported for this chain': "
+                  "use free RPC or explorer sources instead, never a paid plan. Stay under 3 calls per second. Never print, log, commit or "
+                  "quote the key or a URL that contains it (write `apikey=<redacted>` in reports).")
+def etherscan_item(id):
+    return bool(id) and os.path.exists(ETHERSCAN_ENV) and any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("etherscan_items", []))
 def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None):
     env = dict(os.environ); env.update(env_extra or {})
+    if etherscan_item(id):
+        try:
+            for line in open(ETHERSCAN_ENV, encoding="utf-8"):
+                if line.startswith("ETHERSCAN_API_KEY="): env["ETHERSCAN_API_KEY"] = line.split("=", 1)[1].strip()
+        except Exception: pass
     if id:   # audit 2026-12-09: tests left ~40k temp folders a day in RAM-backed /tmp; each item gets its own, removed when it ends
         tdir = item_tmpdir(id); os.makedirs(tdir, exist_ok=True); env["TMPDIR"] = tdir
     if use_token:
@@ -447,6 +460,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
         if prev_st:  # back from a usage-limit pause: show the real phase again, not "rate-limited"
             setstatus(id, prev_st, "resumed after the usage-limit pause"); prev_st = None
         p = prompt if attempt == 0 else prompt + "\n\n" + resume_note
+        if etherscan_item(id): p += ETHERSCAN_NOTE
         sid = sget(id, skey) if runner.get("runner") == "claude" else None
         resuming = bool(sid)
         if runner.get("runner") == "claude" and not sid:
