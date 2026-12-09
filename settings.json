@@ -157,17 +157,12 @@
   ],
   "agent_user": {
     "enabled": true,
-    "_note": "Owner pick B1 (9 Dec 2026): new Claude-runner items matching kinds/items run as bark-agent in a systemd sandbox under /srv/bark-work. Rollback: enabled=false (items already started under /srv finish there). Phase 1 = research and docs/spec items; widen after they run clean.",
+    "_note": "Owner pick B1 (9 Dec 2026): new Claude-runner items run as bark-agent in a systemd sandbox under /srv/bark-work. Phase 1 (research, docs, spec) ran clean 13:40-13:50 (BLOOM #88, bark-recon docs-06 incl. npm ci); phase 2 from 13:52: all new Claude items except adopted worktrees and programs/Cargo/Anchor areas (no Rust toolchain in the sandbox yet). Rollback: enabled=false (items already started under /srv finish there).",
     "kinds": [
       "research"
     ],
     "items": [
-      "spec-*",
-      "legal-*",
-      "docs-*",
-      "licence-*",
-      "res-*",
-      "rev-bq-*"
+      "*"
     ],
     "exclude": [],
     "exclude_areas_re": "(^|,)programs/|Cargo\\.toml|Anchor\\.toml"

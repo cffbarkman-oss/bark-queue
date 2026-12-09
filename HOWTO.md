@@ -114,7 +114,7 @@ Logs: `logs/runner.log`, per item `logs/<id>/`, reviews `reviews/`, costs `costs
 
 ## Agents as `bark-agent` (owner pick B1, 9 Dec 2026)
 
-- New Claude-runner items that match `agent_user` in `settings.json` (phase 1: research items and `spec-*`, `legal-*`, `docs-*`, `licence-*`, `res-*`, `rev-bq-*`) run as the no-sudo user `bark-agent`. Adopted worktrees, OpenCode items and items touching `programs/`, `Cargo.toml` or `Anchor.toml` stay as `bark`.
+- New Claude-runner items that match `agent_user` in `settings.json` (phase 1 on 9 Dec 13:40: research, docs and spec items; phase 2 from 13:52: every new Claude item) run as the no-sudo user `bark-agent`. Adopted worktrees, OpenCode items and items touching `programs/`, `Cargo.toml` or `Anchor.toml` stay as `bark`.
 - Their clones and worktrees live under `/srv/bark-work/{repos,wt}`; every git command on them runs as `bark-agent` through `/usr/local/bin/bark-agent-git` with its own fine-grained token (BLOOM, bark-recon, bark-queue, bark-research; contents and pull requests).
 - Each agent, setup (`npm ci`) or later-gate run is a transient systemd service (`bqa-<id>`, `bqs-<id>`, `bqv-<id>`): `/home` and `/srv` hidden except `bark-context`, `code/{bark-queue,BLOOM,bark-recon,claude-review}` and the Claude binary (read-only) and `bark-queue/reports` (writable, ACL); no sudo (`NoNewPrivileges`), other processes invisible, private `/tmp` at `/srv/bark-work/tmp/<id>`. Tokens come from `/home/bark-agent/.config/bark-agent/*.env` via `EnvironmentFile` (never in argv).
 - See a running agent: `systemctl list-units 'bqa-*'`; stop one: `sudo systemctl stop bqa-<id>`.
