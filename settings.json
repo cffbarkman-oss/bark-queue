@@ -99,7 +99,8 @@
     "test-exec-02-keeper-entry-contracts": "fable",
     "test-pump-04-attribution-semantics": "fable",
     "test-pump-02-quote-boundaries": "fable",
-    "secrets-01-scan-shape-coverage": "fable"
+    "secrets-01-scan-shape-coverage": "fable",
+    "ci-05-pr-node22-perf-trunk": "fable"
   },
   "claude_max_load_per_cpu": 1.5,
   "overlap_ignore_running": [
@@ -185,7 +186,7 @@
   "agent_cpus": 8,
   "boost": {
     "until": "2026-12-10T06:55:00+01:00",
-    "claude_slots": 10,
+    "claude_slots": 9,
     "claude_max_load_per_cpu": 2.5,
     "agent_cpus": 8,
     "effort": "xhigh",

@@ -135,3 +135,10 @@ Logs: `logs/runner.log`, per item `logs/<id>/`, reviews `reviews/`, costs `costs
 - **CI runners:** BLOOM `netcup-bloom`, `netcup-bloom-2`; bark-recon `netcup-recon`, `-2`, `-3`, `-4` (added 9 Dec 15:52). All run as `bark-ci` with CPUWeight 100 (set live with `systemctl set-property`), the same share as an agent. GitHub-hosted runners are never used (owner 9 Dec: monthly GitHub limit reached).
 - **Superseded CI runs:** until bark-recon #63 (`concurrency: cancel-in-progress`) merges, cancel queued runs of a branch that has a newer run: `gh run cancel <id> -R cffbarkman-oss/bark-recon`.
 - **K10 reboot** moved to 10 Dec 06:56, right after the boost ends.
+
+## Claude usage pacing (owner Q5 A, 9 Dec 2026 late)
+
+- `bark-pace.timer` runs `hooks/pace.py` as `bark` every 30 minutes (at :05 and :35). It reads `claude -p /usage` and compares the burn rate since its last change with the rate that ends the week at about 100% at the reset. It then moves the Claude lanes proportionally, at most 3 per step, between 3 and 10: `boost.claude_slots` while a boost is active, otherwise `claude_slots`. It adds no lanes while the 5-hour window is at 90% or more. In the last 24 hours, with lanes at 10 and allowance left, it sets a pace-owned xhigh boost. Log: `logs/pace.log`; samples: `state/pace.json`; dry run: `python3 -I hooks/pace.py --dry`.
+- The runner's CPU load gate still decides whether a lane may start, so pacing never adds CPU contention beyond the gate.
+- To hold lanes by hand: `sudo systemctl stop bark-pace.timer`, edit `settings.json`, and start the timer again later. queue-21 moves this into the runner.
+- `bark-tmp-sweep.timer` (hourly) removes `/tmp/bark-*` and `/tmp/rv-*` entries owned by bark or bark-ci once nothing in them has changed for 24 hours (owner D6). Script: `/usr/local/sbin/bark-tmp-sweep.sh`.
