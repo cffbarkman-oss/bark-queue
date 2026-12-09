@@ -149,7 +149,7 @@ def open_prs(repo):
     c = _prcache.get(repo)
     if c and time.time() - c[0] < SETTINGS["gh_poll_seconds"]: return c[1]
     slug = REPOS[repo]["slug"]
-    r = sh(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName"])
+    r = sh(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName,labels"])
     if r.returncode != 0:
         log(f"gh pr list failed for {repo}: {r.stderr.strip()[:200]}")
         return c[1] if c else None  # None = unknown; callers must not start anything on unknown
@@ -161,7 +161,8 @@ def open_prs(repo):
             _prcache[key] = (0, f.stdout.split() if f.returncode == 0 else None)
         files = _prcache[key][1]
         if files is None: return c[1] if c else None
-        out.append({"number": pr["number"], "url": pr["url"], "base": pr["baseRefName"], "head": pr["headRefName"], "files": files})
+        out.append({"number": pr["number"], "url": pr["url"], "base": pr["baseRefName"], "head": pr["headRefName"], "files": files,
+                    "labels": [l.get("name") for l in (pr.get("labels") or [])]})
     _prcache[repo] = (time.time(), out)
     return out
 def pr_merged(url):
@@ -944,14 +945,23 @@ def ci_unexpected_failures(id, url, head):
     if r.returncode not in (0, 8): return None   # 8 = some checks failed or pending; anything else is a gh error
     try: checks = json.loads(r.stdout)
     except Exception: return None
-    # the same check can appear once per run (an early failed or cancelled run, then a re-run): keep only the newest run of each name
-    def _run_id(c):
-        m = re.search(r"/actions/runs/(\d+)", c.get("link") or ""); return int(m.group(1)) if m else 0
-    latest = {}
-    for c in checks:
-        if c.get("name") not in latest or _run_id(c) >= _run_id(latest[c.get("name")]): latest[c.get("name")] = c
-    checks = list(latest.values())
     if not checks or any(c.get("bucket") == "pending" for c in checks): return None   # CI not finished: not ready yet
+    # The same check name can come from two workflow runs (push and pull_request). GitHub's merge box blocks on ANY failing
+    # required check, even when its twin passed (BLOOM #78, 9 Dec: a 2-second push-run failure blocked the merge while the
+    # runner showed ready-to-merge). So every failure counts. A failure whose twin passed in another run looks like a runner
+    # flake: re-run that run's failed jobs once per run id and wait for the result.
+    def _run_id(c):
+        m = re.search(r"/actions/runs/(\d+)", c.get("link") or ""); return m.group(1) if m else ""
+    passed = {(c.get("name"), _run_id(c)) for c in checks if c.get("bucket") == "pass"}
+    reran = False
+    for c in checks:
+        rid = _run_id(c)
+        if c.get("bucket") == "fail" and rid and any(n == c.get("name") and r != rid for n, r in passed) and not sget(id, f"ci-rerun-{rid}"):
+            m = re.search(r"github\.com/([^/]+/[^/]+)/actions/runs/", c.get("link") or "")
+            rr = sh(["gh", "run", "rerun", rid, "--failed", "-R", m.group(1)], timeout=60) if m else None
+            sset(id, f"ci-rerun-{rid}", now_s()); reran = True
+            log(f"{id}: CI check '{c.get('name')}' failed in run {rid} but passed in another run; re-ran the failed jobs once ({'ok' if rr and rr.returncode == 0 else 'rerun failed'})")
+    if reran: return None
     known = set(SETTINGS.get("known_trunk_red_gates", []))
     bad, masked, transient = [], [], False
     for c in checks:
@@ -1033,7 +1043,10 @@ def sync_merge_label(id, want=None):
     want = want or merge_signal_for(st, note)
     info = pr_info(url)
     if info is None: log(f"{id}: merge-label: cannot read {url}"); return None
-    if info.get("state") != "OPEN": return "closed"
+    if info.get("state") != "OPEN":
+        if info.get("state") == "MERGED" and st == "done-blocked":   # audit 9 Dec: 11 merged items still showed as stuck
+            setstatus(id, "done", f"PR merged by Charlie (was done-blocked: {note[:120]})")
+        return "closed"
     have = {l["name"] for l in info.get("labels", [])}
     if "on-hold" in have or sget(id, "on-hold"):  # a manual on-hold always wins; the runner never readies it (bq1-006)
         others = [l for l in MERGE_LABELS if l != "on-hold" and l in have]
@@ -1147,8 +1160,16 @@ def global_reason(items):
 def load_per_cpu():
     try: return os.getloadavg()[0] / (os.cpu_count() or 1)
     except Exception: return 0.0
+OWNER_WAIT_LABELS = ("ready-to-merge", "needs-owner-decision")
 def brake_count(items, openurls):
     return len([u for u in queue_pr_urls(items) if u in openurls])
+def owner_wait_count(items, prs_by_repo):
+    """Queue PRs that wait on Charlie (merge or decision). Brake audit 9 Dec: Charlie's review load is the
+    real limit, so the main brake counts only these; agent-owned PRs (in-progress, needs-attention) count
+    only toward the higher safety cap `brake_total_prs`."""
+    q = queue_pr_urls(items)
+    return len([p for ps in prs_by_repo.values() if ps for p in ps
+                if p["url"] in q and any(l in OWNER_WAIT_LABELS for l in p.get("labels") or [])])
 def base_of(it):
     r = REPOS[it["repo"]]
     return r["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
@@ -1224,7 +1245,7 @@ def model_label(it):
 def render_status(items, reason, workers, brake):
     L = ["# Bark queue status", "", f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
          "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
-         f"- Global: {reason or 'running'}", f"- Brake: {brake[0]} of {brake[1]} queue-opened PRs unmerged (no new starts at {brake[1]}+)",
+         f"- Global: {reason or 'running'}", f"- Brake: {brake[0]} of {brake[1]} queue PRs wait on Charlie (ready-to-merge or needs-owner-decision); {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)",
          f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
     try:
         ready = ready_items(items)
@@ -1309,13 +1330,17 @@ def _loop_once(workers, running):
         pending = [it for it in items if status(it["id"]) is None]
         if not pending and not workers:
             log("queue empty; stopping. No new prompts are generated automatically."); sync_md()
-            render_status(items, "finished (list empty)", workers, (0, SETTINGS["brake_open_prs"])); return True
+            render_status(items, "finished (list empty)", workers, (0, SETTINGS["brake_open_prs"], 0, SETTINGS.get("brake_total_prs", SETTINGS["brake_open_prs"]))); return True
         reason = global_reason(items)   # STOP file / wait-for-process gate only (applies to every pool)
         prs_by_repo = {r: open_prs(r) for r in {it["repo"] for it in pending if it["repo"] in REPOS}}
         openurls = {p["url"] for ps in prs_by_repo.values() if ps for p in ps}
         bc = brake_count(items, openurls) if all(v is not None for v in prs_by_repo.values()) else 0
         bc += len([i for i in workers if not sget(i, "pr") and kind_of(running[i]) != "research"])  # running code items will open a PR
-        brake = bc >= SETTINGS["brake_open_prs"]
+        ow = owner_wait_count(items, prs_by_repo) if all(v is not None for v in prs_by_repo.values()) else 0
+        total_cap = SETTINGS.get("brake_total_prs", SETTINGS["brake_open_prs"])
+        brake = ow >= SETTINGS["brake_open_prs"] or bc >= total_cap
+        brake_why = (f"brake: {ow} queue PRs wait on Charlie (limit {SETTINGS['brake_open_prs']})" if ow >= SETTINGS["brake_open_prs"]
+                     else f"brake: {bc} queue PRs open in total (safety cap {total_cap})")
         pool_used = {"claude": 0, "opencode": 0, "haiku": 0}
         for i in workers: pool_used[item_provider(running[i])] += 1
         load_high = load_per_cpu() > SETTINGS["max_load_per_cpu"]
@@ -1336,7 +1361,7 @@ def _loop_once(workers, running):
                 elif pool in ("claude", "haiku") and claude_load_high:
                     r = f"server load very high ({load_per_cpu():.1f} per CPU); holding Claude starts"
                 elif brake and kind_of(it) != "research":
-                    r = f"brake: {bc} queue-opened PRs unmerged (limit {SETTINGS['brake_open_prs']})"
+                    r = brake_why
                 else:
                     if not full: adopt_own_pr(it, prs_by_repo.get(it["repo"]))
                     r = item_reason(it, items, running, prs_by_repo)
@@ -1360,7 +1385,7 @@ def _loop_once(workers, running):
                     try:
                         if sync_merge_label(i) == "closed": _final_prs.add(u)
                     except Exception as e: log(f"{i}: label resync failed: {str(e)[:150]}")
-        render_status(items, reason, workers, (bc, SETTINGS["brake_open_prs"])); sync_md()
+        render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap)); sync_md()
         return False
 _resync = [0.0]
 

@@ -166,5 +166,7 @@
     ],
     "exclude": [],
     "exclude_areas_re": "(^|,)programs/|Cargo\\.toml|Anchor\\.toml"
-  }
+  },
+  "brake_total_prs": 60,
+  "_brake_note": "Brake audit 9 Dec 2026 (Charlie: max throughput): brake_open_prs counts only queue PRs labelled ready-to-merge or needs-owner-decision (Charlie's review load); brake_total_prs is the safety cap on all open queue PRs."
 }

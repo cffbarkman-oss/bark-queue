@@ -67,8 +67,12 @@ check("known gate + later gates pass", ci_with(8, [{"name": "gates", "bucket": "
 check("known gate + later gate fails", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=["x: urls"]) == ["x: urls"])
 check("unknown gate fails", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], "2026-12-09T10:00:00.0Z failed: urls\n") == ["gates: urls"])
 check("all pass", ci_with(0, [{"name": "gates", "bucket": "pass"}, {"name": "x", "bucket": "skipping"}]) == [])
-check("re-run replaces old failure", ci_with(8, [{"name": "g", "bucket": "fail", "link": "https://github.com/o/r/actions/runs/5/job/1"}, {"name": "g", "bucket": "pass", "link": "https://github.com/o/r/actions/runs/7/job/2"}]) == [])
-check("newer failure counts", ci_with(8, [{"name": "g", "bucket": "pass", "link": "https://github.com/o/r/actions/runs/5/job/1"}, {"name": "g", "bucket": "fail", "link": "https://github.com/o/r/actions/runs/7/job/2"}], "2026-12-09T10:00:00.0Z failed: urls\n") == ["g: urls"])
+check("twin-passed failure is re-run, not green", ci_with(8, [{"name": "g", "bucket": "fail", "link": "https://github.com/o/r/actions/runs/5/job/1"}, {"name": "g", "bucket": "pass", "link": "https://github.com/o/r/actions/runs/7/job/2"}]) is None)
+_nf = [{"name": "g", "bucket": "pass", "link": "https://github.com/o/r/actions/runs/5/job/1"}, {"name": "g", "bucket": "fail", "link": "https://github.com/o/r/actions/runs/7/job/2"}]
+check("twin failure first re-run", ci_with(8, _nf, "2026-12-09T10:00:00.0Z failed: urls\n") is None)
+_orig_sset = bq.sget; bq.sget = lambda i, k: "x" if k == "ci-rerun-7" else _orig_sset(i, k)
+check("twin failure after re-run counts", ci_with(8, _nf, "2026-12-09T10:00:00.0Z failed: urls\n") == ["g: urls"])
+bq.sget = _orig_sset
 bq.sh = lambda cmd, timeout=None, **k: _sp.run(cmd, capture_output=True, text=True, timeout=timeout)
 # rev-bq-03 bq3-004: push repair never reverts other people's commits, never pushes staged files
 bq.DRY = False
@@ -131,5 +135,12 @@ bq.subprocess.run = _run
 check("sandbox runs as bark-agent", "User=bark-agent" in sc and "NoNewPrivileges=yes" in sc and sc[-3:] == ["claude", "-p", "hi"])
 check("sandbox has no token values", not any("sk-ant" in x or "github_pat" in x for x in sc))
 check("git on agent worktree runs as bark-agent", bq.agent_git_cmd(["-C", "/srv/bark-work/wt/x", "status"])[:5] == ["sudo", "-n", "-u", "bark-agent", "-H"])
+# brake audit 9 Dec: the main brake counts only PRs waiting on Charlie
+_qpu = bq.queue_pr_urls; bq.queue_pr_urls = lambda items: {"u1", "u2", "u3"}
+prs = {"r": [{"url": "u1", "labels": ["ready-to-merge"]}, {"url": "u2", "labels": ["in-progress"]},
+             {"url": "u3", "labels": ["needs-owner-decision"]}, {"url": "u4", "labels": ["ready-to-merge"]}]}
+check("owner-wait counts only queue PRs waiting on Charlie", bq.owner_wait_count([], prs) == 2)
+check("owner-wait tolerates unlabelled", bq.owner_wait_count([], {"r": [{"url": "u1"}]}) == 0)
+bq.queue_pr_urls = _qpu
 bq.DRY = True
 print("FAIL: " + ", ".join(fails) if fails else "all probes pass"); sys.exit(1 if fails else 0)
