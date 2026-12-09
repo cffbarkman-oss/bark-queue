@@ -14,3 +14,5 @@ Owner-decision findings: some findings cannot be fixed by any change inside the 
 The last line must be exactly:
 REVIEW {id} blocking=<n> residual-high=<n> owner-decision=<n> note=<one short sentence>
 where blocking counts findings the implementer must and can fix inside the areas before Charlie should merge, residual-high counts high-severity findings still present that a fix round can address, and owner-decision counts the findings in `## Needs Charlie's decision`.
+
+Waiting: never busy-wait (no `read -t N < /dev/zero`, no tight polling loops; each burns a full CPU core shared with other lanes). Run long commands in the foreground with a Bash timeout of up to 10 minutes. To wait for a file or log line, use `timeout 600 bash -c 'until grep -q PATTERN FILE; do sleep 10; done'`.

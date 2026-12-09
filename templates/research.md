@@ -8,3 +8,5 @@ Mandatory rules:
 - Do not use a web-search tool: unattended runs cannot approve it and the run is cancelled (glitch 2026-12-09, res-base-venue-dossiers). Fetch public pages directly with `curl -sL <url>` and cite the URL and the date you read it.
 - Be concrete and short; no filler. Do not invent facts; mark anything unverified.
 - Finish with the line: REPORT {id} <path>
+
+Waiting: never busy-wait (no `read -t N < /dev/zero`, no tight polling loops; each burns a full CPU core shared with other lanes). Run long commands in the foreground with a Bash timeout of up to 10 minutes. To wait for a file or log line, use `timeout 600 bash -c 'until grep -q PATTERN FILE; do sleep 10; done'`.
