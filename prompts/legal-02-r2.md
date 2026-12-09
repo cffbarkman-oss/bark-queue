@@ -21,6 +21,12 @@ Add these questions, one question per number, each with its quoted source, URL a
 3. **Free RPC provider terms:** may Bark use these public endpoints in a product, and on what conditions: Pocket, Sentio, Tenderly, dRPC and NodeFlare (terms unreadable or unclear on 9 Dec), plus PublicNode's "no standalone resale" clause. Source: `/home/bark/code/bark-queue/reports/2026-12-09/res-evm-free-log-sources.md` (Evidence index, L4).
 4. **Virtuals licence gap:** the Virtuals repo has no LICENSE file and no SPDX lines on `BondingV5.sol` / `BondingConfig.sol`, while the deployed BondingV5 source says MIT. May Bark invoke or adapt it, and which text governs? Also the bondv5-trader provenance line. Source: `/home/bark/code/bark-queue/reports/2026-12-09/res-base-watchlist-recheck.md` (W04, W13).
 
+## Owner decisions M4 and M9 (9 Dec night), apply them
+
+Add these questions the same way (one question per number, quoted source, URL, access date, what it gates):
+5. **RugCheck terms (M4):** may Bark show RugCheck's risk data, creator rug history and locker data as a labelled provider view in the product, and on what conditions (attribution, caching, commercial use, rate limits)? Bark's own decoder takes facts only from RugCheck's raw on-chain fields. Source: `/home/bark/code/bark-queue/reports/2026-12-09/res-safety-live-shape-verification.md` (Q-C; RugCheck terms were not verified there: read `https://rugcheck.xyz` terms yourself and record the URL and access date, or record that none was found). Gates: any user-facing RugCheck use.
+6. **Keyless sources with unclear commercial terms (M9):** Bark uses these only for internal research and qualification until legal answers. Before private alpha, may Bark use them in a product, and on what conditions: the GeckoTerminal public API, GoPlus, the Clanker public API (`clanker.world/api`), and the Etherscan keyless MCP. Ask one question per source. Sources: `/home/bark/code/bark-queue/reports/2026-12-09/res-evm-free-data-qualification.md` (Q2 and its evidence) and `res-evm-free-log-sources.md` (Evidence index). Gates: any product dependency on each source (private alpha onward, B9).
+
 Also fix every open finding of the last two reviews: split bundled questions so each number asks one question, fix the Q22 source citation, add Part 7 rows for Q20 and Q22, cite C2 (not O6) for the free alpha, cite B6 for "primary", fix the garbled Q29 sentence, source or soften Q37, and retag local reads.
 
 ---

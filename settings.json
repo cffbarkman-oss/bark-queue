@@ -186,7 +186,7 @@
   "agent_cpus": 8,
   "boost": {
     "until": "2026-12-10T06:55:00+01:00",
-    "claude_slots": 9,
+    "claude_slots": 6,
     "claude_max_load_per_cpu": 2.5,
     "agent_cpus": 8,
     "effort": "xhigh",
@@ -197,5 +197,11 @@
       "whole:packages/execution/: protected digest changed (expected 36d18efad17c30a42e8bca28f45fb99dc688d3f10fe34abd307de13090e1dc47, got 49e2780e94da29f7ecd50575d10525bb3dd067b90c1f3632e9c2f245f5c7e787)"
     ],
     "_note": "P12 (9 Dec): the exact trunk lines a masked gate may print; any other line blocks. Trunk run 48307111056 (bark-recon trunk 368be4b0), 9 Dec 16:40. Clear the list when #52 merges and records the digest."
+  },
+  "fable_pace": {
+    "mode": "all",
+    "_by": "pace",
+    "_since": "2026-12-09T17:35+01:00",
+    "_note": "owner M11 (9 Dec night): priority = Fable only for P4 re-reviews and money/wallet/on-chain/authority items"
   }
 }

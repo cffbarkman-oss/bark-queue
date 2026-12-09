@@ -23,3 +23,7 @@ Owner pick C1 (9 Dec): Four.meme curve trading may open only with a pinned autho
 - Cite every claim with `path:line` (and branch or SHA) or a URL with its access date. Mark anything you could not verify as **unverified**.
 - End with "Suggested next steps": proposed queue items (id, repo, areas, model tier, why). Proposals only; nothing is queued by you.
 - Rate each defect: frequency 1-10 x severity 1-10; below 5 is "file-only" (owner rule 29 Oct).
+
+## Owner note (9 Dec night, settled row)
+
+Include §B of `/home/bark/code/bark-queue/reports/2026-12-09/res-evm-free-log-sources.md` in your review scope: the authority history and the newly found operator `0x5c23…5e2a`, which holds OPERATOR on TokenManager V1 and V2 (it can suspend tokens and set the launch fee). Check whether the probe's §4 flag list covers it, and say so in your findings.
