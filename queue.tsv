@@ -231,3 +231,4 @@ rev-fable-fold-14	bark-recon	@trunk	fable	rev-fable-fold-14.md	review-tests/,doc
 spec-evm-authority-watch-r2	bark-recon	@trunk	opus	spec-evm-authority-watch-r2.md	docs/venues/evm-authority-watch.md	spec-evm-venue-authority-watch	ci(<id>): <summary>	Authority-watch spec: silent empty logs, D1 re-baseline, operator role, graduating state	-	code
 rev-bq-07-runner-m10-m11-ci	bark-queue	@trunk	opus	rev-bq-07-runner-m10-m11-ci.md	bqueue.py,settings.json,HOWTO.md	-	-	Review the M10/M11/M12 runner changes on bark-queue PR #1 (pick Q1)	-	research
 rev-fable-bq-07-runner-m10-m11-ci	bark-queue	@trunk	fable	rev-fable-bq-07-runner-m10-m11-ci.md	bqueue.py,settings.json,HOWTO.md	-	-	Review the M10/M11/M12 runner changes on bark-queue PR #1 (pick Q1)	-	research
+res-ci-container-runners	bark-queue	@trunk	opus	res-ci-container-runners.md	-	-	-	Design the fresh-container-per-job CI for the new CI server (owner M13)	-	research
