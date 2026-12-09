@@ -42,8 +42,33 @@ def parse_reset(text, now):
     return datetime.datetime(year, MONTHS[m.group(1)], int(m.group(2)), h, int(m.group(4) or 0)).astimezone()
 
 
+PACE_CWD = os.path.join(HOME, "state", "pace-cwd")
+
+
+def private_cwd():
+    """bq6-001 (owner 9 Dec 22:28): never run Claude in the shared host /tmp. A bark-owned 0700 folder that holds no
+    project settings (.claude/, CLAUDE.md, .mcp.json) and its own TMPDIR; refuse to run if that cannot be guaranteed."""
+    import stat
+    os.makedirs(PACE_CWD, mode=0o700, exist_ok=True)
+    st = os.lstat(PACE_CWD)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise RuntimeError(f"{PACE_CWD} is not a folder owned by this user")
+    os.chmod(PACE_CWD, 0o700)
+    foreign = [n for n in (".claude", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json") if os.path.lexists(os.path.join(PACE_CWD, n))]
+    if foreign:
+        raise RuntimeError(f"{PACE_CWD} holds project settings {foreign}; refusing to run claude there")
+    tmp = os.path.join(PACE_CWD, "tmp")
+    os.makedirs(tmp, mode=0o700, exist_ok=True)
+    return PACE_CWD, tmp
+
+
 def read_usage(now):
-    r = subprocess.run(["claude", "-p", "/usage"], cwd="/tmp", capture_output=True, text=True, timeout=120)
+    try: cwd, tmp = private_cwd()
+    except Exception as e:
+        log(f"pace: private working folder not usable ({e}); no claude run, no change"); return None
+    # --setting-sources user: load only ~/.claude settings, never a project or local settings file (hooks) from the cwd (bq6-001)
+    r = subprocess.run(["claude", "--setting-sources", "user", "-p", "/usage"], cwd=cwd, env=dict(os.environ, TMPDIR=tmp),
+                       capture_output=True, text=True, timeout=120)
     out = r.stdout + r.stderr
     week = re.search(r"Current week \(all models\):\s*(\d+)% used[^\n]*", out)
     sess = re.search(r"Current session:\s*(\d+)% used", out)

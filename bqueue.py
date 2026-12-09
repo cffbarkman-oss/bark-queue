@@ -280,7 +280,19 @@ def sync_md():
         os.replace(tmp, QUEUE_MD)
 
 # ---------- models / runners ----------
+_HAIKU_WARNED = set()
+def haiku_retired(spec):
+    """Owner 9 Dec 22:28 (Charlie): Haiku is no longer used. settings.haiku_retired = true routes every Haiku row (queued or
+    new) to Opus 5.5 high, and `bqueue add` refuses new Haiku rows. Rows already running keep the model they started with
+    only for the phase in progress; the next phase resolves to Opus."""
+    return bool(SETTINGS.get("haiku_retired")) and "haiku" in str(spec).lower()
 def resolve_model(spec):
+    if haiku_retired(spec) or haiku_retired((MODELS.get(spec) or {}).get("model", "")):
+        if spec not in _HAIKU_WARNED:
+            _HAIKU_WARNED.add(spec)
+            try: log(f"model {spec}: Haiku is retired (owner 9 Dec 22:28); running it on opus (high)")
+            except Exception: pass
+        return dict(MODELS.get("opus") or {"runner": "claude", "model": "opus", "effort": "high", "review": "opus"}, key="opus", retired_from=spec)
     if spec in MODELS: return dict(MODELS[spec], key=spec)
     m = re.match(r"^(claude|opencode):(.+)$", spec)
     if m:
@@ -379,9 +391,22 @@ def wait_pause(id=None, provider="claude"):
         if id: sset(id, "waiting", f"{provider} usage limit until " + datetime.datetime.fromtimestamp(pause_until(provider)).astimezone().strftime("%H:%M %Z"))
         time.sleep(min(30, max(1, pause_until(provider) - time.time())))
 def provider_of(runner): return "opencode" if runner and runner.get("runner") == "opencode" else "claude"
-def fable_only(id):
-    """Items that must run on Fable itself (owner 9 Dec P4: the extra Fable review of money/wallet/on-chain/authority items)."""
+def p4_rereview(id):
+    """A settings.fable_only row (rev-fable-*): the P4 extra review of a money PR. fable_rereview_done counts it whatever model ran it."""
     return any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("fable_only", []))
+def review_same_model():
+    """Owner 9 Dec 22:28 (Charlie): Claude work is reviewed by the same Claude model that implemented it (Opus-built -> Opus,
+    Fable-built -> Fable, with the Opus stand-in while Fable is out); OpenCode work keeps Gemini Argon (+ Opus on money paths).
+    Fable is kept for hard money code and very hard engineering only. settings.review_same_model = true turns it on."""
+    return bool(SETTINGS.get("review_same_model"))
+def fable_only(id):
+    """Items that must run on Fable itself (owner 9 Dec P4: the extra Fable review of money/wallet/on-chain/authority items).
+    With review_same_model on, only while the row is still routed to Fable (model column): a rev-fable row the owner moved to
+    Opus (9 Dec 22:28) runs as a normal Opus review and never waits for Fable."""
+    if not p4_rereview(id): return False
+    if not review_same_model(): return True
+    m = next((x["model"] for x in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV) if x["id"] == id), "fable")
+    return "fable" in str((resolve_model(m) or {}).get("model", m))
 def fable_standin():
     """Owner 9 Dec 21:45: while the Fable allowance is out, Opus 5.5 (high) does everything meant for Fable, P4 re-reviews and
     money reviews included, and that Opus run counts as the Fable review. settings.opus_for_fable_while_out = true turns it on
@@ -884,7 +909,7 @@ def pr_changed_files(id):
     return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()] if r.returncode == 0 else []
 def fable_rereview_done(id, url):
     """A fable_only item on the same PR finished clean (the P4 extra Fable review)."""
-    return any(fable_only(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
+    return any(p4_rereview(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
 def reviewers_for(it, runner):
     """Fresh reviewers, in order. Claude items: the same Claude model. OpenCode items: Gemini Argon (go-review); if the item
     touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus)."""
@@ -900,10 +925,15 @@ def reviewers_for(it, runner):
     # CRITICAL Claude items get a second, different-model reviewer (owner 6 Dec #17 B, 8 Dec G10/N5/R6): settings.second_review = {id glob: model key}
     for pat, key in SETTINGS.get("second_review", {}).items():
         if fnmatch.fnmatch(it["id"], pat):
+            if review_same_model():
+                revs.append(dict(revs[0]))   # owner 9 Dec 22:28: the second review is a fresh session of the implementing model
+                break
             x = resolve_model(key)
             if x and x.get("model") == revs[0].get("model"): x = resolve_model("fable" if "opus" in str(x.get("model")) else "opus")
             if x: revs.append(x)
             break
+    if review_same_model():
+        return revs   # owner 9 Dec 22:28 replaces M10's extra Fable review: Fable-built items already get Fable; others keep their own model
     if not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
         if time.time() < pause_until("fable") and not fable_standin():   # Fable is out: an Opus stand-in would not count, so hold for a rev-fable row instead
             if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
@@ -1766,6 +1796,7 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
         if it["repo"] not in REPOS: errs.append(f"{loc}: unknown repo {it['repo']} (known: {', '.join(REPOS)})")
         if not resolve_model(it["model"]): errs.append(f"{loc}: unknown model {it['model']} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m>)")
         if it["model"] == "sonnet" or it["model"].endswith(":sonnet"): errs.append(f"{loc}: sonnet is not used (owner decision 7 Dec 20:24)")
+        if haiku_retired(it["model"]) or haiku_retired((MODELS.get(it["model"]) or {}).get("model", "")): errs.append(f"{loc}: Haiku is retired (owner 9 Dec 22:28); use opus")
         if not areas_of(it) and kind_of(it) != "research": errs.append(f"{loc}: areas required")
         if not find_prompt(src_dir, it["prompt_file"]): errs.append(f"{loc}: prompt file {it['prompt_file']} not found")
         if it["commit_subject"] == "-" and kind_of(it) != "research": errs.append(f"{loc}: commit_subject required")

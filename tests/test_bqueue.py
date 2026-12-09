@@ -274,4 +274,36 @@ if _fp is None: bq.SETTINGS.pop("fable_pace", None)
 else: bq.SETTINGS["fable_pace"] = _fp
 if _fo is None: bq.SETTINGS.pop("fable_only", None)
 else: bq.SETTINGS["fable_only"] = _fo
+# owner 9 Dec 22:28 (Charlie): same-model review, Fable only where still routed to Fable, Haiku retired
+_rm3, _pcf3, _pt3 = bq.resolve_model, bq.pr_changed_files, bq.parse_tsv
+bq.resolve_model = lambda m: dict(_M[m], key=m) if m in _M else None
+bq.pr_changed_files = lambda id: ["packages/execution/src/a.ts"]
+_sr = bq.SETTINGS.get("second_review"); _fo3 = bq.SETTINGS.get("fable_only")
+bq.SETTINGS["review_same_model"] = True; bq.SETTINGS["second_review"] = {"sr-*": "fable"}; bq.SETTINGS["fable_only"] = ["rev-fable-*"]
+check("2228 opus money item: opus only, no P4 hold", _revs("o2228-a", "packages/quote/src/x.ts") == ["opus"] and not bq.sget("o2228-a", "needs-fable-review"))
+check("2228 opus second review is a fresh opus", _revs("sr-a", "packages/quote/src/x.ts") == ["opus", "opus"])
+check("2228 fable item: fable + fresh fable", _revs("sr-b", "packages/execution/src/", "fable") == ["fable", "fable"])
+check("2228 plain fable item: fable", _revs("o2228-c", "packages/execution/src/", "fable") == ["fable"])
+bq.parse_tsv = lambda f: ([dict(it("rev-fable-o", "x"), model="opus"), dict(it("rev-fable-f", "x"), model="fable")] if f == bq.QUEUE_TSV else [])
+check("2228 rev-fable row moved to opus: not fable_only, still a P4 re-review", not bq.fable_only("rev-fable-o") and bq.p4_rereview("rev-fable-o"))
+check("2228 rev-fable row on fable: fable_only", bq.fable_only("rev-fable-f"))
+_pu3 = bq.pause_until; bq.pause_until = lambda prov="claude": time.time() + 3600 if prov == "fable" else 0
+bq.SETTINGS.pop("opus_for_fable_while_out", None)
+check("2228 rev-fable row moved to opus does not wait for Fable", not bq.fable_wait("rev-fable-o") and bq.fable_wait("rev-fable-f"))
+bq.pause_until = _pu3
+bq.SETTINGS["review_same_model"] = False
+check("2228 flag off: old M10 behaviour", _revs("o2228-d", "packages/quote/src/x.ts") == ["opus", "fable"] and bq.fable_only("rev-fable-o"))
+bq.SETTINGS.pop("review_same_model", None)
+if _sr is None: bq.SETTINGS.pop("second_review", None)
+else: bq.SETTINGS["second_review"] = _sr
+if _fo3 is None: bq.SETTINGS.pop("fable_only", None)
+else: bq.SETTINGS["fable_only"] = _fo3
+bq.resolve_model, bq.pr_changed_files, bq.parse_tsv = _rm3, _pcf3, _pt3
+_bq2 = importlib.util.module_from_spec(spec); spec.loader.exec_module(_bq2)
+_bq2.SETTINGS["haiku_retired"] = True
+check("2228 haiku resolves to opus in the claude pool", _bq2.resolve_model("haiku")["key"] == "opus" and _bq2.item_provider({"model": "haiku"}) == "claude")
+check("2228 claude:haiku resolves to opus", _bq2.resolve_model("claude:claude-haiku-5-5")["key"] == "opus")
+check("2228 opus unaffected", _bq2.resolve_model("opus") is None or _bq2.resolve_model("opus").get("key") == "opus")
+_bq2.SETTINGS["haiku_retired"] = False
+check("2228 flag off: haiku not redirected", (_bq2.resolve_model("claude:claude-haiku-5-5") or {}).get("key") == "claude:claude-haiku-5-5")
 print("FAIL: " + ", ".join(fails) if fails else "all probes pass"); sys.exit(1 if fails else 0)
