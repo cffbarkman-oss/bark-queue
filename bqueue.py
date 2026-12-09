@@ -856,8 +856,11 @@ def reviewers_for(it, runner):
             if x: revs.append(x)
             break
     if not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
-        fx = resolve_model("fable")
-        if fx: revs.append(fx)   # owner 9 Dec M10: every money/wallet/on-chain/authority PR gets one Fable review, whatever its routing
+        if time.time() < pause_until("fable"):   # Fable is out: an Opus stand-in would not count, so hold for a rev-fable row instead
+            if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
+        else:
+            fx = resolve_model("fable")
+            if fx: revs.append(fx)   # owner 9 Dec M10: every money/wallet/on-chain/authority PR gets one Fable review, whatever its routing
     return revs
 def reviewer_for(it, runner): return reviewers_for(it, runner)[0]
 

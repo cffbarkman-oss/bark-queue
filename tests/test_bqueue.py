@@ -236,6 +236,10 @@ check("M10 broad area with money files", _revs("m10-broad", "review-tests/,docs/
 check("M10 non-money item stays opus", _revs("m10-b", "scripts/check-protected.mjs,docs/audit/protected-changes.md") == ["opus"])
 check("M10 fable item not doubled", _revs("m10-c", "packages/frontier-ledger/src/", "fable") == ["fable"])
 check("M10 haiku money item ends with fable", _revs("m10-d", "packages/pnl/src/", "haiku")[-1] == "fable")
+_pu = bq.pause_until
+bq.pause_until = lambda prov="claude": time.time() + 3600 if prov == "fable" else 0
+check("M10 while Fable is out: no Opus stand-in, P4 hold set", _revs("m10-e", "packages/quote/src/x.ts") == ["opus"] and bool(bq.sget("m10-e", "needs-fable-review")))
+bq.pause_until = _pu
 _fp = bq.SETTINGS.get("fable_pace"); _fo = bq.SETTINGS.get("fable_only")
 bq.SETTINGS["fable_only"] = ["rev-fable-*"]
 _ld = os.path.join(home, "logs"); os.makedirs(_ld, exist_ok=True)
