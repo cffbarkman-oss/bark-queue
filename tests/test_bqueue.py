@@ -50,6 +50,7 @@ class R:
     def __init__(s, rc, out=""): s.returncode, s.stdout, s.stderr = rc, out, ""
 def ci_with(checks_rc, checks, log="", log_rc=0, later=None):
     bq.SETTINGS["known_trunk_red_gates"] = ["protected-regions"]
+    bq.SETTINGS["known_trunk_red_lines"] = {"protected-regions": ["whole:packages/execution/: protected digest changed (expected aa, got bb)"]}
     def fake_sh(cmd, timeout=None, **k):
         return R(checks_rc, json.dumps(checks)) if cmd[:3] == ["gh", "pr", "checks"] else R(log_rc, log)
     bq.sh = fake_sh; bq.verify_later_gates = lambda id, head, at: later
@@ -61,10 +62,18 @@ check("no checks is inconclusive", ci_with(0, []) is None)
 check("pending is inconclusive", ci_with(8, [{"name": "gates", "bucket": "pending"}]) is None)
 check("cancelled needs attention", ci_with(8, [{"name": "gates", "bucket": "cancel"}]) == ["gates: cancelled (re-run it)"])
 check("log unreadable is inconclusive", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], log_rc=1) is None)
-known_log = "2026-12-09T10:00:00.0Z failed: protected-regions\n"
+known_log = ("2026-12-09T10:00:00.0Z failed: protected-regions\n2026-12-09T10:00:00.1Z FAIL protected-regions (1ms)\n"
+             "2026-12-09T10:00:00.2Z protected regions check failed: whole:packages/execution/: protected digest changed (expected aa, got bb)\n"
+             "2026-12-09T10:00:00.3Z \n2026-12-09T10:00:00.4Z ##[error]Process completed with exit code 1.\n")
 check("known gate waits for later-gate run", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=None) is None)
 check("known gate + later gates pass", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=[]) == [])
 check("known gate + later gate fails", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=["x: urls"]) == ["x: urls"])
+# rev-bq-04 bq4-002 (P12): a known gate that prints a line the trunk does not print is blocking
+_new_log = known_log.replace("got bb)", "got cc)")
+check("P12 new digest line blocks", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], _new_log, later=[]) == ["gates: protected-regions: new red line not on the trunk: whole:packages/execution/: protected digest changed (expected aa, got cc)"])
+_two_log = known_log.replace("got bb)\n", "got bb)\n2026-12-09T10:00:00.25Z whole:packages/launch/: protected digest changed (expected dd, got ee)\n")
+check("P12 extra line blocks", any("packages/launch/" in x for x in ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], _two_log, later=[]) or []))
+check("P12 no readable line fails closed", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], "2026-12-09T10:00:00.0Z failed: protected-regions\n", later=[]) == ["gates: protected-regions: no error lines found in the log to compare with the trunk"])
 check("unknown gate fails", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], "2026-12-09T10:00:00.0Z failed: urls\n") == ["gates: urls"])
 check("all pass", ci_with(0, [{"name": "gates", "bucket": "pass"}, {"name": "x", "bucket": "skipping"}]) == [])
 check("twin-passed failure is re-run, not green", ci_with(8, [{"name": "g", "bucket": "fail", "link": "https://github.com/o/r/actions/runs/5/job/1"}, {"name": "g", "bucket": "pass", "link": "https://github.com/o/r/actions/runs/7/job/2"}]) is None)
@@ -168,5 +177,42 @@ check("sweep skips unknown item", bq.sweep_tmp([], now=time.time()) == [] and os
 bq._swept[0] = 0
 check("sweep removes finished idle item", bq.sweep_tmp([{"id": "zz-sweep-probe"}], now=time.time()) == [_d] and not os.path.exists(_d))
 bq.status = _st
+bq.DRY = True
+# rev-bq-04 bq4-004: P4 hold covers the Fable-routed money items the old regex missed; gates, runner and docs stay out
+for a in ["packages/txbuilder/src/signer.ts", "packages/venues/src/jupiter-swap-v2.ts", "packages/solana/src/ws.ts", "scripts/verify-chain.mjs",
+          "packages/harness/scenarios/interruption-recovery.synthetic.json", "scripts/frontier/devnet-e2e-rehearsal.mjs", "packages/frontier-solana/test/"]:
+    check("P4 covers " + a, bq.p4_money_areas(a))
+for a in ["scripts/check-protected.mjs", "bqueue.py,tests/,HOWTO.md", "docs/venues/evm-authority-watch.md", "scripts/licence-check.mjs"]:
+    check("P4 leaves out " + a, not bq.p4_money_areas(a))
+# rev-bq-04 bq4-007: only a dated owner decision counts
+_sg = bq.sget
+for v, want in [("owner 2026-12-09 A5 (morning picks): merge", True), ("ok", False), ("", False), ("T3 cleared it", False)]:
+    bq.sget = lambda i, k, v=v: v if k == "owner-approved" else None
+    check(f"owner_ok {v!r}", bq.owner_ok("x") is want)
+bq.sget = _sg
+# rev-bq-04 bq1-002 (c): the green label needs the head the last clean review saw, before CI is even read
+bq.DRY = False
+_calls = []
+_saved = (bq.pr_info, bq.status, bq.sh, bq.ci_unexpected_failures, bq.parse_tsv, bq.pr_comment)
+bq.parse_tsv = lambda f: [it("rs-x", "packages/a/")]
+bq.status = lambda i: "done"
+bq.sh = lambda cmd, timeout=None, **k: (_calls.append(cmd), R(0))[1]
+bq.pr_comment = lambda *a, **k: None
+bq.ci_unexpected_failures = lambda id, url, head: []
+def _label(head, reviewed=None, pushed=None, ready=None):
+    for f in os.listdir(bq.sdir("rs-x")) if os.path.isdir(bq.sdir("rs-x")) else []: os.remove(os.path.join(bq.sdir("rs-x"), f))
+    bq.sset("rs-x", "pr", "https://github.com/o/r/pull/9")
+    for k, v in (("reviewed-sha", reviewed), ("pushed-sha", pushed), ("ready-sha", ready)):
+        if v: bq.sset("rs-x", k, v)
+    bq.pr_info = lambda url: {"state": "OPEN", "isDraft": True, "labels": [], "headRefOid": head}
+    _calls.clear(); bq.sync_merge_label("rs-x")
+    adds = [c[c.index("--add-label") + 1] for c in _calls if "--add-label" in c]
+    return adds[-1] if adds else None
+check("reviewed head goes green", _label("a" * 40, reviewed="a" * 40) == "ready-to-merge")
+check("unreviewed head needs attention", _label("b" * 40, reviewed="a" * 40) == "needs-attention")
+check("dirty review needs attention", _label("a" * 40, reviewed="dirty:" + "a" * 40) == "needs-attention")
+check("pushed-sha fallback catches a foreign push", _label("b" * 40, pushed="a" * 40) == "needs-attention")
+check("pushed-sha fallback not used once bound", _label("a" * 40, pushed="c" * 40, ready="a" * 40) == "ready-to-merge")
+bq.pr_info, bq.status, bq.sh, bq.ci_unexpected_failures, bq.parse_tsv, bq.pr_comment = _saved
 bq.DRY = True
 print("FAIL: " + ", ".join(fails) if fails else "all probes pass"); sys.exit(1 if fails else 0)

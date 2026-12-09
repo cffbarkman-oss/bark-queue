@@ -190,5 +190,11 @@
     "agent_cpus": 8,
     "effort": "xhigh",
     "_note": "Owner 9 Dec 2026 ~15:40: no Claude allowance may go unused before the weekly reset (10 Dec 07:00). Week at 73% with 15 h left, CPU (not Claude) was the limit. Until 06:55: 10 Claude lanes, load gate 2.5 per CPU, each agent limited to 8 CPUs (node --test sizes its pool from that), Opus and Fable at xhigh (the claude wrapper allows xhigh only while /srv/bark-queue/effort-boost-until is in the future). Expires by itself."
+  },
+  "known_trunk_red_lines": {
+    "protected-regions": [
+      "whole:packages/execution/: protected digest changed (expected 36d18efad17c30a42e8bca28f45fb99dc688d3f10fe34abd307de13090e1dc47, got 49e2780e94da29f7ecd50575d10525bb3dd067b90c1f3632e9c2f245f5c7e787)"
+    ],
+    "_note": "P12 (9 Dec): the exact trunk lines a masked gate may print; any other line blocks. Trunk run 48307111056 (bark-recon trunk 368be4b0), 9 Dec 16:40. Clear the list when #52 merges and records the digest."
   }
 }

@@ -806,10 +806,14 @@ def parse_review(text):
     return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2] or 0)) if m else None
 
 MONEY_RE = re.compile(r"bqueue\.py|guard/|templates/|settings\.json|models\.json|wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
-P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity", re.I)
+P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity|txbuilder|signer|jupiter|\bswap|packages/solana/|frontier-solana|verify-chain|recovery|devnet|simulat", re.I)  # rev-bq-04 bq4-004: + txbuilder/signer, Jupiter swap, Solana ws/rpc, chain evidence, recovery, devnet
 def p4_money_areas(areas):
     """Owner 9 Dec P4: money, wallet, on-chain program or authority code (docs, gates and runner files excluded)."""
     return any(P4_RE.search(a) for a in str(areas or "").split(",") if a.strip() and not a.strip().startswith("docs/") and not a.strip().endswith(".md"))
+OWNER_OK_RE = re.compile(r"^owner 20\d\d-\d\d-\d\d\b")
+def owner_ok(id):
+    """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule)."""
+    return bool(OWNER_OK_RE.match((sget(id, "owner-approved") or "").strip()))
 def fable_rereview_done(id, url):
     """A fable_only item on the same PR finished clean (the P4 extra Fable review)."""
     return any(fable_only(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
@@ -921,6 +925,7 @@ def _run_item(it):
             blocking, high, owner_dec = verdict
         else:
             texts = []; verdicts = []
+            sset(id, "reviewed-sha", ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip())   # rev-bq-04 bq1-002 (c)
             for ri, rev_runner in enumerate(rev_runners):
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
                 v = None; text = ""
@@ -986,6 +991,26 @@ def pr_info(url):
     try: return json.loads(r.stdout)
     except Exception: return None
 GATE_FAILED_RE = re.compile(r"^\S+Z failed: (.+)$", re.M)
+PROT_FAIL_RE = re.compile(r"protected regions check failed: (.*)")
+def gate_error_lines(text):
+    """The protected-regions gate's error lines in a CI job log (one error per line, timestamps stripped)."""
+    out, on = [], False
+    for raw in (text or "").splitlines():
+        ln = re.sub(r"^\S+Z ", "", raw).rstrip()
+        m = PROT_FAIL_RE.search(ln)
+        if m: on = True; ln = m.group(1)
+        elif not on: continue
+        if not ln.strip() or ln.startswith("##["): on = False; continue
+        out.append(ln.strip())
+    return sorted(set(out))
+def unknown_red_lines(gate, text):
+    """Owner 9 Dec P12 / rev-bq-04 bq4-002: a PR whose protected-regions output shows a line the trunk does not is blocking.
+    settings.known_trunk_red_lines = {gate: [exact trunk lines]}. No list, or no readable line, fails closed."""
+    if gate != "protected-regions": return []
+    known = set(SETTINGS.get("known_trunk_red_lines", {}).get(gate, []))
+    lines = gate_error_lines(text)
+    if not lines: return [f"{gate}: no error lines found in the log to compare with the trunk"]
+    return [f"{gate}: new red line not on the trunk: {l[:160]}" for l in lines if l not in known]
 def ci_unexpected_failures(id, url, head):
     """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates).
     [] = CI fine; None = no conclusive result yet (no checks, one pending, a gh error, or the later gates still being verified).
@@ -1031,6 +1056,8 @@ def ci_unexpected_failures(id, url, head):
             if lg.returncode != 0: return None   # log not readable now: inconclusive, try again later
             names = [n.strip() for x in GATE_FAILED_RE.findall(lg.stdout or "") for n in x.split(",") if n.strip()]
         unknown = [n for n in names if n not in known]
+        newlines = [x for n in names if n in known for x in unknown_red_lines(n, lg.stdout)] if m else []
+        if newlines: bad += [f"{c['name']}: {x}" for x in newlines] + [f"{c['name']}: {n}" for n in unknown]; continue
         if names and not unknown: masked += names
         bad += [f"{c['name']}: {n}" for n in unknown] if names else [c["name"]]
     bad = sorted(set(bad))
@@ -1051,6 +1078,8 @@ def verify_later_gates(id, head, stopped_at):
     wt = sget(id, "wt-started") or next((x["adopt"].split("|", 1)[0] for x in parse_tsv(QUEUE_TSV) if x["id"] == id and x["adopt"] not in ("-", "")), "")
     if not wt or not os.path.isdir(wt): return ["later gates not verified: no worktree for this item (run check-all --from by hand)"]
     if git(wt, "rev-parse", "HEAD").stdout.strip() != head or is_dirty(wt): return None
+    untracked = git(wt, "status", "--porcelain", "--untracked-files=normal").stdout.strip()
+    if untracked: return [f"later gates not verified: untracked files in the item worktree ({untracked.splitlines()[0][3:80]}); CI would not see them (bq4-003)"]
     try: order = re.findall(r'^\s*\["([^"]+)",\s*\[', open(os.path.join(wt, "scripts", "check-all.mjs"), encoding="utf-8").read(), re.M)
     except Exception: return ["later gates not verified: scripts/check-all.mjs not readable"]
     idx = [order.index(g) for g in stopped_at if g in order]
@@ -1094,7 +1123,7 @@ def sync_merge_label(id, want=None):
     note = sget(id, "note") or ""
     if not want and st in ("done", "done-blocked"):
         # owner-approved lifts anything. cleared (T3's note) never lifts an item that waits on Charlie's decision (rev-bq-01 bq1-001).
-        if sget(id, "owner-approved") or (sget(id, "cleared") and not OWNER_NOTE_RE.search(note)): want = "ready-to-merge"
+        if owner_ok(id) or (sget(id, "cleared") and not OWNER_NOTE_RE.search(note)): want = "ready-to-merge"
     want = want or merge_signal_for(st, note)
     info = pr_info(url)
     if info is None: log(f"{id}: merge-label: cannot read {url}"); return None
@@ -1116,10 +1145,21 @@ def sync_merge_label(id, want=None):
             if r.returncode == 0: log(f"{id}: on-hold: PR returned to draft {url}")
         return "on-hold"
     head = info.get("headRefOid") or ""
-    if want == "ready-to-merge" and sget(id, "needs-fable-review") and not sget(id, "owner-approved") and not fable_rereview_done(id, url):
+    if want == "ready-to-merge" and head and not owner_ok(id):
+        # rev-bq-04 bq1-002 (c): the green label needs the PR head to be the commit the last clean review saw, checked before CI
+        # (CI can turn green an hour after the review). Fallback before the label is bound: the runner's own last push.
+        rs = sget(id, "reviewed-sha") or ("" if sget(id, "ready-sha") else sget(id, "pushed-sha")) or ""
+        if rs and rs != head:
+            want = "needs-attention"
+            if sget(id, "attention-reason") != f"reviewed-{head}":
+                why = "the last review saw uncommitted changes" if rs.startswith("dirty:") else f"new commits since the last review (reviewed {rs[:8]}, now {head[:8]})"
+                sset(id, "attention-reason", f"reviewed-{head}"); sset(id, "note", f"{why}: needs a fresh review before merge (T3 deletes state/{id}/reviewed-sha after re-checking)")
+                try: os.remove(os.path.join(sdir(id), "attention-commented"))
+                except Exception: pass
+    if want == "ready-to-merge" and sget(id, "needs-fable-review") and not owner_ok(id) and not fable_rereview_done(id, url):
         want = "in-progress"   # owner 9 Dec P4 / rev-bq-03 bq3-005: queue rev-fable-<id> (fable_only, adopts this PR) after the Fable reset
         if not str(note).startswith("P4:"): sset(id, "note", "P4: review clean on opus during the Fable fallback; waits for the extra Fable review after the reset (queue rev-fable-" + id[:38] + ")")
-    if want == "ready-to-merge" and head and not sget(id, "owner-approved"):
+    if want == "ready-to-merge" and head and not owner_ok(id):
         bad = ci_unexpected_failures(id, url, head)
         if bad is None: want = "in-progress"
         elif bad:
