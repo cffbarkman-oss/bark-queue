@@ -62,3 +62,9 @@ Known pre-existing red gate on the trunk: protected-regions `whole:packages/exec
 - The finding IDs closed (and any left open, with why).
 - What changed, file by file, and the commands above with their results.
 - "Same-model review only; not an audit; nothing here is cleared for real funds."
+
+## Owner update, 9 Dec 2026 about 14:00 (K3, K4): binding on review and fix rounds
+
+- **K4: the Four.meme disclosure text is replaced.** Use exactly: "Venue admin: a 3-of-7 multisig can upgrade this contract and withdraw the BNB and tokens held by the curve, with no delay." Any spec section, template or table that quotes the earlier C1 wording ("withdraw the BNB in the curve") must use the K4 text.
+- **K3: OpenFour (Four.meme's newer product) gets the same gates as C1.** Read-only now. Trading only with a pinned authority disclosure on each token, the pause-on-change watcher and the P8 net-receipt preview, after CRITICAL review. The spec must cover OpenFour's contracts in the watch set (marked "addresses to be verified" where unknown; never invented).
+- Source: `~/bark-context/DECISIONS.md`, "Owner decisions 9 Dec 2026 (afternoon picks K1–K10)".

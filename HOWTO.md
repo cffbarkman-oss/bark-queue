@@ -120,3 +120,9 @@ Logs: `logs/runner.log`, per item `logs/<id>/`, reviews `reviews/`, costs `costs
 - See a running agent: `systemctl list-units 'bqa-*'`; stop one: `sudo systemctl stop bqa-<id>`.
 - **Rollback:** set `agent_user.enabled` to `false` (live within a minute, no restart). Items already started under `/srv/bark-work` finish there.
 - Widening: add globs to `agent_user.items` (or `"*"`) once phase 1 runs clean. Rust/Anchor toolchains are not in the sandbox yet.
+
+## CI runners and the K10 reboot (9 Dec 2026)
+
+- Self-hosted runners (user `bark-ci`, under `/srv/actions-runners/`): bark-recon `netcup-recon` and `netcup-recon-2`; BLOOM `netcup-bloom` and, since 9 Dec 14:15, `netcup-bloom-2` (`/srv/actions-runners/BLOOM-2`, same CPU/memory limits). BLOOM's one runner was the bottleneck: every PR push ran each workflow twice (push and pull_request) and about 16 jobs were queued. BLOOM #90 limits push runs to `main`, like bark-recon's `ci.yml`.
+- A PR branch whose workflow files predate the self-hosted move asks GitHub for `ubuntu-latest`, and GitHub refuses ("recent account payments have failed..."). Fix: merge `main` into the branch (no force-push), then move `state/<id>/ready-sha` to the new head once the PR's own files are unchanged (done for BLOOM #78).
+- K10 reboot: `/usr/local/sbin/bark-k10-reboot.sh`, a transient root timer `bark-k10-reboot.timer` at 10 Dec 03:00. It touches STOP, waits up to 45 minutes for agents and CI jobs, stops the runner, removes STOP and reboots. The `@reboot` watchdog restarts the runner. Log: `logs/k10-reboot.log`. A STOP file that was already there means "skip the reboot".
