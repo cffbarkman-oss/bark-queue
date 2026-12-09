@@ -11,6 +11,8 @@ On 9 Dec at about 17:40 T3 committed three changes on `runner/2026-12-08-batch2`
 - `2324a76` and `fad44f6`, owner **M10**: `reviewers_for` adds a Fable reviewer to any item without one whose areas or real PR files match `P4_RE` (now also `packages/quote/`, `packages/pnl/`, `money-` review tests). While Fable is out it sets the P4 hold instead of running an Opus stand-in. Owner **M11**: `hooks/pace.py` reads `Current week (Fable)` and writes `settings.fable_pace.mode`; in `priority` mode `run_agent` sends non-money Fable work (not `fable_only`, not `money_item`) to Opus high with `fallback="fable-pace"`, which must not set the P4 hold. HOWTO.md documents both.
 - `da7c658`, owner **M12**: `.github/workflows/ci.yml` runs `tests/test_bqueue.py` on the self-hosted runner `netcup-queue` (label `bark-queue`, user `bark-ci`). bark-queue `main` now has a ruleset (no force-push, no deletion, PR only).
 
+Also in scope: the 9 Dec 20:00 pacer fix in `hooks/pace.py` (the burn rate is treated as known only to +-1 point per window, so lanes move only when the burn is out of band even after that rounding error; it stopped a 9 -> 6 -> 5 -> 8 -> 5 swing). Can it still oscillate, or now react too slowly near the reset?
+
 ## Scope
 
 `git fetch -q origin`, then `git log --oneline 7032ef7..origin/runner/2026-12-08-batch2` and the diffs. Run `python3 -I tests/test_bqueue.py` in a scratch copy (`git archive` into your temp folder) with a scratch `BQ_HOME`. Never read the live `state/` or `logs/`.

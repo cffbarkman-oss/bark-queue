@@ -87,7 +87,14 @@ def main():
     # burn since the last lane change only (so a cut is judged on the new lane count), over at least 60 minutes
     last = st.get("last_change", 0)
     old = [x for x in samples if x[0] >= last and now.timestamp() - x[0] >= 3600]
-    rate = (u["week"] - old[0][1]) / ((now.timestamp() - old[0][0]) / 3600) if old else None
+    span_h = (now.timestamp() - old[0][0]) / 3600 if old else None
+    rate = (u["week"] - old[0][1]) / span_h if old else None
+    # /usage gives whole percents: over the window each reading can be off by up to 1 point, so the burn is only known
+    # to +-1/span_h %/h. Act only when it is out of band even after that error (9 Dec 20:00: a 1-point rounding at
+    # ~1.5-3 %/h made the lanes swing 9 -> 6 -> 5 -> 8 -> 5).
+    err = 1.0 / span_h if span_h else None
+    too_fast = rate is not None and rate - err > FAST * need
+    too_slow = rate is not None and rate + err < SLOW * need
 
     s = json.load(open(SETTINGS))
     boost = s.get("boost") or {}
@@ -97,8 +104,8 @@ def main():
     key_holder = boost if boost_on else s
     slots = int(key_holder.get("claude_slots", s.get("claude_slots", 5)))
     new = slots
-    why = f"week {u['week']}%, 5h {u['session']}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + (f"{rate:.2f}%/h" if rate is not None else "n/a (too few samples)")
-    if rate is not None and not (SLOW * need <= rate <= FAST * need):
+    why = f"week {u['week']}%, 5h {u['session']}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)")
+    if too_fast or too_slow:
         target = round(slots * need / max(rate, 0.25))          # proportional: lanes x needed / actual burn
         target = max(MIN_SLOTS, target, slots - 3) if target < slots else min(MAX_SLOTS, slots + 3, target)   # at most 3 lanes per step
         if target > slots and (u["session"] or 0) >= 90: target = slots   # the 5-hour window is nearly used: adding lanes would only queue
@@ -109,12 +116,12 @@ def main():
         st["last_change"] = now.timestamp()
         if not DRY: json.dump(st, open(STATE, "w"))
     # last day, allowance left, lanes already at the top: xhigh for the rest of the week (pace-owned boost)
-    if rate is not None and hours_left <= 24 and not boost_on and new >= MAX_SLOTS and rate < need * SLOW and u["week"] < 95:
+    if too_slow and hours_left <= 24 and not boost_on and new >= MAX_SLOTS and u["week"] < 95:
         s["boost"] = {"until": (u["reset"] - datetime.timedelta(minutes=5)).isoformat(timespec="minutes"), "claude_slots": MAX_SLOTS,
                       "claude_max_load_per_cpu": 2.5, "agent_cpus": 8, "effort": "xhigh", "_by": "pace",
                       "_note": "pace: last day with allowance left (owner Q5 A, 9 Dec late)"}
         changed = True; why += "; last-day xhigh boost on"
-    elif boost_on and boost.get("_by") == "pace" and rate is not None and rate > need * 1.3:
+    elif boost_on and boost.get("_by") == "pace" and rate is not None and rate - err > need * 1.3:
         s.pop("boost", None); changed = True; why += "; pace boost off (burning too fast)"
     fmode, fwhy = fable_mode(u, now)
     why += "; " + fwhy
