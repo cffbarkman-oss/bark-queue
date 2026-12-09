@@ -593,6 +593,10 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
         if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and not fable_only(id):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
+        elif runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and fable_pace_mode() == "priority" and \
+             not fable_only(id) and not money_item(id):
+            eff = dict(runner, model="opus", effort="high", fallback="fable-pace")   # owner 9 Dec M11: Fable kept for P4 re-reviews and money work
+            log(f"{id}: Fable paced (M11 priority mode); running {tag} on opus (high) instead")
         if runner.get("runner") == "claude" and boost_effort(eff.get("model")):
             eff = dict(eff, effort=boost_effort(eff.get("model")))   # header and cost rows name the effort that really ran
         if DRY:
@@ -612,7 +616,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
             rc = run_cmd(cmd, wt, json_out, env_extra={"PATH": guard + ":" + os.environ["PATH"], "BQ_GUARD": "1"}, id=id)
         d = read_opencode(json_out) if runner["runner"] == "opencode" and not DRY else read_result(json_out)
         LAST_EFF[id] = eff
-        log_cost(id, tag, eff["model"] + (" (fable fallback)" if eff.get("fallback") else ""), d)
+        log_cost(id, tag, eff["model"] + ({"fable": " (fable fallback)", "fable-pace": " (fable paced, M11)"}.get(eff.get("fallback"), "")), d)
         text = str(d.get("result", ""))
         try: err_text = open(json_out[:-5] + ".err", encoding="utf-8", errors="replace").read()[-3000:]
         except Exception: err_text = ""
@@ -806,11 +810,20 @@ def parse_review(text):
     return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2] or 0)) if m else None
 
 MONEY_RE = re.compile(r"bqueue\.py|guard/|templates/|settings\.json|models\.json|wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
-P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity|txbuilder|signer|jupiter|\bswap|packages/solana/|frontier-solana|verify-chain|recovery|devnet|simulat", re.I)  # rev-bq-04 bq4-004: + txbuilder/signer, Jupiter swap, Solana ws/rpc, chain evidence, recovery, devnet
+P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity|txbuilder|signer|jupiter|\bswap|packages/solana/|frontier-solana|verify-chain|recovery|devnet|simulat|packages/quote/|packages/pnl/|money-", re.I)  # rev-bq-04 bq4-004 (+ quote/pnl and money review tests: bq5-001, owner 9 Dec M10): + txbuilder/signer, Jupiter swap, Solana ws/rpc, chain evidence, recovery, devnet
 def p4_money_areas(areas):
     """Owner 9 Dec P4: money, wallet, on-chain program or authority code (docs, gates and runner files excluded)."""
     return any(P4_RE.search(a) for a in str(areas or "").split(",") if a.strip() and not a.strip().startswith("docs/") and not a.strip().endswith(".md"))
 OWNER_OK_RE = re.compile(r"^owner 20\d\d-\d\d-\d\d\b")
+def money_item(id, areas=None):
+    """Owner 9 Dec M10: the item changes money, wallet, on-chain or authority code, or the tests and review tests for them,
+    by its declared areas or by the files its PR really changes (a broad area can hide money paths)."""
+    if areas is None: areas = next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")
+    return p4_money_areas(areas) or p4_money_areas(",".join(pr_changed_files(id)))
+def fable_pace_mode():
+    """Owner 9 Dec M11: hooks/pace.py writes settings.fable_pace.mode. 'priority' = Fable is ahead of its line to the reset
+    or inside the ~15% reserve: only P4 re-reviews (fable_only) and money/wallet/on-chain/authority items use Fable."""
+    return str((SETTINGS.get("fable_pace") or {}).get("mode") or "all")
 def owner_ok(id):
     """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule)."""
     return bool(OWNER_OK_RE.match((sget(id, "owner-approved") or "").strip()))
@@ -842,6 +855,9 @@ def reviewers_for(it, runner):
             if x and x.get("model") == revs[0].get("model"): x = resolve_model("fable" if "opus" in str(x.get("model")) else "opus")
             if x: revs.append(x)
             break
+    if not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
+        fx = resolve_model("fable")
+        if fx: revs.append(fx)   # owner 9 Dec M10: every money/wallet/on-chain/authority PR gets one Fable review, whatever its routing
     return revs
 def reviewer_for(it, runner): return reviewers_for(it, runner)[0]
 
@@ -945,7 +961,7 @@ def _run_item(it):
                 rf = P("reviews", f"{id}.round{rnd}" + ("" if ri == 0 else f".r{ri+1}") + ".md")
                 hdr = (f"**Fresh-session review, round {rnd}" + ("" if len(rev_runners) == 1 else f", reviewer {ri+1} of {len(rev_runners)}") +
                        f"** by `{(LAST_EFF.get(id) or rev_runner)['model']}` ({rev_runner.get('effort','default')})" +
-                       (" **running as the Fable-limit fallback (owner 8 Dec 11:51)**" if (LAST_EFF.get(id) or {}).get("fallback") else "") +
+                       ({"fable": " **running as the Fable-limit fallback (owner 8 Dec 11:51)**", "fable-pace": " **running on Opus because Fable is paced (owner 9 Dec M11)**"}.get((LAST_EFF.get(id) or {}).get("fallback"), "")) +
                        f" of an item implemented by `{runner['key']}`. "
                        "Same-model or cross-model AI review is not an independent or human audit.\n\n")
                 open(rf, "w").write(hdr + (text if v else (text or "(no review output)") + "\n\nREVIEW OUTPUT UNPARSABLE"))

@@ -222,4 +222,38 @@ check("pushed-sha fallback catches a foreign push", _label("b" * 40, pushed="a" 
 check("pushed-sha fallback not used once bound", _label("a" * 40, pushed="c" * 40, ready="a" * 40) == "ready-to-merge")
 bq.pr_info, bq.status, bq.sh, bq.ci_unexpected_failures, bq.parse_tsv, bq.pr_comment = _saved
 bq.DRY = True
+# owner 9 Dec M10: every money PR gets one Fable review, whatever its routing; M11: priority mode keeps Fable for money work
+_rm, _pcf = bq.resolve_model, bq.pr_changed_files
+_M = {"fable": {"runner": "claude", "model": "fable", "review": "fable"}, "opus": {"runner": "claude", "model": "opus", "review": "opus"},
+      "haiku": {"runner": "claude", "model": "claude-haiku-5-5", "review": "haiku", "pool": "haiku"}}
+bq.resolve_model = lambda m: dict(_M[m], key=m) if m in _M else None
+bq.pr_changed_files = lambda id: ["review-tests/money-ledger/a.test.ts"] if id == "m10-broad" else []
+def _revs(id, areas, model="opus"):
+    x = it(id, areas); x["model"] = model; x["title"] = "t"
+    return [r["model"] for r in bq.reviewers_for(x, bq.resolve_model(model))]
+check("M10 opus money item gets a fable review", _revs("m10-a", "packages/quote/src/x.ts") == ["opus", "fable"])
+check("M10 broad area with money files", _revs("m10-broad", "review-tests/,docs/review/") == ["opus", "fable"])
+check("M10 non-money item stays opus", _revs("m10-b", "scripts/check-protected.mjs,docs/audit/protected-changes.md") == ["opus"])
+check("M10 fable item not doubled", _revs("m10-c", "packages/frontier-ledger/src/", "fable") == ["fable"])
+check("M10 haiku money item ends with fable", _revs("m10-d", "packages/pnl/src/", "haiku")[-1] == "fable")
+_fp = bq.SETTINGS.get("fable_pace"); _fo = bq.SETTINGS.get("fable_only")
+bq.SETTINGS["fable_only"] = ["rev-fable-*"]
+_ld = os.path.join(home, "logs"); os.makedirs(_ld, exist_ok=True)
+def _ran(id, mode, areas=""):
+    bq.SETTINGS["fable_pace"] = {"mode": mode}
+    bq.parse_tsv = lambda f: [it(id, areas)]
+    bq.run_agent(id, "review", dict(_M["fable"], key="fable"), home, "p", "t-" + id, "r")
+    return bq.LAST_EFF[id]["model"], bq.LAST_EFF[id].get("fallback")
+_pt = bq.parse_tsv
+os.environ["BQ_STUB_SECONDS"] = "0"
+check("M11 all mode keeps fable", _ran("m11-a", "all", "scripts/x.mjs") == ("fable", None))
+check("M11 priority sends non-money fable work to opus", _ran("m11-b", "priority", "scripts/x.mjs") == ("opus", "fable-pace"))
+check("M11 priority keeps fable for money work", _ran("m11-c", "priority", "packages/execution/src/") == ("fable", None))
+check("M11 priority keeps fable for P4 re-reviews", _ran("rev-fable-m11", "priority", "scripts/x.mjs") == ("fable", None))
+check("M11 paced run sets no P4 hold", not bq.sget("m11-b", "needs-fable-review"))
+bq.parse_tsv = _pt; bq.resolve_model, bq.pr_changed_files = _rm, _pcf
+if _fp is None: bq.SETTINGS.pop("fable_pace", None)
+else: bq.SETTINGS["fable_pace"] = _fp
+if _fo is None: bq.SETTINGS.pop("fable_only", None)
+else: bq.SETTINGS["fable_only"] = _fo
 print("FAIL: " + ", ".join(fails) if fails else "all probes pass"); sys.exit(1 if fails else 0)

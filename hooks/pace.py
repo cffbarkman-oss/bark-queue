@@ -7,8 +7,11 @@ fewer lanes when burning too fast (otherwise the cap is hit early and every lane
 when behind (allowance would go unused). The runner's CPU load gate still decides whether a lane may start, so more
 lanes never means more CPU contention than the gate allows.
 
-Writes only settings.json keys `claude_slots` (or `boost.claude_slots` while a boost is active) and, in the last 24 h,
-a pace-owned `boost` with xhigh effort when allowance is left. Interim until queue-21 moves this into bqueue.py.
+Writes only settings.json keys `claude_slots` (or `boost.claude_slots` while a boost is active), in the last 24 h
+a pace-owned `boost` with xhigh effort when allowance is left, and `fable_pace` (owner M11, 9 Dec night): Fable is paced
+to its own weekly reset. Mode `priority` (Fable ahead of its straight line by more than 5 points, or inside the ~15%
+reserve before the last day) keeps Fable for P4 re-reviews and money/wallet/on-chain/authority items; everything else
+that would run on Fable runs on Opus high. Mode `all` otherwise; the reserve is released in the last 24 h. Interim until queue-21 moves this into bqueue.py.
 Run with --dry to print the decision without writing.
 """
 import datetime, json, os, re, subprocess, sys, time
@@ -18,6 +21,7 @@ SETTINGS = os.path.join(HOME, "settings.json")
 STATE = os.path.join(HOME, "state", "pace.json")
 LOG = os.path.join(HOME, "logs", "pace.log")
 MIN_SLOTS, MAX_SLOTS = 3, 10
+FABLE_RESERVE, FABLE_AHEAD = 15, 5   # owner M11: ~15% kept for CRITICAL work until the last day; tolerance above the line
 FAST, SLOW = 1.15, 0.85          # rate band around the needed rate
 DRY = "--dry" in sys.argv
 MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
@@ -43,9 +47,24 @@ def read_usage(now):
     out = r.stdout + r.stderr
     week = re.search(r"Current week \(all models\):\s*(\d+)% used[^\n]*", out)
     sess = re.search(r"Current session:\s*(\d+)% used", out)
+    fable = re.search(r"Current week \(Fable\):\s*(\d+)% used[^\n]*", out)
     if not week: return None
     reset = parse_reset(week.group(0), now)
-    return {"week": int(week.group(1)), "session": int(sess.group(1)) if sess else None, "reset": reset}
+    return {"week": int(week.group(1)), "session": int(sess.group(1)) if sess else None, "reset": reset,
+            "fable": int(fable.group(1)) if fable else None, "fable_reset": parse_reset(fable.group(0), now) if fable else None}
+
+
+def fable_mode(u, now):
+    """Owner M11 (9 Dec night): pace Fable to its own weekly reset with a ~15% reserve until the last day."""
+    if u.get("fable") is None or not u.get("fable_reset"): return None, "fable n/a"
+    left = max((u["fable_reset"] - now).total_seconds() / 3600, 0)
+    line = max(0.0, min(100.0, (168 - left) / 168 * 100))
+    f = u["fable"]
+    if f >= 100: mode = "all"                                    # at the limit the runner's Fable pause and P4 hold take over
+    elif left > 24 and f >= 100 - FABLE_RESERVE: mode = "priority"
+    elif f > line + FABLE_AHEAD: mode = "priority"
+    else: mode = "all"
+    return mode, f"fable {f}% (line {line:.0f}%, {left:.0f} h to its reset) -> {mode}"
 
 
 def main():
@@ -97,6 +116,12 @@ def main():
         changed = True; why += "; last-day xhigh boost on"
     elif boost_on and boost.get("_by") == "pace" and rate is not None and rate > need * 1.3:
         s.pop("boost", None); changed = True; why += "; pace boost off (burning too fast)"
+    fmode, fwhy = fable_mode(u, now)
+    why += "; " + fwhy
+    if fmode and (s.get("fable_pace") or {}).get("mode") != fmode:
+        s["fable_pace"] = {"mode": fmode, "_by": "pace", "_since": now.isoformat(timespec="minutes"),
+                           "_note": "owner M11 (9 Dec night): priority = Fable only for P4 re-reviews and money/wallet/on-chain/authority items"}
+        changed = True
     if changed and not DRY:
         tmp = SETTINGS + ".pace-tmp"
         with open(tmp, "w", encoding="utf-8") as f:
