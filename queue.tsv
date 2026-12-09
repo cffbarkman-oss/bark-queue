@@ -155,3 +155,4 @@ res-bnb-licence-artefacts	BLOOM	@trunk	haiku	res-bnb-licence-artefacts.md	-	-	-	
 res-fourmeme-authority-probe	BLOOM	@trunk	opus	res-fourmeme-authority-probe.md	-	-	-	Four.meme read-only authority probe (P8)	-	research
 res-revenue-model-options	BLOOM	@trunk	opus	res-revenue-model-options.md	-	-	-	Revenue options under zero fees (P10)	-	research
 fold-14-review-r3b	bark-recon	@trunk	opus	fold-14-review-r3b.md	review-tests/,docs/review/	-	fix(<id>): <summary>	Fold #14 (Claude review of round3b) onto the trunk so it merges first (I8, P2)	/home/bark/code/wt/review-r3b|review/claude-r3b-2026-12	code
+tests-01-tmpdir-per-run	bark-recon	@trunk	opus	tests-01-tmpdir-per-run.md	package.json,scripts/with-tmpdir.mjs,scripts/with-tmpdir.synthetic.test.mjs,docs/verification.md,docs/verification.json,docs/commands.md	-	test(<id>): <summary>	Test runs remove their temp folders (40k/day left in RAM-backed /tmp)	-	code

@@ -168,7 +168,9 @@ def write_areas_file():
             global _areas_last
             try: cur = open(pub).read()
             except OSError: cur = None
-            if cur is not None and _areas_last is not None and cur != _areas_last:
+            # bqueue add/release (other processes) rewrite it legitimately; only a copy that matches neither the
+            # runner's last write nor the current queue is someone else's edit (false alarms 9 Dec 02:20-02:44)
+            if cur is not None and _areas_last is not None and cur != _areas_last and cur != text:
                 log(f"WARNING: {pub} was changed outside the runner; restoring it (agent or CI tampering?)")
                 try: open(P("state", "areas-tamper.log"), "a").write(f"{now_s()} {pub} differed from the last written copy\n")
                 except OSError: pass
@@ -339,8 +341,11 @@ def kill_leftover_agents():
         except Exception: pass
         try: os.remove(f)
         except Exception: pass
+def item_tmpdir(id): return f"/tmp/bq-{id}"
 def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None):
     env = dict(os.environ); env.update(env_extra or {})
+    if id:   # audit 2026-12-09: tests left ~40k temp folders a day in RAM-backed /tmp; each item gets its own, removed when it ends
+        tdir = item_tmpdir(id); os.makedirs(tdir, exist_ok=True); env["TMPDIR"] = tdir
     if use_token:
         cmd = ["bash", "-c", 'set -a; [ -f "$HOME/.config/bark/claude.env" ] && . "$HOME/.config/bark/claude.env"; set +a; exec "$@"', "_"] + cmd
     pf = P("state", id, "agent.pid") if id else None
@@ -636,6 +641,7 @@ def run_item(it):
         setstatus(id, "failed", f"worker error: {str(e)[:200]}")
     finally:
         if status(id) in TERMINAL:   # progress markers only matter for an unfinished run
+            shutil.rmtree(item_tmpdir(id), ignore_errors=True)
             sdel(id, "review-round"); sdel(id, "fix-pending.json")
             for f in glob.glob(P("state", id, "session-*")):
                 try: os.remove(f)
