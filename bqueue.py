@@ -1136,7 +1136,15 @@ def cmd_start(a):
     if subprocess.run(["tmux", "has-session", "-t", "bqueue"], capture_output=True).returncode == 0: print("runner already running (tmux session bqueue)"); return
     if os.path.exists(P("state", "runner.lock")):
         pass
-    subprocess.run(["tmux", "new-session", "-d", "-s", "bqueue", f"cd {HOME} && ./bqueue run 2>&1 | tee -a logs/runner-tmux.log"], check=True)
+    tmux = ["tmux", "new-session", "-d", "-s", "bqueue", f"cd {HOME} && ./bqueue run 2>&1 | tee -a logs/runner-tmux.log"]
+    # 9 Dec 2026: a runner started from an agent shell (T3/Claude Code) lived in that agent's cgroup scope and was
+    # killed when the agent's tool call ended (03:00). Start the tmux server in its own user scope so it outlives
+    # whoever ran `bqueue start`; fall back to plain tmux if the user manager is unreachable.
+    env = dict(os.environ); env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    scoped = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit=bqueue-tmux-{int(time.time())}"] + tmux
+    if shutil.which("systemd-run") and subprocess.run(scoped, env=env, capture_output=True).returncode == 0:
+        print("runner started (tmux session bqueue, own systemd user scope). Status: bqueue status"); return
+    subprocess.run(tmux, check=True)
     print("runner started (tmux session bqueue). Status: bqueue status")
 def cmd_status(a):
     items = parse_tsv(QUEUE_TSV)
