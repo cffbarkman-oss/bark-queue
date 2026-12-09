@@ -111,3 +111,12 @@ Logs: `logs/runner.log`, per item `logs/<id>/`, reviews `reviews/`, costs `costs
 - **Starting the runner:** `bqueue start` launches tmux on its own socket (`tmux -L bqueue`) in its own systemd user scope, so a runner started from an agent shell survives that shell (bq3-007). Attach with `tmux -L bqueue attach -t bqueue`.
 
 - **Etherscan key (owner pick B3, 9 Dec):** `~/.config/bark/etherscan.env` (owner-only). The runner passes `ETHERSCAN_API_KEY` only to items matching `etherscan_items` in `settings.json` (EVM research and specs) and tells them the free-plan limits: on BNB Chain and Base only the source-code/ABI calls are free. Never paste the key anywhere.
+
+## Agents as `bark-agent` (owner pick B1, 9 Dec 2026)
+
+- New Claude-runner items that match `agent_user` in `settings.json` (phase 1: research items and `spec-*`, `legal-*`, `docs-*`, `licence-*`, `res-*`, `rev-bq-*`) run as the no-sudo user `bark-agent`. Adopted worktrees, OpenCode items and items touching `programs/`, `Cargo.toml` or `Anchor.toml` stay as `bark`.
+- Their clones and worktrees live under `/srv/bark-work/{repos,wt}`; every git command on them runs as `bark-agent` through `/usr/local/bin/bark-agent-git` with its own fine-grained token (BLOOM, bark-recon, bark-queue, bark-research; contents and pull requests).
+- Each agent, setup (`npm ci`) or later-gate run is a transient systemd service (`bqa-<id>`, `bqs-<id>`, `bqv-<id>`): `/home` and `/srv` hidden except `bark-context`, `code/{bark-queue,BLOOM,bark-recon,claude-review}` and the Claude binary (read-only) and `bark-queue/reports` (writable, ACL); no sudo (`NoNewPrivileges`), other processes invisible, private `/tmp` at `/srv/bark-work/tmp/<id>`. Tokens come from `/home/bark-agent/.config/bark-agent/*.env` via `EnvironmentFile` (never in argv).
+- See a running agent: `systemctl list-units 'bqa-*'`; stop one: `sudo systemctl stop bqa-<id>`.
+- **Rollback:** set `agent_user.enabled` to `false` (live within a minute, no restart). Items already started under `/srv/bark-work` finish there.
+- Widening: add globs to `agent_user.items` (or `"*"`) once phase 1 runs clean. Rust/Anchor toolchains are not in the sandbox yet.

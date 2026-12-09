@@ -114,4 +114,22 @@ check("p4 money", bq.p4_money_areas("packages/execution/src/,docs/audit/protecte
 check("p4 docs only", not bq.p4_money_areas("docs/research/ledger-notes.md,docs/audit/x.md"))
 check("p4 runner", not bq.p4_money_areas("bqueue.py,settings.json,templates/"))
 check("tests never publish the CI areas file", bq.PUBLISHED_AREAS_FILE == "")
+# owner pick B1: agent mode selection and the sandbox command
+bq.DRY = False
+bq.SETTINGS["agent_user"] = {"enabled": True, "kinds": ["research"], "items": ["spec-*"], "exclude_areas_re": "(^|,)programs/"}
+bq.resolve_model = lambda m: {"runner": "claude", "model": "opus", "key": "opus"}
+check("agent mode research", bq.agent_mode_for({"id": "res-x", "repo": "r", "areas": "docs/", "kind": "research", "model": "opus", "adopt": "-"}))
+check("agent mode spec glob", bq.agent_mode_for({"id": "spec-x", "repo": "r", "areas": "docs/", "kind": "code", "model": "opus", "adopt": "-"}))
+check("agent mode not for code", not bq.agent_mode_for({"id": "pumpswap-x", "repo": "r", "areas": "packages/", "kind": "code", "model": "opus", "adopt": "-"}))
+check("agent mode not adopted", not bq.agent_mode_for({"id": "spec-y", "repo": "r", "areas": "docs/", "kind": "code", "model": "opus", "adopt": "/home/bark/code/wt/x|b"}))
+check("agent mode not programs", not bq.agent_mode_for({"id": "spec-z", "repo": "r", "areas": "programs/x/", "kind": "code", "model": "opus", "adopt": "-"}))
+bq.resolve_model = lambda m: {"runner": "opencode", "model": "x", "key": "x"}
+check("agent mode not opencode", not bq.agent_mode_for({"id": "spec-x", "repo": "r", "areas": "docs/", "kind": "code", "model": "x", "adopt": "-"}))
+_run = bq.subprocess.run; bq.subprocess.run = lambda *a, **k: R(0)
+sc = bq.sandbox_cmd("spec-x", "/srv/bark-work/wt/bq-spec-x", ["claude", "-p", "hi"])
+bq.subprocess.run = _run
+check("sandbox runs as bark-agent", "User=bark-agent" in sc and "NoNewPrivileges=yes" in sc and sc[-3:] == ["claude", "-p", "hi"])
+check("sandbox has no token values", not any("sk-ant" in x or "github_pat" in x for x in sc))
+check("git on agent worktree runs as bark-agent", bq.agent_git_cmd(["-C", "/srv/bark-work/wt/x", "status"])[:5] == ["sudo", "-n", "-u", "bark-agent", "-H"])
+bq.DRY = True
 print("FAIL: " + ", ".join(fails) if fails else "all probes pass"); sys.exit(1 if fails else 0)

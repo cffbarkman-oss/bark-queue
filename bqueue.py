@@ -92,7 +92,52 @@ def file_in_area(f, a):
 
 # ---------- GitHub (cached) ----------
 _prcache = {}
+# ---------- bark-agent sandbox (owner pick B1, 9 Dec 2026) ----------
+# Items in agent mode live under AGENT_ROOT, owned by the no-sudo user bark-agent. Every git command on them runs as
+# bark-agent (its own fine-grained token), and every agent, setup or later-gate run is a transient systemd service as
+# bark-agent: /home and /srv hidden except a read-only list of paths, the reports folder writable, no sudo
+# (NoNewPrivileges), other processes invisible, private /tmp on disk. Rollback: settings agent_user.enabled = false.
+AGENT_ROOT = "/srv/bark-work"
+AGENT_USER = "bark-agent"
+AGENT_GIT = "/usr/local/bin/bark-agent-git"
+def in_agent_root(path): return bool(path) and str(path).startswith(AGENT_ROOT + "/")
+def agent_repo_path(repo_name): return f"{AGENT_ROOT}/repos/{repo_name}"
+def agent_git_cmd(args, env=None):
+    return ["sudo", "-n", "-u", AGENT_USER, "-H"] + (["env"] + [f"{k}={v}" for k, v in (env or {}).items()] if env else []) + [AGENT_GIT] + list(args)
+def agent_tmpdir(id): return f"{AGENT_ROOT}/tmp/{id}"
+def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False):
+    """cmd wrapped as a transient system service running as bark-agent (see above). Unit: <prefix>-<id>.service."""
+    cfg = SETTINGS.get("agent_user", {})
+    tdir = agent_tmpdir(id)
+    subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", AGENT_USER, "-g", AGENT_USER, tdir], cwd="/", capture_output=True)
+    ro = cfg.get("ro_paths", ["/home/bark/bark-context", "/home/bark/code/bark-queue", "/home/bark/code/BLOOM", "/home/bark/code/bark-recon",
+                              "-/home/bark/code/claude-review", "/home/bark/.npm-global", "/home/bark/.local/bin/claude", "-/srv/bark-queue"])
+    props = ["User=" + AGENT_USER, "Group=" + AGENT_USER, "WorkingDirectory=" + wt, "NoNewPrivileges=yes", "PrivateDevices=yes",
+             "ProtectSystem=strict", "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes", "ProtectProc=invisible",
+             "TemporaryFileSystem=/home /srv",
+             f"BindPaths=/home/{AGENT_USER} {AGENT_ROOT}/repos {AGENT_ROOT}/wt {tdir}:/tmp {HOME}/reports",
+             "BindReadOnlyPaths=" + " ".join(ro),
+             f"TemporaryFileSystem={HOME}/state {HOME}/logs",
+             f"Environment=HOME=/home/{AGENT_USER} USER={AGENT_USER} PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}",
+             f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/claude.env", f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/github.env",
+             "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120)] + cfg.get("extra_properties", [])
+    if etherscan and os.path.exists(ETHERSCAN_ENV): props.append("EnvironmentFile=" + ETHERSCAN_ENV)
+    out = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec", f"--unit={prefix}-{id}"]
+    for pr in props: out += ["-p", pr]
+    return out + ["--"] + list(cmd)
+def stop_unit(unit):
+    subprocess.run(["sudo", "-n", "systemctl", "stop", unit if unit.endswith(".service") else unit + ".service"], cwd="/", capture_output=True, timeout=120)
+def agent_mode_for(it):
+    """New items only: never an adopted worktree, only Claude-runner items, only those the rollout settings name."""
+    cfg = SETTINGS.get("agent_user", {})
+    if DRY or not cfg.get("enabled") or it.get("adopt") not in ("-", "", None): return False
+    if (resolve_model(it["model"]) or {}).get("runner") != "claude": return False
+    if any(fnmatch.fnmatch(it["id"], g) for g in cfg.get("exclude", [])): return False
+    if cfg.get("exclude_areas_re") and re.search(cfg["exclude_areas_re"], it.get("areas", "")): return False
+    return kind_of(it) in cfg.get("kinds", []) or any(fnmatch.fnmatch(it["id"], g) for g in cfg.get("items", []))
 def sh(cmd, cwd=None, env=None, timeout=300, input=None):
+    if len(cmd) > 2 and cmd[0] == "git" and cmd[1] == "-C" and in_agent_root(cmd[2]):
+        cmd = agent_git_cmd(cmd[1:]); cwd = "/"; env = None   # git on an agent worktree runs as bark-agent (B1)
     return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
 def fixture():
     p = os.environ.get("BQ_FIXTURE_PRS")
@@ -340,6 +385,12 @@ def kill_group(pid):
 def kill_leftover_agents():
     """On runner start: an agent the previous runner left behind (runner killed, crash) must not keep working next to the
     agent that resumes its item. Each agent runs in its own process group and records its pid in state/<id>/agent.pid."""
+    if not DRY:
+        r = subprocess.run(["systemctl", "list-units", "--plain", "--no-legend", "--all", "bqa-*", "bqv-*", "bqs-*"], capture_output=True, text=True, cwd="/")
+        for line in r.stdout.splitlines():
+            unit = line.split()[0] if line.split() else ""
+            if unit.endswith(".service"):
+                log(f"stopping the sandboxed agent left by the previous runner ({unit}); its item resumes"); stop_unit(unit)
     for f in glob.glob(P("state", "*", "agent.pid")):
         try:
             pid = int(open(f).read().strip())
@@ -360,6 +411,21 @@ ETHERSCAN_NOTE = ("\n\nEtherscan (owner pick B3, 9 Dec): `ETHERSCAN_API_KEY` is 
 def etherscan_item(id):
     return bool(id) and os.path.exists(ETHERSCAN_ENV) and any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("etherscan_items", []))
 def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None):
+    if id and in_agent_root(wt):   # B1: the agent runs as bark-agent in its sandbox; tokens come from its own files
+        cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id))
+        pf = P("state", id, "agent.pid")
+        with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
+            p = subprocess.Popen(cmd, cwd="/", stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            open(pf, "w").write(f"{p.pid}\n")
+            try: return p.wait(timeout=SETTINGS["agent_timeout_min"] * 60)
+            except subprocess.TimeoutExpired:
+                stop_unit(f"bqa-{id}")
+                try: p.wait(timeout=60)
+                except Exception: pass
+                return 124
+            finally:
+                try: os.remove(pf)
+                except Exception: pass
     env = dict(os.environ); env.update(env_extra or {})
     if etherscan_item(id):
         try:
@@ -555,10 +621,16 @@ def prepare_wt(it, base, resume):
     elif sget(id, "branch"):  # adopted PR branch, or the branch an earlier run created (possibly on another day)
         branch = sget(id, "branch"); wt = sget(id, "wt-started") or f"/home/bark/code/wt/bq-{id}"
     else:
-        wt, branch = f"/home/bark/code/wt/bq-{id}", f"queue/{id}-{date}"
+        wt, branch = (f"{AGENT_ROOT}/wt/bq-{id}" if agent_mode_for(it) else f"/home/bark/code/wt/bq-{id}"), f"queue/{id}-{date}"
     if DRY:
         os.makedirs(wt if wt.startswith(HOME) else P("dry-wt", id), exist_ok=True); return (wt if wt.startswith(HOME) else P("dry-wt", id)), branch
-    git(repo["path"], "fetch", "-q", "origin", base, check=True)
+    rpath = repo["path"]
+    if in_agent_root(wt):
+        rpath = agent_repo_path(it["repo"])
+        if not os.path.isdir(os.path.join(rpath, ".git")):
+            r = sh(agent_git_cmd(["clone", "-q", f"https://github.com/{repo['slug']}.git", rpath]), cwd="/")
+            if r.returncode != 0: raise RuntimeError("agent clone failed: " + r.stderr.strip()[-300:])
+    git(rpath, "fetch", "-q", "origin", base, check=True)
     if os.path.isdir(wt):  # resume: trust the branch that is really checked out there
         cur = git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         if cur and cur != "HEAD": branch = cur
@@ -569,16 +641,20 @@ def prepare_wt(it, base, resume):
             if git(wt, "merge", "-q", "--ff-only", f"origin/{branch}").returncode == 0: log(f"{id}: worktree fast-forwarded to origin/{branch}")
             else: log(f"{id}: worktree is behind origin/{branch} and could not fast-forward (local edits?)")
     else:
-        other = worktree_of_branch(repo["path"], branch)
+        other = worktree_of_branch(rpath, branch)
         if other: wt = other
-        elif git(repo["path"], "rev-parse", "--verify", "-q", f"refs/heads/{branch}").returncode == 0:
-            git(repo["path"], "worktree", "add", "-q", wt, branch, check=True)
-        elif git(repo["path"], "fetch", "-q", "origin", f"{branch}:refs/remotes/origin/{branch}").returncode == 0:
-            git(repo["path"], "worktree", "add", "-q", "-b", branch, wt, f"origin/{branch}", check=True)
+        elif git(rpath, "rev-parse", "--verify", "-q", f"refs/heads/{branch}").returncode == 0:
+            git(rpath, "worktree", "add", "-q", wt, branch, check=True)
+        elif git(rpath, "fetch", "-q", "origin", f"{branch}:refs/remotes/origin/{branch}").returncode == 0:
+            git(rpath, "worktree", "add", "-q", "-b", branch, wt, f"origin/{branch}", check=True)
         else:
-            git(repo["path"], "worktree", "add", "-q", "-b", branch, wt, f"origin/{base}", check=True)
+            git(rpath, "worktree", "add", "-q", "-b", branch, wt, f"origin/{base}", check=True)
     sset(id, "branch", branch)
-    if repo.get("setup"):
+    if repo.get("setup") and in_agent_root(wt):   # B1: no hard links into bark's files; install as bark-agent in the sandbox
+        if not os.path.isdir(os.path.join(wt, "node_modules")):
+            r = subprocess.run(sandbox_cmd(id, wt, ["bash", "-c", "npm ci --no-audit --no-fund && mkdir -p dist"], "bqs"), cwd="/", capture_output=True, text=True, timeout=1800)
+            if r.returncode != 0: raise RuntimeError("sandbox setup (npm ci) failed: " + (r.stderr or r.stdout)[-300:])
+    elif repo.get("setup"):
         r = sh(["bash", P(repo["setup"]), wt]);
         if r.returncode != 0: raise RuntimeError("worktree setup failed: " + (r.stderr or r.stdout)[-300:])
     return wt, branch
@@ -616,7 +692,9 @@ def push(it, wt, branch):
         msg = git(wt, "log", "-1", "--format=%B", "HEAD").stdout
         a = git(wt, "log", "-1", "--format=%an%x00%ae%x00%ad", "--date=raw", "HEAD").stdout.strip().split("\x00")
         env = dict(os.environ, GIT_AUTHOR_NAME=a[0], GIT_AUTHOR_EMAIL=a[1], GIT_AUTHOR_DATE=a[2]) if len(a) == 3 else None
-        ct = subprocess.run(["git", "-C", wt, "commit-tree", tree, "-p", remote, "-F", "-"], input=msg, text=True, capture_output=True, env=env)
+        ctc = ["git", "-C", wt, "commit-tree", tree, "-p", remote, "-F", "-"]
+        if in_agent_root(wt): ct = subprocess.run(agent_git_cmd(ctc[1:], env={k: v for k, v in (env or {}).items() if k.startswith("GIT_")}), cwd="/", input=msg, text=True, capture_output=True)
+        else: ct = subprocess.run(ctc, input=msg, text=True, capture_output=True, env=env)
         new = ct.stdout.strip()
         if ct.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", new):
             log(f"{id}: push repair failed (commit-tree rc={ct.returncode}: {ct.stderr.strip()[:200]}); nothing pushed"); return False
@@ -724,6 +802,8 @@ def run_item(it):
     finally:
         if status(id) in TERMINAL:   # progress markers only matter for an unfinished run
             shutil.rmtree(item_tmpdir(id), ignore_errors=True)
+            if not DRY and os.path.isdir(agent_tmpdir(id)) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", id):
+                subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", agent_tmpdir(id)], cwd="/", capture_output=True)
             sdel(id, "review-round"); sdel(id, "fix-pending.json")
             for f in glob.glob(P("state", id, "session-*")):
                 try: os.remove(f)
@@ -918,11 +998,16 @@ def verify_later_gates(id, head, stopped_at):
         cmd = f"node scripts/lockfile-check.mjs && npm ci --no-audit --no-fund && npm run build && node scripts/check-all.mjs --from {json.dumps(nxt)}"
         out = ""
         try:
-            pr = subprocess.Popen(["bash", "-c", cmd], cwd=wt, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                  start_new_session=True, env=dict(os.environ, TMPDIR=tmp, CI="true"))
+            sandboxed = in_agent_root(wt)
+            if sandboxed: pr = subprocess.Popen(sandbox_cmd(id, wt, ["bash", "-c", "export CI=true; " + cmd], "bqv"), cwd="/", stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            else: pr = subprocess.Popen(["bash", "-c", cmd], cwd=wt, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                        start_new_session=True, env=dict(os.environ, TMPDIR=tmp, CI="true"))
             try: o, _ = pr.communicate(timeout=SETTINGS.get("later_gates_timeout_s", 5400))
             except subprocess.TimeoutExpired:
-                kill_group(pr.pid); pr.communicate(); out = f"local check-all --from {nxt}: timed out"
+                if sandboxed: stop_unit(f"bqv-{id}")
+                else: kill_group(pr.pid)
+                pr.communicate(); out = f"local check-all --from {nxt}: timed out"
             else:
                 if pr.returncode != 0:
                     f = re.findall(r"^failed: (.+)$", o or "", re.M)
@@ -1192,7 +1277,7 @@ def prune_worktrees(items):
     live = {it["adopt"].split("|", 1)[0] for it in items if it["adopt"] not in ("-", "") and status(it["id"]) not in ("done", "done-blocked", "no-changes", "failed")}
     for it in items:
         id = it["id"]; wt = sget(id, "wt-started") or ""
-        if not wt.startswith("/home/bark/code/wt/bq-") or not os.path.isdir(wt) or wt in live: continue
+        if not (wt.startswith("/home/bark/code/wt/bq-") or wt.startswith(AGENT_ROOT + "/wt/bq-")) or not os.path.isdir(wt) or wt in live: continue
         if status(id) not in ("done", "done-blocked", "no-changes", "failed") or it["repo"] not in REPOS: continue
         if any(sget(o["id"], "wt-started") == wt and status(o["id"]) not in ("done", "done-blocked", "no-changes", "failed") for o in items if o["id"] != id): continue
         if kind_of(it) == "research" or not sget(id, "pr"):
@@ -1211,7 +1296,7 @@ def prune_worktrees(items):
         if dirty:
             if not sget(id, "wt-prune-skipped"): sset(id, "wt-prune-skipped", now_s()); log(f"{id}: worktree {wt} kept: uncommitted or untracked files")
             continue
-        r = git(REPOS[it["repo"]]["path"], "worktree", "remove", "--force", wt)   # --force only drops ignored files (node_modules, dist): the tree is clean
+        r = git(agent_repo_path(it["repo"]) if in_agent_root(wt) else REPOS[it["repo"]]["path"], "worktree", "remove", "--force", wt)   # --force only drops ignored files (node_modules, dist): the tree is clean
         if r.returncode == 0: sset(id, "wt-removed", now_s()); log(f"{id}: worktree {wt} removed ({SETTINGS.get('worktree_keep_days', 7)} days after the item ended; owner B2)")
         else: log(f"{id}: worktree remove failed: {r.stderr.strip()[:150]}")
 def _loop_once(workers, running):

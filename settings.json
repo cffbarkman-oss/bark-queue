@@ -154,5 +154,22 @@
     "rev-fourmeme-*",
     "rev-fable-fourmeme-*",
     "spec-evm-*"
-  ]
+  ],
+  "agent_user": {
+    "enabled": true,
+    "_note": "Owner pick B1 (9 Dec 2026): new Claude-runner items matching kinds/items run as bark-agent in a systemd sandbox under /srv/bark-work. Rollback: enabled=false (items already started under /srv finish there). Phase 1 = research and docs/spec items; widen after they run clean.",
+    "kinds": [
+      "research"
+    ],
+    "items": [
+      "spec-*",
+      "legal-*",
+      "docs-*",
+      "licence-*",
+      "res-*",
+      "rev-bq-*"
+    ],
+    "exclude": [],
+    "exclude_areas_re": "(^|,)programs/|Cargo\\.toml|Anchor\\.toml"
+  }
 }
