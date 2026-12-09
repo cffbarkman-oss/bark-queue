@@ -550,6 +550,13 @@ def is_dirty(wt):
     return bool(git(wt, "status", "--porcelain", "--untracked-files=no").stdout.strip())
 def push(it, wt, branch):
     if DRY: return True
+    # audit 2026-12-09: a fix agent amended an already-pushed commit, so the push was refused (never force-push).
+    # Keep the agent's content as a NEW commit on top of what GitHub has; nothing on the remote is rewritten.
+    if sh(["git", "-C", wt, "fetch", "-q", "origin", branch]).returncode == 0 and \
+       sh(["git", "-C", wt, "merge-base", "--is-ancestor", f"origin/{branch}", "HEAD"]).returncode != 0:
+        if sh(["git", "-C", wt, "reset", "-q", "--soft", f"origin/{branch}"]).returncode == 0 and \
+           sh(["git", "-C", wt, "commit", "-q", "--allow-empty", "-C", "ORIG_HEAD"]).returncode == 0:
+            log(f"{it['id']}: the agent rewrote a pushed commit; its content was re-committed on top of origin/{branch} (no force-push)")
     r = sh(["git", "-C", wt, "push", "-u", "origin", branch]); 
     if r.returncode != 0: log(f"{it['id']}: push failed: {r.stderr.strip()[:300]}")
     return r.returncode == 0

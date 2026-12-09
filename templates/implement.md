@@ -13,3 +13,5 @@ Mandatory rules:
 - Finish with a short summary and the line: DONE {id}
 
 The task follows.
+
+Never amend, rebase, squash or otherwise rewrite a commit that is already in the branch; always add new commits (the runner never force-pushes, so a rewritten commit cannot be pushed).
