@@ -1,7 +1,7 @@
 # prot-01b-order-principal-binding: an order can only be read by the key that created it
 
 Repo: bark-recon · base: `frontier/round3b-2026-12` · model: Fable 5.2 high (two reviewers) · risk: CRITICAL (authorization, protected `packages/execution/`)
-Commit subject: `fix(prot-01b-order-principal-binding): <summary>`
+Commit subject: `fix(review-prot-01b-order-principal-binding): <summary>`
 
 Owner decisions that bind this item are in `/home/bark/bark-context/DECISIONS.md` (read the 7–9 Dec sections first, including "Owner decisions 9 Dec 2026 (night picks P1–P12)"). Hard rules: draft PR only, Charlie merges, no push to the trunk or `main`, devnet/localnet only, no keys, seeds, signing outside the capped devnet wallet, no mainnet, no real funds, never print or copy credentials. Do not change any fee amount, rate or split (7 Dec 17:22; F-all 8 Dec).
 
