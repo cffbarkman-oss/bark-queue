@@ -310,12 +310,19 @@ def is_limit_error(d, text, err_text="", rc=0):
     # a failed run counts as a limit only on structured or unambiguous signals: a failure of an item that is *about* rate limits
     # (timeout, crash) must not pause a pool and loop for a day (rev-bq-02 bq2-002)
     structured = " ".join([str(d.get("api_error") or ""), str(d.get("api_error_type") or ""), str(d.get("subtype") or "")])
-    if re.search(r"rate_limit|usage_limit|overloaded_error", structured, re.I): return True
+    if re.search(r"rate_limit|usage_limit", structured, re.I): return True   # overloaded_error is transient, not a limit (rev-bq-03 bq3-006)
     blob = " ".join([str(text or "")[:600], str(err_text or "")[-1500:]])
     return bool(STRICT_LIMIT_RE.search(blob)) or bool(re.search(r'"status":\s*429', blob))
 
+def is_overload(d, err_text="", rc=0):
+    """HTTP 529 / overloaded_error: transient. Retried after a short backoff, never a pool pause (rev-bq-03 bq3-006)."""
+    if not (d.get("is_error") or rc != 0): return False
+    structured = " ".join([str(d.get("api_error") or ""), str(d.get("api_error_type") or ""), str(d.get("subtype") or "")])
+    return bool(re.search(r"overloaded", structured, re.I) or re.search(r'"type":\s*"overloaded_error"|\b529\b[^\n]{0,40}overloaded', str(err_text or "")[-1500:], re.I))
+
 # ---------- agent invocation ----------
 CLAUDE = os.path.expanduser("~/.local/bin/claude")
+TMUX = ["tmux", "-L", "bqueue"]   # own tmux server, so systemd-run --scope really holds it (rev-bq-03 bq3-007)
 DENY_COMMON = ["Bash(gh pr merge:*)", "Bash(gh pr create:*)", "Bash(gh pr comment:*)", "Bash(gh pr edit:*)", "Bash(gh pr ready:*)", "Bash(gh pr close:*)",
                "Bash(git push:*)", "Bash(git reset --hard:*)", "WebFetch", "WebSearch"]
 def kill_group(pid):
@@ -434,7 +441,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
     session cannot be resumed, the phase starts fresh with the resume note; the worktree keeps the work either way."""
     json_out = os.path.join(sdir(id), f"{tag}.json"); os.makedirs(LOGS, exist_ok=True)
     os.makedirs(P("logs", id), exist_ok=True); json_out = P("logs", id, f"{tag}.json")
-    provider = provider_of(runner); skey = f"session-{tag}"; prev_st = None; unknown_n = 0
+    provider = provider_of(runner); skey = f"session-{tag}"; prev_st = None; unknown_n = 0; overload_n = 0
     for attempt in range(SETTINGS["rate_limit_max_retries"]):
         wait_pause(id, provider)
         if prev_st:  # back from a usage-limit pause: show the real phase again, not "rate-limited"
@@ -471,6 +478,14 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
         text = str(d.get("result", ""))
         try: err_text = open(json_out[:-5] + ".err", encoding="utf-8", errors="replace").read()[-3000:]
         except Exception: err_text = ""
+        if not DRY and is_overload(d, err_text, rc):
+            overload_n += 1
+            if overload_n > SETTINGS.get("max_overload_retries", 8):
+                sdel(id, skey); return False, f"API overloaded {overload_n} times in a row during {tag}; giving up"
+            wait_s = min(60 * overload_n, 300)
+            log(f"{id}: API overloaded during {tag} (transient, not a usage limit); retrying in {wait_s} s ({overload_n})")
+            time.sleep(wait_s); continue   # the session id stays: the retry resumes it
+        overload_n = 0
         if is_limit_error(d, text, err_text, rc):
             ep = d.get("__fake_reset_epoch") or (time.time() + d["__retry_after_s"] if d.get("__retry_after_s") else None) or parse_reset(text + " " + err_text)
             known = bool(ep)
@@ -527,6 +542,12 @@ def prepare_wt(it, base, resume):
     if os.path.isdir(wt):  # resume: trust the branch that is really checked out there
         cur = git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         if cur and cur != "HEAD": branch = cur
+        # rev-bq-03 bq3-004: pick up commits others pushed (T3 hand-fix, a second item on the same PR) before the agent works
+        if git(wt, "fetch", "-q", "origin", branch).returncode == 0 and \
+           git(wt, "merge-base", "--is-ancestor", f"origin/{branch}", "HEAD").returncode != 0 and \
+           git(wt, "merge-base", "--is-ancestor", "HEAD", f"origin/{branch}").returncode == 0:
+            if git(wt, "merge", "-q", "--ff-only", f"origin/{branch}").returncode == 0: log(f"{id}: worktree fast-forwarded to origin/{branch}")
+            else: log(f"{id}: worktree is behind origin/{branch} and could not fast-forward (local edits?)")
     else:
         other = worktree_of_branch(repo["path"], branch)
         if other: wt = other
@@ -548,18 +569,45 @@ def commits_ahead(wt, base):
 def is_dirty(wt):
     if DRY: return False
     return bool(git(wt, "status", "--porcelain", "--untracked-files=no").stdout.strip())
+def _amended_only(wt, remote):
+    """True when every commit only on the remote has an amended counterpart in HEAD (same author email and author date):
+    the agent rewrote the runner's own pushed commits, nobody else pushed (rev-bq-03 bq3-004)."""
+    fmt = ["--format=%ae %ad", "--date=raw"]
+    theirs = git(wt, "log", *fmt, f"HEAD..{remote}"); mine = git(wt, "log", *fmt, f"{remote}..HEAD")
+    if theirs.returncode or mine.returncode: return False
+    t = [x for x in theirs.stdout.splitlines() if x.strip()]; m = set(x for x in mine.stdout.splitlines() if x.strip())
+    return bool(t) and all(x in m for x in t)
 def push(it, wt, branch):
     if DRY: return True
+    id = it["id"]
     # audit 2026-12-09: a fix agent amended an already-pushed commit, so the push was refused (never force-push).
-    # Keep the agent's content as a NEW commit on top of what GitHub has; nothing on the remote is rewritten.
+    # Keep the agent's final commit TREE as one new commit on top of what GitHub has; nothing on the remote is rewritten.
+    # rev-bq-03 bq3-004: only when the remote tip is the runner's own last push (or holds only commits the agent amended),
+    # built with commit-tree (no index, no hooks, staged files never leak in), and never report success on a failed step.
     if sh(["git", "-C", wt, "fetch", "-q", "origin", branch]).returncode == 0 and \
        sh(["git", "-C", wt, "merge-base", "--is-ancestor", f"origin/{branch}", "HEAD"]).returncode != 0:
-        if sh(["git", "-C", wt, "reset", "-q", "--soft", f"origin/{branch}"]).returncode == 0 and \
-           sh(["git", "-C", wt, "commit", "-q", "--allow-empty", "-C", "ORIG_HEAD"]).returncode == 0:
-            log(f"{it['id']}: the agent rewrote a pushed commit; its content was re-committed on top of origin/{branch} (no force-push)")
-    r = sh(["git", "-C", wt, "push", "-u", "origin", branch]); 
-    if r.returncode != 0: log(f"{it['id']}: push failed: {r.stderr.strip()[:300]}")
-    return r.returncode == 0
+        remote = git(wt, "rev-parse", f"origin/{branch}").stdout.strip()
+        mine = sget(id, "pushed-sha")
+        if not ((mine and remote == mine) or (not mine and _amended_only(wt, f"origin/{branch}"))):
+            log(f"{id}: push refused: origin/{branch} ({remote[:8]}) has commits the runner did not push and the worktree is not based on them; "
+                "needs a hand merge (nothing was rewritten)")
+            return False
+        tree = git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
+        msg = git(wt, "log", "-1", "--format=%B", "HEAD").stdout
+        a = git(wt, "log", "-1", "--format=%an%x00%ae%x00%ad", "--date=raw", "HEAD").stdout.strip().split("\x00")
+        env = dict(os.environ, GIT_AUTHOR_NAME=a[0], GIT_AUTHOR_EMAIL=a[1], GIT_AUTHOR_DATE=a[2]) if len(a) == 3 else None
+        ct = subprocess.run(["git", "-C", wt, "commit-tree", tree, "-p", remote, "-F", "-"], input=msg, text=True, capture_output=True, env=env)
+        new = ct.stdout.strip()
+        if ct.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", new):
+            log(f"{id}: push repair failed (commit-tree rc={ct.returncode}: {ct.stderr.strip()[:200]}); nothing pushed"); return False
+        old = git(wt, "rev-parse", "HEAD").stdout.strip()
+        if git(wt, "reset", "-q", "--soft", new).returncode != 0:
+            git(wt, "reset", "-q", "--soft", old); log(f"{id}: push repair could not move HEAD; restored {old[:8]}; nothing pushed"); return False
+        log(f"{id}: the agent rewrote its own pushed commit; its final tree was re-committed as {new[:8]} on top of origin/{branch} (no force-push; was {old[:8]})")
+    r = sh(["git", "-C", wt, "push", "-u", "origin", branch])
+    if r.returncode != 0: log(f"{id}: push failed: {r.stderr.strip()[:300]}"); return False
+    sset(id, "pushed-sha", git(wt, "rev-parse", "HEAD").stdout.strip())
+    return True
 _prn = [900]
 def open_pr(it, wt, branch, base, model_key):
     id = it["id"]
@@ -777,29 +825,81 @@ def pr_info(url):
 GATE_FAILED_RE = re.compile(r"^\S+Z failed: (.+)$", re.M)
 def ci_unexpected_failures(id, url, head):
     """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates).
-    [] = CI fine; None = CI has no result yet (no checks, or one still pending). Cached per head commit once CI has finished. 9 Dec 2026: #57 was labeled
-    ready-to-merge while gate 11 failed on its commits; the review had wrongly called that red line 'known'."""
+    [] = CI fine; None = no conclusive result yet (no checks, one pending, a gh error, or the later gates still being verified).
+    Cached per head commit only when conclusive. 9 Dec 2026: #57 was labeled ready-to-merge while gate 11 failed on its commits.
+    rev-bq-03 bq3-002: pending/empty/gh-error never count as green; a cancelled check needs attention (not cached).
+    rev-bq-03 bq3-001: check-all stops at the first red gate, so a known red gate hides every later one; the later gates are
+    then run locally at the same head (verify_later_gates) and must pass."""
     if not head: return []
     cached = sget(id, f"ci-{head[:12]}")
     if cached is not None: return [x for x in cached.split("|") if x]
     r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link"], timeout=60)
-    try: checks = json.loads(r.stdout or "[]")
-    except Exception: return []
+    if r.returncode not in (0, 8): return None   # 8 = some checks failed or pending; anything else is a gh error
+    try: checks = json.loads(r.stdout)
+    except Exception: return None
     if not checks or any(c.get("bucket") == "pending" for c in checks): return None   # CI not finished: not ready yet
     known = set(SETTINGS.get("known_trunk_red_gates", []))
-    bad = []
+    bad, masked, transient = [], [], False
     for c in checks:
+        if c.get("bucket") == "cancel":
+            bad.append(f"{c['name']}: cancelled (re-run it)"); transient = True; continue
         if c.get("bucket") != "fail": continue
         link = c.get("link") or ""
         m = re.search(r"github\.com/([^/]+/[^/]+)/actions/runs/\d+/job/(\d+)", link)
         names = []
         if m:
             lg = sh(["gh", "api", "--allow-escape-sequences", f"repos/{m.group(1)}/actions/jobs/{m.group(2)}/logs"], timeout=120)
+            if lg.returncode != 0: return None   # log not readable now: inconclusive, try again later
             names = [n.strip() for x in GATE_FAILED_RE.findall(lg.stdout or "") for n in x.split(",") if n.strip()]
-        bad += [f"{c['name']}: {n}" for n in names if n not in known] if names else [c["name"]]
+        unknown = [n for n in names if n not in known]
+        if names and not unknown: masked += names
+        bad += [f"{c['name']}: {n}" for n in unknown] if names else [c["name"]]
     bad = sorted(set(bad))
-    sset(id, f"ci-{head[:12]}", "|".join(bad))
+    if not bad and masked:
+        later = verify_later_gates(id, head, sorted(set(masked)))
+        if later is None: return None
+        bad = later
+    if not transient: sset(id, f"ci-{head[:12]}", "|".join(bad))
     return bad
+_verify = {}
+def verify_later_gates(id, head, stopped_at):
+    """CI stopped at a known red gate: run `check-all.mjs --from <next gate>` in the item worktree at the same head, one at a time,
+    in the background. Returns None while running or not possible yet, else the list of failures ([] = all later gates pass)."""
+    key = f"later-gates-{head[:12]}"
+    res = sget(id, key)
+    if res is not None: return [x for x in res.split("|") if x]
+    if any(t.is_alive() for t in _verify.values()): return None
+    wt = sget(id, "wt-started") or next((x["adopt"].split("|", 1)[0] for x in parse_tsv(QUEUE_TSV) if x["id"] == id and x["adopt"] not in ("-", "")), "")
+    if not wt or not os.path.isdir(wt): return ["later gates not verified: no worktree for this item (run check-all --from by hand)"]
+    if git(wt, "rev-parse", "HEAD").stdout.strip() != head or is_dirty(wt): return None
+    try: order = re.findall(r'^\s*\["([^"]+)",\s*\[', open(os.path.join(wt, "scripts", "check-all.mjs"), encoding="utf-8").read(), re.M)
+    except Exception: return ["later gates not verified: scripts/check-all.mjs not readable"]
+    idx = [order.index(g) for g in stopped_at if g in order]
+    if not idx: return [f"later gates not verified: {', '.join(stopped_at)} not in check-all.mjs"]
+    if max(idx) + 1 >= len(order): sset(id, key, ""); return []
+    nxt = order[max(idx) + 1]
+    def work():
+        log(f"{id}: CI stopped at the known red gate ({', '.join(stopped_at)}); running the later gates locally from '{nxt}' at {head[:8]} (bq3-001)")
+        tmp = f"/tmp/bq-{id}"; os.makedirs(tmp, exist_ok=True)
+        cmd = f"node scripts/lockfile-check.mjs && npm ci --no-audit --no-fund && npm run build && node scripts/check-all.mjs --from {json.dumps(nxt)}"
+        out = ""
+        try:
+            pr = subprocess.Popen(["bash", "-c", cmd], cwd=wt, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                  start_new_session=True, env=dict(os.environ, TMPDIR=tmp, CI="true"))
+            try: o, _ = pr.communicate(timeout=SETTINGS.get("later_gates_timeout_s", 5400))
+            except subprocess.TimeoutExpired:
+                kill_group(pr.pid); pr.communicate(); out = f"local check-all --from {nxt}: timed out"
+            else:
+                if pr.returncode != 0:
+                    f = re.findall(r"^failed: (.+)$", o or "", re.M)
+                    out = "|".join(f"local check-all --from {nxt}: {x}" for x in f) or f"local check-all --from {nxt}: setup or run failed rc={pr.returncode}"
+                try: open(P("logs", id, f"later-gates-{head[:12]}.log"), "w").write((o or "")[-200000:])
+                except Exception: pass
+        except Exception as e: out = f"local check-all --from {nxt}: {e}"
+        sset(id, key, out)
+        log(f"{id}: later gates from '{nxt}' at {head[:8]}: {'all pass' if not out else out[:200]}")
+    th = threading.Thread(target=work, daemon=True); _verify[id] = th; th.start()
+    return None
 def sync_merge_label(id, want=None):
     """Make the PR's merge-signal label (and draft state) match the item status. Never raises on gh errors; logs them."""
     if DRY: return None
@@ -856,6 +956,9 @@ def sync_merge_label(id, want=None):
         r = sh(cmd, timeout=60)
         if r.returncode != 0: log(f"{id}: merge-label edit failed on {url}: {r.stderr.strip()[:200]}")
         else: log(f"{id}: merge label -> {want} on {url}")
+    if want != "ready-to-merge" and not info.get("isDraft") and "ready-to-merge" in have:
+        r = sh(["gh", "pr", "ready", url, "--undo"], timeout=60)   # rev-bq-03 bq3-003: no longer ready -> back to draft
+        if r.returncode == 0: log(f"{id}: PR returned to draft ({want}) {url}")
     if want == "ready-to-merge" and info.get("isDraft"):
         r = sh(["gh", "pr", "ready", url], timeout=60)
         if r.returncode != 0: log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}")
@@ -900,6 +1003,7 @@ def ready_items(items):
                 labels = {l["name"] for l in info.get("labels", [])}
                 seen = sget(id, "ready-sha")
                 if "on-hold" in labels or sget(id, "on-hold"): continue
+                if "ready-to-merge" not in labels or info.get("isDraft"): continue   # rev-bq-03 bq3-003: Merge now follows the label
                 if seen and info.get("headRefOid") and info["headRefOid"] != seen: continue   # pushed after the review (bq1-002)
                 out.append((id, url, info))
     return out
@@ -1209,10 +1313,10 @@ def cmd_release(a):
     print(f"released {len(move)} item(s) to the queue")
     if not DRY: cmd_start(a)
 def cmd_start(a):
-    if subprocess.run(["tmux", "has-session", "-t", "bqueue"], capture_output=True).returncode == 0: print("runner already running (tmux session bqueue)"); return
+    if subprocess.run(TMUX + ["has-session", "-t", "bqueue"], capture_output=True).returncode == 0: print("runner already running (tmux -L bqueue session bqueue)"); return
     if os.path.exists(P("state", "runner.lock")):
         pass
-    tmux = ["tmux", "new-session", "-d", "-s", "bqueue", f"cd {HOME} && ./bqueue run 2>&1 | tee -a logs/runner-tmux.log"]
+    tmux = TMUX + ["new-session", "-d", "-s", "bqueue", f"cd {HOME} && ./bqueue run 2>&1 | tee -a logs/runner-tmux.log"]
     # 9 Dec 2026: a runner started from an agent shell (T3/Claude Code) lived in that agent's cgroup scope and was
     # killed when the agent's tool call ended (03:00). Start the tmux server in its own user scope so it outlives
     # whoever ran `bqueue start`; fall back to plain tmux if the user manager is unreachable.
@@ -1221,7 +1325,7 @@ def cmd_start(a):
     if shutil.which("systemd-run") and subprocess.run(scoped, env=env, capture_output=True).returncode == 0:
         print("runner started (tmux session bqueue, own systemd user scope). Status: bqueue status"); return
     subprocess.run(tmux, check=True)
-    print("runner started (tmux session bqueue). Status: bqueue status")
+    print("WARNING: systemd user scope not available; runner started in plain tmux (-L bqueue) and may die with the shell that started it. Status: bqueue status")
 def cmd_status(a):
     items = parse_tsv(QUEUE_TSV)
     counts = {}
@@ -1248,7 +1352,7 @@ def cmd_watchdog(a):
     try: open(P("state", "watchdog-last"), "w").write(now_s() + "\n")   # heartbeat: shows cron really runs it
     except Exception: pass
     if os.path.exists(STOPFILE): return
-    if subprocess.run(["tmux", "has-session", "-t", "bqueue"], capture_output=True).returncode == 0: return
+    if subprocess.run(TMUX + ["has-session", "-t", "bqueue"], capture_output=True).returncode == 0: return
     try:
         fh = open(P("state", "runner.lock"), "a"); fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(fh, fcntl.LOCK_UN); fh.close()
     except OSError: return   # a runner holds the lock outside tmux

@@ -40,4 +40,71 @@ check("protected waits for fold on register", r(prot, {"fold-x": fold}) is not N
 check("fold does not wait for other", r(fold, {"other-x": other}) is None)
 check("other waits for fold", r(other, {"fold-x": fold}) is not None)
 check("research never blocks", r(other, {"res-x": it("res-x", "packages/a/", "research")}) is None)
+# rev-bq-03 bq3-006: overload is transient, not a usage limit
+check("overload not a limit", not bq.is_limit_error({"is_error": True, "api_error_type": "overloaded_error"}, "", "", 1))
+check("overload detected", bq.is_overload({"is_error": True, "api_error_type": "overloaded_error"}, "", 1))
+check("success is not overload", not bq.is_overload({"api_error_type": "overloaded_error"}, "", 0))
+# rev-bq-03 bq3-002 / bq3-001: CI result is three-state; a known red gate hides later gates
+import subprocess as _sp
+class R:
+    def __init__(s, rc, out=""): s.returncode, s.stdout, s.stderr = rc, out, ""
+def ci_with(checks_rc, checks, log="", log_rc=0, later=None):
+    bq.SETTINGS["known_trunk_red_gates"] = ["protected-regions"]
+    def fake_sh(cmd, timeout=None, **k):
+        return R(checks_rc, json.dumps(checks)) if cmd[:3] == ["gh", "pr", "checks"] else R(log_rc, log)
+    bq.sh = fake_sh; bq.verify_later_gates = lambda id, head, at: later
+    for f in os.listdir(bq.sdir("ci-x")) if os.path.isdir(bq.sdir("ci-x")) else []: os.remove(os.path.join(bq.sdir("ci-x"), f))
+    return bq.ci_unexpected_failures("ci-x", "u", "a" * 40)
+link = "https://github.com/o/r/actions/runs/1/job/2"
+check("gh error is inconclusive", ci_with(1, []) is None)
+check("no checks is inconclusive", ci_with(0, []) is None)
+check("pending is inconclusive", ci_with(8, [{"name": "gates", "bucket": "pending"}]) is None)
+check("cancelled needs attention", ci_with(8, [{"name": "gates", "bucket": "cancel"}]) == ["gates: cancelled (re-run it)"])
+check("log unreadable is inconclusive", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], log_rc=1) is None)
+known_log = "2026-12-09T10:00:00.0Z failed: protected-regions\n"
+check("known gate waits for later-gate run", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=None) is None)
+check("known gate + later gates pass", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=[]) == [])
+check("known gate + later gate fails", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=["x: urls"]) == ["x: urls"])
+check("unknown gate fails", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], "2026-12-09T10:00:00.0Z failed: urls\n") == ["gates: urls"])
+check("all pass", ci_with(0, [{"name": "gates", "bucket": "pass"}, {"name": "x", "bucket": "skipping"}]) == [])
+bq.sh = lambda cmd, timeout=None, **k: _sp.run(cmd, capture_output=True, text=True, timeout=timeout)
+# rev-bq-03 bq3-004: push repair never reverts other people's commits, never pushes staged files
+bq.DRY = False
+def g(d, *a, env=None): return _sp.run(["git", "-C", d] + list(a), capture_output=True, text=True, check=True, env=env).stdout.strip()
+def setup_push(id):
+    base = tempfile.mkdtemp(prefix="bqpush-"); remote = os.path.join(base, "remote.git"); wt = os.path.join(base, "wt"); other = os.path.join(base, "other")
+    _sp.run(["git", "init", "-q", "--bare", "-b", "b", remote], check=True)
+    _sp.run(["git", "clone", "-q", remote, wt], check=True, capture_output=True)
+    for d in (wt,): g(d, "config", "user.email", "q@x"); g(d, "config", "user.name", "q"); g(d, "checkout", "-q", "-b", "b")
+    open(os.path.join(wt, "f"), "w").write("1\n"); g(wt, "add", "f"); g(wt, "commit", "-q", "-m", "c1")
+    check(id + " first push", bq.push({"id": id}, wt, "b"))
+    _sp.run(["git", "clone", "-q", "-b", "b", remote, other], check=True, capture_output=True)
+    g(other, "config", "user.email", "t3@x"); g(other, "config", "user.name", "t3")
+    return wt, other, remote
+# (amend) the agent amends its own pushed commit: content kept as a new commit on top, tree identical, staged file not pushed
+wt, other, remote = setup_push("push-a")
+open(os.path.join(wt, "f"), "w").write("2\n"); g(wt, "commit", "-q", "-a", "--amend", "--no-edit")
+final_tree = g(wt, "rev-parse", "HEAD^{tree}")
+open(os.path.join(wt, "staged"), "w").write("s\n"); g(wt, "add", "staged")
+check("amend repaired", bq.push({"id": "push-a"}, wt, "b"))
+check("amend pushed final tree", g(wt, "rev-parse", "origin/b^{tree}") == final_tree)
+check("amend kept history", g(wt, "rev-list", "--count", "origin/b") == "2")
+# (other) someone else pushed: refuse, nothing rewritten
+wt, other, remote = setup_push("push-b")
+open(os.path.join(other, "g"), "w").write("t3\n"); g(other, "add", "g"); g(other, "commit", "-q", "-m", "t3 fix"); g(other, "push", "-q", "origin", "b")
+t3 = g(other, "rev-parse", "HEAD")
+open(os.path.join(wt, "f"), "w").write("2\n"); g(wt, "commit", "-q", "-a", "--amend", "--no-edit")
+check("other push refused", not bq.push({"id": "push-b"}, wt, "b"))
+check("other push untouched", g(other, "ls-remote", remote, "b").split()[0] == t3)
+# (no pushed-sha) an adopted branch whose remote has only commits the agent amended is repaired; one with a foreign commit is refused
+wt, other, remote = setup_push("push-c"); os.remove(os.path.join(bq.sdir("push-c"), "pushed-sha"))
+open(os.path.join(wt, "f"), "w").write("3\n"); g(wt, "commit", "-q", "-a", "--amend", "--no-edit")
+check("adopted amend repaired", bq.push({"id": "push-c"}, wt, "b"))
+bq.DRY = True
+# rev-bq-03 bq3-003: Merge now follows the label
+bq.sset("rd-x", "pr", "https://github.com/o/r/pull/9"); bq.setstatus("rd-x", "done", "")
+bq.pr_info = lambda url: {"state": "OPEN", "labels": [{"name": "needs-attention"}], "isDraft": False, "headRefOid": "a" * 40}
+check("merge-now needs the label", bq.ready_items([{"id": "rd-x", "kind": "code"}]) == [])
+bq.pr_info = lambda url: {"state": "OPEN", "labels": [{"name": "ready-to-merge"}], "isDraft": False, "headRefOid": "a" * 40}
+check("merge-now with label", len(bq.ready_items([{"id": "rd-x", "kind": "code"}])) == 1)
 print("FAIL: " + ", ".join(fails) if fails else "all probes pass"); sys.exit(1 if fails else 0)
