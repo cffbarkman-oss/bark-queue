@@ -140,5 +140,6 @@
   },
   "known_trunk_red_gates": [
     "protected-regions"
-  ]
+  ],
+  "worktree_keep_days": 7
 }

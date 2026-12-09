@@ -1037,11 +1037,48 @@ def run_loop():
         except Exception as e:   # audit 2026-12-08: a gh call that timed out raised here and would have ended the runner, idling every lane
             log(f"runner loop error (continuing): {type(e).__name__}: {str(e)[:200]}")
         time.sleep(SETTINGS["poll_seconds"])
+_last_prune = 0
+def prune_worktrees(items):
+    """Owner pick B2 (9 Dec 2026): remove a runner-made worktree (/home/bark/code/wt/bq-<id>) 7 days (settings worktree_keep_days)
+    after its PR merged or closed, or after a research item ended. Work is never lost: the PR's commits stay on GitHub
+    (refs/pull/N/head), the local branch is kept, and a worktree with uncommitted or untracked (not ignored) files is skipped.
+    Runs at most once an hour."""
+    global _last_prune
+    if DRY or time.time() - _last_prune < 3600: return
+    _last_prune = time.time()
+    keep = SETTINGS.get("worktree_keep_days", 7) * 86400
+    live = {it["adopt"].split("|", 1)[0] for it in items if it["adopt"] not in ("-", "") and status(it["id"]) not in ("done", "done-blocked", "no-changes", "failed")}
+    for it in items:
+        id = it["id"]; wt = sget(id, "wt-started") or ""
+        if not wt.startswith("/home/bark/code/wt/bq-") or not os.path.isdir(wt) or wt in live: continue
+        if status(id) not in ("done", "done-blocked", "no-changes", "failed") or it["repo"] not in REPOS: continue
+        if any(sget(o["id"], "wt-started") == wt and status(o["id"]) not in ("done", "done-blocked", "no-changes", "failed") for o in items if o["id"] != id): continue
+        if kind_of(it) == "research" or not sget(id, "pr"):
+            ended = os.path.getmtime(os.path.join(sdir(id), "end")) if os.path.exists(os.path.join(sdir(id), "end")) else None
+        else:
+            closed = sget(id, "pr-closed-at")
+            if not closed:
+                r = sh(["gh", "pr", "view", sget(id, "pr"), "--json", "state,closedAt"], timeout=60)
+                try: info = json.loads(r.stdout)
+                except Exception: continue
+                if info.get("state") not in ("MERGED", "CLOSED") or not info.get("closedAt"): continue
+                closed = info["closedAt"]; sset(id, "pr-closed-at", closed)
+            ended = datetime.datetime.fromisoformat(closed.replace("Z", "+00:00")).timestamp()
+        if not ended or time.time() - ended < keep: continue
+        dirty = git(wt, "status", "--porcelain").stdout.strip()
+        if dirty:
+            if not sget(id, "wt-prune-skipped"): sset(id, "wt-prune-skipped", now_s()); log(f"{id}: worktree {wt} kept: uncommitted or untracked files")
+            continue
+        r = git(REPOS[it["repo"]]["path"], "worktree", "remove", "--force", wt)   # --force only drops ignored files (node_modules, dist): the tree is clean
+        if r.returncode == 0: sset(id, "wt-removed", now_s()); log(f"{id}: worktree {wt} removed ({SETTINGS.get('worktree_keep_days', 7)} days after the item ended; owner B2)")
+        else: log(f"{id}: worktree remove failed: {r.stderr.strip()[:150]}")
 def _loop_once(workers, running):
     if True:
         reload_settings()
         for id in [i for i, t in workers.items() if not t.is_alive()]: workers.pop(id); running.pop(id, None)
         items = parse_tsv(QUEUE_TSV)
+        try: prune_worktrees(items)
+        except Exception as e: log(f"worktree prune failed: {str(e)[:150]}")
         pending = [it for it in items if status(it["id"]) is None]
         if not pending and not workers:
             log("queue empty; stopping. No new prompts are generated automatically."); sync_md()

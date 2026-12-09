@@ -96,3 +96,10 @@ Logs: `logs/runner.log`, per item `logs/<id>/`, reviews `reviews/`, costs `costs
 - **Watchdog.** Cron runs `bqueue watchdog` every 5 minutes and at boot. It starts the runner when the runner is not running while unfinished items wait, unless the `STOP` file exists. A failing loop step (for example a `gh` timeout) is logged and the loop goes on.
 - **Fold items** (`overlap_ignore_running`, default `fold-*`) do not wait for running items whose areas overlap, and do not block them; they already ignore open PRs.
 - Settings: `rate_limit_max_retries` 48 (limit pauses per phase), `agent_timeout_min` 180 (longest phase seen so far: 53 minutes).
+
+## Housekeeping and CI checks (owner picks 9 Dec 2026, morning)
+
+- **Worktrees (B2):** the runner removes a runner-made worktree (`/home/bark/code/wt/bq-<id>`) 7 days (`worktree_keep_days`) after its PR merged or closed, or after a research item ended. The PR's commits stay on GitHub and the local branch is kept; a worktree with uncommitted or untracked files is kept and logged. Hand-made worktrees and worktrees a queued continuation adopts are never touched.
+- **CI before `ready-to-merge`:** a clean review is not enough. The runner reads the failed gate names of the PR's CI jobs; any failure outside `known_trunk_red_gates` gives `needs-attention`, and a PR whose CI has not finished stays `in-progress`.
+- **Commit subjects:** bark-recon items must use `fix(review-<id>)`, `review(<id>)` or `ci(<id>)` (gate 11); `bqueue add` refuses others.
+- **Starting the runner:** `bqueue start` launches tmux in its own systemd user scope, so a runner started from an agent shell survives that shell.
