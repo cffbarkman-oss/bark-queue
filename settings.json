@@ -125,5 +125,8 @@
     "wallet-authority": "review-tests/wallet-authority/,docs/review/",
     "money-ledger": "review-tests/money-ledger/,docs/review/",
     "money-curve": "review-tests/money-curve/,docs/review/"
-  }
+  },
+  "known_trunk_red_gates": [
+    "protected-regions"
+  ]
 }

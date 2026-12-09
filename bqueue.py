@@ -774,6 +774,32 @@ def pr_info(url):
     if r.returncode != 0: return None
     try: return json.loads(r.stdout)
     except Exception: return None
+GATE_FAILED_RE = re.compile(r"^\S+Z failed: (.+)$", re.M)
+def ci_unexpected_failures(id, url, head):
+    """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates).
+    [] = CI fine or still running. Cached per head commit once CI has finished. 9 Dec 2026: #57 was labeled
+    ready-to-merge while gate 11 failed on its commits; the review had wrongly called that red line 'known'."""
+    if not head: return []
+    cached = sget(id, f"ci-{head[:12]}")
+    if cached is not None: return [x for x in cached.split("|") if x]
+    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link"], timeout=60)
+    try: checks = json.loads(r.stdout or "[]")
+    except Exception: return []
+    if not checks or any(c.get("bucket") == "pending" for c in checks): return []
+    known = set(SETTINGS.get("known_trunk_red_gates", []))
+    bad = []
+    for c in checks:
+        if c.get("bucket") != "fail": continue
+        link = c.get("link") or ""
+        m = re.search(r"github\.com/([^/]+/[^/]+)/actions/runs/\d+/job/(\d+)", link)
+        names = []
+        if m:
+            lg = sh(["gh", "api", "--allow-escape-sequences", f"repos/{m.group(1)}/actions/jobs/{m.group(2)}/logs"], timeout=120)
+            names = [n.strip() for x in GATE_FAILED_RE.findall(lg.stdout or "") for n in x.split(",") if n.strip()]
+        bad += [f"{c['name']}: {n}" for n in names if n not in known] if names else [c["name"]]
+    bad = sorted(set(bad))
+    sset(id, f"ci-{head[:12]}", "|".join(bad))
+    return bad
 def sync_merge_label(id, want=None):
     """Make the PR's merge-signal label (and draft state) match the item status. Never raises on gh errors; logs them."""
     if DRY: return None
@@ -803,6 +829,14 @@ def sync_merge_label(id, want=None):
             if r.returncode == 0: log(f"{id}: on-hold: PR returned to draft {url}")
         return "on-hold"
     head = info.get("headRefOid") or ""
+    if want == "ready-to-merge" and head and not sget(id, "owner-approved"):
+        bad = ci_unexpected_failures(id, url, head)
+        if bad:
+            want = "needs-attention"
+            if sget(id, "attention-reason") != f"ci-{head}":
+                sset(id, "attention-reason", f"ci-{head}"); sset(id, "note", f"review clean but CI fails beyond the known trunk line: {'; '.join(bad)[:200]}")
+                try: os.remove(os.path.join(sdir(id), "attention-commented"))
+                except Exception: pass
     if want == "ready-to-merge" and head:
         # the green label is bound to the commit it was given for; later pushes need a fresh look (bq1-002). T3 deletes state/<id>/ready-sha after re-checking.
         seen = sget(id, "ready-sha")
