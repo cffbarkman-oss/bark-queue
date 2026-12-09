@@ -44,6 +44,21 @@
     ],
     "spec-66-*": [
       66
+    ],
+    "secrets-01-fix3": [
+      44
+    ],
+    "test-runner-01-fix3": [
+      65
+    ],
+    "docs-06-fix3": [
+      66
+    ],
+    "spec-evm-fee-disclosure-fix3": [
+      94
+    ],
+    "rpc-01c-fix3": [
+      62
     ]
   },
   "claude_slots": 5,
@@ -179,14 +194,27 @@
       "*"
     ],
     "exclude": [],
-    "exclude_areas_re": "(^|,)programs/|Cargo\\.toml|Anchor\\.toml"
+    "exclude_areas_re": "(^|,)programs/|Cargo\\.toml|Anchor\\.toml",
+    "extra_properties": [
+      "Slice=bark-agents.slice",
+      "Nice=5",
+      "CPUWeight=100",
+      "IOSchedulingClass=best-effort",
+      "IOSchedulingPriority=6",
+      "MemoryHigh=7G",
+      "TasksMax=8192",
+      "BindReadOnlyPaths=/usr/local/libexec/bark-guard/gh:/usr/bin/gh"
+    ],
+    "adopted": true,
+    "programs_enabled": false,
+    "_load_guard_note": "9 Dec 21:20: adopted=true moves a clean, fully pushed adopted worktree to bark-agent; programs_enabled=false until a smoke build passes with the read-only Rust/Solana/Anchor toolchain (see programs_toolchain defaults in bqueue.py)."
   },
   "brake_total_prs": 60,
   "_brake_note": "Brake audit 9 Dec 2026 (Charlie: max throughput): brake_open_prs counts only queue PRs labelled ready-to-merge or needs-owner-decision (Charlie's review load); brake_total_prs is the safety cap on all open queue PRs.",
   "agent_cpus": 8,
   "boost": {
     "until": "2026-12-10T06:55:00+01:00",
-    "claude_slots": 6,
+    "claude_slots": 5,
     "claude_max_load_per_cpu": 2.5,
     "agent_cpus": 8,
     "effort": "xhigh",
@@ -203,5 +231,27 @@
     "_by": "pace",
     "_since": "2026-12-09T17:35+01:00",
     "_note": "owner M11 (9 Dec night): priority = Fable only for P4 re-reviews and money/wallet/on-chain/authority items"
+  },
+  "opencode_variant": {
+    "kimi-k3.1-pro": "max",
+    "qwen4-max": "xhigh",
+    "minimax-m4": "max",
+    "gemini-4-argon": "high"
+  },
+  "_opencode_variant_note": "Owner 9 Dec 21:04: every OpenCode model at its highest reasoning variant (opencode api GET /api/model; invalid variants are rejected with provider.no-route). Read by the runner code from ops/2026-12-09-load-guard on its next start.",
+  "agent_nice": 5,
+  "host_guard": {
+    "enabled": true,
+    "_note": "Load guard v2 (9 Dec 2026). Defaults live in bqueue.py HOST_DEFAULTS; set enabled=false for the old load-average guard. Read from the next runner start."
+  },
+  "bloom_guard": {
+    "mode": "area",
+    "recon_covered_prefixes": [
+      "packages/",
+      "programs/",
+      "apps/",
+      "review-tests/"
+    ],
+    "_note": "Owner 9 Dec 21:04: BLOOM code work allowed except in trees bark-recon covers (until the Saturday import). mode=docs-only restores the 8 Dec rule. Read from the next runner start."
   }
 }
