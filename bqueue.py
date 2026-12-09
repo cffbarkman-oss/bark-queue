@@ -837,6 +837,13 @@ def ci_unexpected_failures(id, url, head):
     if r.returncode not in (0, 8): return None   # 8 = some checks failed or pending; anything else is a gh error
     try: checks = json.loads(r.stdout)
     except Exception: return None
+    # the same check can appear once per run (an early failed or cancelled run, then a re-run): keep only the newest run of each name
+    def _run_id(c):
+        m = re.search(r"/actions/runs/(\d+)", c.get("link") or ""); return int(m.group(1)) if m else 0
+    latest = {}
+    for c in checks:
+        if c.get("name") not in latest or _run_id(c) >= _run_id(latest[c.get("name")]): latest[c.get("name")] = c
+    checks = list(latest.values())
     if not checks or any(c.get("bucket") == "pending" for c in checks): return None   # CI not finished: not ready yet
     known = set(SETTINGS.get("known_trunk_red_gates", []))
     bad, masked, transient = [], [], False
@@ -868,7 +875,7 @@ def verify_later_gates(id, head, stopped_at):
     key = f"later-gates-{head[:12]}"
     res = sget(id, key)
     if res is not None: return [x for x in res.split("|") if x]
-    if any(t.is_alive() for t in _verify.values()): return None
+    if not _IS_RUNNER[0] or any(t.is_alive() for t in _verify.values()): return None   # only the runner process runs it (not `bqueue labels`)
     wt = sget(id, "wt-started") or next((x["adopt"].split("|", 1)[0] for x in parse_tsv(QUEUE_TSV) if x["id"] == id and x["adopt"] not in ("-", "")), "")
     if not wt or not os.path.isdir(wt): return ["later gates not verified: no worktree for this item (run check-all --from by hand)"]
     if git(wt, "rev-parse", "HEAD").stdout.strip() != head or is_dirty(wt): return None
@@ -1092,7 +1099,8 @@ def acquire_runner_lock():
     fh = open(P("state", "runner.lock"), "w")
     try: fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: print("bqueue runner already running"); sys.exit(0)
-    fh.write(str(os.getpid())); fh.flush(); return fh
+    fh.write(str(os.getpid())); fh.flush(); _IS_RUNNER[0] = True; return fh
+_IS_RUNNER = [False]
 
 def model_label(it):
     rn = resolve_model(it["model"]) or {}

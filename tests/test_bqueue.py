@@ -67,6 +67,8 @@ check("known gate + later gates pass", ci_with(8, [{"name": "gates", "bucket": "
 check("known gate + later gate fails", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=["x: urls"]) == ["x: urls"])
 check("unknown gate fails", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], "2026-12-09T10:00:00.0Z failed: urls\n") == ["gates: urls"])
 check("all pass", ci_with(0, [{"name": "gates", "bucket": "pass"}, {"name": "x", "bucket": "skipping"}]) == [])
+check("re-run replaces old failure", ci_with(8, [{"name": "g", "bucket": "fail", "link": "https://github.com/o/r/actions/runs/5/job/1"}, {"name": "g", "bucket": "pass", "link": "https://github.com/o/r/actions/runs/7/job/2"}]) == [])
+check("newer failure counts", ci_with(8, [{"name": "g", "bucket": "pass", "link": "https://github.com/o/r/actions/runs/5/job/1"}, {"name": "g", "bucket": "fail", "link": "https://github.com/o/r/actions/runs/7/job/2"}], "2026-12-09T10:00:00.0Z failed: urls\n") == ["g: urls"])
 bq.sh = lambda cmd, timeout=None, **k: _sp.run(cmd, capture_output=True, text=True, timeout=timeout)
 # rev-bq-03 bq3-004: push repair never reverts other people's commits, never pushes staged files
 bq.DRY = False
