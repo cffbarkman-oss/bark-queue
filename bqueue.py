@@ -1000,9 +1000,12 @@ def _loop_once(workers, running):
                 time.sleep(2)
         if time.time() - _resync[0] > SETTINGS.get("label_resync_seconds", 600):
             _resync[0] = time.time()
+            owner_of = {}   # a PR shared by several items (fold-11 then fold-11b on #11): only the latest item labels it (audit 2026-12-09)
+            for it in items:
+                if sget(it["id"], "pr"): owner_of[sget(it["id"], "pr")] = it["id"]
             for it in items:
                 i = it["id"]; u = sget(i, "pr")
-                if u and u not in _final_prs and status(i) in TERMINAL_OK and kind_of(it) != "research":
+                if u and owner_of.get(u) == i and u not in _final_prs and status(i) in TERMINAL_OK and kind_of(it) != "research":
                     try:
                         if sync_merge_label(i) == "closed": _final_prs.add(u)
                     except Exception as e: log(f"{i}: label resync failed: {str(e)[:150]}")
