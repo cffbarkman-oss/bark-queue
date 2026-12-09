@@ -1504,7 +1504,13 @@ def item_reason(it, items, running, openprs_by_repo):
         if u and not pr_merged(u): return f"depends on {d}: PR not merged yet"
     A = areas_of(it)
     if not A and kind_of(it) != "research": return "no areas declared"
-    if it["repo"] == "BLOOM" and kind_of(it) != "research" and any(not a.startswith("docs/") for a in A): return "held: BLOOM code work is blocked until the recon import (owner 2026-12-08); build it in bark-recon"
+    if it["repo"] == "BLOOM" and kind_of(it) != "research":
+        bg = SETTINGS.get("bloom_guard") or {}
+        if bg.get("mode") == "area":   # owner 9 Dec 21:04: lots of BLOOM work now, but never in what bark-recon covers (its trees reach BLOOM through the Saturday import)
+            pre = tuple(bg.get("recon_covered_prefixes", []))
+            bad = [a for a in A if pre and a.startswith(pre)]
+            if bad: return f"held: BLOOM area {bad[0]} is covered by bark-recon until the import (owner 9 Dec 21:04); build it in bark-recon or pick an area it does not cover"
+        elif any(not a.startswith("docs/") for a in A): return "held: BLOOM code work is blocked until the recon import (owner 2026-12-08); build it in bark-recon"
     if kind_of(it) == "research": return None  # read-only research never conflicts (owner 2026-12-08)
     own = sget(id, "pr")
     ignore = set(SETTINGS["overlap_ignore_prs"])

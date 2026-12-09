@@ -33,4 +33,13 @@ cmd = bq.sandbox_cmd("p1", "/srv/bark-work/wt/bq-p1", ["echo"], "bqa")
 check("programs toolchain bound", any(c.startswith("BindReadOnlyPaths=/home/bark/.cargo") for c in cmd) and any("CARGO_HOME=/tmp/cargo-home" in c for c in cmd))
 bq.SETTINGS["agent_user"]["programs_enabled"] = False
 check("no toolchain when off", not any("/home/bark/.cargo" in c for c in bq.sandbox_cmd("p1", "/srv/bark-work/wt/bq-p1", ["echo"], "bqa")))
+# BLOOM routing guard (owner 9 Dec 21:04): area mode lets BLOOM code through unless it sits in a tree bark-recon covers
+bq.REPOS["BLOOM"] = {"trunk": "main", "slug": "x/y", "path": "/nonexistent"}; open(os.path.join(home, "prompts", "p.md"), "w").write("x")
+bq.resolve_model = lambda m: {"runner": "claude", "model": "opus", "key": "opus"}
+def bl(areas): return {"id": "b1", "repo": "BLOOM", "areas": areas, "kind": "code", "prompt_file": "p.md", "model": "opus", "depends": "-", "base": "@trunk", "adopt": "-", "title": "t", "commit_subject": "x"}
+bq.SETTINGS.pop("bloom_guard", None)
+check("default: BLOOM code held", (bq.item_reason(bl("phase-a/x/"), [], {}, {"BLOOM": []}) or "").startswith("held: BLOOM code work"))
+bq.SETTINGS["bloom_guard"] = {"mode": "area", "recon_covered_prefixes": ["packages/", "programs/", "apps/", "review-tests/"]}
+check("area mode: uncovered BLOOM area runs", bq.item_reason(bl("phase-a/x/,engineering/y.md"), [], {}, {"BLOOM": []}) is None)
+check("area mode: recon-covered area held", "covered by bark-recon" in (bq.item_reason(bl("phase-a/x/,packages/z/"), [], {}, {"BLOOM": []}) or ""))
 print("FAIL: " + ", ".join(fails) if fails else "adopt tests ok"); sys.exit(1 if fails else 0)
