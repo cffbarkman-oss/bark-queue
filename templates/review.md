@@ -5,7 +5,7 @@ Review `git diff origin/{base}...HEAD` and the commits against the item prompt b
 1. Does it do what was asked and meet every DONE criterion? Run the commands.
 2. Scope: every changed file must be inside the declared areas ({areas}); anything else is blocking. Commit subjects must follow `{subject}`.
 3. Correctness, missed edge cases, weak or vacuous tests, money/signing/authority risk, secrets, anything touching mainnet or real funds (blocking).
-4. Whether the repo's own gates pass.
+4. Whether the repo's own gates pass. In bark-recon, also run the protected-regions check (gate 39, `node scripts/check-protected.mjs` or `npm run check`) on `origin/{base}` in a throwaway clone and compare: any protected-regions line on this branch that the trunk does not show is **blocking** (owner 9 Dec P12), even if the trunk is already red on another line.
 
 Your FINAL ANSWER is the review itself (the runner saves it and posts it as a PR comment): markdown with findings as `severity | file:line | issue | fix needed`, plus what you verified. Be concrete; do not pad.
 

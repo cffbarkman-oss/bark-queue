@@ -149,7 +149,14 @@ def write_areas_file():
     """state/commit-scope-areas.tsv: item id -> declared areas, for bark-recon gate 11 (owner pick A7, 8 Dec 2026 23:10).
     CI on this server reads it; a PR cannot edit it. Written atomically; contains ids and paths only."""
     try:
-        rows = ["#id\tareas"] + [f"{it['id']}\t{it['areas']}" for it in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)]
+        waivers = SETTINGS.get("area_waivers", {})   # owner 9 Dec P3: each dated waiver's exact paths join that item's row
+        def areas_row(it):
+            extra = [w for w in waivers.get(it["id"], {}).get("paths", []) if w not in it["areas"].split(",")]
+            return ",".join([a for a in it["areas"].split(",") if a and a != "-"] + extra) or it["areas"]
+        rows = ["#id\tareas"] + [f"{it['id']}\t{areas_row(it)}" for it in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)]
+        known = {r.split("\t", 1)[0] for r in rows}
+        # owner 9 Dec P2: while #14 waits, its review(<lane>) commits get rows (lane id -> that lane's review tests + docs/review/)
+        rows += [f"{lane}\t{areas}" for lane, areas in SETTINGS.get("extra_area_rows", {}).items() if lane not in known]
         os.makedirs(STATE, exist_ok=True); tmp = P("state", "commit-scope-areas.tsv.tmp")
         text = "\n".join(rows) + "\n"
         open(tmp, "w").write(text); os.replace(tmp, P("state", "commit-scope-areas.tsv"))
@@ -281,6 +288,9 @@ def wait_pause(id=None, provider="claude"):
         if id: sset(id, "waiting", f"{provider} usage limit until " + datetime.datetime.fromtimestamp(pause_until(provider)).astimezone().strftime("%H:%M %Z"))
         time.sleep(min(30, max(1, pause_until(provider) - time.time())))
 def provider_of(runner): return "opencode" if runner and runner.get("runner") == "opencode" else "claude"
+def fable_only(id):
+    """Items that must run on Fable itself (owner 9 Dec P4: the extra Fable review of money/wallet/on-chain/authority items)."""
+    return any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("fable_only", []))
 def item_provider(it):
     """The lane pool an item runs in. Haiku items have their own pool (owner 9 Dec 2026), so they never take an Opus/Fable lane."""
     r = resolve_model(it["model"]) or {}
@@ -431,7 +441,8 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
             sid = str(uuid.uuid4()); sset(id, skey, sid)
         if resuming: log(f"{id}: resuming the interrupted {tag} session {sid[:8]} (it keeps its memory)")
         eff = runner
-        if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable"):
+        if fable_only(id): wait_pause(id, "fable")   # owner 9 Dec P4: no Opus fallback for these
+        if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and not fable_only(id):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
         if DRY:
@@ -465,6 +476,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
             until = datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z') + ("" if known else " (reset time not given; trying again in 30 minutes)")
             if provider == "claude" and "fable" in str(eff.get("model")):
                 set_pause(ep, "fable")
+                if fable_only(id): log(f"{id}: Fable limit hit during {tag}; this item waits for Fable until {until}"); continue
                 log(f"{id}: Fable limit hit during {tag}; switching Fable work to opus (high) until {until}")
                 continue
             set_pause(ep, provider)
@@ -873,6 +885,8 @@ def item_reason(it, items, running, openprs_by_repo):
     rn = resolve_model(it["model"])
     if not rn: return f"unknown model {it['model']}"
     if rn["runner"] == "opencode" and not opencode_ready(): return "volume model not ready (opencode not logged in)"
+    if fable_only(id) and time.time() < pause_until("fable"):
+        return "waiting for Fable (owner 9 Dec P4: this review must run on Fable, no Opus fallback)"
     prs = openprs_by_repo.get(it["repo"])
     if prs is None: return "GitHub PR list unavailable"
     for d in deps_of(it):

@@ -69,11 +69,61 @@
     "gate-39b-*": "opus",
     "gate-rows-*": "fable",
     "prog-01-*": "opus",
-    "gate-licence-*": "fable"
+    "gate-licence-*": "fable",
+    "prot-01b-*": "opus",
+    "gate-11c-*": "opus",
+    "fold-14-*": "fable"
   },
   "claude_max_load_per_cpu": 1.5,
   "overlap_ignore_running": [
     "fold-*"
   ],
-  "haiku_slots": 3
+  "haiku_slots": 3,
+  "area_waivers": {
+    "rf-venue-quotes": {
+      "decision": "owner 8 Dec N1 (bark-recon #18)",
+      "paths": [
+        "docs/audit/protected-changes.md",
+        "docs/frontier-todos.md"
+      ]
+    },
+    "rf-programs-wallet": {
+      "decision": "owner 8 Dec N2 (bark-recon #20)",
+      "paths": [
+        "docs/review/attack-surface.md",
+        "packages/authenticity/test/claims.test.ts",
+        "review-tests/programs/",
+        "review-tests/wallet-authority/"
+      ]
+    },
+    "gate-11-commit-scope-by-areas": {
+      "decision": "owner 8 Dec A6 (gate 11)",
+      "paths": [
+        "docs/env.md",
+        "docs/review/attack-surface.md",
+        "docs/privacy-data-map.md"
+      ]
+    },
+    "fold-11b-sol-trunk-merge": {
+      "decision": "owner 9 Dec P1 (generator-only claims regeneration)",
+      "paths": [
+        "docs/claims.md"
+      ]
+    }
+  },
+  "fable_only": [
+    "rev-fable-*"
+  ],
+  "extra_area_rows": {
+    "gates-docs": "review-tests/gates-docs/,docs/review/",
+    "programs": "review-tests/programs/,docs/review/",
+    "web-embed-cli": "review-tests/web-embed-cli/,docs/review/",
+    "community-intel": "review-tests/community-intel/,docs/review/",
+    "server-api": "review-tests/server-api/,docs/review/",
+    "decoders": "review-tests/decoders/,docs/review/",
+    "execution": "review-tests/execution/,docs/review/",
+    "wallet-authority": "review-tests/wallet-authority/,docs/review/",
+    "money-ledger": "review-tests/money-ledger/,docs/review/",
+    "money-curve": "review-tests/money-curve/,docs/review/"
+  }
 }
