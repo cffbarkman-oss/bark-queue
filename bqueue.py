@@ -995,7 +995,7 @@ def model_label(it):
     return (it["model"] if rn.get("model", it["model"]) == it["model"] else f"{it['model']} ({rn['model'].split('/')[-1]})") + k
 def render_status(items, reason, workers, brake):
     L = ["# Bark queue status", "", f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
-         "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
+         "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
          f"- Global: {reason or 'running'}", f"- Brake: {brake[0]} of {brake[1]} queue-opened PRs unmerged (no new starts at {brake[1]}+)",
          f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
     try:
@@ -1003,10 +1003,11 @@ def render_status(items, reason, workers, brake):
         if ready:
             L += ["## Merge now (clean review: out of draft, labeled `ready-to-merge`)", ""] + \
                  [f"- {id}: {url}" + (" (still draft: run `bqueue labels`)" if info and info.get("isDraft") else "") for id, url, info in ready] + [""]
-        L += ["Only merge PRs that are out of draft and labeled `ready-to-merge`. On bark-recon the `gates` check shows one known red line (`whole:packages/execution/`) until exec-01's PR merges: a trunk matter, not the PR's.", ""]
+        L += ["Only merge PRs that are out of draft and labeled `ready-to-merge`. On bark-recon the `gates` check shows the trunk's known red line (`whole:packages/execution/`) until #52 merges and records its digest; the runner labels `ready-to-merge` only when every other gate is green.", ""]
     except Exception as e:
         L += [f"(merge-now list unavailable: {str(e)[:120]})", ""]
-    ask = [(it["id"], sget(it["id"], "pr")) for it in items if sget(it["id"], "pr") and not sget(it["id"], "owner-approved") and not sget(it["id"], "cleared")
+    owner_of = {sget(it["id"], "pr"): it["id"] for it in items if sget(it["id"], "pr")}
+    ask = [(it["id"], sget(it["id"], "pr")) for it in items if sget(it["id"], "pr") and owner_of.get(sget(it["id"], "pr")) == it["id"] and not sget(it["id"], "owner-approved") and not sget(it["id"], "cleared")
            and merge_signal_for(status(it["id"]) or "queued", sget(it["id"], "note") or "") == "needs-owner-decision"]
     if ask: L += ["## Waiting for Charlie's decision (labeled `needs-owner-decision`; the question is in the PR's review comment)", ""] + [f"- {i}: {u}" for i, u in ask] + [""]
     L += ["| ID | Status | Model | PR | Note |", "|---|---|---|---|---|"]
@@ -1194,7 +1195,7 @@ def cmd_status(a):
             print("## Merge now (clean review: out of draft, labeled `ready-to-merge`)\n")
             for id, url, info in ready: print(f"- {id}: {url}" + (" (still draft)" if info.get("isDraft") else ""))
             print()
-        print("Only merge PRs that are out of draft and labeled `ready-to-merge`. On bark-recon the `gates` check shows one known red line (`whole:packages/execution/`) until exec-01's PR merges: a trunk matter, not the PR's.\n")
+        print("Only merge PRs that are out of draft and labeled `ready-to-merge`. On bark-recon the `gates` check shows the trunk's known red line (`whole:packages/execution/`) until #52 merges and records its digest; the runner labels `ready-to-merge` only when every other gate is green.\n")
     except Exception as e:
         print(f"(merge-now list unavailable: {str(e)[:120]})")
     print(open(P("STATUS.md")).read() if os.path.exists(P("STATUS.md")) else "(runner has not written STATUS.md yet)")
@@ -1218,9 +1219,11 @@ def cmd_watchdog(a):
 def cmd_labels(a):
     """Create the merge-signal labels (if missing) and sync every queue item's PR label with its status."""
     ensure_merge_labels()
-    for it in parse_tsv(QUEUE_TSV):
+    items = parse_tsv(QUEUE_TSV)
+    owner_of = {sget(it["id"], "pr"): it["id"] for it in items if sget(it["id"], "pr")}   # shared PR: only the latest item labels it, as in the loop
+    for it in items:
         id = it["id"]
-        if not sget(id, "pr") or kind_of(it) == "research": continue
+        if not sget(id, "pr") or kind_of(it) == "research" or owner_of.get(sget(id, "pr")) != id: continue
         try: res = sync_merge_label(id)
         except Exception as e: res = f"error: {str(e)[:150]}"
         print(f"{id}\t{status(id) or 'queued'}\t{res}\t{sget(id, 'pr')}")
