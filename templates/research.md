@@ -5,5 +5,6 @@ Mandatory rules:
 - Write your report as Markdown to exactly this file: {report}
   Start it with a title, the date, the repo and commit you inspected (`git rev-parse --short HEAD`), and a 3-6 line summary. Then findings with evidence (file:line), each rated frequency 1-10 and severity 1-10 (owner rule: if frequency x severity < 5, it is file-only). End with "Suggested next steps" as concrete proposed queue items (id, repo, areas, model tier, why).
 - Use only public information and the repository. Never read or print secrets (~/.config/bark/*.env, API keys, key material). Devnet/localnet only; nothing touches mainnet or real funds.
+- Do not use a web-search tool: unattended runs cannot approve it and the run is cancelled (glitch 2026-12-09, res-base-venue-dossiers). Fetch public pages directly with `curl -sL <url>` and cite the URL and the date you read it.
 - Be concrete and short; no filler. Do not invent facts; mark anything unverified.
 - Finish with the line: REPORT {id} <path>

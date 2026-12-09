@@ -213,7 +213,18 @@ def parse_reset(text):
     m = re.search(r"resets? in\s+(?:(\d+)\s*d(?:ays?)?,?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?,?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?)?", text, re.I)
     if m and any(m.groups()):   # relative form: "resets in 1h 15m" (OpenCode Go)
         return time.time() + int(m.group(1) or 0) * 86400 + int(m.group(2) or 0) * 3600 + int(m.group(3) or 0) * 60
-    m = re.search(r"resets (?:at )?(?:(\w{3})\w* (?:(\d{1,2}),? (?:at )?)?)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)(?:\s*\(([^)]+)\))?", text, re.I)
+    m = re.search(r"resets? (?:at )?(?:(tomorrow) (?:at )?)?([01]?\d|2[0-3]):([0-5]\d)(?!\s*[ap]m)(?:\s*\(([^)]+)\))?", text, re.I)
+    if m:   # 24-hour form: "resets at 07:00", "resets tomorrow at 07:00" (rev-bq-02 bq2-003)
+        tmr, hh, mm, tz = m.groups()
+        try: z = ZoneInfo(tz) if tz else datetime.datetime.now().astimezone().tzinfo
+        except Exception: z = datetime.datetime.now().astimezone().tzinfo
+        n = datetime.datetime.now(z); t = n.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+        if tmr: t += datetime.timedelta(days=1)
+        while t <= n: t += datetime.timedelta(days=1)
+        return t.timestamp()
+    tomorrow = bool(re.search(r"resets? tomorrow", text, re.I))
+    text = re.sub(r"(resets?) tomorrow (?:at )?", r"\1 ", text, flags=re.I)
+    m = re.search(r"resets? (?:at )?(?:(\w{3})\w* (?:(\d{1,2}),? (?:at )?)?)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)(?:\s*\(([^)]+)\))?", text, re.I)
     if not m: return None
     word, day, hh, mm, ap, tz = m.groups()
     try: z = ZoneInfo(tz)
@@ -234,6 +245,7 @@ def parse_reset(text):
             return t.timestamp()
     except Exception: return None
     if word: return None  # an unknown word before the time: let the caller fall back to 30 minutes
+    if tomorrow: t += datetime.timedelta(days=1)
     while t <= n: t += datetime.timedelta(days=1)
     return t.timestamp()
 def pause_file(provider):
@@ -252,7 +264,7 @@ def wait_pause(id=None, provider="claude"):
 def provider_of(runner): return "opencode" if runner and runner.get("runner") == "opencode" else "claude"
 def item_provider(it): return provider_of(resolve_model(it["model"]))
 LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|usage[_ ]limit|weekly limit|rate[ _-]?limit|quota|too many requests|\b429\b|limit (?:reached|exceeded)|insufficient (?:balance|credits?)|credits? (?:exhausted|depleted)", re.I)
-STRICT_LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|usage limit reached|limit reached\s*[|\u00b7\u2219]|limit[^\n]{0,40}\bresets (?:in|at|\d|[A-Z][a-z]{2})", re.I)
+STRICT_LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|reached your [^\n]{0,30}limit|out of [^\n]{0,20}usage|usage limit reached|limit reached\s*[|\u00b7\u2219]|limit[^\n]{0,40}\bresets (?:in|at|tomorrow|\d|[A-Z][a-z]{2})|provider\.go-limit|UsageLimitError|rate_limit_error|usage_limit_reached", re.I)
 def is_limit_error(d, text, err_text="", rc=0):
     """A usage limit counts only when the run failed. A successful answer that merely mentions limits (for example a review of
     rate-limit code) is not one (glitch 2026-12-08 22:54: such a review paused the Claude pool for 30 minutes; rev-bq-01 bq1-007)."""
@@ -261,8 +273,12 @@ def is_limit_error(d, text, err_text="", rc=0):
         # no-changes and never be retried (audit 2026-12-08)
         t = str(text or "").strip()
         return len(t) < 400 and bool(STRICT_LIMIT_RE.search(t))
-    blob = " ".join([str(text or "")[:600], str(err_text or "")[-1500:], str(d.get("api_error") or ""), str(d.get("api_error_type") or "")])
-    return bool(LIMIT_RE.search(blob))
+    # a failed run counts as a limit only on structured or unambiguous signals: a failure of an item that is *about* rate limits
+    # (timeout, crash) must not pause a pool and loop for a day (rev-bq-02 bq2-002)
+    structured = " ".join([str(d.get("api_error") or ""), str(d.get("api_error_type") or ""), str(d.get("subtype") or "")])
+    if re.search(r"rate_limit|usage_limit|overloaded_error", structured, re.I): return True
+    blob = " ".join([str(text or "")[:600], str(err_text or "")[-1500:]])
+    return bool(STRICT_LIMIT_RE.search(blob)) or bool(re.search(r'"status":\s*429', blob))
 
 # ---------- agent invocation ----------
 CLAUDE = os.path.expanduser("~/.local/bin/claude")
@@ -381,7 +397,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
     session cannot be resumed, the phase starts fresh with the resume note; the worktree keeps the work either way."""
     json_out = os.path.join(sdir(id), f"{tag}.json"); os.makedirs(LOGS, exist_ok=True)
     os.makedirs(P("logs", id), exist_ok=True); json_out = P("logs", id, f"{tag}.json")
-    provider = provider_of(runner); skey = f"session-{tag}"; prev_st = None
+    provider = provider_of(runner); skey = f"session-{tag}"; prev_st = None; unknown_n = 0
     for attempt in range(SETTINGS["rate_limit_max_retries"]):
         wait_pause(id, provider)
         if prev_st:  # back from a usage-limit pause: show the real phase again, not "rate-limited"
@@ -420,6 +436,9 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
         if is_limit_error(d, text, err_text, rc):
             ep = d.get("__fake_reset_epoch") or (time.time() + d["__retry_after_s"] if d.get("__retry_after_s") else None) or parse_reset(text + " " + err_text)
             known = bool(ep)
+            unknown_n = 0 if known else unknown_n + 1
+            if unknown_n > SETTINGS.get("max_unknown_limit_retries", 6):
+                sdel(id, skey); return False, f"usage-limit message without a reset time {unknown_n} times in a row; giving up: {(text or err_text)[:120]}"
             ep = (ep + 120) if ep and not d.get("__fake_reset_epoch") else (ep or time.time() + 1800)
             until = datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z') + ("" if known else " (reset time not given; trying again in 30 minutes)")
             if provider == "claude" and "fable" in str(eff.get("model")):
@@ -605,6 +624,7 @@ def _run_item(it):
     if not (pr and commits_ahead(wt, base)):
         setstatus(id, "implementing"); log(f"{id}: implement with {runner['key']}")
         ok, text = run_agent(id, "implement", runner, wt, impl_t_full, "implement", resume_note)
+        if ok and text.strip(): open(P("state", id, "implement-summary.md"), "w").write(text)
         if not ok and commits_ahead(wt, base) == 0:
             setstatus(id, "failed", f"implement failed: {text[:160]}"); return
     n = commits_ahead(wt, base)
@@ -615,6 +635,11 @@ def _run_item(it):
     pr = sget(id, "pr") or open_pr(it, wt, branch, base, runner["key"])
     if not pr: setstatus(id, "failed", "draft PR creation failed"); return
     sset(id, "pr", pr); sync_md(); log(f"{id}: draft PR {pr}")
+    smf = P("state", id, "implement-summary.md")
+    if os.path.exists(smf) and not sget(id, "summary-posted"):   # reviewers of fold-11b: the PR text was only the runner stub
+        cf = P("state", id, "implement-summary-comment.md")
+        open(cf, "w").write(f"**Implementer's summary** (item `{id}`, `{(LAST_EFF.get(id) or runner)['model']}`):\n\n" + open(smf).read()[-60000:])
+        pr_comment(pr, cf); sset(id, "summary-posted", now_s())
     try: sync_merge_label(id)
     except Exception as e: log(f"{id}: merge-label sync failed: {str(e)[:200]}")
     # review + up to N fix rounds (fresh sessions; reviewer on claude per runner['review'])
@@ -689,7 +714,7 @@ MERGE_LABELS = {
     "needs-attention": ("D93F0B", "Blocked or failed: T3 or an agent must fix it. Nothing for Charlie to do; do not merge"),
     "on-hold": ("6E7781", "Parked on purpose (waits on another PR, or kept for history). Do not merge"),
 }
-OWNER_NOTE_RE = re.compile(r"needs Charlie's decision|blocking=0 high=0 owner-decision=[1-9]")
+OWNER_NOTE_RE = re.compile(r"needs Charlie's decision|owner-decision=[1-9]")  # any open owner item, also after fix rounds (rev-bq-02 bq1-001)
 def merge_signal_for(st, note=""):
     if st == "done": return "ready-to-merge"
     if st == "done-blocked" and OWNER_NOTE_RE.search(note or ""): return "needs-owner-decision"
@@ -716,7 +741,18 @@ def sync_merge_label(id, want=None):
     if info is None: log(f"{id}: merge-label: cannot read {url}"); return None
     if info.get("state") != "OPEN": return "closed"
     have = {l["name"] for l in info.get("labels", [])}
-    if "on-hold" in have or sget(id, "on-hold"): return "on-hold"  # a manual on-hold always wins; the runner never relabels or readies it (bq1-006)
+    if "on-hold" in have or sget(id, "on-hold"):  # a manual on-hold always wins; the runner never readies it (bq1-006)
+        others = [l for l in MERGE_LABELS if l != "on-hold" and l in have]
+        if others or "on-hold" not in have:
+            cmd = ["gh", "pr", "edit", url] + ([] if "on-hold" in have else ["--add-label", "on-hold"])
+            for l in others: cmd += ["--remove-label", l]
+            r = sh(cmd, timeout=60)
+            if r.returncode != 0: log(f"{id}: on-hold label edit failed on {url}: {r.stderr.strip()[:200]}")
+            else: log(f"{id}: on-hold: other status labels removed on {url}")
+        if not info.get("isDraft"):
+            r = sh(["gh", "pr", "ready", url, "--undo"], timeout=60)
+            if r.returncode == 0: log(f"{id}: on-hold: PR returned to draft {url}")
+        return "on-hold"
     head = info.get("headRefOid") or ""
     if want == "ready-to-merge" and head:
         # the green label is bound to the commit it was given for; later pushes need a fresh look (bq1-002). T3 deletes state/<id>/ready-sha after re-checking.
@@ -776,7 +812,12 @@ def ready_items(items):
         if url and status(id) == "done" and kind_of(it) != "research" and url not in _final_prs:
             info = pr_info(url)
             if info is not None and info.get("state") in ("MERGED", "CLOSED"): _final_prs.add(url)   # audit 2026-12-08: 30 gh calls per loop
-            if info is not None and info.get("state") == "OPEN": out.append((id, url, info))
+            if info is not None and info.get("state") == "OPEN":
+                labels = {l["name"] for l in info.get("labels", [])}
+                seen = sget(id, "ready-sha")
+                if "on-hold" in labels or sget(id, "on-hold"): continue
+                if seen and info.get("headRefOid") and info["headRefOid"] != seen: continue   # pushed after the review (bq1-002)
+                out.append((id, url, info))
     return out
 _final_prs = set()
 
@@ -830,12 +871,18 @@ def item_reason(it, items, running, openprs_by_repo):
         for f in pr["files"]:
             if f in skip_files: continue
             if any(file_in_area(f, a) for a in A): return f"areas overlap open PR #{pr['number']} ({f})"
-    solo = lambda x: any(fnmatch.fnmatch(x, p) for p in SETTINGS.get("overlap_ignore_running", []))
+    solo = any(fnmatch.fnmatch(id, p) for p in SETTINGS.get("overlap_ignore_running", []))
+    exclusive = SETTINGS.get("never_parallel_files", ["docs/audit/protected-changes.md"])
     for rid, rit in running.items():
-        # a trunk-merge (fold) item touches almost everything; like an open PR it already ignores, a running item must not starve it,
-        # and it must not stop the others (audit 2026-12-08: fold-11b waited behind every running bark-recon item)
-        if solo(id) or solo(rid): continue
-        if rit["repo"] == it["repo"] and any_overlap(A, areas_of(rit)): return f"areas overlap running item {rid}"
+        if rit["repo"] != it["repo"] or kind_of(rit) == "research": continue   # research writes nothing in the repo (audit 2026-12-09)
+        B = areas_of(rit)
+        # owner pick O1 (9 Dec): never two items on the protected-changes register at once, folds included (rev-bq-02 bq2-001)
+        for f in exclusive:
+            if any(file_in_area(f, a) for a in A) and any(file_in_area(f, b) for b in B): return f"both edit {f}: waits for running item {rid} (O1)"
+        # a trunk-merge (fold) item touches almost everything, so it does not wait for other running items (audit 2026-12-08);
+        # the others still wait for a running fold (one-way, rev-bq-02 bq2-001)
+        if solo: continue
+        if any_overlap(A, B): return f"areas overlap running item {rid}"
     for who, st, by, areas in manual_claims():
         if st in ("claimed", "running") and any_overlap(A, areas): return f"areas overlap manual claim {who} ({by}) in QUEUE.md"
     return None
@@ -926,10 +973,11 @@ def _loop_once(workers, running):
         pending.sort(key=lambda x: 0 if item_provider(x) == "claude" else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2))  # stable: queue order within a tier
         if not reason:
             opencode_usage_note()
+            started = set()
             for it in pending:
                 pool = item_provider(it)
                 cap = SETTINGS["opencode_slots"] if pool == "opencode" else SETTINGS["claude_slots"]
-                full = pool_used[pool] >= cap
+                full = pool_used[pool] >= cap or pool in started   # one start per pool per loop, so the load reading stays true (bq2-006)
                 if time.time() < pause_until(pool):
                     r = f"{pool} usage-limit pause until " + datetime.datetime.fromtimestamp(pause_until(pool)).astimezone().strftime("%H:%M %Z")
                 elif pool == "opencode" and load_high:
@@ -948,10 +996,19 @@ def _loop_once(workers, running):
                 sset(it["id"], "waiting", ""); sset(it["id"], "claimed", f"queue-runner {now_s()}")
                 setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool)")
                 t = threading.Thread(target=run_item, args=(it,), daemon=True); workers[it["id"]] = t; running[it["id"]] = it; t.start()
-                pool_used[pool] += 1
+                pool_used[pool] += 1; started.add(pool)
                 time.sleep(2)
+        if time.time() - _resync[0] > SETTINGS.get("label_resync_seconds", 600):
+            _resync[0] = time.time()
+            for it in items:
+                i = it["id"]; u = sget(i, "pr")
+                if u and u not in _final_prs and status(i) in TERMINAL_OK and kind_of(it) != "research":
+                    try:
+                        if sync_merge_label(i) == "closed": _final_prs.add(u)
+                    except Exception as e: log(f"{i}: label resync failed: {str(e)[:150]}")
         render_status(items, reason, workers, (bc, SETTINGS["brake_open_prs"])); sync_md()
         return False
+_resync = [0.0]
 
 # ---------- CLI ----------
 def validate_rows(rows, existing_ids, src_dir, strict=True):
@@ -1050,6 +1107,8 @@ def cmd_pause(a):
 def cmd_watchdog(a):
     """Cron, every 5 minutes and at boot: start the runner if it is not running while unfinished items wait (audit 2026-12-08:
     a crash or a reboot left the queue idle until someone noticed). Never starts while STOP exists; never adds prompts."""
+    try: open(P("state", "watchdog-last"), "w").write(now_s() + "\n")   # heartbeat: shows cron really runs it
+    except Exception: pass
     if os.path.exists(STOPFILE): return
     if subprocess.run(["tmux", "has-session", "-t", "bqueue"], capture_output=True).returncode == 0: return
     try:
