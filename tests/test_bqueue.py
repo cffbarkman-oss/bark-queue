@@ -255,6 +255,20 @@ check("M11 priority sends non-money fable work to opus", _ran("m11-b", "priority
 check("M11 priority keeps fable for money work", _ran("m11-c", "priority", "packages/execution/src/") == ("fable", None))
 check("M11 priority keeps fable for P4 re-reviews", _ran("rev-fable-m11", "priority", "scripts/x.mjs") == ("fable", None))
 check("M11 paced run sets no P4 hold", not bq.sget("m11-b", "needs-fable-review"))
+# owner 9 Dec 21:45: while Fable is out, Opus 5.5 high does everything meant for Fable (P4 re-reviews and money reviews), and it counts
+_pu2 = bq.pause_until
+bq.pause_until = lambda prov="claude": time.time() + 3600 if prov == "fable" else 0
+bq.SETTINGS["fable_pace"] = {"mode": "all"}
+bq.SETTINGS.pop("opus_for_fable_while_out", None)
+check("stand-in off: P4 item still waits", bq.fable_wait("rev-fable-x") and not bq.fable_standin())
+bq.SETTINGS["opus_for_fable_while_out"] = True
+check("stand-in on: P4 item does not wait", not bq.fable_wait("rev-fable-x") and bq.fable_standin())
+check("stand-in on: P4 re-review runs on opus high", _ran("rev-fable-s1", "all", "packages/execution/src/") == ("opus", "fable") and bq.LAST_EFF["rev-fable-s1"].get("effort") == "high")
+check("stand-in on: money review on opus sets no P4 hold", _ran("s2-money", "all", "packages/execution/src/") == ("opus", "fable") and not bq.sget("s2-money", "needs-fable-review"))
+check("stand-in on: money item gets the fable reviewer slot (runs as opus)", _revs("s3-money", "packages/quote/src/x.ts") == ["opus", "fable"] and not bq.sget("s3-money", "needs-fable-review"))
+bq.pause_until = lambda prov="claude": 0
+check("stand-in ends with the Fable pause", not bq.fable_standin() and _ran("rev-fable-s4", "all", "scripts/x.mjs") == ("fable", None))
+bq.SETTINGS.pop("opus_for_fable_while_out", None); bq.pause_until = _pu2
 bq.parse_tsv = _pt; bq.resolve_model, bq.pr_changed_files = _rm, _pcf
 if _fp is None: bq.SETTINGS.pop("fable_pace", None)
 else: bq.SETTINGS["fable_pace"] = _fp

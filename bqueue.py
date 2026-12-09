@@ -382,6 +382,14 @@ def provider_of(runner): return "opencode" if runner and runner.get("runner") ==
 def fable_only(id):
     """Items that must run on Fable itself (owner 9 Dec P4: the extra Fable review of money/wallet/on-chain/authority items)."""
     return any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("fable_only", []))
+def fable_standin():
+    """Owner 9 Dec 21:45: while the Fable allowance is out, Opus 5.5 (high) does everything meant for Fable, P4 re-reviews and
+    money reviews included, and that Opus run counts as the Fable review. settings.opus_for_fable_while_out = true turns it on
+    (re-read every loop, no restart). Ends by itself when the Fable pause ends (Fable runs again after the reset)."""
+    return bool(SETTINGS.get("opus_for_fable_while_out")) and time.time() < pause_until("fable")
+def fable_wait(id):
+    """A fable_only item has to wait for Fable: Fable is out and no Opus stand-in is allowed."""
+    return fable_only(id) and time.time() < pause_until("fable") and not fable_standin()
 def item_provider(it):
     """The lane pool an item runs in. Haiku items have their own pool (owner 9 Dec 2026), so they never take an Opus/Fable lane."""
     r = resolve_model(it["model"]) or {}
@@ -611,8 +619,8 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
             sid = str(uuid.uuid4()); sset(id, skey, sid)
         if resuming: log(f"{id}: resuming the interrupted {tag} session {sid[:8]} (it keeps its memory)")
         eff = runner
-        if fable_only(id): wait_pause(id, "fable")   # owner 9 Dec P4: no Opus fallback for these
-        if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and not fable_only(id):
+        if fable_only(id) and not fable_standin(): wait_pause(id, "fable")   # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on)
+        if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and (not fable_only(id) or fable_standin()):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
         elif runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and fable_pace_mode() == "priority" and \
@@ -650,7 +658,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
             log(f"{id}: API overloaded during {tag} (transient, not a usage limit); retrying in {wait_s} s ({overload_n})")
             time.sleep(wait_s); continue   # the session id stays: the retry resumes it
         overload_n = 0
-        if role == "review" and eff.get("fallback") == "fable" and not sget(id, "needs-fable-review") and \
+        if role == "review" and eff.get("fallback") == "fable" and not fable_standin() and not sget(id, "needs-fable-review") and \
            (p4_money_areas(next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")) or p4_money_areas(",".join(pr_changed_files(id)))):
             sset(id, "needs-fable-review", now_s())   # rev-bq-03 bq3-005: P4 hold until a Fable re-review is clean
             log(f"{id}: money-path review ran on opus while Fable is out; the PR stays in-progress until a Fable re-review (P4)")
@@ -664,7 +672,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
             until = datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z') + ("" if known else " (reset time not given; trying again in 30 minutes)")
             if provider == "claude" and "fable" in str(eff.get("model")):
                 set_pause(ep, "fable")
-                if fable_only(id): log(f"{id}: Fable limit hit during {tag}; this item waits for Fable until {until}"); continue
+                if fable_only(id) and not fable_standin(): log(f"{id}: Fable limit hit during {tag}; this item waits for Fable until {until}"); continue
                 log(f"{id}: Fable limit hit during {tag}; switching Fable work to opus (high) until {until}")
                 continue
             set_pause(ep, provider)
@@ -897,7 +905,7 @@ def reviewers_for(it, runner):
             if x: revs.append(x)
             break
     if not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
-        if time.time() < pause_until("fable"):   # Fable is out: an Opus stand-in would not count, so hold for a rev-fable row instead
+        if time.time() < pause_until("fable") and not fable_standin():   # Fable is out: an Opus stand-in would not count, so hold for a rev-fable row instead
             if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
         else:
             fx = resolve_model("fable")
@@ -1494,7 +1502,7 @@ def item_reason(it, items, running, openprs_by_repo):
     rn = resolve_model(it["model"])
     if not rn: return f"unknown model {it['model']}"
     if rn["runner"] == "opencode" and not opencode_ready(): return "volume model not ready (opencode not logged in)"
-    if fable_only(id) and time.time() < pause_until("fable"):
+    if fable_wait(id):
         return "waiting for Fable (owner 9 Dec P4: this review must run on Fable, no Opus fallback)"
     prs = openprs_by_repo.get(it["repo"])
     if prs is None: return "GitHub PR list unavailable"

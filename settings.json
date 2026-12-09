@@ -253,5 +253,7 @@
       "review-tests/"
     ],
     "_note": "Owner 9 Dec 21:04: BLOOM code work allowed except in trees bark-recon covers (until the Saturday import). mode=docs-only restores the 8 Dec rule. Read from the next runner start."
-  }
+  },
+  "opus_for_fable_while_out": true,
+  "_opus_for_fable_note": "owner 2026-12-09 21:45 (Charlie): while the Fable allowance is out, Claude Opus 5.5 high does everything meant for Fable, P4 rev-fable re-reviews and money reviews included, and the Opus run counts. Needs the fable_standin code (bqueue.py); ends by itself when state/pause-fable expires."
 }
