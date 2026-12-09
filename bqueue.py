@@ -143,7 +143,9 @@ def manual_claims():
         if len(c) >= 4 and c[0] and not set(c[0]) <= set("-: ") and c[0].lower() not in ("item", "id"):
             rows.append((c[0], c[1].lower(), c[2], [a.strip() for a in c[3].split(",") if a.strip()]))
     return rows
-PUBLISHED_AREAS_FILE = "/srv/bark-queue/commit-scope-areas.tsv"
+# Only the production runner home publishes the CI copy: a test or dry run with its own BQ_HOME must never overwrite it
+# (audit 9 Dec 2026 13:30: the probe tests rewrote the live file three times; the runner restored it as "tampering").
+PUBLISHED_AREAS_FILE = os.environ.get("BQ_PUBLISHED_AREAS") or ("/srv/bark-queue/commit-scope-areas.tsv" if os.path.realpath(HOME) == "/home/bark/code/bark-queue" else "")
 _areas_last = None
 def write_areas_file():
     """state/commit-scope-areas.tsv: item id -> declared areas, for bark-recon gate 11 (owner pick A7, 8 Dec 2026 23:10).
@@ -164,7 +166,7 @@ def write_areas_file():
         # services set BARK_COMMIT_SCOPE_AREAS_FILE to it. A copy that differs from what the runner
         # last wrote means someone else edited it: log it loudly, then restore it.
         pub = PUBLISHED_AREAS_FILE
-        if os.path.isdir(os.path.dirname(pub)):
+        if pub and not DRY and os.path.isdir(os.path.dirname(pub)):
             global _areas_last
             try: cur = open(pub).read()
             except OSError: cur = None
