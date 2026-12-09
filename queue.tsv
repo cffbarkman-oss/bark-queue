@@ -212,3 +212,9 @@ res-grants-verify	BLOOM	@trunk	opus	res-grants-verify.md	docs/bark/research/	-	-
 res-launchlab-devnet-fee	bark-recon	@trunk	opus	res-launchlab-devnet-fee.md	docs/research/	-	-	Read LaunchLab's real fee settings on devnet, read-only (K2 condition)	-	research
 spec-evm-authority-k3k4	bark-recon	@trunk	opus	spec-evm-authority-k3k4.md	docs/venues/evm-authority-watch.md	-	ci(<id>): <summary>	EVM authority-watch spec: apply owner picks K3 (OpenFour gates) and K4 (disclosure text) on #61	/srv/bark-work/wt/bq-spec-evm-venue-authority-watch|queue/spec-evm-venue-authority-watch-2026-12-09	code
 queue-10-trunk-baseline-cache	bark-queue	@trunk	opus	queue-10-trunk-baseline-cache.md	bqueue.py,templates/review.md,tests/,HOWTO.md	-	queue(<id>): <summary>	Runner: compute bark-recon trunk gate results once per trunk commit and let reviewers reuse them (CPU audit 9 Dec)	-	code
+rev-fourmeme-impl-bytecode	BLOOM	@trunk	opus	rev-fourmeme-impl-bytecode.md	-	-	-	CRITICAL review of the Four.meme bytecode reading (first of two; owner C1)	-	research
+rev-fable-fourmeme-impl-bytecode	BLOOM	@trunk	fable	rev-fourmeme-impl-bytecode.md	-	-	-	CRITICAL review of the Four.meme bytecode reading (second of two, Fable after the reset; owner C1)	-	research
+res-fourmeme-safe-nonce-history	BLOOM	@trunk	opus	res-fourmeme-safe-nonce-history.md	-	-	-	Every admin call the Four.meme Safe executed (FM4 follow-up)	-	research
+res-evm-goplus-tax-onchain-check	BLOOM	@trunk	opus	res-evm-goplus-tax-onchain-check.md	-	-	-	Check GoPlus zero sell-tax against Clanker V5 on chain (F1)	-	research
+res-virtuals-admin-map	BLOOM	@trunk	opus	res-virtuals-admin-map.md	-	-	-	Virtuals BondingV5 control map (Base)	-	research
+rev-virtuals-admin-map	BLOOM	@trunk	opus	rev-virtuals-admin-map.md	-	res-virtuals-admin-map	-	Fresh review of the Virtuals BondingV5 control map (names control keys)	-	research
