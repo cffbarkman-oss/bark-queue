@@ -184,6 +184,13 @@ for a in ["packages/txbuilder/src/signer.ts", "packages/venues/src/jupiter-swap-
     check("P4 covers " + a, bq.p4_money_areas(a))
 for a in ["scripts/check-protected.mjs", "bqueue.py,tests/,HOWTO.md", "docs/venues/evm-authority-watch.md", "scripts/licence-check.mjs"]:
     check("P4 leaves out " + a, not bq.p4_money_areas(a))
+# rev-bq-05 / bq4-003: later gates run like CI (PR base, event file, Node 22 then 24) and failures name the leg
+_cmd = bq.later_gates_cmd("urls", "b" * 40, "/opt/n24/bin")
+check("later gates pass the PR base", "BARK_COMMIT_SCOPE_BASE=" + "b" * 40 in _cmd and "GITHUB_EVENT_PATH" in _cmd and '"sha":"%s"' in _cmd)
+check("later gates run node 24 after node 22", _cmd.index("node 22 ===") < _cmd.index("node 24 ===") and "PATH=/opt/n24/bin:$PATH node scripts/check-all.mjs" in _cmd)
+check("later gates leg named", bq.later_gates_failures("=== later gates on node 22 ===\nok x\n=== later gates on node 24 ===\nfailed: urls\n", 1, "urls") == "local check-all --from urls (node 24): urls")
+check("later gates setup failure", bq.later_gates_failures("npm ERR!\n", 1, "urls") == "local check-all --from urls (setup): setup or run failed rc=1")
+check("later gates pass", bq.later_gates_failures("whatever", 0, "urls") == "")
 # rev-bq-04 bq4-007: only a dated owner decision counts
 _sg = bq.sget
 for v, want in [("owner 2026-12-09 A5 (morning picks): merge", True), ("ok", False), ("", False), ("T3 cleared it", False)]:

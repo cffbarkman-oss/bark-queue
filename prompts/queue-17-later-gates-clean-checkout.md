@@ -11,6 +11,9 @@ rev-bq-04 report: `/home/bark/code/bark-queue/reports/2026-12-09/rev-bq-04-runne
 
 ## Task
 
+Update 9 Dec 17:15: T3 already did bq4-003 (b) Node 24 and (c) the PR base and event file (`later_gates_cmd`, `NODE24`). What remains is (d) the fresh detached checkout, plus the rev-bq-05 file-level findings bq5-002 to bq5-012 that are not in queue-18 (`reports/2026-12-09/rev-bq-05-runner-pr1-rereview.md`). bq5-003 needs care: BLOOM tests leave untracked `__pycache__/` folders, so treating every untracked file as dirty would block every BLOOM PR.
+
+
 bq4-003 (rest): `verify_later_gates` must never run in the item worktree. Run it in a fresh detached checkout of the PR head (`git worktree add --detach` under the item's temp folder, removed afterwards), with the PR base passed in, once per Node version that CI uses (Node 22 is `/usr/bin/node`; Node 24 exists read-only under `/srv/actions-runners/*/_work/_tool/node/24.*`; pick it by glob, fail inconclusive if missing). Record a pass only when every version passes.
 
 ## Done when

@@ -625,7 +625,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
             time.sleep(wait_s); continue   # the session id stays: the retry resumes it
         overload_n = 0
         if role == "review" and eff.get("fallback") == "fable" and not sget(id, "needs-fable-review") and \
-           p4_money_areas(next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")):
+           (p4_money_areas(next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")) or p4_money_areas(",".join(pr_changed_files(id)))):
             sset(id, "needs-fable-review", now_s())   # rev-bq-03 bq3-005: P4 hold until a Fable re-review is clean
             log(f"{id}: money-path review ran on opus while Fable is out; the PR stays in-progress until a Fable re-review (P4)")
         if is_limit_error(d, text, err_text, rc):
@@ -814,6 +814,12 @@ OWNER_OK_RE = re.compile(r"^owner 20\d\d-\d\d-\d\d\b")
 def owner_ok(id):
     """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule)."""
     return bool(OWNER_OK_RE.match((sget(id, "owner-approved") or "").strip()))
+def pr_changed_files(id):
+    """rev-bq-05 bq5-001: the files the item's PR really changes (a broad declared area can hide money paths). [] if unknown."""
+    url = sget(id, "pr")
+    if not url or DRY: return []
+    r = sh(["gh", "pr", "diff", url, "--name-only"], timeout=120)
+    return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()] if r.returncode == 0 else []
 def fable_rereview_done(id, url):
     """A fable_only item on the same PR finished clean (the P4 extra Fable review)."""
     return any(fable_only(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
@@ -1068,6 +1074,27 @@ def ci_unexpected_failures(id, url, head):
     if not transient: sset(id, f"ci-{head[:12]}", "|".join(bad))
     return bad
 _verify = {}
+NODE24 = "/usr/local/lib/bark-node24/bin/node"   # copy of CI's Node 24 tool (bark-recon CI runs Node 22 and 24); /srv is hidden in the sandbox
+def later_gates_cmd(nxt, base, node24_dir):
+    """rev-bq-05 / bq4-003 (b)(c): the later gates as CI would run them: the PR base as BARK_COMMIT_SCOPE_BASE and a pull_request
+    event file (openapi.mjs compares the whole PR range), on Node 22 and then Node 24. Each leg prints a marker line first."""
+    q = json.dumps(nxt)
+    return (f'ev="${{TMPDIR:-/tmp}}/bq-later-event.json"; printf \'{{"pull_request":{{"base":{{"sha":"%s"}}}}}}\' {base} > "$ev" && '
+            f'export GITHUB_EVENT_PATH="$ev" BARK_COMMIT_SCOPE_BASE={base} CI=true && '
+            f'(git cat-file -e {base}^{{commit}} 2>/dev/null || git fetch -q origin) && '
+            f'node scripts/lockfile-check.mjs && npm ci --no-audit --no-fund && npm run build && '
+            f'echo "=== later gates on node 22 ===" && node scripts/check-all.mjs --from {q} && '
+            f'echo "=== later gates on node 24 ===" && PATH={node24_dir}:$PATH node scripts/check-all.mjs --from {q}')
+def later_gates_failures(o, rc, nxt):
+    """Failures per Node leg from the later-gates output (marker lines split the legs)."""
+    if rc == 0: return ""
+    leg, out = "setup", []
+    for ln in (o or "").splitlines():
+        m = re.match(r"^=== later gates on node (\d+) ===$", ln.strip())
+        if m: leg = f"node {m.group(1)}"; continue
+        f = re.match(r"^failed: (.+)$", ln.strip())
+        if f: out.append(f"local check-all --from {nxt} ({leg}): {f.group(1)}")
+    return "|".join(out) or f"local check-all --from {nxt} ({leg}): setup or run failed rc={rc}"
 def verify_later_gates(id, head, stopped_at):
     """CI stopped at a known red gate: run `check-all.mjs --from <next gate>` in the item worktree at the same head, one at a time,
     in the background. Returns None while running or not possible yet, else the list of failures ([] = all later gates pass)."""
@@ -1086,10 +1113,15 @@ def verify_later_gates(id, head, stopped_at):
     if not idx: return [f"later gates not verified: {', '.join(stopped_at)} not in check-all.mjs"]
     if max(idx) + 1 >= len(order): sset(id, key, ""); return []
     nxt = order[max(idx) + 1]
+    if not os.access(NODE24, os.X_OK): return [f"later gates not verified: Node 24 not found at {NODE24} (bq4-003)"]
+    url = sget(id, "pr") or ""
+    br = sh(["gh", "pr", "view", url, "--json", "baseRefOid", "-q", ".baseRefOid"], timeout=60) if url else None
+    base = (br.stdout.strip() if br and br.returncode == 0 else "")
+    if not re.fullmatch(r"[0-9a-f]{40}", base): return None   # PR base unknown right now: inconclusive, try again later
     def work():
-        log(f"{id}: CI stopped at the known red gate ({', '.join(stopped_at)}); running the later gates locally from '{nxt}' at {head[:8]} (bq3-001)")
+        log(f"{id}: CI stopped at the known red gate ({', '.join(stopped_at)}); running the later gates locally from '{nxt}' at {head[:8]} on Node 22 and 24 with PR base {base[:8]} (bq3-001, bq4-003)")
         tmp = f"/tmp/bq-{id}"; os.makedirs(tmp, exist_ok=True)
-        cmd = f"node scripts/lockfile-check.mjs && npm ci --no-audit --no-fund && npm run build && node scripts/check-all.mjs --from {json.dumps(nxt)}"
+        cmd = later_gates_cmd(nxt, base, os.path.dirname(NODE24))
         out = ""
         try:
             sandboxed = in_agent_root(wt)
@@ -1103,9 +1135,7 @@ def verify_later_gates(id, head, stopped_at):
                 else: kill_group(pr.pid)
                 pr.communicate(); out = f"local check-all --from {nxt}: timed out"
             else:
-                if pr.returncode != 0:
-                    f = re.findall(r"^failed: (.+)$", o or "", re.M)
-                    out = "|".join(f"local check-all --from {nxt}: {x}" for x in f) or f"local check-all --from {nxt}: setup or run failed rc={pr.returncode}"
+                out = later_gates_failures(o, pr.returncode, nxt)
                 try: open(P("logs", id, f"later-gates-{head[:12]}.log"), "w").write((o or "")[-200000:])
                 except Exception: pass
         except Exception as e: out = f"local check-all --from {nxt}: {e}"

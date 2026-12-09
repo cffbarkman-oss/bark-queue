@@ -142,3 +142,11 @@ Logs: `logs/runner.log`, per item `logs/<id>/`, reviews `reviews/`, costs `costs
 - The runner's CPU load gate still decides whether a lane may start, so pacing never adds CPU contention beyond the gate.
 - To hold lanes by hand: `sudo systemctl stop bark-pace.timer`, edit `settings.json`, and start the timer again later. queue-21 moves this into the runner.
 - `bark-tmp-sweep.timer` (hourly) removes `/tmp/bark-*` and `/tmp/rv-*` entries owned by bark or bark-ci once nothing in them has changed for 24 hours (owner D6). Script: `/usr/local/sbin/bark-tmp-sweep.sh`.
+
+## Green-label safety (rev-bq-04 / rev-bq-05, 9 Dec 2026)
+
+- **Review binding:** each review round records `state/<id>/reviewed-sha` (prefix `dirty:` if the tree had tracked changes). `ready-to-merge` is refused, before CI is read, when the PR head differs. To clear it after re-checking a hand fix, delete `reviewed-sha` and `ready-sha`, then set `pushed-sha` to the new head.
+- **P12:** a gate in `known_trunk_red_gates` is masked only when every protected-regions line it prints is listed in `settings.known_trunk_red_lines`. Empty that list when bark-recon #52 merges and records the execution digest.
+- **Owner approvals:** `state/<id>/owner-approved` counts only when it starts with `owner YYYY-MM-DD`.
+- **P4 hold:** set when a review ran on Opus as the Fable fallback and either the item's areas or the PR's real changed files match the money paths.
+- **Later gates:** when CI stops at the known red gate, the runner runs the later gates locally like CI. It passes the PR base (`BARK_COMMIT_SCOPE_BASE` and a pull_request event file) and runs on Node 22 and then on Node 24 (`/usr/local/lib/bark-node24/bin/node`, a copy of CI's Node 24 tool). A worktree with untracked files is refused.
