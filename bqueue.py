@@ -1113,6 +1113,9 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
         if not areas_of(it) and kind_of(it) != "research": errs.append(f"{loc}: areas required")
         if not find_prompt(src_dir, it["prompt_file"]): errs.append(f"{loc}: prompt file {it['prompt_file']} not found")
         if it["commit_subject"] == "-" and kind_of(it) != "research": errs.append(f"{loc}: commit_subject required")
+        # bark-recon gate 11 classifies only these subjects (9 Dec 2026: docs(<id>) subjects failed #54, #55, #57)
+        if it.get("repo") == "bark-recon" and it["commit_subject"] != "-" and not re.match(r"^(fix\(review-<id>\)|review\(<id>\)|ci\(<id>\)): ", it["commit_subject"]):
+            errs.append(f"{loc}: bark-recon commit_subject must be fix(review-<id>), review(<id>) or ci(<id>) (gate 11 rejects others)")
         if it["adopt"] not in ("-", "") and "|" not in it["adopt"]: errs.append(f"{loc}: adopt must be worktree|branch or -")
     for d in [dd for it in rows for dd in deps_of(it)]:
         if d not in existing_ids and d not in seen: errs.append(f"depends on unknown id {d}")

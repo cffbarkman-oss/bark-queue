@@ -1,7 +1,7 @@
 # gates-03-review-policy-wording: Frontier gates: replace the dropped cross-family reviewer wording (7 Dec 16:14, pick C) without closing any gate
 
 Repo: bark-recon · base: `frontier/round3b-2026-12` (trunk) · model: Opus 5.5 high · code/docs
-Commit subject: `docs(gates-03-review-policy-wording): <summary>`
+Commit subject: `ci(gates-03-review-policy-wording): <summary>`
 
 Owner decisions that bind this item are in `/home/bark/bark-context/DECISIONS.md` (read the 7 Dec sections, both 8 Dec sections and the "8 Dec 2026 evening" section first; the newest dated decision wins). Hard rules: draft PR only, Charlie merges, no push to the trunk or `main`, devnet/localnet only, no keys, seeds or signing, no mainnet transactions, no real funds, never print or copy credentials, never read `~/.config/bark/*.env`. Do not change any fee amount, rate or split (7 Dec 17:22, F-all). Missing evidence never implies safety: keep unknown, unavailable and observed as separate states.
 
