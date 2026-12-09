@@ -142,5 +142,31 @@ prs = {"r": [{"url": "u1", "labels": ["ready-to-merge"]}, {"url": "u2", "labels"
 check("owner-wait counts only queue PRs waiting on Charlie", bq.owner_wait_count([], prs) == 2)
 check("owner-wait tolerates unlabelled", bq.owner_wait_count([], {"r": [{"url": "u1"}]}) == 0)
 bq.queue_pr_urls = _qpu
+# allowance boost (owner 9 Dec ~15:40): timed overlay, xhigh only while active, never for Haiku
+import datetime as _dt
+_fut = (_dt.datetime.now().astimezone() + _dt.timedelta(hours=1)).isoformat(); _past = (_dt.datetime.now().astimezone() - _dt.timedelta(hours=1)).isoformat()
+bq.SETTINGS["boost"] = {"until": _fut, "claude_slots": 9, "effort": "xhigh"}
+check("boost active", bq.boost_until() > time.time())
+check("boost effort opus", bq.boost_effort("opus") == "xhigh")
+check("boost effort never haiku", bq.boost_effort("claude-haiku-5-5") is None)
+bq.SETTINGS["boost"]["until"] = _past
+check("boost expired", bq.boost_until() == 0 and bq.boost_effort("opus") is None)
+bq.SETTINGS["boost"] = {"until": "not a date"}
+check("boost bad date inactive", bq.boost_until() == 0)
+bq.SETTINGS.pop("boost", None)
+# per-lane CPU affinity
+bq.SETTINGS["agent_cpus"] = 8
+_c = bq.agent_cpus("some-item")
+check("agent cpus list", _c is None if (os.cpu_count() or 1) <= 8 else (len(_c.split(",")) == 8 and len(set(_c.split(","))) == 8))
+bq.SETTINGS["agent_cpus"] = 0
+check("agent cpus off", bq.agent_cpus("some-item") is None)
+# tmp sweep (D6): only finished items, only after 24 h idle
+_d = "/tmp/bq-zz-sweep-probe/"; os.makedirs(_d, exist_ok=True); open(_d + "f", "w").write("x")
+_old = time.time() - 2 * 86400; os.utime(_d + "f", (_old, _old)); os.utime(_d, (_old, _old))
+_st = bq.status; bq.status = lambda i: "done" if i == "zz-sweep-probe" else None
+check("sweep skips unknown item", bq.sweep_tmp([], now=time.time()) == [] and os.path.isdir(_d))
+bq._swept[0] = 0
+check("sweep removes finished idle item", bq.sweep_tmp([{"id": "zz-sweep-probe"}], now=time.time()) == [_d] and not os.path.exists(_d))
+bq.status = _st
 bq.DRY = True
 print("FAIL: " + ", ".join(fails) if fails else "all probes pass"); sys.exit(1 if fails else 0)

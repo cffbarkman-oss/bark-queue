@@ -2,7 +2,7 @@
 """Bark queue runner. Reads prompt items from queue.tsv, runs at most N at once, fresh-session
 review, max 2 fix rounds, one DRAFT PR per item. Never merges, never pushes to trunk/main, never
 generates new prompts. See HOWTO.md."""
-import os, sys, json, re, time, subprocess, threading, fnmatch, shutil, datetime, fcntl, argparse, urllib.request, uuid, signal, glob
+import zlib, os, sys, json, re, time, subprocess, threading, fnmatch, shutil, datetime, fcntl, argparse, urllib.request, uuid, signal, glob
 from zoneinfo import ZoneInfo
 
 HOME = os.environ.get("BQ_HOME", "/home/bark/code/bark-queue")
@@ -28,9 +28,32 @@ SETTINGS = {"max_parallel": 3, "brake_open_prs": 10, "poll_seconds": 30, "gh_pol
             "rate_limit_max_retries": 8, "agent_timeout_min": 300,
             "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0, "opencode_usage_pause_pct": 90}
 SETTINGS.update(load_json("settings.json", {}))
+BOOST_KEYS = ("claude_slots", "haiku_slots", "claude_max_load_per_cpu", "agent_cpus")
+EFFORT_BOOST_FILE = "/srv/bark-queue/effort-boost-until"
+def boost_until():
+    """settings.boost = {until: ISO time, <BOOST_KEYS>..., effort}: a timed overlay so unused weekly Claude allowance becomes
+    work before the reset (owner 9 Dec 2026 ~15:40: no Claude allowance may go unused). Expires by itself; 0 when inactive."""
+    import datetime as _dt
+    b = SETTINGS.get("boost") or {}
+    try: u = _dt.datetime.fromisoformat(b["until"]).timestamp()
+    except Exception: return 0
+    return u if time.time() < u else 0
+def boost_effort(model):
+    """The effort a Claude run uses: the boost effort while a boost is active (not for Haiku), else None (keep the model's)."""
+    e = (SETTINGS.get("boost") or {}).get("effort")
+    return e if e and boost_until() and "haiku" not in str(model) else None
 def reload_settings():
     """Re-read settings.json every loop so edits apply without a runner restart (glitch 2026-12-07: #10 ignore not picked up)."""
     SETTINGS.update(load_json("settings.json", {}))
+    u = boost_until()
+    if u: SETTINGS.update({k: v for k, v in SETTINGS["boost"].items() if k in BOOST_KEYS})
+    if DRY or HOME != "/home/bark/code/bark-queue": return
+    try:   # the claude wrapper (~/.local/bin/claude) passes xhigh through only while this file holds a future time
+        if u and SETTINGS["boost"].get("effort") == "xhigh":
+            if (open(EFFORT_BOOST_FILE).read().strip() if os.path.exists(EFFORT_BOOST_FILE) else "") != str(int(u)):
+                open(EFFORT_BOOST_FILE, "w").write(str(int(u)))
+        elif os.path.exists(EFFORT_BOOST_FILE): os.remove(EFFORT_BOOST_FILE)
+    except Exception as e: log(f"effort boost file: {str(e)[:120]}")
 if os.environ.get("BQ_MAX_PARALLEL"): SETTINGS["max_parallel"] = int(os.environ["BQ_MAX_PARALLEL"])
 if os.environ.get("BQ_POLL"): SETTINGS["poll_seconds"] = int(os.environ["BQ_POLL"]); SETTINGS["gh_poll_seconds"] = int(os.environ["BQ_POLL"])
 REPOS = load_json("repos.json", {})
@@ -411,9 +434,38 @@ ETHERSCAN_NOTE = ("\n\nEtherscan (owner pick B3, 9 Dec): `ETHERSCAN_API_KEY` is 
                   "quote the key or a URL that contains it (write `apikey=<redacted>` in reports).")
 def etherscan_item(id):
     return bool(id) and os.path.exists(ETHERSCAN_ENV) and any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("etherscan_items", []))
+def agent_cpus(id):
+    """CPU list for one agent lane (settings agent_cpus = how many CPUs, 0 = no limit). node --test and other tools size their
+    worker pools from the affinity, so one lane's test burst no longer starts a process per CPU (audit 9 Dec: 15 per lane)."""
+    k = int(SETTINGS.get("agent_cpus", 0) or 0); n = os.cpu_count() or 1
+    if not id or k <= 0 or k >= n: return None
+    start = (zlib.crc32(id.encode()) % max(1, n // 4)) * 4 % n
+    return ",".join(str((start + i) % n) for i in range(k))
+_swept = [0.0]
+def sweep_tmp(items, now=None):
+    """Owner pick D6 (9 Dec): /tmp is RAM-backed. Once an hour, remove an item's leftover temp folders (its /tmp/bq-<id> and the
+    agent's Claude scratch /tmp/claude-<uid>/-home-bark-code-wt-bq-<id>) once the item finished and nothing in them changed for
+    24 h. Running or unfinished items are never touched. Returns the removed paths."""
+    now = now or time.time()
+    if now - _swept[0] < 3600: return []
+    _swept[0] = now
+    known = {it["id"] for it in items}; gone = []
+    cands = [(d, os.path.basename(d.rstrip("/"))[3:]) for d in glob.glob("/tmp/bq-*/")]
+    cands += [(d, d.rstrip("/").split("-home-bark-code-wt-bq-", 1)[1]) for d in glob.glob(f"/tmp/claude-{os.getuid()}/-home-bark-code-wt-bq-*/")]
+    for d, id in cands:
+        if id not in known or status(id) not in TERMINAL: continue
+        try:
+            newest = max([os.path.getmtime(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs] + [os.path.getmtime(d)])
+        except Exception: continue
+        if now - newest < 86400: continue
+        shutil.rmtree(d, ignore_errors=True); gone.append(d)
+    if gone: log(f"tmp sweep: removed {len(gone)} leftover temp folder(s) of finished items: {', '.join(os.path.basename(g.rstrip('/')) for g in gone)[:300]}")
+    return gone
 def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None):
+    cpus = agent_cpus(id)
     if id and in_agent_root(wt):   # B1: the agent runs as bark-agent in its sandbox; tokens come from its own files
         cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id))
+        if cpus: cmd = cmd[:cmd.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + cmd[cmd.index("--"):]
         pf = P("state", id, "agent.pid")
         with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
             p = subprocess.Popen(cmd, cwd="/", stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
@@ -437,6 +489,7 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None):
         tdir = item_tmpdir(id); os.makedirs(tdir, exist_ok=True); env["TMPDIR"] = tdir
     if use_token:
         cmd = ["bash", "-c", 'set -a; [ -f "$HOME/.config/bark/claude.env" ] && . "$HOME/.config/bark/claude.env"; set +a; exec "$@"', "_"] + cmd
+    if cpus: cmd = ["taskset", "-c", cpus] + cmd
     pf = P("state", id, "agent.pid") if id else None
     with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
         p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
@@ -540,6 +593,8 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
         if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and not fable_only(id):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
+        if runner.get("runner") == "claude" and boost_effort(eff.get("model")):
+            eff = dict(eff, effort=boost_effort(eff.get("model")))   # header and cost rows name the effort that really ran
         if DRY:
             rc = dry_agent(id, role, json_out, attempt)
         elif runner["runner"] == "claude":
@@ -1327,6 +1382,8 @@ def _loop_once(workers, running):
         items = parse_tsv(QUEUE_TSV)
         try: prune_worktrees(items)
         except Exception as e: log(f"worktree prune failed: {str(e)[:150]}")
+        try: sweep_tmp(items)
+        except Exception as e: log(f"tmp sweep failed: {str(e)[:150]}")
         pending = [it for it in items if status(it["id"]) is None]
         if not pending and not workers:
             log("queue empty; stopping. No new prompts are generated automatically."); sync_md()

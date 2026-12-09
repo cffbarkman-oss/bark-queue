@@ -87,7 +87,19 @@
     "gate-licence-r2": "fable",
     "ci-04-check-all-keep-going": "fable",
     "rev-bq-04-*": "fable",
-    "queue-10-trunk-baseline-cache": "fable"
+    "queue-10-trunk-baseline-cache": "fable",
+    "test-curve-01-executable-history": "fable",
+    "test-curve-02-graduation-replay": "fable",
+    "test-fees-01-consent-terminal-matrix": "fable",
+    "test-ledger-01-carry-terminal-recovery": "fable",
+    "test-ledger-02-global-replay-boundary": "fable",
+    "test-launch-01-claim-ownership": "fable",
+    "test-launch-02-rounding-properties": "fable",
+    "test-exec-01-order-state-resolution": "fable",
+    "test-exec-02-keeper-entry-contracts": "fable",
+    "test-pump-04-attribution-semantics": "fable",
+    "test-pump-02-quote-boundaries": "fable",
+    "secrets-01-scan-shape-coverage": "fable"
   },
   "claude_max_load_per_cpu": 1.5,
   "overlap_ignore_running": [
@@ -169,5 +181,14 @@
     "exclude_areas_re": "(^|,)programs/|Cargo\\.toml|Anchor\\.toml"
   },
   "brake_total_prs": 60,
-  "_brake_note": "Brake audit 9 Dec 2026 (Charlie: max throughput): brake_open_prs counts only queue PRs labelled ready-to-merge or needs-owner-decision (Charlie's review load); brake_total_prs is the safety cap on all open queue PRs."
+  "_brake_note": "Brake audit 9 Dec 2026 (Charlie: max throughput): brake_open_prs counts only queue PRs labelled ready-to-merge or needs-owner-decision (Charlie's review load); brake_total_prs is the safety cap on all open queue PRs.",
+  "agent_cpus": 8,
+  "boost": {
+    "until": "2026-12-10T06:55:00+01:00",
+    "claude_slots": 10,
+    "claude_max_load_per_cpu": 2.5,
+    "agent_cpus": 8,
+    "effort": "xhigh",
+    "_note": "Owner 9 Dec 2026 ~15:40: no Claude allowance may go unused before the weekly reset (10 Dec 07:00). Week at 73% with 15 h left, CPU (not Claude) was the limit. Until 06:55: 10 Claude lanes, load gate 2.5 per CPU, each agent limited to 8 CPUs (node --test sizes its pool from that), Opus and Fable at xhigh (the claude wrapper allows xhigh only while /srv/bark-queue/effort-boost-until is in the future). Expires by itself."
+  }
 }

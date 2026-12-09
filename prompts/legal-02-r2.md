@@ -15,6 +15,12 @@ Add two questions, each one question per number, with its gate and sources:
 1. **MiCA:** when a user launches a token on Bark, is that an offer of a crypto-asset to the public under MiCA (Regulation (EU) 2023/1114), who must publish the white paper and notify, and what may Bark's launch flow require from the creator? Cite the regulation text from eur-lex (fetched with `curl -sL`, access date).
 2. **AML/KYC and sanctions:** for a non-custodial launch and trading front end (B1: no custody), which AML/KYC and sanctions-screening duties apply to Bark in Sweden/the EU (AMLR, the transfer-of-funds rule, EU sanctions lists), and what must the launch and trade flows collect or block?
 
+## Owner decision D3 (9 Dec evening), apply it
+
+Add these questions, one question per number, each with its quoted source, URL and access date, and what it gates:
+3. **Free RPC provider terms:** may Bark use these public endpoints in a product, and on what conditions: Pocket, Sentio, Tenderly, dRPC and NodeFlare (terms unreadable or unclear on 9 Dec), plus PublicNode's "no standalone resale" clause. Source: `/home/bark/code/bark-queue/reports/2026-12-09/res-evm-free-log-sources.md` (Evidence index, L4).
+4. **Virtuals licence gap:** the Virtuals repo has no LICENSE file and no SPDX lines on `BondingV5.sol` / `BondingConfig.sol`, while the deployed BondingV5 source says MIT. May Bark invoke or adapt it, and which text governs? Also the bondv5-trader provenance line. Source: `/home/bark/code/bark-queue/reports/2026-12-09/res-base-watchlist-recheck.md` (W04, W13).
+
 Also fix every open finding of the last two reviews: split bundled questions so each number asks one question, fix the Q22 source citation, add Part 7 rows for Q20 and Q22, cite C2 (not O6) for the free alpha, cite B6 for "primary", fix the garbled Q29 sentence, source or soften Q37, and retag local reads.
 
 ---
