@@ -109,4 +109,8 @@ bq.pr_info = lambda url: {"state": "OPEN", "labels": [{"name": "needs-attention"
 check("merge-now needs the label", bq.ready_items([{"id": "rd-x", "kind": "code"}]) == [])
 bq.pr_info = lambda url: {"state": "OPEN", "labels": [{"name": "ready-to-merge"}], "isDraft": False, "headRefOid": "a" * 40}
 check("merge-now with label", len(bq.ready_items([{"id": "rd-x", "kind": "code"}])) == 1)
+# rev-bq-03 bq3-005: P4 money areas
+check("p4 money", bq.p4_money_areas("packages/execution/src/,docs/audit/protected-changes.md"))
+check("p4 docs only", not bq.p4_money_areas("docs/research/ledger-notes.md,docs/audit/x.md"))
+check("p4 runner", not bq.p4_money_areas("bqueue.py,settings.json,templates/"))
 print("FAIL: " + ", ".join(fails) if fails else "all probes pass"); sys.exit(1 if fails else 0)

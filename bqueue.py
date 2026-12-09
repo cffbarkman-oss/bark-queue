@@ -486,6 +486,10 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
             log(f"{id}: API overloaded during {tag} (transient, not a usage limit); retrying in {wait_s} s ({overload_n})")
             time.sleep(wait_s); continue   # the session id stays: the retry resumes it
         overload_n = 0
+        if role == "review" and eff.get("fallback") == "fable" and not sget(id, "needs-fable-review") and \
+           p4_money_areas(next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")):
+            sset(id, "needs-fable-review", now_s())   # rev-bq-03 bq3-005: P4 hold until a Fable re-review is clean
+            log(f"{id}: money-path review ran on opus while Fable is out; the PR stays in-progress until a Fable re-review (P4)")
         if is_limit_error(d, text, err_text, rc):
             ep = d.get("__fake_reset_epoch") or (time.time() + d["__retry_after_s"] if d.get("__retry_after_s") else None) or parse_reset(text + " " + err_text)
             known = bool(ep)
@@ -652,6 +656,13 @@ def parse_review(text):
     return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2] or 0)) if m else None
 
 MONEY_RE = re.compile(r"bqueue\.py|guard/|templates/|settings\.json|models\.json|wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
+P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity", re.I)
+def p4_money_areas(areas):
+    """Owner 9 Dec P4: money, wallet, on-chain program or authority code (docs, gates and runner files excluded)."""
+    return any(P4_RE.search(a) for a in str(areas or "").split(",") if a.strip() and not a.strip().startswith("docs/") and not a.strip().endswith(".md"))
+def fable_rereview_done(id, url):
+    """A fable_only item on the same PR finished clean (the P4 extra Fable review)."""
+    return any(fable_only(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
 def reviewers_for(it, runner):
     """Fresh reviewers, in order. Claude items: the same Claude model. OpenCode items: Gemini Argon (go-review); if the item
     touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus)."""
@@ -936,6 +947,9 @@ def sync_merge_label(id, want=None):
             if r.returncode == 0: log(f"{id}: on-hold: PR returned to draft {url}")
         return "on-hold"
     head = info.get("headRefOid") or ""
+    if want == "ready-to-merge" and sget(id, "needs-fable-review") and not sget(id, "owner-approved") and not fable_rereview_done(id, url):
+        want = "in-progress"   # owner 9 Dec P4 / rev-bq-03 bq3-005: queue rev-fable-<id> (fable_only, adopts this PR) after the Fable reset
+        if not str(note).startswith("P4:"): sset(id, "note", "P4: review clean on opus during the Fable fallback; waits for the extra Fable review after the reset (queue rev-fable-" + id[:38] + ")")
     if want == "ready-to-merge" and head and not sget(id, "owner-approved"):
         bad = ci_unexpected_failures(id, url, head)
         if bad is None: want = "in-progress"
