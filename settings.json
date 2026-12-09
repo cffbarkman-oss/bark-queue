@@ -84,7 +84,9 @@
     "ledger-trade-witness-*": "fable",
     "localnet-03-*": "fable",
     "fold-14-r3b-waivers": "fable",
-    "gate-licence-r2": "fable"
+    "gate-licence-r2": "fable",
+    "ci-04-check-all-keep-going": "fable",
+    "rev-bq-04-*": "fable"
   },
   "claude_max_load_per_cpu": 1.5,
   "overlap_ignore_running": [
