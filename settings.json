@@ -72,7 +72,19 @@
     "gate-licence-*": "fable",
     "prot-01b-*": "opus",
     "gate-11c-*": "opus",
-    "fold-14-*": "fable"
+    "fold-14-*": "fable",
+    "spec-evm-venue-authority-watch": "fable",
+    "spec-entitlements-free-floor": "fable",
+    "secrets-03-*": "fable",
+    "pumpswap-01-*": "fable",
+    "oracle-01-*": "fable",
+    "prot-12-*": "fable",
+    "test-solana-01-*": "fable",
+    "exec-aud006-*": "fable",
+    "ledger-trade-witness-*": "fable",
+    "localnet-03-*": "fable",
+    "fold-14-r3b-waivers": "fable",
+    "gate-licence-r2": "fable"
   },
   "claude_max_load_per_cpu": 1.5,
   "overlap_ignore_running": [
