@@ -777,7 +777,7 @@ def pr_info(url):
 GATE_FAILED_RE = re.compile(r"^\S+Z failed: (.+)$", re.M)
 def ci_unexpected_failures(id, url, head):
     """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates).
-    [] = CI fine or still running. Cached per head commit once CI has finished. 9 Dec 2026: #57 was labeled
+    [] = CI fine; None = CI has no result yet (no checks, or one still pending). Cached per head commit once CI has finished. 9 Dec 2026: #57 was labeled
     ready-to-merge while gate 11 failed on its commits; the review had wrongly called that red line 'known'."""
     if not head: return []
     cached = sget(id, f"ci-{head[:12]}")
@@ -785,7 +785,7 @@ def ci_unexpected_failures(id, url, head):
     r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link"], timeout=60)
     try: checks = json.loads(r.stdout or "[]")
     except Exception: return []
-    if not checks or any(c.get("bucket") == "pending" for c in checks): return []
+    if not checks or any(c.get("bucket") == "pending" for c in checks): return None   # CI not finished: not ready yet
     known = set(SETTINGS.get("known_trunk_red_gates", []))
     bad = []
     for c in checks:
@@ -831,7 +831,8 @@ def sync_merge_label(id, want=None):
     head = info.get("headRefOid") or ""
     if want == "ready-to-merge" and head and not sget(id, "owner-approved"):
         bad = ci_unexpected_failures(id, url, head)
-        if bad:
+        if bad is None: want = "in-progress"
+        elif bad:
             want = "needs-attention"
             if sget(id, "attention-reason") != f"ci-{head}":
                 sset(id, "attention-reason", f"ci-{head}"); sset(id, "note", f"review clean but CI fails beyond the known trunk line: {'; '.join(bad)[:200]}")
