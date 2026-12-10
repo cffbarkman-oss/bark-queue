@@ -54,7 +54,7 @@ def ci_with(checks_rc, checks, log="", log_rc=0, later=None):
     bq.SETTINGS["known_trunk_red_lines"] = {"protected-regions": ["whole:packages/execution/: protected digest changed (expected aa, got bb)"]}
     def fake_sh(cmd, timeout=None, **k):
         return R(checks_rc, json.dumps(checks)) if cmd[:3] == ["gh", "pr", "checks"] else R(log_rc, log)
-    bq.sh = fake_sh; bq.verify_later_gates = lambda id, head, at: later
+    bq.sh = fake_sh; bq.verify_later_gates = lambda id, head, at, jobs=None: later
     for f in os.listdir(bq.sdir("ci-x")) if os.path.isdir(bq.sdir("ci-x")) else []: os.remove(os.path.join(bq.sdir("ci-x"), f))
     return bq.ci_unexpected_failures("ci-x", "u", "a" * 40)
 link = "https://github.com/o/r/actions/runs/1/job/2"
@@ -530,4 +530,191 @@ check("bq7-006 unreadable file keeps the last good settings", bq.SETTINGS["claud
 open(_sf, "w").write(_sorig)
 bq.SETTINGS.clear(); bq.SETTINGS.update(_S0)
 shutil.rmtree(_vg, ignore_errors=True)
+
+# ======== queue-23-owner-ok-ci-gate (owner t183u, 10 Dec 2026): an owner approval never turns a red or pending CI head green ========
+# Incident 03:06: bark-recon #67 kept ready-to-merge at f116d8eb (T3's trunk merge after the approval; ready-sha moved by hand) while
+# gates (22) and (24) failed there on the 30-min job limit, because owner_ok() skipped the CI check. These probes run the real
+# sync_merge_label and ci_unexpected_failures against a fake gh that keeps the PR's labels and draft state between syncs.
+_saved_q = (bq.pr_info, bq.sh, bq.verify_later_gates, bq.parse_tsv, bq.pr_changed_files, bq.DRY, bq._IS_RUNNER[0], bq.NODE24, bq.later_gates_cmd)
+bq.DRY = False
+bq.SETTINGS["known_trunk_red_gates"] = []; bq.SETTINGS.pop("known_trunk_red_lines", None)   # as live since #52: only a waiver masks a gate
+bq.parse_tsv = lambda f: [it("q23-own", "scripts/"), it("q23-plain", "scripts/")]
+bq.pr_changed_files = lambda id, head=None: ["scripts/x.mjs"]   # not money: the M10 label-time hold stays out of these probes
+_qg = {"rc": 8, "checks": [], "logs": {}, "head": "", "labels": [], "draft": True, "calls": []}
+_ql = {"res": [], "calls": []}   # the later-gates run: its answer, and what it was asked
+bq.verify_later_gates = lambda id, head, at, jobs=None: (_ql["calls"].append((list(at), jobs)), _ql["res"])[1]
+bq.pr_info = lambda url: {"state": "OPEN", "isDraft": _qg["draft"], "labels": [{"name": l} for l in _qg["labels"]], "headRefOid": _qg["head"]}
+def _q_sh(cmd, cwd=None, env=None, timeout=300, input=None):
+    _qg["calls"].append(cmd)
+    if cmd[:3] == ["gh", "pr", "checks"]: return RR(_qg["rc"], json.dumps(_qg["checks"]))
+    if cmd[:2] == ["gh", "api"] and cmd[-1].endswith("/logs"): return RR(0, _qg["logs"].get(cmd[-1].split("/jobs/")[1].split("/")[0], ""))
+    if cmd[:3] == ["gh", "pr", "edit"]:
+        for a, b in zip(cmd, cmd[1:]):
+            if a == "--add-label": _qg["labels"].append(b)
+            if a == "--remove-label" and b in _qg["labels"]: _qg["labels"].remove(b)
+        return RR(0)
+    if cmd[:3] == ["gh", "pr", "ready"]: _qg["draft"] = "--undo" in cmd; return RR(0)
+    if cmd[:3] == ["gh", "pr", "comment"]: return RR(0)
+    return RR(1, "", "probe: unexpected command " + " ".join(cmd[:3]))
+bq.sh = _q_sh
+def _job(name, job, bucket="fail", state="FAILURE"):
+    return {"name": name, "bucket": bucket, "state": state, "link": f"https://github.com/o/r/actions/runs/48441636155/job/{job}"}
+def _flog(*gates):   # a gates job log in which check-all names its red gates
+    return ("".join(f"2026-12-10T01:50:0{i}.0Z FAIL {g} (730000ms)\n" for i, g in enumerate(gates))
+            + f"2026-12-10T01:51:00.0Z failed: {', '.join(gates)}\n2026-12-10T01:51:00.1Z ##[error]Process completed with exit code 1.\n")
+_TLOG = ("2026-12-10T02:13:00.0Z ok   lockfile (1200ms)\n"   # the 30-min job limit: no gate is named
+         "2026-12-10T02:43:00.0Z ##[error]The job running on runner netcup-recon-2 has exceeded the maximum execution time of 30 minutes.\n")
+def _ci(kind, *gates, state="FAILURE"):
+    """CI on the head: pending, green, cancel, timeout (both gates jobs fail, no gate named), gate (both fail naming `gates`)."""
+    if kind == "pending": return 8, [_job("gates (22)", 1, "pending", "IN_PROGRESS"), _job("gates (24)", 2, "pending", "QUEUED")], {}
+    if kind == "green": return 0, [_job("gates (22)", 1, "pass", "SUCCESS"), _job("gates (24)", 2, "pass", "SUCCESS")], {}
+    if kind == "cancel": return 8, [_job("gates (22)", 1, "cancel", "CANCELLED"), _job("gates (24)", 2, "pass", "SUCCESS")], {}
+    if kind == "timeout": return 8, [_job("gates (22)", 1, state=state), _job("gates (24)", 2, state=state)], {"1": _TLOG, "2": _TLOG}
+    return 8, [_job("gates (22)", 1, state=state), _job("gates (24)", 2, state=state)], {"1": _flog(*gates), "2": _flog(*gates)}
+_QA, _QB = "f116d8eb" + "a" * 32, "0c3b2a33" + "b" * 32
+OWN = "owner 2026-12-10 (Charlie t173u/t183u): merge as is"
+WAIVE = OWN + "\nwaive-gates: perf-budgets"
+def _q(id, ci, approved=None, head=None, reviewed=None, ready=None, cleared=False, st=None, fresh=True):
+    """One label sync of `id` with CI `ci` on PR head `head`; returns the label the runner chose. fresh: new item state and PR."""
+    if fresh:
+        for f in os.listdir(bq.sdir(id)): os.remove(os.path.join(bq.sdir(id), f))
+        _qg.update(labels=[], draft=True)
+        bq.sset(id, "pr", "https://github.com/o/r/pull/67"); bq.sset(id, "status", st or ("done-blocked" if approved else "done"))
+        if approved: bq.sset(id, "owner-approved", approved)
+        if cleared: bq.sset(id, "cleared", "T3 2026-12-10: the follow-up is queued")
+        for k, v in (("reviewed-sha", reviewed), ("ready-sha", ready)):
+            if v: bq.sset(id, k, v)
+    if head is not None: _qg["head"] = head
+    _qg["rc"], _qg["checks"], _qg["logs"] = ci
+    _qg["calls"].clear(); _ql["calls"].clear()
+    return bq.sync_merge_label(id)
+_note = lambda id: bq.sget(id, "note") or ""
+_ci_read = lambda: any(c[:3] == ["gh", "pr", "checks"] for c in _qg["calls"])
+
+# 1. the CI check runs on the current head, owner-approved or not
+check("q23 owner-approved with pending CI gives in-progress", _q("q23-own", _ci("pending"), OWN, _QA) == "in-progress" and "ready-to-merge" not in _qg["labels"])
+check("q23 owner-approved with a failed gates job (gate named, not waived) gives needs-attention, check names in the note",
+      _q("q23-own", _ci("gate", "perf-budgets"), OWN, _QA) == "needs-attention"
+      and "gates (22): perf-budgets; gates (24): perf-budgets" in _note("q23-own") and "owner-approved" in _note("q23-own"))
+check("q23 owner-approved with a job timeout (no gate name) gives needs-attention, check names in the note",
+      _q("q23-own", _ci("timeout"), OWN, _QA) == "needs-attention" and _note("q23-own").endswith(": gates (22); gates (24)"))
+check("q23 owner-approved with no head from GitHub is not green", _q("q23-own", _ci("green"), OWN, "") == "in-progress" and not _ci_read())
+_qg["head"] = _QA
+# 2. waive-gates: only the named gates, only on a plain job failure, and the later gates must still pass
+check("q23 owner-approved with a waived named gate gives ready-to-merge (later gates verified from it)",
+      _q("q23-own", _ci("gate", "perf-budgets"), WAIVE, _QA) == "ready-to-merge" and _ql["calls"] == [(["perf-budgets"], None)])
+_ql["res"] = ["local check-all --from openapi (node 22): openapi"]
+check("q23 waiver: a later gate that fails still blocks", _q("q23-own", _ci("gate", "perf-budgets"), WAIVE, _QA) == "needs-attention" and "openapi" in _note("q23-own"))
+_ql["res"] = None
+check("q23 waiver: later gates still running keep in-progress", _q("q23-own", _ci("gate", "perf-budgets"), WAIVE, _QA) == "in-progress")
+_ql["res"] = []
+check("q23 waiver: a failure outside the waived gates blocks", _q("q23-own", _ci("gate", "perf-budgets", "urls"), WAIVE, _QA) == "needs-attention"
+      and "gates (22): urls" in _note("q23-own") and "gates (22): perf-budgets" not in _note("q23-own"))
+check("q23 waiver: exact gate names only", _q("q23-own", _ci("gate", "perf-budgets"), OWN + "\nwaive-gates: perf", _QA) == "needs-attention")
+check("q23 waiver: a job with no gate name (30-min limit) is never waived", _q("q23-own", _ci("timeout"), WAIVE, _QA) == "needs-attention")
+check("q23 waiver: a timed-out job is never waived, even when its log names the gate",
+      _q("q23-own", _ci("gate", "perf-budgets", state="TIMED_OUT"), WAIVE, _QA) == "needs-attention")
+check("q23 waiver: a cancelled job is never waived", _q("q23-own", _ci("cancel"), WAIVE, _QA) == "needs-attention")
+bq.sset("q23-parse", "owner-approved", "owner 2026-12-10 t183u: merge\nwaive-gates: perf-budgets, protected-regions\n  waive-gates:urls,\nnot a waive-gates: x")
+check("q23 waive-gates lines are read", bq.owner_waived_gates("q23-parse") == {"perf-budgets", "protected-regions", "urls"})
+bq.sset("q23-parse", "owner-approved", "owner 2026-12-10 t183u: merge, waive-gates: perf-budgets")
+check("q23 waive-gates must be a line of its own", bq.owner_waived_gates("q23-parse") == set())
+bq.sset("q23-parse", "owner-approved", "T3 2026-12-10: Charlie said ok\nwaive-gates: perf-budgets")
+check("q23 waive-gates needs a dated owner decision", bq.owner_waived_gates("q23-parse") == set())
+_c1 = _q("q23-own", _ci("gate", "perf-budgets"), OWN, _QA)                     # red, and cached for this head
+bq.sset("q23-own", "owner-approved", WAIVE)                                     # Charlie then waives perf-budgets
+_c2 = _q("q23-own", _ci("gate", "perf-budgets"), fresh=False)
+check("q23 waiver given after a red result: CI is read again under it", _c1 == "needs-attention" and _c2 == "ready-to-merge" and _ci_read())
+_c1 = _q("q23-own", _ci("gate", "perf-budgets"), WAIVE, _QA)                   # green under the waiver, and cached
+bq.sset("q23-own", "owner-approved", OWN)                                       # the waiver is withdrawn
+_c2 = _q("q23-own", _ci("gate", "perf-budgets"), fresh=False)
+check("q23 waiver withdrawn: the green result cached under it is not reused", _c1 == "ready-to-merge" and _c2 == "needs-attention")
+bq.SETTINGS["known_trunk_red_gates"] = ["protected-regions"]
+bq.SETTINGS["known_trunk_red_lines"] = {"protected-regions": ["whole:packages/execution/: protected digest changed (expected aa, got bb)"]}
+_P12 = ("2026-12-10T01:50:00.0Z FAIL protected-regions (10ms)\n2026-12-10T01:50:00.1Z protected regions check failed: "
+        "whole:packages/launch/: protected digest changed (expected dd, got ee)\n2026-12-10T01:50:00.2Z \n2026-12-10T01:51:00.0Z failed: protected-regions\n")
+_ci_p12 = (8, [_job("gates (22)", 1), _job("gates (24)", 2)], {"1": _P12, "2": _P12})
+check("q23 owner-approved: a known gate with a new red line still blocks (P12)", _q("q23-own", _ci_p12, OWN, _QA) == "needs-attention")
+check("q23 owner-approved: a known gate the owner names in waive-gates does not block", _q("q23-own", _ci_p12, OWN + "\nwaive-gates: protected-regions", _QA) == "ready-to-merge")
+bq.SETTINGS["known_trunk_red_gates"] = []; bq.SETTINGS.pop("known_trunk_red_lines", None)
+# check-all stops at its first red gate: jobs that stopped at different waived gates must not skip each other's later gates
+_ord = ["lockfile", "protected-regions", "urls", "perf-budgets", "openapi"]
+check("q23 later gates: one stop (as before)", bq.later_gates_from(_ord, ["protected-regions"]) == "urls")
+check("q23 later gates: jobs with the same stops start after the last (as before)", bq.later_gates_from(_ord, ["protected-regions", "perf-budgets"]) == "openapi")
+check("q23 later gates: jobs that stopped at different gates start after the earliest stop",
+      bq.later_gates_from(_ord, ["perf-budgets", "protected-regions"], [["protected-regions"], ["perf-budgets"]]) == "urls")
+check("q23 later gates: a keep-going job's last red gate is its stop",
+      bq.later_gates_from(_ord, ["perf-budgets", "protected-regions"], [["perf-budgets", "protected-regions"], ["perf-budgets"]]) == "openapi")
+check("q23 later gates: nothing after the last gate; an unknown stop is unknown", bq.later_gates_from(_ord, ["openapi"]) == ""
+      and bq.later_gates_from(_ord, ["nope"]) is None and bq.later_gates_from(_ord, ["perf-budgets"], [["perf-budgets"], ["nope"]]) is None)
+_ci_jobs = (8, [_job("gates (22)", 1), _job("gates (24)", 2)], {"1": _flog("protected-regions"), "2": _flog("perf-budgets")})
+_q("q23-own", _ci_jobs, OWN + "\nwaive-gates: protected-regions, perf-budgets", _QA)
+check("q23 waived gates on different jobs: each job's stop goes to the later-gates run",
+      _ql["calls"] == [(["perf-budgets", "protected-regions"], [["protected-regions"], ["perf-budgets"]])])
+_lg = tempfile.mkdtemp(prefix="bqlg-")
+def glg(*a): return _sp.run(["git", "-C", _lg] + list(a), capture_output=True, text=True, check=True).stdout.strip()
+glg("init", "-q", "-b", "main"); glg("config", "user.email", "q@x"); glg("config", "user.name", "q"); os.makedirs(os.path.join(_lg, "scripts"))
+open(os.path.join(_lg, "scripts", "check-all.mjs"), "w").write("const G = [\n" + "".join(f'  ["{g}", ["x"]],\n' for g in _ord) + "];\n")
+glg("add", "scripts"); glg("commit", "-q", "-m", "gates"); _lgh = glg("rev-parse", "HEAD")
+bq.sset("q23-lg", "wt-started", _lg); bq.sset("q23-lg", "pr", "https://github.com/o/r/pull/67")
+bq.sh = lambda cmd, cwd=None, env=None, timeout=300, input=None: RR(0, _lgh + "\n") if cmd[:3] == ["gh", "pr", "view"] else _real_sh(cmd, cwd, env, timeout, input)
+bq._IS_RUNNER[0] = True; bq.NODE24 = "/bin/true"; _lnxt = []
+bq.later_gates_cmd = lambda nxt, b, d: (_lnxt.append(nxt), "true")[1]
+_real_verify_later_gates("q23-lg", _lgh, ["perf-budgets", "protected-regions"], [["protected-regions"], ["perf-budgets"]])
+if bq._verify.get("q23-lg"): bq._verify["q23-lg"].join(60)
+check("q23 the real later-gates run starts after the earliest job's stop", _lnxt == ["urls"])
+bq.sh = _q_sh; bq._IS_RUNNER[0], bq.NODE24, bq.later_gates_cmd = _saved_q[6:9]
+shutil.rmtree(_lg, ignore_errors=True); shutil.rmtree("/tmp/bq-q23-lg", ignore_errors=True)
+# 3. a new head drops the label at once, owner-approved or not, until CI on the new head is green (the #67 sequence)
+_s1 = _q("q23-own", _ci("green"), OWN, _QB)                                     # approved and green at 0c3b2a33: the label is given
+_ok1 = _s1 == "ready-to-merge" and bq.sget("q23-own", "ready-sha") == _QB and not _qg["draft"]
+_s2 = _q("q23-own", _ci("pending"), head=_QA, fresh=False)                      # T3's trunk merge f116d8eb; CI pending
+_ok2 = (_s2 == "needs-attention" and "ready-to-merge" not in _qg["labels"] and _qg["draft"] and not _ci_read()
+        and "now f116d8eb" in _note("q23-own"))
+bq.sset("q23-own", "ready-sha", _QA)                                            # T3 re-checks the merge and moves ready-sha (as on 10 Dec)
+_s3 = _q("q23-own", _ci("pending"), fresh=False)
+_ok3 = _s3 == "in-progress" and "ready-to-merge" not in _qg["labels"] and _qg["draft"] and _ci_read()
+_s4 = _q("q23-own", _ci("timeout"), fresh=False)                                # gates (22) and (24) hit the 30-min job limit
+_ok4 = _s4 == "needs-attention" and "ready-to-merge" not in _qg["labels"] and _qg["draft"] and _note("q23-own").endswith(": gates (22); gates (24)")
+bq.sdel("q23-own", "ci-" + _QA[:12])                                            # T3 re-runs the failed jobs and clears the cached result
+_s5 = _q("q23-own", _ci("green"), fresh=False)
+_ok5 = _s5 == "ready-to-merge" and _qg["labels"] == ["ready-to-merge"] and not _qg["draft"]
+check("q23 owner-approved: the label is given at the approved head when CI is green", _ok1)
+check("q23 owner-approved, then a new head with pending CI: the label drops at once, before CI is read", _ok2)
+check("q23 owner-approved: ready-sha moved to the new head, CI still pending: no label (#67 replay)", _ok3)
+check("q23 owner-approved: the new head's gates jobs time out: needs-attention", _ok4)
+check("q23 owner-approved: green CI on the new head gives the label back", _ok5)
+check("q23 a new head takes the same path with or without an approval",
+      _q("q23-own", _ci("pending"), OWN, _QA, ready=_QB) == _q("q23-plain", _ci("pending"), head=_QA, reviewed=_QB, ready=_QB) == "needs-attention")
+# review round 0 (both reviewers, high): the approval is bound to the PR head at the first label sync after it, before CI is read. Bound
+# only with the label, a push made while CI at the approved head was pending or red went green unreviewed once its own CI passed.
+for _k, _cia, _l1 in (("pending", _ci("pending"), "in-progress"), ("red", _ci("gate", "perf-budgets"), "needs-attention"),
+                      ("timed-out", _ci("timeout"), "needs-attention")):
+    _a1 = _q("q23-own", _cia, OWN, _QA)                                         # approved at f116d8eb; CI there is not green
+    _okA = _a1 == _l1 and bq.sget("q23-own", "ready-sha") == _QA and "ready-to-merge" not in _qg["labels"]
+    _a2 = _q("q23-own", _ci("green"), head=_QB, fresh=False)                    # then a push 0c3b2a33 whose own CI is green
+    _okB = (_a2 == "needs-attention" and "ready-to-merge" not in _qg["labels"] and _qg["draft"] and not _ci_read()
+            and "was f116d8eb, now 0c3b2a33" in _note("q23-own"))
+    bq.sset("q23-own", "ready-sha", _QB)                                        # T3 re-checks the pushed commits and moves ready-sha
+    _a3 = _q("q23-own", _ci("green"), fresh=False)
+    check(f"q23 owner-approved with {_k} CI at the approved head: the approval is bound to that head", _okA)
+    check(f"q23 owner-approved with {_k} CI at the approved head: a push with green CI needs a fresh look, not the label", _okB)
+    check(f"q23 owner-approved with {_k} CI at the approved head: green once T3 moves ready-sha to the push",
+          _a3 == "ready-to-merge" and _qg["labels"] == ["ready-to-merge"] and not _qg["draft"])
+# 4. non-owner paths behave as before
+check("q23 non-owner: pending CI gives in-progress", _q("q23-plain", _ci("pending"), head=_QA, reviewed=_QA) == "in-progress")
+check("q23 non-owner: CI not green yet binds no ready-sha (only the label binds it)", bq.sget("q23-plain", "ready-sha") is None)
+check("q23 non-owner: a failed named gate gives needs-attention with the same note as before",
+      _q("q23-plain", _ci("gate", "perf-budgets"), head=_QA, reviewed=_QA) == "needs-attention"
+      and _note("q23-plain") == "review clean but CI fails beyond the known trunk line: gates (22): perf-budgets; gates (24): perf-budgets")
+check("q23 non-owner: a job timeout gives needs-attention", _q("q23-plain", _ci("timeout"), head=_QA, reviewed=_QA) == "needs-attention")
+check("q23 non-owner: green CI gives ready-to-merge and binds ready-sha",
+      _q("q23-plain", _ci("green"), head=_QA, reviewed=_QA) == "ready-to-merge" and bq.sget("q23-plain", "ready-sha") == _QA)
+check("q23 non-owner: a head the review did not see is refused before CI is read", _q("q23-plain", _ci("green"), head=_QA, reviewed=_QB) == "needs-attention" and not _ci_read())
+check("q23 non-owner: a push after the label needs a fresh look", _q("q23-plain", _ci("green"), head=_QA, reviewed=_QA, ready=_QB) == "needs-attention")
+check("q23 non-owner: cleared still needs CI", _q("q23-plain", _ci("pending"), head=_QA, reviewed=_QA, cleared=True, st="done-blocked") == "in-progress")
+check("q23 non-owner: an undated waive-gates line waives nothing",
+      _q("q23-plain", _ci("gate", "perf-budgets"), "T3 2026-12-10: Charlie said ok\nwaive-gates: perf-budgets", _QA, reviewed=_QA, st="done") == "needs-attention")
+(bq.pr_info, bq.sh, bq.verify_later_gates, bq.parse_tsv, bq.pr_changed_files, bq.DRY) = _saved_q[:6]
+bq.SETTINGS.clear(); bq.SETTINGS.update(_S0)
 print("FAIL: " + ", ".join(fails) if fails else "all probes passed"); sys.exit(1 if fails else 0)
