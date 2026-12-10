@@ -717,4 +717,8 @@ check("q23 non-owner: an undated waive-gates line waives nothing",
       _q("q23-plain", _ci("gate", "perf-budgets"), "T3 2026-12-10: Charlie said ok\nwaive-gates: perf-budgets", _QA, reviewed=_QA, st="done") == "needs-attention")
 (bq.pr_info, bq.sh, bq.verify_later_gates, bq.parse_tsv, bq.pr_changed_files, bq.DRY) = _saved_q[:6]
 bq.SETTINGS.clear(); bq.SETTINGS.update(_S0)
+# queue-08: CI runs this file only, so the guardrail probes (agent folders and denies, OpenCode rules, secret scan) run from here too
+import subprocess
+_g = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_guardrails.py")], capture_output=True, text=True, timeout=600)
+check("queue-08 guardrail probes (tests/test_guardrails.py): " + ((_g.stdout.strip().splitlines() or ["no output"])[-1][:400] if _g.returncode else "passed"), _g.returncode == 0)
 print("FAIL: " + ", ".join(fails) if fails else "all probes passed"); sys.exit(1 if fails else 0)

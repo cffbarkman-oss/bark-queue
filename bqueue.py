@@ -3,6 +3,7 @@
 review, max 2 fix rounds, one DRAFT PR per item. Never merges, never pushes to trunk/main, never
 generates new prompts. See HOWTO.md."""
 import zlib, os, sys, json, re, time, subprocess, threading, fnmatch, shutil, datetime, fcntl, argparse, urllib.request, uuid, signal, glob
+import unicodedata, stat
 from zoneinfo import ZoneInfo
 
 HOME = os.environ.get("BQ_HOME", "/home/bark/code/bark-queue")
@@ -76,7 +77,8 @@ MODELS = load_json("models.json", {})
 
 def now_s(): return datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
 def log(msg):
-    line = f"{datetime.datetime.now().astimezone().strftime('%F %T %Z')} {msg}"
+    # queue-08: every log line passes the secret-shape scrub, so an error text that quotes a token never reaches runner.log
+    line = f"{datetime.datetime.now().astimezone().strftime('%F %T %Z')} {scrub(msg)}"
     print(line, flush=True)
     os.makedirs(LOGS, exist_ok=True)
     with open(P("logs", "runner.log"), "a") as f: f.write(line + "\n")
@@ -103,14 +105,317 @@ def sget(id, key, default=None):
     try: return open(os.path.join(P("state", id), key)).read().strip()
     except Exception: return default
 def sset(id, key, val):
+    if key == "note": val = scrub(val)   # queue-08: notes go to STATUS.md, QUEUE.md and the PR's attention comment
     with open(os.path.join(sdir(id), key), "w") as f: f.write(str(val) + "\n")
 def status(id): return sget(id, "status")
 def setstatus(id, st, note=None):
+    if st in TERMINAL: st, note = secret_gate(id, st, note)   # queue-08: the item's files are scanned before it can end
     sset(id, "status", st)
     if note is not None: sset(id, "note", note)
     sync_md()
     try: sync_merge_label(id)
     except Exception as e: log(f"{id}: merge-label sync failed: {str(e)[:200]}")
+
+# ---------- secret scan of transcripts, reviews and reports (queue-08, owner Q2 8 Dec 2026; research-12 F11) ----------
+# The shape checks of bark-recon scripts/secret-scan.mjs (trunk ad70f52e, read 10 Dec 2026): the regexes are copied, nothing is
+# imported. Shapes only: no value is validated, decoded, stored or shown, and a clean scan is not a guarantee. Different from
+# the original on purpose (HOWTO "Agent guardrails"):
+#  - no path-based kinds (env-file, env-value, filename, binary): the inputs are transcripts, not a repository tree;
+#  - 64 lower-case hex characters are not reported as `base58`: that is a SHA-256 digest (the original says "plain digests
+#    elsewhere are not keys" and hits only the digests without a 0, about 1 in 60). A hex key assigned to a key-like name is
+#    still `hex-key`;
+#  - an upper-case shell variable reference (`apikey=$ETHERSCAN_API_KEY`, `Bearer $GH_TOKEN`) is not a literal value: the
+#    runner's own Etherscan note tells agents to write exactly that;
+#  - a backtick that closes a Markdown code span (`PASSWORD=` followed by prose) does not open a quoted value: reviews are
+#    Markdown, and this was the largest group of false alarms on the 371 real reports and reviews of 8-10 Dec;
+#  - \p{L} and \p{N} are written with Python's \w classes, and the one variable-width lookbehind as fixed-width ones.
+_B58 = "1-9A-HJ-NP-Za-km-z"
+_LET = r"[^\W\d_]"             # \p{L}
+_ID0 = r"(?:[^\W\d]|\$)"       # [\p{L}_$]
+SS_SHAPES = [
+    ("base58", re.compile(r"(?<![0-9A-Za-z])[" + _B58 + r"]{64,88}(?![0-9A-Za-z])")),
+    ("pem", re.compile(r"-----BEGIN [A-Z0-9][A-Z0-9 ]{0,80}-----", re.I)),
+    ("api-prefix", re.compile(r"(?<![a-z0-9])(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA)[a-z0-9_-]+", re.I)),
+    ("api-prefix", re.compile(r"(?<![a-z0-9])(?:AIza|npm_|rk_live_|pk_live_)[a-z0-9_-]{12,}", re.I)),
+    ("api-prefix", re.compile(r"(?<![a-z0-9])bk_[a-z0-9_-]{32}(?![a-z0-9_-])", re.I)),   # Bark issues bk_ plus 32 base64url characters
+]
+SS_HEX64 = re.compile(r"[0-9a-f]{64}")
+SS_BARK_FIXTURE = re.compile(r"(?:synthetic|test|fixture|fake|demo|example|read|write|admin|trade)[-_][a-z0-9_-]+", re.I)
+# A quoted value or a bare line of 12, 15, 18, 21 or 24 words (no word list, no checksum; ordinary prose of that length matches too)
+SS_WORD_RUN = re.compile(_LET + r"{2,16}(?:\s+" + _LET + r"{2,16}){11,23}")
+SS_MNEMONIC_COUNTS = {12, 15, 18, 21, 24}
+SS_MNEMONIC_ASSIGN = re.compile(r"(?:^|[\W_])(?:mnemonic|seed[\s_-]*phrase)\s*[:=]\s*(.+)$", re.I)
+SS_QUOTED = re.compile(r"\"([^\"]+)\"|'([^']+)'|`([^`]+)`")
+# One bracketed list of exactly 32 or 64 integers 0-255 (a seed or a Solana CLI keypair), on one line or across lines
+_BYTE = r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+SS_BYTE_ARRAY = re.compile(r"\[\s*(?:(?:" + _BYTE + r"\s*,\s*){31}|(?:" + _BYTE + r"\s*,\s*){63})" + _BYTE + r"\s*,?\s*\]")
+# A 32- or 64-byte hex value assigned to a key-like name (group 1 is the value)
+SS_HEX_KEY = re.compile(r"(?:^|[\W_])(?:(?:private|secret|signing|signer|payer|wallet|deployer|authority)[\s_-]*key|priv[_-]?key|secret|seed|keypair)"
+                        r"[\"'`]?\s*[:=]\s*[\"'`]?((?:0x)?(?:[0-9a-f]{128}|[0-9a-f]{64}))(?![0-9a-z])", re.I)
+# name = value / "name": "value" (group 2 the name, 4 a quoted value, 5 an unquoted one)
+SS_ASSIGN = re.compile(r"(?:^|[^\w$])([\"'`]?)(" + _ID0 + r"[\w$-]{0,63})\1\s*[:=]\s*"
+                       r"(?:([\"'`])([^\"'`\r\n]+)\3(?!\s*(?:\+|\.))|((?:Bearer\s+)?[^\s,;(){}\[\]\"'`&][^\s,;({}\[\]\"'`&]*))", re.I)
+SS_CRED_NAME = re.compile(r"(?:^|[_-])(?:password|passphrase|passcode|mnemonic|seed[\s_-]*phrase|private[\s_-]*key|secret[\s_-]*key|api[\s_-]*key|"
+                          r"client[\s_-]*secret|access[\s_-]*token|refresh[\s_-]*token|auth[\s_-]*token|bearer[\s_-]*token|authorization)$", re.I)
+SS_B58_NAME = re.compile(r"key|secret|seed", re.I)
+SS_PUB_NAME = re.compile(r"(?:pub[\s_-]*key|public[\s_-]*key|amm[\s_-]*key)", re.I)
+SS_B58_SHORT = re.compile("[" + _B58 + "]{32,44}")
+# Inert fixture and documentation words; the runner's own `<redacted:kind>` marker is inert through SS_DYNAMIC
+SS_PLACEHOLDER = re.compile(r"(?:(?:synthetic|fake|fixture|invented|fictional|fabricated|placeholder|example|test|demo|sample|marker|dummy|redacted|omitted)"
+                            r"(?:[-_ ](?:[a-z]{1,16}|[0-9]{1,4}))*|secret|password|passwd|pass|changeme|abc|null|undefined|none|\.\.\.|…)", re.I)
+SS_DYNAMIC = re.compile(r"\$\{|\{\{|<[^>]+>|\$\(")
+SS_SHELL_VAR = re.compile(r"\$[A-Z_][A-Z0-9_]{2,}")
+SS_URL = re.compile(r"\b[a-z][a-z0-9+.-]{0,31}://[^\s<>\"'`]+", re.I)
+SS_USERINFO = re.compile(r"[a-z][a-z0-9+.-]{0,31}://[^/@?#\s:]+:([^/@?#\s]*)@", re.I)
+SS_CRED_QUERY = re.compile(r"[?&](?:api[-_]?key|apikey|token|access_token|refresh_token|auth_token)=([^&#\s]*)", re.I)
+SS_JWT = re.compile(r"eyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
+# A 32-byte array counts only right after a key-like assignment or a seed/private-key call (64 bytes always count)
+_NOTPUB = "".join(f"(?<!{p}{s}key)" for p in ("pub", "public") for s in ("", r"[\s_-]", r"[\s_-]{2}", r"[\s_-]{3}"))
+_WRAP = r"(?:(?:new\s+)?(?![\w$.]*pub(?:lic)?[\s_-]*key\s*\()" + _ID0 + r"[\w$.]*\s*\(\s*)?\Z"
+SS_SEED_CALL = re.compile(r"(?:seed|secret[\s_-]*key|private[\s_-]*key)(?:[\s_-]*bytes)?\s*\(\s*" + _WRAP, re.I)
+SS_SEED_ASSIGN = re.compile(r"(?:^|[^\w$])[\"'`]?(?:(?:" + _ID0 + r"[\w$-]{0,63})?(?:key|secret|seed)" + _NOTPUB + r"|keypair)[\"'`]?"
+                            r"(?:\s*:\s*[^=:,(){}\n]{1,64}?\s*=|\s*[:=])\s*" + _WRAP, re.I)
+SS_ASSIGN_KINDS = ("base58-key", "credential-assignment", "hex-key")
+SS_MAX_BYTES = 32 * 1024 * 1024   # a larger file is not read: it counts as a hit (fail closed)
+SECRET_NOTE = "possible secret in transcript"
+
+def _ss_camel(name):
+    """apiKey -> api_Key, so a camelCase name meets the credential-name rule (the original's camelBoundary)."""
+    out = []
+    for i, c in enumerate(name):
+        out.append(c)
+        if i + 1 < len(name) and (c.islower() or c.isdigit()) and name[i + 1].isupper(): out.append("_")
+    return "".join(out)
+def _ss_inert(v):
+    """A fixture word, a template value, or an upper-case shell variable reference: not a literal credential."""
+    return bool(SS_PLACEHOLDER.fullmatch(v) or SS_DYNAMIC.search(v) or SS_SHELL_VAR.fullmatch(v))
+def _ss_literal(value, quoted):
+    c = re.sub(r"^Bearer\s+", "", value.strip(), flags=re.I)
+    if not c or not re.search(r"[^\W_]", c) or _ss_inert(c): return False
+    # a quoted literal is any password; a bare value needs punctuation and no call/property shape, or is a JWT
+    return bool(quoted or SS_JWT.fullmatch(c) or (len(c) >= 8 and re.search(r"[\W_]", c) and not re.search(r"[().\[\]{}]", c)))
+def ss_scan(text):
+    """[(start, end, kind)]: the secret-shaped spans in text, as bark-recon's scanText finds them. Never returns a value."""
+    hits = []; n = len(text); pos = 0
+    while True:
+        nl = text.find("\n", pos); end = n if nl < 0 else nl
+        body = text[pos:end]
+        if body.endswith("\r"): body = body[:-1]
+        if body:
+            for kind, pat in SS_SHAPES:
+                for m in pat.finditer(body):
+                    c = m.group(0)
+                    if kind == "base58" and SS_HEX64.fullmatch(c): continue
+                    if kind == "api-prefix" and c[:3].lower() == "bk_" and SS_BARK_FIXTURE.fullmatch(c[3:]): continue
+                    hits.append((pos + m.start(), pos + m.end(), kind))
+            for m in SS_ASSIGN.finditer(body):
+                # `x = load_key(...)` or `x = secrets[name]`: an unquoted value that runs into an opener is a call or an index
+                if m.group(5) is not None and body[m.end():m.end() + 1] in ("(", "[", "{"): continue
+                g = 4 if m.group(4) is not None else 5
+                # Markdown prose about credentials (`PASSWORD=` and then text up to the next code span): after an odd number of
+                # backticks on the line, the backtick behind `=` closes a code span; it does not open a quoted value
+                if g == 4 and m.group(3) == "`" and body.count("`", 0, m.start(3)) % 2 == 1: continue
+                name, value, span = m.group(2), m.group(g) or "", (pos + m.start(g), pos + m.end(g))
+                if SS_B58_NAME.search(name) and not SS_PUB_NAME.fullmatch(name) and SS_B58_SHORT.fullmatch(value): hits.append(span + ("base58-key",))
+                if SS_CRED_NAME.search(_ss_camel(name)) and _ss_literal(value, g == 4): hits.append(span + ("credential-assignment",))
+            for m in SS_URL.finditer(body):
+                c = m.group(0); u = SS_USERINFO.match(c)
+                vals = ([u.group(1)] if u else []) + [q.group(1) for q in SS_CRED_QUERY.finditer(c)]
+                if any(v and not _ss_inert(v) for v in vals): hits.append((pos + m.start(), pos + m.end(), "credential-url"))
+            cands = []; t = body.strip()
+            if t: cands.append((pos + body.find(t), t))
+            ma = SS_MNEMONIC_ASSIGN.search(body)
+            if ma and ma.group(1).strip(): cands.append((pos + ma.start(1) + ma.group(1).find(ma.group(1).strip()), ma.group(1).strip()))
+            cands += [(pos + q.start(q.lastindex), q.group(q.lastindex)) for q in SS_QUOTED.finditer(body)]
+            for s, c in cands:
+                if SS_WORD_RUN.fullmatch(c) and len(c.split()) in SS_MNEMONIC_COUNTS: hits.append((s, s + len(c), "seed-words"))
+        if nl < 0: break
+        pos = nl + 1
+    for q in SS_QUOTED.finditer(text):   # a word run in multi-line quoted text
+        c = q.group(q.lastindex)
+        if "\n" in c and SS_WORD_RUN.fullmatch(c) and len(c.split()) in SS_MNEMONIC_COUNTS: hits.append((q.start(q.lastindex), q.end(q.lastindex), "seed-words"))
+    for m in SS_BYTE_ARRAY.finditer(text):
+        if len(re.findall(r"[0-9]+", m.group(0))) == 32:
+            pre = text[max(0, m.start() - 256):m.start()]
+            if not (SS_SEED_ASSIGN.search(pre) or SS_SEED_CALL.search(pre)): continue
+        hits.append((m.start(), m.end(), "byte-array"))
+    for m in SS_HEX_KEY.finditer(text): hits.append((m.start(1), m.end(1), "hex-key"))
+    skip = set(SETTINGS.get("secret_scan_skip_kinds") or [])   # a dated owner or T3 decision in settings.json; empty by default
+    return [h for h in hits if h[2] not in skip]
+def _ss_marker(kinds): return "<redacted:" + "+".join(sorted(kinds)) + ">"   # inert under every rule above, so a second scan is clean
+def ss_redact(text):
+    """(text with every secret-shaped span replaced by <redacted:kind>, kinds found). No hit: the text comes back unchanged.
+    Like the original, shapes are also looked for in the NFKC form; the text is rewritten in that form only when a shape
+    shows there alone."""
+    def fix(t):
+        kinds = []
+        for _ in range(4):
+            hits = sorted(ss_scan(t))
+            if not hits: return t, kinds
+            merged = []
+            for s, e, k in hits:
+                if merged and s <= merged[-1][1]: merged[-1][1] = max(merged[-1][1], e); merged[-1][2].add(k)
+                else: merged.append([s, e, {k}])
+            out = []; last = 0
+            for s, e, ks in merged: out += [t[last:s], _ss_marker(ks)]; last = e
+            t = "".join(out + [t[last:]])
+            for k in sorted({k for _, _, ks in merged for k in ks}):
+                if k not in kinds: kinds.append(k)
+        return _ss_marker(["unstable"]), kinds + ["unstable"]   # never expected; drops the whole text rather than keep a hit
+    out, kinds = fix(text)
+    norm = unicodedata.normalize("NFKC", out)
+    if norm != out:
+        out2, k2 = fix(norm)
+        if k2: out = out2; kinds += [k for k in k2 if k not in kinds]
+    return out, kinds
+def scrub(text):
+    """text with secret-shaped spans redacted, for log lines and notes. Fails closed: never returns text it could not check."""
+    try: return ss_redact(str(text))[0]
+    except Exception as e: return f"(text withheld: secret scrub failed with {type(e).__name__})"
+def _ss_walk(o, kinds):
+    """A decoded JSON value with every string redacted. A string value under a credential-named key is redacted whole, as the
+    assignment rules would do on the JSON text."""
+    if isinstance(o, str):
+        t, k = ss_redact(o); kinds.update(k); return t
+    if isinstance(o, list): return [_ss_walk(x, kinds) for x in o]
+    if isinstance(o, dict):
+        out = {}
+        for key, v in o.items():
+            nk, kk = ss_redact(str(key)); kinds.update(kk)
+            nv = _ss_walk(v, kinds)
+            if isinstance(nv, str) and nv and len(nv) <= 8192 and not re.search(r"[\"'`\r\n]", nv + str(key)):
+                pk = {k for _, _, k in ss_scan(unicodedata.normalize("NFKC", f'"{key}": "{nv}"')) if k in SS_ASSIGN_KINDS}
+                if pk: kinds.update(pk); nv = _ss_marker(pk)
+            while nk in out: nk += "_"
+            out[nk] = nv
+        return out
+    return o
+def ss_redact_doc(text):
+    """ss_redact for a whole file body. A JSON document, and each JSON line of a JSON-lines file, is decoded first: an escape
+    cannot hide a shape, and a redaction never breaks the JSON the runner reads back. Everything else is scanned as text."""
+    if text.lstrip()[:1] not in ("{", "["): return ss_redact(text)
+    try: doc = json.loads(text)
+    except Exception: doc = None
+    if isinstance(doc, (dict, list)):
+        kinds = set(); new = _ss_walk(doc, kinds)
+        return (json.dumps(new) + ("\n" if text.endswith("\n") else ""), sorted(kinds)) if kinds else (text, [])
+    out = []; block = []; kinds = []
+    def flush():
+        if block:
+            t, k = ss_redact("\n".join(block)); out.append(t); kinds.extend(x for x in k if x not in kinds); block.clear()
+    for ln in text.split("\n"):
+        o = None
+        if ln.lstrip()[:1] in ("{", "["):
+            try: o = json.loads(ln)
+            except Exception: o = None
+        if not isinstance(o, (dict, list)): block.append(ln); continue
+        flush(); k = set(); new = _ss_walk(o, k)
+        out.append(json.dumps(new) if k else ln); kinds.extend(x for x in sorted(k) if x not in kinds)
+    flush()
+    return ("\n".join(out), kinds) if kinds else (text, [])
+def plain_under_home(path):
+    """False when a folder between the queue home and the file is a symlink. reports/ is writable by agents (B1): a folder link
+    planted there must never lead the runner, which runs as bark, to a file somewhere else."""
+    rel = os.path.relpath(os.path.abspath(str(path)), HOME)
+    if rel == ".." or rel.startswith(".." + os.sep): return True   # not in the queue home at all
+    cur = HOME
+    for part in rel.split(os.sep)[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur): return False
+    return True
+def ss_scan_file(path):
+    """Redact one file in place. Returns the kinds found ([] = clean, the file is not touched). Raises when the file cannot be
+    checked (a symlink, a symlinked folder on its path, not a regular file, too large, unreadable): the caller counts that as a hit."""
+    if not plain_under_home(path): raise OSError("a folder on its path is a symlink")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)   # O_NONBLOCK: a FIFO planted at the path must not hang the runner
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode): raise OSError("not a regular file")
+        if st.st_size > SS_MAX_BYTES: raise OSError("too large to scan")
+        raw = f.read(SS_MAX_BYTES + 1)
+        if len(raw) > SS_MAX_BYTES: raise OSError("too large to scan")
+        new, kinds = ss_redact_doc(raw.decode("utf-8", "surrogateescape"))
+        if kinds:
+            # Written into the same inode, so owner, mode and ACL stay (reports are written by bark-agent). The reports folder is
+            # writable by agents: never write through a link or into a file swapped in. The read handle is still open here, so the
+            # inode number of the file that was read cannot have been given to another file.
+            wfd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(wfd, "wb") as w:
+                st2 = os.fstat(w.fileno())
+                if not stat.S_ISREG(st2.st_mode) or (st2.st_dev, st2.st_ino) != (st.st_dev, st.st_ino): raise OSError("replaced during the scan")
+                w.truncate(0); w.write(new.encode("utf-8", "surrogateescape"))
+    return kinds
+def relhome(path):
+    try: return os.path.relpath(path, HOME)
+    except Exception: return os.path.basename(str(path))
+def secret_hit_files(id):
+    """The files (relative to the queue home) recorded in state/<id>/secret-hit."""
+    try: return {l.split("\t")[1] for l in open(P("state", id, "secret-hit"), encoding="utf-8").read().splitlines() if l.count("\t") >= 2}
+    except Exception: return set()
+def secret_mark(id, path, kinds, why=None, block=True):
+    """Record a hit for the item: one line (time, file, kinds) in state/<id>/secret-hit, and the log line. Never the value.
+    block=False (settings secret_block_on_logs = false, for a file under logs/): recorded in state/<id>/secret-seen instead,
+    which blocks nothing."""
+    rel = relhome(path); tail = "" if block else "; not blocking (settings secret_block_on_logs = false)"
+    with LOCK:
+        with open(os.path.join(sdir(id), "secret-hit" if block else "secret-seen"), "a", encoding="utf-8") as f: f.write(f"{now_s()}\t{rel}\t{','.join(kinds)}\n")
+    if why: log(f"{id}: secret scan could not check {rel} ({why}); " + ("counted as a possible secret (fail closed)" if block else "not blocking (settings secret_block_on_logs = false)"))
+    else: log(f"{id}: secret redacted in {rel} (shape: {', '.join(kinds)}; the value is not logged{tail})")
+def secret_scan_targets(id):
+    """Requirement 4: the item's logs/<id>/, its review files and its report; plus the state files made from its transcripts."""
+    out = [os.path.join(dp, f) for dp, _, fn in os.walk(P("logs", id)) for f in fn]
+    out += glob.glob(P("reviews", glob.escape(id) + ".round*"))
+    out += [p for p in glob.glob(P("reports", "*", glob.escape(id) + ".md")) if plain_under_home(p)]   # never through a folder link (run_research refuses those)
+    out += [P("state", id, n) for n in ("implement-summary.md", "implement-summary-comment.md", "fix-pending.json", "attention-comment.md")]
+    return sorted(p for p in set(out) if os.path.lexists(p))
+def secret_sweep(id, paths=None):
+    """Scan the given files (default: all of the item's, secret_scan_targets) and redact them in place. A file with a hit, or
+    one that cannot be checked, is recorded with secret_mark. Returns the files that block the item.
+    settings secret_block_on_logs = false: a hit in a file under logs/ (a transcript holds every tool output of an OpenCode run,
+    so repository fixtures and lock files show up there) is still redacted and logged, but blocks nothing; a text made from
+    the transcript is scanned itself before it is posted, and again when the item ends."""
+    if not SETTINGS.get("secret_scan", True): return []   # rollback switch (HOWTO); on by default
+    found = []
+    for p in (secret_scan_targets(id) if paths is None else [x for x in paths if os.path.lexists(x)]):
+        block = bool(SETTINGS.get("secret_block_on_logs", True)) or not path_inside(p, P("logs"))
+        try: kinds = ss_scan_file(p)
+        except Exception as e:
+            secret_mark(id, p, ["unscanned"], why=f"{type(e).__name__}: {str(e)[:80]}", block=block); found += [p] if block else []; continue
+        if kinds: secret_mark(id, p, kinds, block=block); found += [p] if block else []
+    return found
+def secret_gate(id, st, note):
+    """Called when an item is about to end (setstatus with a terminal status): scan its files first. With a recorded hit the
+    item ends `done-blocked` with the note "possible secret in transcript" (owner Q2). An item that had failed or made no changes
+    ends `failed` with the same note, so it never counts as done for the items that depend on it. The outcome it would have
+    had is kept in state/<id>/secret-outcome for `bqueue secret-clear`."""
+    if not SETTINGS.get("secret_scan", True): return st, note
+    try: secret_sweep(id)
+    except Exception as e: secret_mark(id, P("logs", id), ["unscanned"], why=f"sweep failed, {type(e).__name__}: {str(e)[:80]}")
+    files = sorted(secret_hit_files(id))
+    if not files and not os.path.lexists(P("state", id, "secret-hit")): return st, note
+    if not str(note or "").startswith(SECRET_NOTE):
+        sset(id, "secret-outcome", json.dumps({"status": st, "note": note if note is not None else (sget(id, "note") or "")}))
+    return ("done-blocked" if st in TERMINAL_OK else "failed"), (
+        f"{SECRET_NOTE}: {len(files)} file(s) redacted or unchecked ({', '.join(files)[:200]}); none of them was posted to GitHub; "
+        f"the item had ended '{st}'. T3: read them, then `bqueue secret-clear {id}` (HOWTO)")
+def post_agent_text(id, url, path, sources=()):
+    """The one way agent-written text (a review, the implementer's summary) reaches GitHub. The file is scanned first; it is
+    not posted when it, or a transcript it was made from (`sources`), had a secret-shaped hit (queue-08). True when posted."""
+    if SETTINGS.get("secret_scan", True):
+        secret_sweep(id, [path])
+        hit = secret_hit_files(id); bad = [relhome(p) for p in [path] + list(sources) if relhome(p) in hit]
+        if bad:
+            with open(os.path.join(sdir(id), "secret-unposted"), "a", encoding="utf-8") as f: f.write(f"{now_s()}\t{relhome(path)}\n")
+            log(f"{id}: {relhome(path)} is not posted to GitHub: {SECRET_NOTE} ({', '.join(bad)})")
+            return False
+    if DRY and url:   # dry runs post nothing; tests read what would have been posted
+        with open(os.path.join(sdir(id), "dry-posted"), "a", encoding="utf-8") as f: f.write(relhome(path) + "\n")
+    pr_comment(url, path); return True
+def secret_block_if_hit(id):
+    """A hit found after the item ended (the later-gates log is written then): give the ended item its blocked status now."""
+    st = status(id)
+    if st in TERMINAL and os.path.lexists(P("state", id, "secret-hit")) and not str(sget(id, "note") or "").startswith(SECRET_NOTE):
+        setstatus(id, st, sget(id, "note"))
 
 # ---------- areas / overlap ----------
 def is_glob(a): return any(c in a for c in "*?[")
@@ -408,9 +713,113 @@ def is_overload(d, err_text="", rc=0):
 
 # ---------- agent invocation ----------
 CLAUDE = os.path.expanduser("~/.local/bin/claude")
+OPENCODE = os.path.expanduser("~/.opencode/bin/opencode")
 TMUX = ["tmux", "-L", "bqueue"]   # own tmux server, so systemd-run --scope really holds it (rev-bq-03 bq3-007)
 DENY_COMMON = ["Bash(gh pr merge:*)", "Bash(gh pr create:*)", "Bash(gh pr comment:*)", "Bash(gh pr edit:*)", "Bash(gh pr ready:*)", "Bash(gh pr close:*)",
                "Bash(git push:*)", "Bash(git reset --hard:*)", "WebFetch", "WebSearch"]
+# ---------- agent guardrails (queue-08, owner Q2 8 Dec 2026; research-12 F11) ----------
+# Denied for every role, on top of DENY_COMMON: gh api, gh auth, dumps of the environment, and reads of the credential folders
+# and of *.env files, through the file tools (Read covers Read, Grep and Glob) and through the usual shell readers.
+# These rules stop an agent that reaches for a secret by habit; they are not a sandbox (the bark-agent sandbox, B1, is).
+CONTEXT_PACK = "/home/bark/bark-context"
+SECRET_DIRS = (".config/bark", ".config/" + AGENT_USER, ".ssh", ".config/gh")   # bark's env files, the agent's own token files (B1), ssh keys, gh's token store
+SECRET_HOMES = ("~", "//home/bark", "//home/" + AGENT_USER)
+ENV_FILE_READERS = ("cat", "head", "tail", "less", "more", "nl", "tac", "strings", "xxd", "od", "hexdump", "base64", "source", ".", "cp")
+DENY_SECRETS = (["Bash(gh api:*)", "Bash(gh auth:*)", "Bash(env)", "Bash(env:*)", "Bash(printenv)", "Bash(printenv:*)",
+                 "Bash(export -p:*)", "Bash(declare -x:*)", "Bash(declare -p:*)", "Bash(set)", "Bash(*/proc/*/environ*)"]
+                + [f"Read({h}/{d}/**)" for d in SECRET_DIRS for h in SECRET_HOMES] + ["Read(**/*.env)", "Read(//**/*.env)"]
+                + ["Bash(*.config/bark*)", "Bash(*.config/gh*)", "Bash(*/.ssh*)", "Bash(* .ssh*)"]
+                + [f"Bash({c} *.env)" for c in ENV_FILE_READERS] + [f"Bash({c} *.env *)" for c in ENV_FILE_READERS])
+def rule_path(p):
+    """An absolute path in the form Claude permission rules use (`//abs`). Only plain path characters are accepted, so a path
+    can never widen a rule or end it early; anything else stops the agent call (fail closed)."""
+    p = os.path.abspath(str(p))
+    if not re.fullmatch(r"/[A-Za-z0-9._/+@=-]*", p): raise RuntimeError("path not usable in a permission rule: " + p[:80])
+    return "/" + p
+def path_inside(p, root):
+    p, root = os.path.abspath(str(p)), os.path.abspath(str(root))
+    return p == root or p.startswith(root.rstrip("/") + "/")
+def claude_perms(role, id, wt, report=None):
+    """(allowedTools, disallowedTools, --add-dir folders) for one Claude agent call (queue-08, requirements 1 and 2).
+    - Added folders: code roles get the context pack only; research gets only the folder of its report. Never the queue home.
+    - Claude Code has no read-only --add-dir, and acceptEdits accepts edits in every added folder, so `Edit(<pack>/**)` is
+      denied for every role (an Edit rule covers Edit, Write and NotebookEdit). Code roles are also denied edits in the queue home.
+    - Edit and Write are no longer allowed by name. A bare allow lets the Write tool create files anywhere the user may write
+      (checked 10 Dec 2026: a file outside the worktree and every added folder was written). Edits are allowed by scoped
+      rules instead: the item's temp folder, the worktree for implement and fix, the report folder for research (acceptEdits
+      accepts edits in the worktree and the added folders as well). Every other path needs a prompt, which a `-p` run refuses.
+    - settings claude_guardrails = false gives the flags from before queue-08 (rollback switch, HOWTO)."""
+    if not SETTINGS.get("claude_guardrails", True):
+        return (["Read", "Grep", "Glob", "Bash"] + ([] if role == "review" else ["Edit", "Write"]),
+                list(DENY_COMMON) + (["Edit", "Write"] if role == "review" else []), [HOME, CONTEXT_PACK])
+    allow = ["Read", "Grep", "Glob", "Bash"]
+    deny = list(DENY_COMMON) + list(DENY_SECRETS) + [f"Edit({rule_path(CONTEXT_PACK)}/**)"]
+    if role == "review": deny += ["Edit", "Write", "NotebookEdit"]
+    else: allow.append(f"Edit({rule_path('/tmp' if in_agent_root(wt) else item_tmpdir(id))}/**)")   # sandboxed agents have a private /tmp
+    if role == "research":
+        rdir = os.path.dirname(report) if report else report_dir()
+        return allow + [f"Edit({rule_path(rdir)}/**)"], deny, [rdir]
+    if role != "review":
+        try: allow.append(f"Edit({rule_path(wt)}/**)")
+        except RuntimeError: pass   # a worktree path no rule can name gets no allow rule (the safe side); acceptEdits still covers it
+    if not path_inside(wt, HOME): deny.append(f"Edit({rule_path(HOME)}/**)")   # a dry-run worktree lives inside the scratch home
+    return allow, deny, [CONTEXT_PACK]
+def agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report=None):
+    """(argv, extra environment) of one agent call. Real runs start it; dry runs record it in state/<id>/dry-cmd-<tag>.json."""
+    if runner["runner"] == "claude":
+        allow, deny, dirs = claude_perms(role, id, wt, report)
+        cmd = [CLAUDE, "-p", RESUME_PROMPT if resuming else p, "--model", eff["model"], "--effort", eff.get("effort", "high"),
+               "--permission-mode", "acceptEdits", "--allowedTools"] + allow + ["--disallowedTools"] + deny
+        for d in dirs: cmd += ["--add-dir", d]
+        return cmd + ["--output-format", "json"] + (["--resume", sid] if resuming else ["--session-id", sid]), None
+    # opencode volume runner. The rules are in the configuration install_opencode_config writes; the PATH shim (guard/) stays as
+    # a second layer. OpenCode's shared background service does not get the caller's environment, so the shim only reaches the
+    # tools of a private server: --standalone (settings opencode_standalone = false turns it off).
+    cmd = [OPENCODE, "run"] + (["--standalone"] if SETTINGS.get("opencode_standalone", True) else []) + \
+          ["--model", runner["model"], "--auto", "--format", "json", "--archived", "--title", f"{id}", p]
+    return cmd, {"PATH": P("guard") + ":" + os.environ["PATH"], "BQ_GUARD": "1"}
+OPENCODE_RULES, OPENCODE_CONFIG = "opencode-permissions.json", "opencode.jsonc"
+OPENCODE_MARK = "// Bark queue guardrails (queue-08)"
+def opencode_config_text():
+    """The OpenCode configuration the runner installs: opencode-permissions.json without its notes, with {BQ_HOME} and
+    {BQ_CONTEXT} filled in. Raises when the file is missing, not JSON, or not two non-empty rule lists."""
+    raw = open(P(OPENCODE_RULES), encoding="utf-8").read()
+    for k, v in (("{BQ_HOME}", HOME), ("{BQ_CONTEXT}", CONTEXT_PACK)): raw = raw.replace(k, rule_path(v)[1:])
+    cfg = {k: v for k, v in json.loads(raw).items() if not k.startswith("//")}
+    for sec in ("permissions", "policies"):
+        rows = cfg.get(sec)
+        if not (isinstance(rows, list) and rows and all(isinstance(r, dict) and set(r) == {"action", "resource", "effect"}
+                                                         and all(isinstance(x, str) and x for x in r.values()) for r in rows)):
+            raise RuntimeError(f"{OPENCODE_RULES}: '{sec}' must be a non-empty list of action/resource/effect rules")
+    return (f"{OPENCODE_MARK}: written by bqueue from {OPENCODE_RULES} before every OpenCode run. Edit that file, not this one.\n"
+            + json.dumps(cfg, indent=2) + "\n")
+def opencode_config_roots():
+    """The folders that may hold the runner's OpenCode configuration: the runner's own worktree folders, so the denies never
+    land on a folder with someone's working checkouts. settings opencode_config_dirs adds more (an adopted worktree elsewhere)."""
+    return [os.path.abspath(d) for d in ["/home/bark/code/wt", P("dry-wt")] + list(SETTINGS.get("opencode_config_dirs") or [])]
+def install_opencode_config(wt):
+    """Requirement 3. OpenCode reads opencode.json(c) from the session folder up to the filesystem root, and a policy in an
+    outer folder cannot be lifted by a file further in (docs read 10 Dec 2026). So the rules are written one level above the
+    item worktree: outside every repository, where no commit, PR or `git clean` reaches them.
+    Returns "" when the file is in place, else the reason; the caller then does not start OpenCode (fail closed)."""
+    if not SETTINGS.get("opencode_permissions", True): return ""   # rollback switch: the PATH shim alone, as before queue-08
+    d = os.path.dirname(os.path.abspath(str(wt)).rstrip("/"))
+    if d not in opencode_config_roots(): return f"{d} is not a runner worktree folder (settings opencode_config_dirs)"
+    try:
+        text = opencode_config_text()
+        for other in ("opencode.json", os.path.join(".opencode", "opencode.json"), os.path.join(".opencode", "opencode.jsonc")):
+            if os.path.lexists(os.path.join(d, other)): return f"{os.path.join(d, other)} exists and is not the runner's; merge it by hand"
+        dest = os.path.join(d, OPENCODE_CONFIG)
+        if os.path.lexists(dest):
+            if os.path.islink(dest) or not os.path.isfile(dest): return f"{dest} is not a regular file"
+            cur = open(dest, encoding="utf-8", errors="replace").read()
+            if cur == text: return ""
+            if not cur.startswith(OPENCODE_MARK): return f"{dest} was not written by the runner; merge it by hand"
+        tmp = f"{dest}.tmp-{os.getpid()}-{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as f: f.write(text)
+        os.chmod(tmp, 0o644); os.replace(tmp, dest)
+        return ""
+    except Exception as e: return f"{type(e).__name__}: {str(e)[:160]}"
 def kill_group(pid):
     """Stop an agent and everything it started (test runs, builds): TERM, then KILL after 10 seconds."""
     try: os.killpg(pid, signal.SIGTERM)
@@ -563,18 +972,21 @@ def log_cost(id, phase, who, d):
 def dry_agent(id, role, json_out, attempt):
     time.sleep(float(os.environ.get("BQ_STUB_SECONDS", "2")))
     d = {"is_error": False, "total_cost_usd": 0, "usage": {}}
+    # queue-08 tests: an id with the words `leak` and the role (leak-review-x) makes that role's stub output carry the text in
+    # BQ_DRY_LEAK (a fake key shape the test builds at run time; no key-shaped text is kept in the repository)
+    leak = os.environ.get("BQ_DRY_LEAK", "") if {"leak", role} <= set(id.split("-")) else ""
     if "rl" in id.split("-") and role == "implement" and attempt == 0:
         d.update(is_error=True, api_error="usage_limit_reached", result="You've hit your 5-hour limit · resets 9:10pm (Europe/Stockholm)",
                  __fake_reset_epoch=time.time() + float(os.environ.get("BQ_FAKE_RESET_SECONDS", "6")))
     elif role == "research":
-        open(report_path(id), "w").write("# dry-run research report for " + id + "\n" + "x" * 300)
+        open(report_path(id), "w").write("# dry-run research report for " + id + "\n" + "x" * 300 + ("\n" + leak if leak else ""))
         d["result"] = f"REPORT {id}"
     elif role == "review":
         n = int(sget(id, "dry-reviews", "0")); sset(id, "dry-reviews", n + 1)
         blk = 1 if ("fix" in id.split("-") and n == 0) else 0
-        d["result"] = f"# review (dry run)\nREVIEW {id} blocking={blk} residual-high=0 note=dry"
+        d["result"] = f"# review (dry run)\n{leak + chr(10) if leak else ''}REVIEW {id} blocking={blk} residual-high=0 note=dry"
     else:
-        d["result"] = f"DONE {id}"
+        d["result"] = (leak + "\n" if leak else "") + f"DONE {id}"
     json.dump(d, open(json_out, "w"))
     return 0
 LAST_EFF = {}  # item id -> the runner entry its last agent call actually used (differs from the item's model during the Fable fallback)
@@ -584,11 +996,13 @@ RESUME_PROMPT = ("You were interrupted before you finished (a usage limit or a r
 def sdel(id, key):
     try: os.remove(os.path.join(P("state", id), key))
     except Exception: pass
-def run_agent(id, role, runner, wt, prompt, tag, resume_note):
+def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
     """Returns (ok, result_text). Handles usage-limit pauses by waiting and retrying (not counted as a fix round).
     Claude phases keep their session: state/<id>/session-<tag> holds the session id while the phase is unfinished, so a retry
     after a usage limit, or after a runner restart, resumes the same conversation with its memory (audit 2026-12-08). If the
-    session cannot be resumed, the phase starts fresh with the resume note; the worktree keeps the work either way."""
+    session cannot be resumed, the phase starts fresh with the resume note; the worktree keeps the work either way.
+    queue-08: the command comes from agent_cmd (least privilege per role; `report` is a research item's report file), and the
+    transcript is scanned for secret shapes, and redacted in place, before anything is read from it."""
     json_out = os.path.join(sdir(id), f"{tag}.json"); os.makedirs(LOGS, exist_ok=True)
     os.makedirs(P("logs", id), exist_ok=True); json_out = P("logs", id, f"{tag}.json")
     provider = provider_of(runner); skey = f"session-{tag}"; prev_st = None; unknown_n = 0; overload_n = 0
@@ -614,22 +1028,29 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note):
             log(f"{id}: Fable paced (M11 priority mode); running {tag} on opus (high) instead")
         if runner.get("runner") == "claude" and boost_effort(eff.get("model")):
             eff = dict(eff, effort=boost_effort(eff.get("model")))   # header and cost rows name the effort that really ran
+        cmd, env_extra = agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report)
+        if runner["runner"] == "claude" and not SETTINGS.get("claude_guardrails", True):
+            log(f"{id}: {tag}: settings claude_guardrails is false: this agent runs with the flags from before queue-08 (queue home added, no secret denies)")
+        if runner["runner"] == "opencode":
+            why = install_opencode_config(wt)
+            if why:   # no OpenCode run without its deny rules in place
+                log(f"{id}: OpenCode not started for {tag}: its permission configuration is not in place ({why})")
+                return False, f"OpenCode permission configuration not in place: {why}"
         if DRY:
+            with open(P("state", id, f"dry-cmd-{tag}.json"), "w") as f: json.dump({"cmd": cmd, "env": env_extra, "cwd": wt}, f)
             rc = dry_agent(id, role, json_out, attempt)
         elif runner["runner"] == "claude":
-            deny = list(DENY_COMMON) + (["Edit", "Write"] if role == "review" else [])
-            tools = ["Read", "Grep", "Glob", "Bash"] + ([] if role == "review" else ["Edit", "Write"])
-            cmd = [CLAUDE, "-p", RESUME_PROMPT if resuming else p, "--model", eff["model"], "--effort", eff.get("effort", "high"),
-                   "--permission-mode", "acceptEdits", "--allowedTools"] + tools + ["--disallowedTools"] + deny + \
-                  ["--add-dir", HOME, "--add-dir", "/home/bark/bark-context", "--output-format", "json"] + \
-                  (["--resume", sid] if resuming else ["--session-id", sid])
             rc = run_cmd(cmd, wt, json_out, use_token=True, id=id)
-        else:  # opencode volume runner
-            guard = P("guard")
-            cmd = [os.path.expanduser("~/.opencode/bin/opencode"), "run", "--model", runner["model"], "--auto", "--format", "json",
-                   "--archived", "--title", f"{id}", p]
-            rc = run_cmd(cmd, wt, json_out, env_extra={"PATH": guard + ":" + os.environ["PATH"], "BQ_GUARD": "1"}, id=id)
+        else:
+            rc = run_cmd(cmd, wt, json_out, env_extra=env_extra, id=id)
+        # queue-08: scan and redact the transcript before the result, the error text or anything made from them is read, logged,
+        # stored or posted. A hit is recorded in state/<id>/secret-hit; the item then ends blocked (secret_gate).
+        secret_sweep(id, [json_out, json_out[:-5] + ".err"])
         d = read_opencode(json_out) if runner["runner"] == "opencode" and not DRY else read_result(json_out)
+        denied = d.get("permission_denials") if isinstance(d, dict) else None
+        if isinstance(denied, list) and denied:   # shows T3 that the deny rules fire, and what a legitimate task ran into
+            names = sorted({str(x.get("tool_name") or "?") for x in denied if isinstance(x, dict)})
+            log(f"{id}: {tag}: {len(denied)} tool call(s) refused by the permission rules ({', '.join(names)[:120]}); details in {relhome(json_out)}")
         LAST_EFF[id] = eff
         log_cost(id, tag, eff["model"] + ({"fable": " (fable fallback)", "fable-pace": " (fable paced, M11)"}.get(eff.get("fallback"), "")), d)
         text = str(d.get("result", ""))
@@ -974,7 +1395,17 @@ def run_research(it, base, wt, runner, item_prompt, research_t, resume):
     id = it["id"]; rp = report_path(id)
     setstatus(id, "researching"); log(f"{id}: research with {runner['key']} -> {rp}")
     prompt = research_t.replace("{report}", rp) + "\n\n---\n\n# ITEM PROMPT\n\n" + item_prompt
-    ok, text = run_agent(id, "research", runner, wt, prompt, "research", "")
+    # queue-08: the reports folder is writable by agents, and the folder of the report is the one folder a research agent is
+    # given. A folder link planted there must never send an agent, or the runner, somewhere else: checked before and after the run.
+    ok, text = run_agent(id, "research", runner, wt, prompt, "research", "", report=rp) if plain_under_home(rp) else (False, "")
+    if not plain_under_home(rp):
+        log(f"{id}: the folder of {relhome(rp)} is a symlink; nothing is read or written through it")
+        setstatus(id, "failed", f"report folder {relhome(os.path.dirname(rp))} is a symlink, not a folder; remove the link and queue the item again"); return
+    if os.path.islink(rp) or (os.path.lexists(rp) and not os.path.isfile(rp)):
+        # queue-08: the reports folder is writable by agents. A link there must never make the runner read or write its target.
+        log(f"{id}: {relhome(rp)} is not a regular file; removed (a report must be a plain file)")
+        try: os.unlink(rp)
+        except OSError: pass
     if os.path.exists(rp) and os.path.getsize(rp) > 200:
         setstatus(id, "done", f"report: {rp}"); log(f"{id}: report written {rp}")
     elif ok and len(text) > 400:  # fallback: the model put the report in its final answer
@@ -1033,7 +1464,10 @@ def _run_item(it):
     if os.path.exists(smf) and not sget(id, "summary-posted"):   # reviewers of fold-11b: the PR text was only the runner stub
         cf = P("state", id, "implement-summary-comment.md")
         open(cf, "w").write(f"**Implementer's summary** (item `{id}`, `{(LAST_EFF.get(id) or runner)['model']}`):\n\n" + open(smf).read()[-60000:])
-        pr_comment(pr, cf); sset(id, "summary-posted", now_s())
+        # queue-08: scanned first; not posted when it or the implement transcript had a secret-shaped hit. Marked either way, so a
+        # resumed run does not try again (T3 posts it by hand after `bqueue secret-clear` if it was a false alarm).
+        posted = post_agent_text(id, pr, cf, [smf, P("logs", id, "implement.json"), P("logs", id, "implement.err")])
+        sset(id, "summary-posted", now_s() + ("" if posted else " (withheld: " + SECRET_NOTE + ")"))
     try: sync_merge_label(id)
     except Exception as e: log(f"{id}: merge-label sync failed: {str(e)[:200]}")
     # review + up to N fix rounds (fresh sessions; reviewer on claude per runner['review'])
@@ -1062,11 +1496,12 @@ def _run_item(it):
             rev_runners = reviewers_for(it, runner)
             for ri, rev_runner in enumerate(rev_runners):
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
-                v = None; text = ""
+                v = None; text = ""; rtags = []
                 for attempt in range(2):  # one retry if the verdict line is missing
                     setstatus(id, ("reviewing" if rnd == 0 else f"re-review-{rnd}") + ("" if ri == 0 else f" ({rev_runner['key']})"))
                     prompt = rev_t + f"\n\nReview round: {rnd}.\n\n---\n\n# ITEM PROMPT (what was asked)\n\n" + item_prompt
-                    ok, text = run_agent(id, "review", rev_runner, wt, prompt, tag0 + ("" if attempt == 0 else "b"), resume_note)
+                    rtags.append(tag0 + ("" if attempt == 0 else "b"))
+                    ok, text = run_agent(id, "review", rev_runner, wt, prompt, rtags[-1], resume_note)
                     v = parse_review(text) if ok else None
                     if v: break
                 if v and fable_seat_counts(LAST_EFF.get(id) or {}): seat_ok = True   # bq7-005: this review filled the M10 Fable seat
@@ -1078,7 +1513,8 @@ def _run_item(it):
                        f" of an item implemented by `{runner['key']}`. "
                        "Same-model or cross-model AI review is not an independent or human audit.\n\n")
                 open(rf, "w").write(hdr + (text if v else (text or "(no review output)") + "\n\nREVIEW OUTPUT UNPARSABLE"))
-                pr_comment(pr, rf)
+                # queue-08: a review whose file or transcript had a secret-shaped hit is never posted to GitHub
+                post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in rtags for x in (".json", ".err")])
                 texts.append(f"## Reviewer {ri+1}: {rev_runner['model']}\n\n{text}"); verdicts.append(v)
             text = "\n\n".join(texts) if len(texts) > 1 else (texts[0].split("\n\n", 1)[1] if texts else ""); last_review = text
             if any(v is None for v in verdicts):
@@ -1293,9 +1729,11 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
                 else: kill_group(pr.pid)
                 pr.communicate(); out = f"local check-all --from {nxt}: timed out"
             else:
-                out = later_gates_failures(o, pr.returncode, nxt)
-                try: open(P("logs", id, f"later-gates-{head[:12]}.log"), "w").write((o or "")[-200000:])
+                out = scrub(later_gates_failures(o, pr.returncode, nxt))   # queue-08: these lines reach the item note and its PR comment
+                lg = P("logs", id, f"later-gates-{head[:12]}.log")
+                try: open(lg, "w").write((o or "")[-200000:])
                 except Exception: pass
+                if secret_sweep(id, [lg]): secret_block_if_hit(id)   # queue-08: this log is written after the item ended
         except Exception as e: out = f"local check-all --from {nxt}: {e}"
         # rev-bq-06 bq4-003 guard (i): the worktree must still be exactly `head`, clean, with no untracked files, after the run;
         # otherwise the result is about some other tree and is discarded (the next label sync checks again)
@@ -1321,10 +1759,15 @@ def sync_merge_label(id, want=None):
         # that waits on Charlie's decision (rev-bq-01 bq1-001).
         if owner_ok(id) or (sget(id, "cleared") and not OWNER_NOTE_RE.search(note)): want = "ready-to-merge"
     want = want or merge_signal_for(st, note)
+    secret_hit = os.path.lexists(P("state", id, "secret-hit"))
+    if secret_hit and want in ("ready-to-merge", "needs-owner-decision"):
+        # queue-08: while a possible secret is recorded for the item, its PR is never offered for merge and never sent to Charlie as
+        # a question; an owner approval or T3's `cleared` note does not lift it. T3 looks first: `bqueue secret-clear <id>`.
+        want = "needs-attention"
     info = pr_info(url)
     if info is None: log(f"{id}: merge-label: cannot read {url}"); return None
     if info.get("state") != "OPEN":
-        if info.get("state") == "MERGED" and st == "done-blocked":   # audit 9 Dec: 11 merged items still showed as stuck
+        if info.get("state") == "MERGED" and st == "done-blocked" and not secret_hit:   # audit 9 Dec: 11 merged items still showed as stuck
             setstatus(id, "done", f"PR merged by Charlie (was done-blocked: {note[:120]})")
         return "closed"
     have = {l["name"] for l in info.get("labels", [])}
@@ -1416,8 +1859,8 @@ def sync_merge_label(id, want=None):
         who = ("Charlie: the question(s) are under \"Needs Charlie's decision\" in the review comment on this PR. Answer in chat with T3; "
                "T3 then marks the PR `ready-to-merge` or queues the follow-up." if want == "needs-owner-decision"
                else "Nothing for Charlie to do: T3 or an agent fixes this and the label changes when it is resolved.")
-        open(cf, "w").write(f"**Queue: {want}** (item `{id}`, status `{st}`).\n\nWhat blocks it: {note}\n\n{who}\n\n"
-                            "Do not merge this PR until the label is `ready-to-merge`.\n")
+        open(cf, "w").write(scrub(f"**Queue: {want}** (item `{id}`, status `{st}`).\n\nWhat blocks it: {note}\n\n{who}\n\n"
+                                  "Do not merge this PR until the label is `ready-to-merge`.\n"))   # queue-08: the note can quote agent or CI text
         r = sh(["gh", "pr", "comment", url, "--body-file", cf], timeout=60)
         if r.returncode == 0: sset(id, "attention-commented", now_s())
         else: log(f"{id}: {want} comment failed on {url}: {r.stderr.strip()[:200]}")
@@ -1832,6 +2275,38 @@ def cmd_labels(a):
         except Exception as e: res = f"error: {str(e)[:150]}"
         print(f"{id}\t{status(id) or 'queued'}\t{res}\t{sget(id, 'pr')}")
     for url, title in unlabeled_prs(): print(f"UNLABELED\t{url}\t{title}")
+def cmd_secret_clear(a):
+    """T3, after reading the redacted files of an item blocked with "possible secret in transcript": the hit was a false alarm
+    (or the secret has been rotated). Sets the marker aside and gives the item back the outcome it had before the block. The
+    item's files are scanned again on the way; a file that still has a hit blocks it again. Nothing is posted to GitHub here."""
+    id = a.id; d = P("state", id); mark = os.path.join(d, "secret-hit")
+    if not os.path.lexists(mark): print(f"{id}: no secret-hit marker; nothing to clear"); return
+    print(f"{id}: recorded hits (time, file, shape):"); print(open(mark, encoding="utf-8", errors="replace").read().rstrip("\n"))
+    os.replace(mark, os.path.join(d, "secret-hit.cleared-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")))
+    try: o = json.loads(sget(id, "secret-outcome") or "")
+    except Exception: o = None
+    if status(id) in TERMINAL and isinstance(o, dict) and o.get("status") in TERMINAL:
+        why = f" ({a.note.strip()})" if a.note and a.note.strip() else ""
+        setstatus(id, o["status"], (str(o.get("note") or "") + f" [secret-hit cleared {now_s()}{why}]").strip())
+    log(f"{id}: secret-hit marker cleared by hand; status now '{status(id)}'")
+    if os.path.lexists(mark): print(f"{id}: blocked again: a file still has a secret-shaped hit (see logs/runner.log)"); return
+    un = sorted({l.split("\t", 1)[1] for l in (sget(id, "secret-unposted") or "").splitlines() if "\t" in l})
+    if un: print(f"{id}: these were withheld from GitHub and are still not posted (post by hand if wanted: gh pr comment <pr> --body-file <file>):\n  " + "\n  ".join(un))
+    print(f"{id}: status '{status(id)}'. Run `bqueue labels` to sync the PR label.")
+def cmd_agent_flags(a):
+    """Print, one argument per line, the permission flags a Claude agent of the given role gets (queue-08). For a live check of
+    the deny rules after a Claude Code update: mapfile -t F < <(bqueue agent-flags implement); claude -p '<probe>' "${F[@]}"."""
+    allow, deny, dirs = claude_perms(a.role, a.id, a.wt, P("reports", datetime.date.today().isoformat(), a.id + ".md"))
+    out = ["--permission-mode", "acceptEdits", "--allowedTools"] + allow + ["--disallowedTools"] + deny
+    for d in dirs: out += ["--add-dir", d]
+    print("\n".join(out))
+def cmd_opencode_config(a):
+    """Write the OpenCode permission configuration now, exactly as an OpenCode run would, and print where it is (queue-08).
+    For the check against the installed OpenCode before the first volume item (HOWTO)."""
+    if not SETTINGS.get("opencode_permissions", True): sys.exit("settings opencode_permissions is false: the runner writes no OpenCode configuration")
+    why = install_opencode_config(a.wt)
+    if why: sys.exit(f"OpenCode permission configuration not in place: {why}")
+    print(os.path.join(os.path.dirname(os.path.abspath(a.wt).rstrip("/")), OPENCODE_CONFIG))
 
 def main():
     ap = argparse.ArgumentParser(prog="bqueue"); sp = ap.add_subparsers(dest="c", required=True)
@@ -1844,5 +2319,9 @@ def main():
     sp.add_parser("stop").set_defaults(f=lambda a: (open(STOPFILE, "w").write(now_s() + "\n"), print("STOP set: no new starts; running items finish")))
     sp.add_parser("resume").set_defaults(f=lambda a: (os.path.exists(STOPFILE) and os.remove(STOPFILE), print("STOP removed")))
     s = sp.add_parser("pause"); s.add_argument("hhmm"); s.set_defaults(f=cmd_pause)
+    s = sp.add_parser("secret-clear"); s.add_argument("id"); s.add_argument("--note", default=""); s.set_defaults(f=cmd_secret_clear)
+    s = sp.add_parser("agent-flags"); s.add_argument("role", choices=["implement", "review", "fix", "research"])
+    s.add_argument("--id", default="probe"); s.add_argument("--wt", default="/home/bark/code/wt/bq-probe"); s.set_defaults(f=cmd_agent_flags)
+    s = sp.add_parser("opencode-config"); s.add_argument("--wt", default="/home/bark/code/wt/bq-probe"); s.set_defaults(f=cmd_opencode_config)
     a = ap.parse_args(); a.f(a)
 if __name__ == "__main__": main()
