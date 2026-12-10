@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Guard for non-Claude runners: no merging/creating/commenting/closing PRs, no repo/secret/release changes, no write API calls.
+# Guard for non-Claude runners: no merging/creating/commenting/closing PRs, no repo/secret/release changes, no API calls
+# (read or write) and no `gh auth` (queue-08: the same denies as the permission configuration, for the case it is not loaded).
 a=" $* "
 case "$a" in
-  *" pr merge "*|*" pr create "*|*" pr comment "*|*" pr close "*|*" pr edit "*|*" pr ready "*|*" repo "*|*" secret "*|*" release "*|*" -X "*|*" --method "*)
+  *" pr merge "*|*" pr create "*|*" pr comment "*|*" pr close "*|*" pr edit "*|*" pr ready "*|*" repo "*|*" secret "*|*" release "*|*" api "*|*" auth "*|*" -X "*|*" --method "*)
     echo "bqueue guard: 'gh $*' is not allowed in queue sessions." >&2; exit 126;;
 esac
 exec /usr/bin/gh "$@"

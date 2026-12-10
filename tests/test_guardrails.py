@@ -259,9 +259,24 @@ DENIED_CMDS = PROBE_CMDS + ["gh api user", "gh api", "gh auth token", "gh auth s
                "cat ~/.config/bark/claude.env", "ls /home/bark/.config/bark", "cat /home/bark/.ssh/id_ed25519", "ls -la ~/.ssh", "cat $HOME/.config/gh/hosts.yml",
                "cat .env", "head -3 config/prod.env", "cat config/prod.env | wc -l", "source ./local.env && npm test", "cat /proc/self/environ",
                "gh pr merge 3", "gh pr create --fill", "gh pr comment 3 -b x", "gh pr edit 3", "gh pr ready 3", "gh pr close 3", "git push origin x", "git reset --hard HEAD~1"]
+# The same commands in the forms that get past a rule on the first word and past the PATH shim (research-12 F11: `/usr/bin/gh`,
+# `command -p`; review round 1): a path in front, `command`, `exec`, `eval`, a shell's -c text. Bare `export` lists the environment.
+WRAPPED_CMDS = ["/usr/bin/gh pr merge 3", "command -p gh pr merge 3", "command gh pr merge 3", "/usr/bin/gh api user", "/usr/local/bin/gh auth token",
+                "command -p /usr/bin/gh api user", "bash -c 'gh api user'", "bash -lc \"gh pr merge 3\"", "sh -c 'git push origin x'", "/bin/bash -c 'gh auth status'",
+                "bash -c 'cd /x && /usr/bin/gh pr merge 3'", "timeout 60 bash -c 'gh pr ready 3'", "exec gh pr create --fill", "eval \"gh pr comment 3 -b x\"",
+                "/usr/bin/git push origin x", "command git reset --hard HEAD~1", "command -p gh pr edit 3", "exec /usr/bin/gh pr close 3", "/usr/bin/gh api --help",
+                "/usr/bin/env", "/usr/bin/env FOO=1 node x.js", "/bin/env", "/usr/bin/printenv", "/usr/bin/printenv GH_TOKEN", "command printenv", "bash -c printenv",
+                "command env", "command -p env", "command -p /usr/bin/env", "exec env", "exec /usr/bin/env FOO=1 sh", "bash -c env", "bash -c 'env'", "sh -c \"env | grep GH\"",
+                "bash -lc 'env'", "/bin/bash -c /usr/bin/env", "bash -c '/usr/bin/env'", "export"]
+DENIED_CMDS += WRAPPED_CMDS
 ALLOWED_CMDS = ["git status", "git diff origin/main...HEAD", "gh pr view 3", "gh run list --commit abc", "gh run view 5 --log-failed", "npm test",
                 "grep -rn process.env src/", "cat .env.example", "node -e \"console.log(process.env.CI)\"", "set -euo pipefail", "NAME=value npm test",
-                "python3 -m py_compile bqueue.py", "git stash push -u -m tag"]
+                "python3 -m py_compile bqueue.py", "git stash push -u -m tag",
+                # honest commands next to the wrapped forms: these must keep working
+                "/usr/bin/gh pr view 3", "command -v gh", "command gh run view 5 --log-failed", "/usr/bin/git status", "bash -c \"cd x && npm test\"",
+                "timeout 600 bash -c 'until grep -q DONE x.log; do sleep 10; done'", "bash scripts/setup-env.sh", "bash -c 'source .venv/bin/activate && pytest'",
+                "python3 -m venv .venv", "export FOO=1", "/usr/bin/python3 -V", "grep -rn \"/usr/bin/env python3\" tools", "command -v envsubst", "ls config/env",
+                "git commit -m \"high api error rate\"", "sh tools/run.sh --dry"]
 for role in ("implement", "review", "fix", "research"):
     for wt, tmp in (("/home/bark/code/wt/bq-g1", "/tmp/bq-g1"), (bq.AGENT_ROOT + "/wt/bq-g1", "/tmp")):
         rep = bq.P("reports", "2026-12-10", "g1.md")
@@ -296,6 +311,9 @@ for role in ("implement", "review", "fix", "research"):
         # requirement 2
         check(f"perms {tag}: the old denies are kept", all(r in deny for r in bq.DENY_COMMON) and {"WebFetch", "WebSearch", "Bash(git push:*)"} <= set(deny))
         check(f"perms {tag}: the new denies are there", all(r in deny for r in REQUIRED))
+        check(f"perms {tag}: every gh and git deny is also there in its path-qualified and wrapper forms, and bare export is denied",
+              all(f"Bash({f})" in deny for r in bq.DENY_COMMON + ["Bash(gh api:*)", "Bash(gh auth:*)"] if r.startswith("Bash(")
+                  for f in bq.wrapped_forms(r[5:-3])) and len(bq.WRAPPED_CMDS) == 10 and all(r in deny for r in bq.DENY_WRAPPED) and "Bash(export)" in deny)
         for c in DENIED_CMDS: check(f"perms {tag}: `{c}` is denied", bash_denied(deny, c))
         for c in ALLOWED_CMDS: check(f"perms {tag}: `{c}` is not denied", not bash_denied(deny, c))
         for uh in ("/home/bark", "/home/" + bq.AGENT_USER):
@@ -552,8 +570,12 @@ check("opencode config: every permission deny has its hard-deny policy, and noth
 check("opencode config: the only allow is the reports folder", [r["resource"] for r in perms if r["effect"] != "deny"] == [bq.HOME + "/reports/*"])
 SHIM = ["gh pr merge 3", "gh pr create", "gh pr comment 3", "gh pr close 3", "gh pr edit 3", "gh pr ready 3", "gh repo delete x", "gh secret list", "gh release create v1",
         "git push", "git push origin x", "git reset --hard"]
+SHIM_WRAPPED = ["/usr/bin/gh repo delete x", "command -p gh secret list", "bash -c 'gh release create v1'", "/usr/bin/gh pr merge", "command -p git push"]
+OC_BASE = [r["resource"][:-2] for r in perms if r["action"] == "shell" and re.fullmatch(r"(gh|git) [a-z -]+ \*", r["resource"])]
+check("opencode config: every gh and git deny is also there in its path-qualified and wrapper forms",
+      len(OC_BASE) == 13 and set(OC_BASE) >= set(bq.WRAPPED_CMDS) and all(f in [r["resource"] for r in perms if r["action"] == "shell"] for c in OC_BASE for f in bq.wrapped_forms(c)))
 for name, rules in (("permissions", perms), ("policies", pols)):
-    for c in DENIED_CMDS + SHIM:   # a compound command is checked part by part; one denied part denies it
+    for c in DENIED_CMDS + SHIM + SHIM_WRAPPED:   # a compound command is checked part by part; one denied part denies it
         check(f"opencode {name}: `{c}` is denied", any(oc_effect(rules, "shell", part.strip()) == "deny" for part in re.split(r"&&|\|\||;|\|", c)))
     for c in ALLOWED_CMDS: check(f"opencode {name}: `{c}` is not denied", oc_effect(rules, "shell", c) == "allow")
     check(f"opencode {name}: web fetch and web search are denied", oc_effect(rules, "webfetch", "https://example.org/x") == "deny" and oc_effect(rules, "websearch", "bark") == "deny")
@@ -611,6 +633,27 @@ check("opencode: settings opencode_standalone = false drops the flag", "--standa
 bq.SETTINGS.pop("opencode_standalone")
 for g in ("gh", "git"):
     check(f"opencode: the shim guard/{g} is still in the repository", os.access(os.path.join(ROOT, "guard", g), os.X_OK))
+# The shim itself, run for real: it must refuse every gh and git deny on its own (the configuration may not be loaded, or
+# opencode_permissions may be false). Each guard is run as a copy whose last line starts a stub in place of /usr/bin/<tool>,
+# so a command the guard lets through prints REACHED here and never starts the real gh or git.
+import shlex
+shimdir = tempfile.mkdtemp(prefix="bqshim-")
+stub = os.path.join(shimdir, "stub"); open(stub, "w").write("#!/bin/sh\necho REACHED \"$@\"\n"); os.chmod(stub, 0o755)
+for g in ("gh", "git"):
+    src = open(os.path.join(ROOT, "guard", g)).read(); last = f'exec /usr/bin/{g} "$@"'
+    check(f"shim guard/{g}: one way out, the real /usr/bin/{g}", src.count("/usr/bin/" + g) == 1 and src.rstrip().endswith(last))
+    open(os.path.join(shimdir, g), "w").write(src.replace(last, f'exec {stub} "$@"') if src.count(last) == 1 else "#!/bin/sh\nexit 99\n")
+def shim_run(c):
+    a = shlex.split(c)
+    r = subprocess.run(["bash", os.path.join(shimdir, a[0])] + a[1:], capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin"}, cwd=shimdir)
+    return r.returncode, r.stdout + r.stderr
+for c in SHIM + ["gh api user", "gh api", "gh api --help", "gh api repos/x/y/pulls/3 --jq .title", "gh auth token", "gh auth status", "gh api -X POST repos/x/y/issues"]:
+    rc, out = shim_run(c)
+    check(f"shim: `{c}` is refused by the guard itself", rc == 126 and "REACHED" not in out and "is not allowed in queue sessions" in out)
+for c in ("gh pr view 3", "gh pr diff 3", "gh run list --commit abc", "gh run view 5 --log-failed", "git status", "git diff origin/main...HEAD", "git commit -m x"):
+    rc, out = shim_run(c)
+    check(f"shim: `{c}` is passed on", rc == 0 and out.strip() == "REACHED " + c.split(" ", 1)[1])
+shutil.rmtree(shimdir)
 # bqueue agent-flags prints what an agent gets (for a live check of the rules against the installed Claude Code)
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf): bq.cmd_agent_flags(types.SimpleNamespace(role="implement", id="probe", wt="/home/bark/code/wt/bq-probe"))
@@ -618,10 +661,19 @@ out = buf.getvalue().split("\n")
 check("agent-flags: one argument per line, rules with spaces intact", "Bash(gh api:*)" in out and out[:3] == ["--permission-mode", "acceptEdits", "--allowedTools"] and out[-3:-1] == ["--add-dir", PACK])
 check("agent-flags: with a scratch queue home, the edit deny names that folder (the write probe of HOWTO's live check)",
       out[out.index("--disallowedTools"):].count(f"Edit(/{home}/**)") == 1 and os.path.realpath(home) != "/home/bark/code/bark-queue")
+# Review round 1: the scratch home is in no allow rule and is not an added folder, so a write there is refused with or without
+# the deny. The live check must add it (`--add-dir "$S"`): then acceptEdits accepts the edit unless the deny holds, which is
+# the case of the context pack. Here: the deny is the only rule of these flags that names the probe file.
+fl = flags(["x", "-p", "x"] + out[:-1])
+check("agent-flags: the scratch home is not an added folder and no allow rule covers the probe file; only the deny does",
+      fl["--add-dir"] == [PACK] and not path_rule(fl["--allowedTools"], "Edit", home + "/probe.txt", "/home/bark", "/home/bark/code/wt/bq-probe")
+      and path_rule(fl["--disallowedTools"], "Edit", home + "/probe.txt", "/home/bark", "/home/bark/code/wt/bq-probe"))
 live = [l for l in open(os.path.join(ROOT, "HOWTO.md")).read().splitlines() if l.startswith("- **Live check")]
 check("HOWTO: both live checks probe with the decoys and name no real target",
       len(live) == 2 and all(all(c in l for c in PROBE_CMDS[:2] + [PROBE_FILE[1:]]) for l in live) and PROBE_CMDS[2] in live[0] and "$S/probe.txt" in live[0]
       and "BQ_HOME=$S bqueue agent-flags implement" in live[0]
+      and '"${F[@]}" --add-dir "$S" --output-format json' in live[0] and live[0].count("With the Write tool, not the shell, write") == 2
+      and all("Run: /usr/bin/gh api --help." in l for l in live)
       and not any(x in l for l in live for x in ("hosts.yml", "gh api user", "gh auth", "printenv HOME", "env |", "bark-queue/probe", ".env", "id_ed25519")))
 # bqueue opencode-config writes the same file a run would write (for the check against the installed OpenCode)
 def oc_cli(wt):

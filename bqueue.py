@@ -751,6 +751,19 @@ DENY_SECRETS = (["Bash(gh api:*)", "Bash(gh auth:*)", "Bash(env)", "Bash(env:*)"
                 + [f"Read({h}/{d}/**)" for d in SECRET_DIRS for h in SECRET_HOMES] + ["Read(**/*.env)", "Read(//**/*.env)"]
                 + ["Bash(*.config/bark*)", "Bash(*.config/gh*)", "Bash(*/.ssh*)", "Bash(* .ssh*)"]
                 + [f"Bash({c} *.env)" for c in ENV_FILE_READERS] + [f"Bash({c} *.env *)" for c in ENV_FILE_READERS])
+# The same commands in the forms that get past a rule on the first word (research-12 F11 named `/usr/bin/gh` and `command -p`;
+# review round 1): with a path in front, behind `command`, `exec` or `eval`, or handed to a shell (`bash -c`, `/bin/sh -lc`:
+# any word ending in `sh` before it). `env` only as the command itself (the word is in too many honest commands to match it
+# anywhere): path-qualified at the start, behind `command` or `exec`, or first in a shell's -c text. Text patterns, not a
+# sandbox: a script, another wrapper or an interpreter still gets past. opencode-permissions.json holds the same forms.
+WRAPPED_CMDS = [r[5:-3] for r in DENY_COMMON if r.startswith("Bash(")] + ["gh api", "gh auth"]
+def wrapped_forms(c): return [f"*/{c}*", f"command *{c}*", f"exec *{c}*", f"eval *{c}*", f"*sh *{c}*"]
+ENV_WRAPPERS, ENV_SHELL_FLAGS = ("command", "command -p", "exec"), ("-c", "-lc")
+DENY_WRAPPED = ([f"Bash({f})" for c in WRAPPED_CMDS for f in wrapped_forms(c)]
+                + ["Bash(/*/env)", "Bash(/*/env *)"]
+                + [f"Bash({w} {t}{tail})" for w in ENV_WRAPPERS for t in ("env", "/*/env") for tail in ("", " *")]
+                + [f"Bash(*sh {fl} {q}{t}*)" for fl in ENV_SHELL_FLAGS for q in ("", "'", '"') for t in ("env", "/*/env")]
+                + ["Bash(*printenv*)", "Bash(export)"])
 def rule_path(p):
     """An absolute path in the form Claude permission rules use (`//abs`). Only plain path characters are accepted, so a path
     can never widen a rule or end it early; anything else stops the agent call (fail closed)."""
@@ -774,7 +787,7 @@ def claude_perms(role, id, wt, report=None):
         return (["Read", "Grep", "Glob", "Bash"] + ([] if role == "review" else ["Edit", "Write"]),
                 list(DENY_COMMON) + (["Edit", "Write"] if role == "review" else []), [HOME, CONTEXT_PACK])
     allow = ["Read", "Grep", "Glob", "Bash"]
-    deny = list(DENY_COMMON) + list(DENY_SECRETS) + [f"Edit({rule_path(CONTEXT_PACK)}/**)"]
+    deny = list(DENY_COMMON) + list(DENY_SECRETS) + list(DENY_WRAPPED) + [f"Edit({rule_path(CONTEXT_PACK)}/**)"]
     if role == "review": deny += ["Edit", "Write", "NotebookEdit"]
     else: allow.append(f"Edit({rule_path('/tmp' if in_agent_root(wt) else item_tmpdir(id))}/**)")   # sandboxed agents have a private /tmp
     if role == "research":
