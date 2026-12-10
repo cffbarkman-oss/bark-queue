@@ -272,19 +272,39 @@ def scrub(text):
     """text with secret-shaped spans redacted, for log lines and notes. Fails closed: never returns text it could not check."""
     try: return ss_redact(str(text))[0]
     except Exception as e: return f"(text withheld: secret scrub failed with {type(e).__name__})"
-def _ss_walk(o, kinds):
+def _ss_skipped(kind): return kind in (SETTINGS.get("secret_scan_skip_kinds") or [])   # the same switch ss_scan reads
+def _ss_bytes(o):
+    """The length of a decoded JSON list when it holds only integers 0-255 (true and false are not numbers), else 0."""
+    return len(o) if all(type(x) is int and 0 <= x <= 255 for x in o) else 0
+def _ss_walk(o, kinds, key=None):
     """A decoded JSON value with every string redacted. A string value under a credential-named key is redacted whole, as the
-    assignment rules would do on the JSON text."""
+    assignment rules would do on the JSON text. A list of numbers is no string, so the byte-array rule is applied to the decoded
+    list itself (review round 0: a keypair file, or a keypair in a JSON line, came through as clean): 64 byte values always
+    count, 32 only directly under a key-like name, as in the text rule. The list is replaced by the marker."""
     if isinstance(o, str):
         t, k = ss_redact(o); kinds.update(k); return t
-    if isinstance(o, list): return [_ss_walk(x, kinds) for x in o]
+    if isinstance(o, list):
+        n = _ss_bytes(o)
+        if ((n == 64 or (n == 32 and key is not None and SS_SEED_ASSIGN.search(unicodedata.normalize("NFKC", f'"{key}": '))))
+                and not _ss_skipped("byte-array")):
+            kinds.add("byte-array"); return _ss_marker(["byte-array"])
+        return [_ss_walk(x, kinds) for x in o]
     if isinstance(o, dict):
         out = {}
         for key, v in o.items():
             nk, kk = ss_redact(str(key)); kinds.update(kk)
-            nv = _ss_walk(v, kinds)
-            if isinstance(nv, str) and nv and len(nv) <= 8192 and not re.search(r"[\"'`\r\n]", nv + str(key)):
-                pk = {k for _, _, k in ss_scan(unicodedata.normalize("NFKC", f'"{key}": "{nv}"')) if k in SS_ASSIGN_KINDS}
+            nv = _ss_walk(v, kinds, str(key))
+            if isinstance(nv, str) and nv:
+                pk = set()
+                if len(nv) <= 8192 and not re.search(r"[\"'`\r\n]", nv + str(key)):
+                    pk = {k for _, _, k in ss_scan(unicodedata.normalize("NFKC", f'"{key}": "{nv}"')) if k in SS_ASSIGN_KINDS}
+                # A value the line above cannot write as one quoted value (it holds a quote, a backtick or a line break, or is
+                # long): the credential-name rule is applied to the decoded key and value directly, so such a password is
+                # redacted whole as well (review round 0)
+                elif (SS_CRED_NAME.search(_ss_camel(unicodedata.normalize("NFKC", str(key)).strip()))
+                      and _ss_literal(unicodedata.normalize("NFKC", nv), True)
+                      and not _ss_skipped("credential-assignment")):
+                    pk = {"credential-assignment"}
                 if pk: kinds.update(pk); nv = _ss_marker(pk)
             while nk in out: nk += "_"
             out[nk] = nv
@@ -308,7 +328,8 @@ def ss_redact_doc(text):
         if ln.lstrip()[:1] in ("{", "["):
             try: o = json.loads(ln)
             except Exception: o = None
-        if not isinstance(o, (dict, list)): block.append(ln); continue
+        # a line that is a bare list of 32 byte values stays text: whether it counts depends on the name on the line before it
+        if not isinstance(o, (dict, list)) or (isinstance(o, list) and _ss_bytes(o) == 32): block.append(ln); continue
         flush(); k = set(); new = _ss_walk(o, k)
         out.append(json.dumps(new) if k else ln); kinds.extend(x for x in sorted(k) if x not in kinds)
     flush()

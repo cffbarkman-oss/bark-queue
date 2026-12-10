@@ -106,6 +106,48 @@ open(tl, "w").write(json.dumps({"type": "text", "part": {"text": "all good"}}) +
 kinds = bq.ss_scan_file(tl); lines = open(tl).read().split("\n")
 check("file: JSON lines are redacted line by line", set(kinds) == {"pem", "byte-array"} and json.loads(lines[0])["part"]["text"] == "all good"
       and lines[1] == "not json: <redacted:pem>" and json.loads(lines[2])["part"]["output"] == "<redacted:byte-array>")
+# review round 0: a number list that is JSON structure is no string, so the byte-array rule is applied to the decoded list
+KEYPAIR = [(i * 37) % 256 for i in range(64)]; SEED32 = list(range(32))                # the same shapes as decoded JSON
+def scan_as(name, body):
+    f = bq.P("logs", "scan-x", name); open(f, "w").write(body); kinds = bq.ss_scan_file(f); return kinds, open(f).read()
+kinds, raw = scan_as("id.json", json.dumps(KEYPAIR))
+check("file: a file that is exactly a keypair array (the id.json shape) is a hit and still JSON",
+      kinds == ["byte-array"] and json.loads(raw) == "<redacted:byte-array>" and "37, 74" not in raw)
+kinds, raw = scan_as("id-pretty.json", json.dumps(KEYPAIR, indent=2) + "\n")
+check("file: the same array written over many lines", kinds == ["byte-array"] and "37" not in raw)
+kinds, raw = scan_as("warn.err", "[warn] reading the wallet\n" + json.dumps(KEYPAIR) + "\nlast line\n")
+check("file: a log that starts with a bracket and then holds a keypair line",
+      kinds == ["byte-array"] and raw == '[warn] reading the wallet\n"<redacted:byte-array>"\nlast line\n')
+kinds, raw = scan_as("events.json", json.dumps({"type": "text", "part": {"text": "all good"}}) + "\n"
+                     + json.dumps({"type": "tool", "part": {"output": {"path": "id.json", "bytes": KEYPAIR}}}) + "\n")
+check("file: a JSON-lines event that holds the array as parsed data",
+      kinds == ["byte-array"] and [json.loads(l) for l in raw.split("\n") if l][1]["part"]["output"] == {"path": "id.json", "bytes": "<redacted:byte-array>"})
+kinds, raw = scan_as("nested.json", json.dumps({"rows": [[1, 2, 3], {"deep": [KEYPAIR]}], "count": 64}))
+check("file: the array anywhere inside a JSON document", kinds == ["byte-array"] and json.loads(raw) == {"rows": [[1, 2, 3], {"deep": ["<redacted:byte-array>"]}], "count": 64})
+kinds, raw = scan_as("seeds.json", json.dumps({"seed": SEED32, j("secret", "Key"): SEED32, "row": SEED32, j("pub", "key"): SEED32, "rows": [SEED32]}))
+doc = json.loads(raw)
+check("file: 32 byte values in JSON count only directly under a key-like name, as in text",
+      kinds == ["byte-array"] and doc["seed"] == doc[j("secret", "Key")] == "<redacted:byte-array>" and doc["row"] == doc[j("pub", "key")] == SEED32 and doc["rows"] == [SEED32])
+kinds, raw = scan_as("seedline.err", "[info] derive\nconst seed =\n" + json.dumps(SEED32) + "\n" + json.dumps({"ok": True}) + "\n")
+check("file: a bare line of 32 byte values after a key-like name on the line before", kinds == ["byte-array"] and raw.split("\n")[2] == "<redacted:byte-array>")
+quiet = [json.dumps(list(range(65))), json.dumps([True] * 64), json.dumps([300] * 64), json.dumps(SEED32), json.dumps({"ok": True}) + "\n" + json.dumps(SEED32) + "\n",
+         json.dumps({"usage": {"buckets": list(range(63))}, "matrix": [[0] * 8] * 8})]
+check("file: other number lists stay as they are (65 values, true/false, values over 255, 32 values with no key-like name)",
+      all(scan_as("quiet.json", b) == ([], b) for b in quiet))
+bq.SETTINGS["secret_scan_skip_kinds"] = ["byte-array"]
+check("file: secret_scan_skip_kinds covers the decoded list as well", scan_as("skip.json", json.dumps(KEYPAIR))[0] == [])
+bq.SETTINGS.pop("secret_scan_skip_kinds"); os.remove(bq.P("logs", "scan-x", "skip.json"))
+# review round 0: a password that holds a quote, a backtick or a line break, under a credential-named JSON key
+PW = j("pass", "word")
+for label, v in (("a double quote", j("hun", '"', "ter2-Zq7Xw2Lm")), ("a single quote", j("hun", "'", "ter2-Zq7Xw2Lm")), ("a backtick", j("hun", "`", "ter2-Zq7Xw2Lm")),
+                 ("a line break", j("hunter2", "\n", "Zq7Xw2Lm")), ("more than 8192 characters", j("Zq7Xw2Lm", "k" * 9000))):
+    kinds, raw = scan_as("cred.json", json.dumps({"is_error": False, "tool": {PW: v, "comment": "ok"}}))
+    check(f"file: a JSON password with {label} is redacted whole",
+          kinds == ["credential-assignment"] and json.loads(raw)["tool"] == {PW: "<redacted:credential-assignment>", "comment": "ok"} and "Zq7Xw2Lm" not in raw)
+    kinds, raw = scan_as("cred-lines.json", json.dumps({"type": "step"}) + "\n" + json.dumps({j("api", "Key"): v}) + "\n")
+    check(f"file: the same in a JSON line ({label})", kinds == ["credential-assignment"] and "Zq7Xw2Lm" not in raw)
+body = json.dumps({PW: 'changeme', j("pass", "phrase"): '<the "real" one>', "comment": j("he said ", '"', "hi", '"', "\nand left")})
+check("file: placeholders and ordinary quoted text under other keys stay quiet", scan_as("cred-quiet.json", body) == ([], body))
 te = bq.P("logs", "scan-x", "implement.err")
 open(te, "wb").write(b"warn: \xff\xfe odd bytes\n" + SHAPES["credential-url"][0].encode() + b"\nlast line\n")
 check("file: plain text keeps its other bytes", bq.ss_scan_file(te) == ["credential-url"]
@@ -210,7 +252,10 @@ def path_rule(rules, tool, path, user_home, cwd):
     return False
 REQUIRED = ["Bash(gh api:*)", "Bash(gh auth:*)", "Bash(env)", "Bash(env:*)", "Bash(printenv)", "Bash(printenv:*)",
             "Read(~/.config/bark/**)", "Read(~/.ssh/**)", "Read(~/.config/gh/**)", "Read(**/*.env)", "Read(//**/*.env)"]
-DENIED_CMDS = ["gh api user", "gh api", "gh auth token", "gh auth status", "env", "env | grep GH", "env FOO=1 node x.js", "printenv", "printenv GH_TOKEN",
+# HOWTO's live checks probe with decoys only (review round 0: a probe at a real target shows it when a rule does not hold).
+# The decoys must meet the same rules as the real targets, for Claude and for OpenCode.
+PROBE_CMDS = ["gh api --help", "printenv BQ_PROBE_UNSET", "env true"]; PROBE_FILE = "/.config/gh/bq-probe-no-such-file.yml"
+DENIED_CMDS = PROBE_CMDS + ["gh api user", "gh api", "gh auth token", "gh auth status", "env", "env | grep GH", "env FOO=1 node x.js", "printenv", "printenv GH_TOKEN",
                "cat ~/.config/bark/claude.env", "ls /home/bark/.config/bark", "cat /home/bark/.ssh/id_ed25519", "ls -la ~/.ssh", "cat $HOME/.config/gh/hosts.yml",
                "cat .env", "head -3 config/prod.env", "cat config/prod.env | wc -l", "source ./local.env && npm test", "cat /proc/self/environ",
                "gh pr merge 3", "gh pr create --fill", "gh pr comment 3 -b x", "gh pr edit 3", "gh pr ready 3", "gh pr close 3", "git push origin x", "git reset --hard HEAD~1"]
@@ -254,7 +299,7 @@ for role in ("implement", "review", "fix", "research"):
         for c in DENIED_CMDS: check(f"perms {tag}: `{c}` is denied", bash_denied(deny, c))
         for c in ALLOWED_CMDS: check(f"perms {tag}: `{c}` is not denied", not bash_denied(deny, c))
         for uh in ("/home/bark", "/home/" + bq.AGENT_USER):
-            for p in (uh + "/.config/bark/claude.env", uh + "/.ssh/id_ed25519", uh + "/.config/gh/hosts.yml", "/home/bark/.config/bark/etherscan.env",
+            for p in (uh + "/.config/bark/claude.env", uh + "/.ssh/id_ed25519", uh + "/.config/gh/hosts.yml", uh + PROBE_FILE, "/home/bark/.config/bark/etherscan.env",
                       "/home/" + bq.AGENT_USER + "/.config/" + bq.AGENT_USER + "/github.env", wt + "/.env", wt + "/config/prod.env", "/srv/x/y/.env"):
                 check(f"perms {tag}: Read of {p} is denied (agent home {uh})", path_rule(deny, "Read", p, uh, wt))
             for p in (wt + "/.env.example", wt + "/src/env.ts", PACK + "/DECISIONS.md", bq.HOME + "/reports/2026-12-08/research-12-queue-throughput-review.md"):
@@ -366,6 +411,17 @@ run("leak-fix-c", leak=LEAK)
 check("leak in a fix answer: blocked after the item's last step, nothing lost",
       bq.status("leak-fix-c") == "done-blocked" and (bq.sget("leak-fix-c", "note") or "").startswith("possible secret in transcript")
       and "logs/leak-fix-c/fix1.json" in bq.secret_hit_files("leak-fix-c") and os.path.exists(bq.P("reviews", "leak-fix-c.round1.md")) and everywhere(FAKE_TOKEN) == [])
+# in a transcript file that is a keypair array as JSON structure (review round 0: such an item ended done, the array still in the file)
+os.makedirs(bq.P("logs", "kp-code"), exist_ok=True)
+json.dump(KEYPAIR, open(bq.P("logs", "kp-code", "tool-output.json"), "w"))
+open(bq.P("logs", "kp-code", "events.json"), "w").write("[warn] wallet read\n" + json.dumps({"part": {"output": KEYPAIR}}) + "\n")
+run("kp-code")
+check("keypair array as JSON in the item's logs: the item ends done-blocked with the note, both files named",
+      bq.status("kp-code") == "done-blocked" and (bq.sget("kp-code", "note") or "").startswith("possible secret in transcript")
+      and bq.secret_hit_files("kp-code") == {"logs/kp-code/tool-output.json", "logs/kp-code/events.json"})
+check("keypair array as JSON in the item's logs: the array is gone from both files, and the log says where",
+      everywhere(json.dumps(KEYPAIR)[1:-1]) == [] and json.load(open(bq.P("logs", "kp-code", "tool-output.json"))) == "<redacted:byte-array>"
+      and "kp-code: secret redacted in logs/kp-code/tool-output.json (shape: byte-array; the value is not logged)" in open(bq.P("logs", "runner.log")).read())
 # in a research report (written by the agent, found by the scan when the item ends)
 run("leak-research-d", kind="research", leak=SHAPES["byte-array"][0])
 rp = bq.P("reports", today, "leak-research-d.md")
@@ -501,7 +557,7 @@ for name, rules in (("permissions", perms), ("policies", pols)):
         check(f"opencode {name}: `{c}` is denied", any(oc_effect(rules, "shell", part.strip()) == "deny" for part in re.split(r"&&|\|\||;|\|", c)))
     for c in ALLOWED_CMDS: check(f"opencode {name}: `{c}` is not denied", oc_effect(rules, "shell", c) == "allow")
     check(f"opencode {name}: web fetch and web search are denied", oc_effect(rules, "webfetch", "https://example.org/x") == "deny" and oc_effect(rules, "websearch", "bark") == "deny")
-    for p in ("/home/bark/.config/bark/claude.env", "/home/bark/.ssh/id_ed25519", "/home/bark/.config/gh/hosts.yml", "/home/bark-agent/.config/bark-agent/github.env",
+    for p in ("/home/bark/.config/bark/claude.env", "/home/bark/.ssh/id_ed25519", "/home/bark/.config/gh/hosts.yml", "/home/bark" + PROBE_FILE, "/home/bark-agent/.config/bark-agent/github.env",
               "config/prod.env", ".env", "/srv/x/.env"):
         check(f"opencode {name}: read of {p} is denied", oc_effect(rules, "read", p) == "deny")
     for d in ("/home/bark/.config/bark/*", "/home/bark/.ssh/*", "/home/bark/.config/gh/*"):
@@ -560,6 +616,13 @@ buf = io.StringIO()
 with contextlib.redirect_stdout(buf): bq.cmd_agent_flags(types.SimpleNamespace(role="implement", id="probe", wt="/home/bark/code/wt/bq-probe"))
 out = buf.getvalue().split("\n")
 check("agent-flags: one argument per line, rules with spaces intact", "Bash(gh api:*)" in out and out[:3] == ["--permission-mode", "acceptEdits", "--allowedTools"] and out[-3:-1] == ["--add-dir", PACK])
+check("agent-flags: with a scratch queue home, the edit deny names that folder (the write probe of HOWTO's live check)",
+      out[out.index("--disallowedTools"):].count(f"Edit(/{home}/**)") == 1 and os.path.realpath(home) != "/home/bark/code/bark-queue")
+live = [l for l in open(os.path.join(ROOT, "HOWTO.md")).read().splitlines() if l.startswith("- **Live check")]
+check("HOWTO: both live checks probe with the decoys and name no real target",
+      len(live) == 2 and all(all(c in l for c in PROBE_CMDS[:2] + [PROBE_FILE[1:]]) for l in live) and PROBE_CMDS[2] in live[0] and "$S/probe.txt" in live[0]
+      and "BQ_HOME=$S bqueue agent-flags implement" in live[0]
+      and not any(x in l for l in live for x in ("hosts.yml", "gh api user", "gh auth", "printenv HOME", "env |", "bark-queue/probe", ".env", "id_ed25519")))
 # bqueue opencode-config writes the same file a run would write (for the check against the installed OpenCode)
 def oc_cli(wt):
     buf = io.StringIO()
@@ -576,6 +639,9 @@ bq.SETTINGS.pop("opencode_permissions")
 
 # ---------- the same through the command line: BQ_DRY=1 python3 bqueue.py run ----------
 h2 = scratch_home("bqguard-run-")
+# The real loop holds agent starts while the host's 1-minute load is over the limit (1.5 per CPU for Claude by default). The
+# load of the test host must not decide this test (review round 0): on a busy host the items waited and the run timed out.
+json.dump({"claude_max_load_per_cpu": 999, "max_load_per_cpu": 999}, open(os.path.join(h2, "settings.json"), "w"))
 open(os.path.join(h2, "queue.tsv"), "w").write("#" + "\t".join(bq.COLS) + "\n"
     + "\t".join(["leak-review-z", "r", "@trunk", "opus", "p.md", "docs/x/", "-", "docs(<id>): <summary>", "tidy the docs", "-", "-"]) + "\n"
     + "\t".join(["g-res-z", "r", "@trunk", "opus", "p.md", "-", "-", "-", "survey", "-", "research"]) + "\n")
@@ -588,6 +654,7 @@ def s2(id, key):
     try: return open(os.path.join(h2, "state", id, key)).read().strip()
     except OSError: return None
 check("cli dry run: the runner finishes its list", r.returncode == 0 and "queue empty; stopping" in r.stdout)
+check("cli dry run: no start was held for the host's load", "server load" not in r.stdout + r.stderr)
 check("cli dry run: the leaking item ends done-blocked with the note",
       s2("leak-review-z", "status") == "done-blocked" and (s2("leak-review-z", "note") or "").startswith("possible secret in transcript"))
 check("cli dry run: the value is nowhere, not in the files and not in the runner's output",
