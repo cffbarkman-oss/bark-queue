@@ -1,0 +1,2 @@
+#id	repo	base	model	prompt_file	areas	depends	commit_subject	title	adopt
+fold-14-review-r3b	bark-recon	@trunk	opus	fold-14-review-r3b.md	review-tests/,docs/review/	-	fix(<id>): <summary>	Fold #14 (Claude review of round3b) onto the trunk so it merges first (I8, P2)	/home/bark/code/wt/review-r3b|review/claude-r3b-2026-12	code

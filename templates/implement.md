@@ -13,3 +13,7 @@ Mandatory rules:
 - Finish with a short summary and the line: DONE {id}
 
 The task follows.
+
+Never amend, rebase, squash or otherwise rewrite a commit that is already in the branch; always add new commits (the runner never force-pushes, so a rewritten commit cannot be pushed).
+
+Waiting: never busy-wait (no `read -t N < /dev/zero`, no tight polling loops; each burns a full CPU core shared with other lanes). Run long commands in the foreground with a Bash timeout of up to 10 minutes. To wait for a file or log line, use `timeout 600 bash -c 'until grep -q PATTERN FILE; do sleep 10; done'`.

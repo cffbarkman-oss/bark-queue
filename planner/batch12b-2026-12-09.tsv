@@ -1,0 +1,2 @@
+rev-bq-04-runner-pr1-rereview	bark-queue	@trunk	opus	rev-bq-04-runner-pr1-rereview.md	bqueue.py,settings.json,HOWTO.md	-	-	Re-review bark-queue PR #1 after the rev-bq-03 fixes (pick Q1)	-	research
+ci-04-check-all-keep-going	bark-recon	@trunk	opus	ci-04-check-all-keep-going.md	scripts/check-all.mjs,scripts/ci-gate-summary.synthetic.test.mjs,docs/ci.md,docs/verification.md,docs/verification.json	-	ci(<id>): <summary>	CI runs every gate after a red one, so a known red gate stops hiding gates 40-80 (rev-bq-03 bq3-001)	-	code

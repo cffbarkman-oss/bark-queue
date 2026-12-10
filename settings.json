@@ -11,8 +11,8 @@
     10
   ],
   "max_fix_rounds": 2,
-  "rate_limit_max_retries": 8,
-  "agent_timeout_min": 300,
+  "rate_limit_max_retries": 48,
+  "agent_timeout_min": 180,
   "overlap_ignore_by_item": {
     "rf-*": [
       11,
@@ -26,14 +26,182 @@
     "ci-01-handoff-index-gate": [
       11,
       12
+    ],
+    "fold-*": [
+      "*"
+    ],
+    "gate-11b-*": [
+      11,
+      12
+    ],
+    "prot-*": [
+      11,
+      12
+    ],
+    "rpc-*": [
+      11,
+      12
+    ],
+    "spec-66-*": [
+      66
     ]
   },
-  "claude_slots": 3,
+  "claude_slots": 5,
   "opencode_slots": 4,
-  "max_load_per_cpu": 2.0,
+  "max_load_per_cpu": 1.0,
   "overlap_ignore_files": {
     "12": [
       "docs/audit/protected-changes.md"
     ]
+  },
+  "second_review": {
+    "gate-r1-*": "opus",
+    "gate-11-*": "opus",
+    "gate-g2-*": "opus",
+    "exec-01-*": "opus",
+    "exec-*": "opus",
+    "recovery-01-*": "opus",
+    "devnet-02-*": "opus",
+    "fold-12*": "opus",
+    "queue-*": "fable",
+    "fold-11*": "opus",
+    "gate-11b-*": "opus",
+    "gate-39b-*": "opus",
+    "gate-rows-*": "fable",
+    "prog-01-*": "opus",
+    "gate-licence-*": "fable",
+    "prot-01b-*": "opus",
+    "gate-11c-*": "opus",
+    "fold-14-*": "fable",
+    "spec-evm-venue-authority-watch": "fable",
+    "spec-entitlements-free-floor": "fable",
+    "secrets-03-*": "fable",
+    "pumpswap-01-*": "fable",
+    "oracle-01-*": "fable",
+    "prot-12-*": "fable",
+    "test-solana-01-*": "fable",
+    "exec-aud006-*": "fable",
+    "ledger-trade-witness-*": "fable",
+    "localnet-03-*": "fable",
+    "fold-14-r3b-waivers": "fable",
+    "gate-licence-r2": "fable",
+    "ci-04-check-all-keep-going": "fable",
+    "rev-bq-04-*": "fable",
+    "queue-10-trunk-baseline-cache": "fable",
+    "test-curve-01-executable-history": "fable",
+    "test-curve-02-graduation-replay": "fable",
+    "test-fees-01-consent-terminal-matrix": "fable",
+    "test-ledger-01-carry-terminal-recovery": "fable",
+    "test-ledger-02-global-replay-boundary": "fable",
+    "test-launch-01-claim-ownership": "fable",
+    "test-launch-02-rounding-properties": "fable",
+    "test-exec-01-order-state-resolution": "fable",
+    "test-exec-02-keeper-entry-contracts": "fable",
+    "test-pump-04-attribution-semantics": "fable",
+    "test-pump-02-quote-boundaries": "fable",
+    "secrets-01-scan-shape-coverage": "fable",
+    "ci-05-pr-node22-perf-trunk": "fable"
+  },
+  "claude_max_load_per_cpu": 1.5,
+  "overlap_ignore_running": [
+    "fold-*"
+  ],
+  "haiku_slots": 3,
+  "area_waivers": {
+    "rf-venue-quotes": {
+      "decision": "owner 8 Dec N1 (bark-recon #18)",
+      "paths": [
+        "docs/audit/protected-changes.md",
+        "docs/frontier-todos.md"
+      ]
+    },
+    "rf-programs-wallet": {
+      "decision": "owner 8 Dec N2 (bark-recon #20)",
+      "paths": [
+        "docs/review/attack-surface.md",
+        "packages/authenticity/test/claims.test.ts",
+        "review-tests/programs/",
+        "review-tests/wallet-authority/"
+      ]
+    },
+    "gate-11-commit-scope-by-areas": {
+      "decision": "owner 8 Dec A6 (gate 11)",
+      "paths": [
+        "docs/env.md",
+        "docs/review/attack-surface.md",
+        "docs/privacy-data-map.md"
+      ]
+    },
+    "fold-11b-sol-trunk-merge": {
+      "decision": "owner 9 Dec P1 (generator-only claims regeneration)",
+      "paths": [
+        "docs/claims.md"
+      ]
+    }
+  },
+  "fable_only": [
+    "rev-fable-*"
+  ],
+  "extra_area_rows": {
+    "gates-docs": "review-tests/gates-docs/,docs/review/",
+    "programs": "review-tests/programs/,docs/review/",
+    "web-embed-cli": "review-tests/web-embed-cli/,docs/review/",
+    "community-intel": "review-tests/community-intel/,docs/review/",
+    "server-api": "review-tests/server-api/,docs/review/",
+    "decoders": "review-tests/decoders/,docs/review/",
+    "execution": "review-tests/execution/,docs/review/",
+    "wallet-authority": "review-tests/wallet-authority/,docs/review/",
+    "money-ledger": "review-tests/money-ledger/,docs/review/",
+    "money-curve": "review-tests/money-curve/,docs/review/"
+  },
+  "known_trunk_red_gates": [
+    "protected-regions"
+  ],
+  "worktree_keep_days": 7,
+  "etherscan_items": [
+    "res-evm-*",
+    "res-base-*",
+    "res-bnb-*",
+    "res-bsc-*",
+    "res-fourmeme-*",
+    "res-openfour-*",
+    "rev-fourmeme-*",
+    "rev-fable-fourmeme-*",
+    "spec-evm-*"
+  ],
+  "agent_user": {
+    "enabled": true,
+    "_note": "Owner pick B1 (9 Dec 2026): new Claude-runner items run as bark-agent in a systemd sandbox under /srv/bark-work. Phase 1 (research, docs, spec) ran clean 13:40-13:50 (BLOOM #88, bark-recon docs-06 incl. npm ci); phase 2 from 13:52: all new Claude items except adopted worktrees and programs/Cargo/Anchor areas (no Rust toolchain in the sandbox yet). Rollback: enabled=false (items already started under /srv finish there).",
+    "kinds": [
+      "research"
+    ],
+    "items": [
+      "*"
+    ],
+    "exclude": [],
+    "exclude_areas_re": "(^|,)programs/|Cargo\\.toml|Anchor\\.toml"
+  },
+  "brake_total_prs": 60,
+  "_brake_note": "Brake audit 9 Dec 2026 (Charlie: max throughput): brake_open_prs counts only queue PRs labelled ready-to-merge or needs-owner-decision (Charlie's review load); brake_total_prs is the safety cap on all open queue PRs.",
+  "agent_cpus": 8,
+  "boost": {
+    "until": "2026-12-10T06:55:00+01:00",
+    "claude_slots": 6,
+    "claude_max_load_per_cpu": 2.5,
+    "agent_cpus": 8,
+    "effort": "xhigh",
+    "_note": "Owner 9 Dec 2026 ~15:40: no Claude allowance may go unused before the weekly reset (10 Dec 07:00). Week at 73% with 15 h left, CPU (not Claude) was the limit. Until 06:55: 10 Claude lanes, load gate 2.5 per CPU, each agent limited to 8 CPUs (node --test sizes its pool from that), Opus and Fable at xhigh (the claude wrapper allows xhigh only while /srv/bark-queue/effort-boost-until is in the future). Expires by itself."
+  },
+  "known_trunk_red_lines": {
+    "protected-regions": [
+      "whole:packages/execution/: protected digest changed (expected 36d18efad17c30a42e8bca28f45fb99dc688d3f10fe34abd307de13090e1dc47, got 49e2780e94da29f7ecd50575d10525bb3dd067b90c1f3632e9c2f245f5c7e787)"
+    ],
+    "_note": "P12 (9 Dec): the exact trunk lines a masked gate may print; any other line blocks. Trunk run 48307111056 (bark-recon trunk 368be4b0), 9 Dec 16:40. Clear the list when #52 merges and records the digest."
+  },
+  "fable_pace": {
+    "mode": "all",
+    "_by": "pace",
+    "_since": "2026-12-09T17:35+01:00",
+    "_note": "owner M11 (9 Dec night): priority = Fable only for P4 re-reviews and money/wallet/on-chain/authority items"
   }
 }

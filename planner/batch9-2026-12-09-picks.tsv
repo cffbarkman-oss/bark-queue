@@ -1,0 +1,7 @@
+#id	repo	base	model	prompt_file	areas	depends	commit_subject	title	adopt
+prot-01b-order-principal-binding	bark-recon	@trunk	fable	prot-01b-order-principal-binding.md	packages/execution/src/order-record.ts,packages/execution/src/order-store.ts,packages/execution/test/,packages/server/src/server.ts,packages/server/test/server.test.ts,docs/openapi.json,docs/privacy-data-map.md,docs/audit/protected-changes.md	prot-01-execution-state-lows	fix(<id>): <summary>	Orders readable only by the key that created them (server-api-008, owner P11)	-	code
+gate-11c-trunk-boundary-exemption	bark-recon	@trunk	fable	gate-11c-trunk-boundary-exemption.md	scripts/check-commit-scope.mjs,scripts/check-commit-scope.synthetic.test.mjs,docs/audit/commit-scope-areas.md	gate-11b-commit-scope-areas	ci(<id>): <summary>	Gate 11: no area check before one fixed trunk boundary commit (owner P3)	-	code
+spec-evm-venue-read-adapters	bark-recon	@trunk	opus	spec-evm-venue-read-adapters.md	docs/venues/evm-read-adapters.md	-	docs(<id>): <summary>	Spec: chain-aware read adapters for Base and BNB venues (B5-B8, P6-P9)	-	code
+res-bnb-licence-artefacts	BLOOM	@trunk	haiku	res-bnb-licence-artefacts.md	-	-	-	BNB venues: licence and artefact register (6 Dec #6, P7)	-	research
+res-fourmeme-authority-probe	BLOOM	@trunk	opus	res-fourmeme-authority-probe.md	-	-	-	Four.meme read-only authority probe (P8)	-	research
+res-revenue-model-options	BLOOM	@trunk	opus	res-revenue-model-options.md	-	-	-	Revenue options under zero fees (P10)	-	research

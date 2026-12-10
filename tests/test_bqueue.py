@@ -1,0 +1,720 @@
+"""Probe tests for the queue runner (rev-bq-02). Run: python3 -I tests/test_bqueue.py (no network, scratch BQ_HOME)."""
+import os, sys, tempfile, importlib.util, json, time, datetime
+home = tempfile.mkdtemp(prefix="bqtest-")
+os.makedirs(os.path.join(home, "state")); os.environ.update(BQ_HOME=home, BQ_DRY="1", BQ_QUEUE_MD=os.path.join(home, "QUEUE.md"))
+json.dump({"overlap_ignore_running": ["fold-*"]}, open(os.path.join(home, "settings.json"), "w"))
+spec = importlib.util.spec_from_file_location("bq", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bqueue.py"))
+bq = importlib.util.module_from_spec(spec); spec.loader.exec_module(bq)
+_real_verify_later_gates = bq.verify_later_gates   # the CI probes below stub it; the bq4-003 guard probes need the real one
+fails = []
+def check(name, cond):
+    if not cond: fails.append(name)
+# labels (bq1-001): an open owner item always means needs-owner-decision
+check("owner after fix rounds", bq.merge_signal_for("done-blocked", "review still blocking after 2 fix rounds (blocking=1 high=0 owner-decision=2); PR left draft") == "needs-owner-decision")
+check("owner direct", bq.merge_signal_for("done-blocked", "needs Charlie's decision on 1 item(s)") == "needs-owner-decision")
+check("plain blocked", bq.merge_signal_for("done-blocked", "review still blocking after 2 fix rounds (blocking=1 high=0 owner-decision=0)") == "needs-attention")
+check("done", bq.merge_signal_for("done", "") == "ready-to-merge")
+# limit detection (bq2-002/003)
+check("success mentioning quota", not bq.is_limit_error({}, "Review: quota exceeded handling is wrong " + "x" * 500, "", 0))
+check("success only limit text", bq.is_limit_error({}, "You've hit your session limit · resets 1am (Europe/Stockholm)", "", 0))
+check("failed run about rate limits", not bq.is_limit_error({"is_error": True}, "rate limit backoff test failed: too many requests 429", "", 124))
+check("failed structured", bq.is_limit_error({"is_error": True, "api_error_type": "rate_limit_error"}, "", "", 1))
+check("failed reached your limit", bq.is_limit_error({"is_error": True}, "You've reached your Fable limit · resets Dec 10, 7am", "", 1))
+check("failed out of extra usage", bq.is_limit_error({"is_error": True}, "You're out of extra usage · resets 3pm", "", 1))
+check("opencode go limit", bq.is_limit_error({"is_error": True}, '{"type": "provider.go-limit", "message": "OpenCode Go weekly usage limit reached"}', "", 0))
+# reset parsing
+now = time.time()
+for t in ["resets 1am (Europe/Stockholm)", "resets Dec 10, 7am (Europe/Stockholm)", "resets in 1h 15m", "resets at 07:00", "resets tomorrow at 7am", "resets tomorrow at 07:00"]:
+    e = bq.parse_reset(t); check("parse " + t, e is not None and now < e < now + 400 * 86400)
+check("parse none", bq.parse_reset("no time here") is None)
+e1, e2 = bq.parse_reset("resets at 07:00"), bq.parse_reset("resets tomorrow at 07:00")
+check("tomorrow is later or equal", e2 >= e1)
+# overlap (bq2-001): fold one-way; protected register exclusive; research never blocks
+def it(id, areas, kind="code"): return {"id": id, "repo": "r", "areas": areas, "kind": kind, "prompt_file": "p.md", "model": "opus", "depends": "-", "base": "@trunk"}
+bq.REPOS["r"] = {"trunk": "t", "slug": "x/y", "path": "/nonexistent"}
+open(os.path.join(home, "prompts", "p.md") if os.path.isdir(os.path.join(home, "prompts")) else (os.makedirs(os.path.join(home, "prompts")) or os.path.join(home, "prompts", "p.md")), "w").write("x")
+bq.resolve_model = lambda m: {"runner": "claude", "model": "opus", "key": "opus"}
+fold = it("fold-x", "packages/a/,docs/audit/"); prot = it("prot-x", "packages/b/,docs/audit/protected-changes.md"); other = it("other-x", "packages/a/")
+r = lambda x, running: bq.item_reason(x, [], running, {"r": []})
+check("fold waits for protected register", r(fold, {"prot-x": prot}) is not None)
+check("protected waits for fold on register", r(prot, {"fold-x": fold}) is not None)
+check("fold does not wait for other", r(fold, {"other-x": other}) is None)
+check("other waits for fold", r(other, {"fold-x": fold}) is not None)
+check("research never blocks", r(other, {"res-x": it("res-x", "packages/a/", "research")}) is None)
+# rev-bq-03 bq3-006: overload is transient, not a usage limit
+check("overload not a limit", not bq.is_limit_error({"is_error": True, "api_error_type": "overloaded_error"}, "", "", 1))
+check("overload detected", bq.is_overload({"is_error": True, "api_error_type": "overloaded_error"}, "", 1))
+check("success is not overload", not bq.is_overload({"api_error_type": "overloaded_error"}, "", 0))
+# rev-bq-03 bq3-002 / bq3-001: CI result is three-state; a known red gate hides later gates
+import subprocess as _sp
+class R:
+    def __init__(s, rc, out=""): s.returncode, s.stdout, s.stderr = rc, out, ""
+def ci_with(checks_rc, checks, log="", log_rc=0, later=None):
+    bq.SETTINGS["known_trunk_red_gates"] = ["protected-regions"]
+    bq.SETTINGS["known_trunk_red_lines"] = {"protected-regions": ["whole:packages/execution/: protected digest changed (expected aa, got bb)"]}
+    def fake_sh(cmd, timeout=None, **k):
+        return R(checks_rc, json.dumps(checks)) if cmd[:3] == ["gh", "pr", "checks"] else R(log_rc, log)
+    bq.sh = fake_sh; bq.verify_later_gates = lambda id, head, at, jobs=None: later
+    for f in os.listdir(bq.sdir("ci-x")) if os.path.isdir(bq.sdir("ci-x")) else []: os.remove(os.path.join(bq.sdir("ci-x"), f))
+    return bq.ci_unexpected_failures("ci-x", "u", "a" * 40)
+link = "https://github.com/o/r/actions/runs/1/job/2"
+check("gh error is inconclusive", ci_with(1, []) is None)
+check("no checks is inconclusive", ci_with(0, []) is None)
+check("pending is inconclusive", ci_with(8, [{"name": "gates", "bucket": "pending"}]) is None)
+check("cancelled needs attention", ci_with(8, [{"name": "gates", "bucket": "cancel"}]) == ["gates: cancelled (re-run it)"])
+check("log unreadable is inconclusive", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], log_rc=1) is None)
+known_log = ("2026-12-09T10:00:00.0Z failed: protected-regions\n2026-12-09T10:00:00.1Z FAIL protected-regions (1ms)\n"
+             "2026-12-09T10:00:00.2Z protected regions check failed: whole:packages/execution/: protected digest changed (expected aa, got bb)\n"
+             "2026-12-09T10:00:00.3Z \n2026-12-09T10:00:00.4Z ##[error]Process completed with exit code 1.\n")
+check("known gate waits for later-gate run", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=None) is None)
+check("known gate + later gates pass", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=[]) == [])
+check("known gate + later gate fails", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], known_log, later=["x: urls"]) == ["x: urls"])
+# rev-bq-04 bq4-002 (P12): a known gate that prints a line the trunk does not print is blocking
+_new_log = known_log.replace("got bb)", "got cc)")
+check("P12 new digest line blocks", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], _new_log, later=[]) == ["gates: protected-regions: new red line not on the trunk: whole:packages/execution/: protected digest changed (expected aa, got cc)"])
+_two_log = known_log.replace("got bb)\n", "got bb)\n2026-12-09T10:00:00.25Z whole:packages/launch/: protected digest changed (expected dd, got ee)\n")
+check("P12 extra line blocks", any("packages/launch/" in x for x in ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], _two_log, later=[]) or []))
+check("P12 no readable line fails closed", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], "2026-12-09T10:00:00.0Z failed: protected-regions\n", later=[]) == ["gates: protected-regions: no error lines found in the log to compare with the trunk"])
+check("unknown gate fails", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], "2026-12-09T10:00:00.0Z failed: urls\n") == ["gates: urls"])
+check("all pass", ci_with(0, [{"name": "gates", "bucket": "pass"}, {"name": "x", "bucket": "skipping"}]) == [])
+check("twin-passed failure is re-run, not green", ci_with(8, [{"name": "g", "bucket": "fail", "link": "https://github.com/o/r/actions/runs/5/job/1"}, {"name": "g", "bucket": "pass", "link": "https://github.com/o/r/actions/runs/7/job/2"}]) is None)
+_nf = [{"name": "g", "bucket": "pass", "link": "https://github.com/o/r/actions/runs/5/job/1"}, {"name": "g", "bucket": "fail", "link": "https://github.com/o/r/actions/runs/7/job/2"}]
+check("twin failure first re-run", ci_with(8, _nf, "2026-12-09T10:00:00.0Z failed: urls\n") is None)
+_orig_sset = bq.sget; bq.sget = lambda i, k: "x" if k == "ci-rerun-7" else _orig_sset(i, k)
+check("twin failure after re-run counts", ci_with(8, _nf, "2026-12-09T10:00:00.0Z failed: urls\n") == ["g: urls"])
+bq.sget = _orig_sset
+bq.sh = lambda cmd, timeout=None, **k: _sp.run(cmd, capture_output=True, text=True, timeout=timeout)
+# rev-bq-03 bq3-004: push repair never reverts other people's commits, never pushes staged files
+bq.DRY = False
+def g(d, *a, env=None): return _sp.run(["git", "-C", d] + list(a), capture_output=True, text=True, check=True, env=env).stdout.strip()
+def setup_push(id):
+    base = tempfile.mkdtemp(prefix="bqpush-"); remote = os.path.join(base, "remote.git"); wt = os.path.join(base, "wt"); other = os.path.join(base, "other")
+    _sp.run(["git", "init", "-q", "--bare", "-b", "b", remote], check=True)
+    _sp.run(["git", "clone", "-q", remote, wt], check=True, capture_output=True)
+    for d in (wt,): g(d, "config", "user.email", "q@x"); g(d, "config", "user.name", "q"); g(d, "checkout", "-q", "-b", "b")
+    open(os.path.join(wt, "f"), "w").write("1\n"); g(wt, "add", "f"); g(wt, "commit", "-q", "-m", "c1")
+    check(id + " first push", bq.push({"id": id}, wt, "b"))
+    _sp.run(["git", "clone", "-q", "-b", "b", remote, other], check=True, capture_output=True)
+    g(other, "config", "user.email", "t3@x"); g(other, "config", "user.name", "t3")
+    return wt, other, remote
+# (amend) the agent amends its own pushed commit: content kept as a new commit on top, tree identical, staged file not pushed
+wt, other, remote = setup_push("push-a")
+open(os.path.join(wt, "f"), "w").write("2\n"); g(wt, "commit", "-q", "-a", "--amend", "--no-edit")
+final_tree = g(wt, "rev-parse", "HEAD^{tree}")
+open(os.path.join(wt, "staged"), "w").write("s\n"); g(wt, "add", "staged")
+check("amend repaired", bq.push({"id": "push-a"}, wt, "b"))
+check("amend pushed final tree", g(wt, "rev-parse", "origin/b^{tree}") == final_tree)
+check("amend kept history", g(wt, "rev-list", "--count", "origin/b") == "2")
+# (other) someone else pushed: refuse, nothing rewritten
+wt, other, remote = setup_push("push-b")
+open(os.path.join(other, "g"), "w").write("t3\n"); g(other, "add", "g"); g(other, "commit", "-q", "-m", "t3 fix"); g(other, "push", "-q", "origin", "b")
+t3 = g(other, "rev-parse", "HEAD")
+open(os.path.join(wt, "f"), "w").write("2\n"); g(wt, "commit", "-q", "-a", "--amend", "--no-edit")
+check("other push refused", not bq.push({"id": "push-b"}, wt, "b"))
+check("other push untouched", g(other, "ls-remote", remote, "b").split()[0] == t3)
+# (no pushed-sha) an adopted branch whose remote has only commits the agent amended is repaired; one with a foreign commit is refused
+wt, other, remote = setup_push("push-c"); os.remove(os.path.join(bq.sdir("push-c"), "pushed-sha"))
+open(os.path.join(wt, "f"), "w").write("3\n"); g(wt, "commit", "-q", "-a", "--amend", "--no-edit")
+check("adopted amend repaired", bq.push({"id": "push-c"}, wt, "b"))
+bq.DRY = True
+# rev-bq-03 bq3-003: Merge now follows the label
+bq.sset("rd-x", "pr", "https://github.com/o/r/pull/9"); bq.setstatus("rd-x", "done", "")
+bq.pr_info = lambda url: {"state": "OPEN", "labels": [{"name": "needs-attention"}], "isDraft": False, "headRefOid": "a" * 40}
+check("merge-now needs the label", bq.ready_items([{"id": "rd-x", "kind": "code"}]) == [])
+bq.pr_info = lambda url: {"state": "OPEN", "labels": [{"name": "ready-to-merge"}], "isDraft": False, "headRefOid": "a" * 40}
+check("merge-now with label", len(bq.ready_items([{"id": "rd-x", "kind": "code"}])) == 1)
+# rev-bq-03 bq3-005: P4 money areas
+check("p4 money", bq.p4_money_areas("packages/execution/src/,docs/audit/protected-changes.md"))
+check("p4 docs only", not bq.p4_money_areas("docs/research/ledger-notes.md,docs/audit/x.md"))
+check("p4 runner", not bq.p4_money_areas("bqueue.py,settings.json,templates/"))
+check("tests never publish the CI areas file", bq.PUBLISHED_AREAS_FILE == "")
+# owner pick B1: agent mode selection and the sandbox command
+bq.DRY = False
+bq.SETTINGS["agent_user"] = {"enabled": True, "kinds": ["research"], "items": ["spec-*"], "exclude_areas_re": "(^|,)programs/"}
+bq.resolve_model = lambda m: {"runner": "claude", "model": "opus", "key": "opus"}
+check("agent mode research", bq.agent_mode_for({"id": "res-x", "repo": "r", "areas": "docs/", "kind": "research", "model": "opus", "adopt": "-"}))
+check("agent mode spec glob", bq.agent_mode_for({"id": "spec-x", "repo": "r", "areas": "docs/", "kind": "code", "model": "opus", "adopt": "-"}))
+check("agent mode not for code", not bq.agent_mode_for({"id": "pumpswap-x", "repo": "r", "areas": "packages/", "kind": "code", "model": "opus", "adopt": "-"}))
+check("agent mode not adopted", not bq.agent_mode_for({"id": "spec-y", "repo": "r", "areas": "docs/", "kind": "code", "model": "opus", "adopt": "/home/bark/code/wt/x|b"}))
+check("agent mode not programs", not bq.agent_mode_for({"id": "spec-z", "repo": "r", "areas": "programs/x/", "kind": "code", "model": "opus", "adopt": "-"}))
+bq.resolve_model = lambda m: {"runner": "opencode", "model": "x", "key": "x"}
+check("agent mode not opencode", not bq.agent_mode_for({"id": "spec-x", "repo": "r", "areas": "docs/", "kind": "code", "model": "x", "adopt": "-"}))
+_run = bq.subprocess.run; bq.subprocess.run = lambda *a, **k: R(0)
+sc = bq.sandbox_cmd("spec-x", "/srv/bark-work/wt/bq-spec-x", ["claude", "-p", "hi"])
+bq.subprocess.run = _run
+check("sandbox runs as bark-agent", "User=bark-agent" in sc and "NoNewPrivileges=yes" in sc and sc[-3:] == ["claude", "-p", "hi"])
+check("sandbox has no token values", not any("sk-ant" in x or "github_pat" in x for x in sc))
+check("git on agent worktree runs as bark-agent", bq.agent_git_cmd(["-C", "/srv/bark-work/wt/x", "status"])[:5] == ["sudo", "-n", "-u", "bark-agent", "-H"])
+# brake audit 9 Dec: the main brake counts only PRs waiting on Charlie
+_qpu = bq.queue_pr_urls; bq.queue_pr_urls = lambda items: {"u1", "u2", "u3"}
+prs = {"r": [{"url": "u1", "labels": ["ready-to-merge"]}, {"url": "u2", "labels": ["in-progress"]},
+             {"url": "u3", "labels": ["needs-owner-decision"]}, {"url": "u4", "labels": ["ready-to-merge"]}]}
+check("owner-wait counts only queue PRs waiting on Charlie", bq.owner_wait_count([], prs) == 2)
+check("owner-wait tolerates unlabelled", bq.owner_wait_count([], {"r": [{"url": "u1"}]}) == 0)
+bq.queue_pr_urls = _qpu
+# allowance boost (owner 9 Dec ~15:40): timed overlay, xhigh only while active, never for Haiku
+import datetime as _dt
+_fut = (_dt.datetime.now().astimezone() + _dt.timedelta(hours=1)).isoformat(); _past = (_dt.datetime.now().astimezone() - _dt.timedelta(hours=1)).isoformat()
+bq.SETTINGS["boost"] = {"until": _fut, "claude_slots": 9, "effort": "xhigh"}
+check("boost active", bq.boost_until() > time.time())
+check("boost effort opus", bq.boost_effort("opus") == "xhigh")
+check("boost effort never haiku", bq.boost_effort("claude-haiku-5-5") is None)
+bq.SETTINGS["boost"]["until"] = _past
+check("boost expired", bq.boost_until() == 0 and bq.boost_effort("opus") is None)
+bq.SETTINGS["boost"] = {"until": "not a date"}
+check("boost bad date inactive", bq.boost_until() == 0)
+bq.SETTINGS.pop("boost", None)
+# per-lane CPU affinity
+bq.SETTINGS["agent_cpus"] = 8
+_c = bq.agent_cpus("some-item")
+check("agent cpus list", _c is None if (os.cpu_count() or 1) <= 8 else (len(_c.split(",")) == 8 and len(set(_c.split(","))) == 8))
+bq.SETTINGS["agent_cpus"] = 0
+check("agent cpus off", bq.agent_cpus("some-item") is None)
+# tmp sweep (D6): only finished items, only after 24 h idle
+_d = "/tmp/bq-zz-sweep-probe/"; os.makedirs(_d, exist_ok=True); open(_d + "f", "w").write("x")
+_old = time.time() - 2 * 86400; os.utime(_d + "f", (_old, _old)); os.utime(_d, (_old, _old))
+_st = bq.status; bq.status = lambda i: "done" if i == "zz-sweep-probe" else None
+check("sweep skips unknown item", bq.sweep_tmp([], now=time.time()) == [] and os.path.isdir(_d))
+bq._swept[0] = 0
+check("sweep removes finished idle item", bq.sweep_tmp([{"id": "zz-sweep-probe"}], now=time.time()) == [_d] and not os.path.exists(_d))
+bq.status = _st
+bq.DRY = True
+# rev-bq-04 bq4-004: P4 hold covers the Fable-routed money items the old regex missed; gates, runner and docs stay out
+for a in ["packages/txbuilder/src/signer.ts", "packages/venues/src/jupiter-swap-v2.ts", "packages/solana/src/ws.ts", "scripts/verify-chain.mjs",
+          "packages/harness/scenarios/interruption-recovery.synthetic.json", "scripts/frontier/devnet-e2e-rehearsal.mjs", "packages/frontier-solana/test/"]:
+    check("P4 covers " + a, bq.p4_money_areas(a))
+for a in ["scripts/check-protected.mjs", "bqueue.py,tests/,HOWTO.md", "docs/venues/evm-authority-watch.md", "scripts/licence-check.mjs"]:
+    check("P4 leaves out " + a, not bq.p4_money_areas(a))
+# rev-bq-05 / bq4-003: later gates run like CI (PR base, event file, Node 22 then 24) and failures name the leg
+_cmd = bq.later_gates_cmd("urls", "b" * 40, "/opt/n24/bin")
+check("later gates pass the PR base", "BARK_COMMIT_SCOPE_BASE=" + "b" * 40 in _cmd and "GITHUB_EVENT_PATH" in _cmd and '"sha":"%s"' in _cmd)
+check("later gates run node 24 after node 22", _cmd.index("node 22 ===") < _cmd.index("node 24 ===") and "PATH=/opt/n24/bin:$PATH node scripts/check-all.mjs" in _cmd)
+check("later gates leg named", bq.later_gates_failures("=== later gates on node 22 ===\nok x\n=== later gates on node 24 ===\nfailed: urls\n", 1, "urls") == "local check-all --from urls (node 24): urls")
+check("later gates setup failure", bq.later_gates_failures("npm ERR!\n", 1, "urls") == "local check-all --from urls (setup): setup or run failed rc=1")
+check("later gates pass", bq.later_gates_failures("whatever", 0, "urls") == "")
+# rev-bq-04 bq4-007: only a dated owner decision counts
+_sg = bq.sget
+for v, want in [("owner 2026-12-09 A5 (morning picks): merge", True), ("ok", False), ("", False), ("T3 cleared it", False)]:
+    bq.sget = lambda i, k, v=v: v if k == "owner-approved" else None
+    check(f"owner_ok {v!r}", bq.owner_ok("x") is want)
+bq.sget = _sg
+# rev-bq-04 bq1-002 (c): the green label needs the head the last clean review saw, before CI is even read
+bq.DRY = False
+_calls = []
+_saved = (bq.pr_info, bq.status, bq.sh, bq.ci_unexpected_failures, bq.parse_tsv, bq.pr_comment)
+bq.parse_tsv = lambda f: [it("rs-x", "packages/a/")]
+bq.status = lambda i: "done"
+bq.sh = lambda cmd, timeout=None, **k: (_calls.append(cmd), R(0))[1]
+bq.pr_comment = lambda *a, **k: None
+bq.ci_unexpected_failures = lambda id, url, head: []
+def _label(head, reviewed=None, pushed=None, ready=None):
+    for f in os.listdir(bq.sdir("rs-x")) if os.path.isdir(bq.sdir("rs-x")) else []: os.remove(os.path.join(bq.sdir("rs-x"), f))
+    bq.sset("rs-x", "pr", "https://github.com/o/r/pull/9")
+    for k, v in (("reviewed-sha", reviewed), ("pushed-sha", pushed), ("ready-sha", ready)):
+        if v: bq.sset("rs-x", k, v)
+    bq.pr_info = lambda url: {"state": "OPEN", "isDraft": True, "labels": [], "headRefOid": head}
+    _calls.clear(); bq.sync_merge_label("rs-x")
+    adds = [c[c.index("--add-label") + 1] for c in _calls if "--add-label" in c]
+    return adds[-1] if adds else None
+check("reviewed head goes green", _label("a" * 40, reviewed="a" * 40) == "ready-to-merge")
+check("unreviewed head needs attention", _label("b" * 40, reviewed="a" * 40) == "needs-attention")
+check("dirty review needs attention", _label("a" * 40, reviewed="dirty:" + "a" * 40) == "needs-attention")
+check("pushed-sha fallback catches a foreign push", _label("b" * 40, pushed="a" * 40) == "needs-attention")
+check("pushed-sha fallback not used once bound", _label("a" * 40, pushed="c" * 40, ready="a" * 40) == "ready-to-merge")
+bq.pr_info, bq.status, bq.sh, bq.ci_unexpected_failures, bq.parse_tsv, bq.pr_comment = _saved
+bq.DRY = True
+# owner 9 Dec M10: every money PR gets one Fable review, whatever its routing; M11: priority mode keeps Fable for money work
+_rm, _pcf = bq.resolve_model, bq.pr_changed_files
+_M = {"fable": {"runner": "claude", "model": "fable", "review": "fable"}, "opus": {"runner": "claude", "model": "opus", "review": "opus"},
+      "haiku": {"runner": "claude", "model": "claude-haiku-5-5", "review": "haiku", "pool": "haiku"}}
+bq.resolve_model = lambda m: dict(_M[m], key=m) if m in _M else None
+bq.pr_changed_files = lambda id, head=None: ["review-tests/money-ledger/a.test.ts"] if id == "m10-broad" else []
+def _revs(id, areas, model="opus"):
+    x = it(id, areas); x["model"] = model; x["title"] = "t"
+    return [r["model"] for r in bq.reviewers_for(x, bq.resolve_model(model))]
+check("M10 opus money item gets a fable review", _revs("m10-a", "packages/quote/src/x.ts") == ["opus", "fable"])
+check("M10 broad area with money files", _revs("m10-broad", "review-tests/,docs/review/") == ["opus", "fable"])
+check("M10 non-money item stays opus", _revs("m10-b", "scripts/check-protected.mjs,docs/audit/protected-changes.md") == ["opus"])
+check("M10 fable item not doubled", _revs("m10-c", "packages/frontier-ledger/src/", "fable") == ["fable"])
+check("M10 haiku money item ends with fable", _revs("m10-d", "packages/pnl/src/", "haiku")[-1] == "fable")
+_pu = bq.pause_until
+bq.pause_until = lambda prov="claude": time.time() + 3600 if prov == "fable" else 0
+check("M10 while Fable is out: no Opus stand-in, P4 hold set", _revs("m10-e", "packages/quote/src/x.ts") == ["opus"] and bool(bq.sget("m10-e", "needs-fable-review")))
+bq.pause_until = _pu
+_fp = bq.SETTINGS.get("fable_pace"); _fo = bq.SETTINGS.get("fable_only")
+bq.SETTINGS["fable_only"] = ["rev-fable-*"]
+_ld = os.path.join(home, "logs"); os.makedirs(_ld, exist_ok=True)
+def _ran(id, mode, areas=""):
+    bq.SETTINGS["fable_pace"] = {"mode": mode}
+    bq.parse_tsv = lambda f: [it(id, areas)]
+    bq.run_agent(id, "review", dict(_M["fable"], key="fable"), home, "p", "t-" + id, "r")
+    return bq.LAST_EFF[id]["model"], bq.LAST_EFF[id].get("fallback")
+_pt = bq.parse_tsv
+os.environ["BQ_STUB_SECONDS"] = "0"
+check("M11 all mode keeps fable", _ran("m11-a", "all", "scripts/x.mjs") == ("fable", None))
+check("M11 priority sends non-money fable work to opus", _ran("m11-b", "priority", "scripts/x.mjs") == ("opus", "fable-pace"))
+check("M11 priority keeps fable for money work", _ran("m11-c", "priority", "packages/execution/src/") == ("fable", None))
+check("M11 priority keeps fable for P4 re-reviews", _ran("rev-fable-m11", "priority", "scripts/x.mjs") == ("fable", None))
+check("M11 paced run sets no P4 hold", not bq.sget("m11-b", "needs-fable-review"))
+bq.parse_tsv = _pt; bq.resolve_model, bq.pr_changed_files = _rm, _pcf
+if _fp is None: bq.SETTINGS.pop("fable_pace", None)
+else: bq.SETTINGS["fable_pace"] = _fp
+if _fo is None: bq.SETTINGS.pop("fable_only", None)
+else: bq.SETTINGS["fable_only"] = _fo
+
+# ======== queue-22-pr1-mustfix (rev-bq-07 / rev-fable-bq-07 must-fixes on PR #1) ========
+import shutil, stat, subprocess, types
+_here = os.path.dirname(os.path.abspath(__file__))
+_real_sh = lambda cmd, cwd=None, env=None, timeout=300, input=None: _sp.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
+class RR:
+    def __init__(s, rc, out="", err=""): s.returncode, s.stdout, s.stderr = rc, out, err
+_M2 = dict(_M, **{"go": {"runner": "opencode", "model": "opencode-go/kimi-k3.1-pro", "review": "go-review"},
+                  "go-review": {"runner": "opencode", "model": "opencode-go/gemini-4-argon"}})
+bq.resolve_model = lambda m: dict(_M2[m], key=m) if m in _M2 else None
+_S0 = dict(bq.SETTINGS)
+def _fable_out(on):
+    if on: open(bq.pause_file("fable"), "w").write(f"{time.time() + 3600}\n")
+    elif os.path.exists(bq.pause_file("fable")): os.remove(bq.pause_file("fable"))
+
+# --- step 1, bq6-001: the pacer never runs claude in the shared /tmp ---
+_ps = importlib.util.spec_from_file_location("pace", os.path.join(_here, "..", "hooks", "pace.py"))
+pace = importlib.util.module_from_spec(_ps); _ps.loader.exec_module(pace)
+pace.DRY = True; pace.PACE_CWD = os.path.join(home, "state", "pace-cwd")
+_pcalls = []
+pace.subprocess = types.SimpleNamespace(run=lambda cmd, **k: (_pcalls.append((cmd, k)), RR(0, "Current week (all models): 40% used · resets Dec 15, 7am (Europe/Stockholm)\n"))[1])
+os.makedirs(pace.PACE_CWD, mode=0o755); os.chmod(pace.PACE_CWD, 0o755)
+_u = pace.read_usage(datetime.datetime.now().astimezone())
+_cmd, _kw = _pcalls[-1] if _pcalls else ([], {})
+check("bq6-001 pacer passes --setting-sources user", _cmd[:3] == ["claude", "--setting-sources", "user"] and _cmd[-2:] == ["-p", "/usage"])
+check("bq6-001 pacer cwd is the private folder, not /tmp", _kw.get("cwd") == pace.PACE_CWD and _kw.get("cwd") != "/tmp")
+check("bq6-001 pacer gets its own TMPDIR", (_kw.get("env") or {}).get("TMPDIR") == os.path.join(pace.PACE_CWD, "tmp"))
+check("bq6-001 pacer folders are 0700", stat.S_IMODE(os.stat(pace.PACE_CWD).st_mode) == 0o700 and stat.S_IMODE(os.stat(os.path.join(pace.PACE_CWD, "tmp")).st_mode) == 0o700)
+check("bq6-001 pacer still reads /usage", _u is not None and _u["week"] == 40)
+os.makedirs(os.path.join(pace.PACE_CWD, ".claude")); _pcalls.clear()
+check("bq6-001 pacer refuses a folder with project settings", pace.read_usage(datetime.datetime.now().astimezone()) is None and not _pcalls)
+
+# --- step 2, bq4-003 guards in verify_later_gates: (ii) head must contain its base, (i) re-check after the run ---
+bq.DRY = False
+_vg = tempfile.mkdtemp(prefix="bqvg-")
+def gv(*a): return _sp.run(["git", "-C", _vg] + list(a), capture_output=True, text=True, check=True).stdout.strip()
+gv("init", "-q", "-b", "main"); gv("config", "user.email", "q@x"); gv("config", "user.name", "q")
+open(os.path.join(_vg, "a"), "w").write("a\n"); gv("add", "a"); gv("commit", "-q", "-m", "base"); _base = gv("rev-parse", "HEAD")
+gv("checkout", "-q", "-b", "side"); open(os.path.join(_vg, "s"), "w").write("s\n"); gv("add", "s"); gv("commit", "-q", "-m", "side"); _side = gv("rev-parse", "HEAD")
+gv("checkout", "-q", "main"); os.makedirs(os.path.join(_vg, "scripts"))
+open(os.path.join(_vg, "scripts", "check-all.mjs"), "w").write('const G = [\n  ["protected-regions", ["x"]],\n  ["urls", ["y"]],\n];\n')
+gv("add", "scripts"); gv("commit", "-q", "-m", "head"); _head = gv("rev-parse", "HEAD")
+_vbase = [_base]
+bq.sh = lambda cmd, cwd=None, env=None, timeout=300, input=None: RR(0, _vbase[0] + "\n") if cmd[:3] == ["gh", "pr", "view"] else _real_sh(cmd, cwd, env, timeout, input)
+_saved_v = (bq._IS_RUNNER[0], bq.NODE24, bq.later_gates_cmd)
+bq._IS_RUNNER[0] = True; bq.NODE24 = "/bin/true"
+def _vrun(id, script, base=None):
+    _vbase[0] = base or _base
+    bq.sset(id, "wt-started", _vg); bq.sset(id, "pr", "https://github.com/o/r/pull/5")
+    bq.later_gates_cmd = lambda nxt, b, d: script
+    r = _real_verify_later_gates(id, _head, ["protected-regions"])
+    th = bq._verify.get(id)
+    if th: th.join(60)
+    return r, bq.sget(id, f"later-gates-{_head[:12]}")
+_r, _k = _vrun("vg-behind", "true", base=_side)
+check("bq4-003 (ii) head without its base is refused", _r is not None and any("does not contain its PR base" in x for x in _r) and _k is None)
+_r, _k = _vrun("vg-pass", "echo '=== later gates on node 22 ==='; true")
+check("bq4-003 control: unchanged tree records the result", _r is None and _k == "")
+_r, _k = _vrun("vg-fail", "echo '=== later gates on node 22 ==='; echo 'failed: urls'; exit 1")
+check("bq4-003 control: a failure is recorded", _k == "local check-all --from urls (node 22): urls")
+_r, _k = _vrun("vg-moved", "git commit -q --allow-empty -m moved; true")
+check("bq4-003 (i) HEAD moved during the run: result discarded", _k is None)
+gv("reset", "-q", "--hard", _head)
+_r, _k = _vrun("vg-dirty", "echo x >> scripts/check-all.mjs; true")
+check("bq4-003 (i) tracked file changed during the run: result discarded", _k is None)
+gv("checkout", "-q", "--", ".")
+_r, _k = _vrun("vg-untracked", "touch stray; true")
+check("bq4-003 (i) untracked file appeared during the run: result discarded", _k is None)
+if os.path.exists(os.path.join(_vg, "stray")): os.remove(os.path.join(_vg, "stray"))
+bq._IS_RUNNER[0], bq.NODE24, bq.later_gates_cmd = _saved_v
+for _id in ("vg-behind", "vg-pass", "vg-fail", "vg-moved", "vg-dirty", "vg-untracked"): shutil.rmtree(f"/tmp/bq-{_id}", ignore_errors=True)
+
+# --- step 3, bq7-002 / bq6-003 / rf7-001: changed files fail closed; >300 files via the paginated API; cached per head ---
+_gh = {"diff": RR(0, ""), "api": RR(0, ""), "n": 0, "head": ""}
+bq.PR_HEAD_WAIT = 0
+def _gh_pr_info(url):
+    h = _gh["head"]
+    if isinstance(h, list): h = h.pop(0) if len(h) > 1 else h[0]   # a list: GitHub's head on each successive read
+    return {"state": "OPEN", "isDraft": True, "labels": [], "headRefOid": h}
+bq.pr_info = _gh_pr_info
+def _gh_sh(cmd, cwd=None, env=None, timeout=300, input=None):
+    if cmd[:3] == ["gh", "pr", "diff"]:
+        _gh["n"] += 1
+        if _gh["diff"] == "timeout": raise subprocess.TimeoutExpired(cmd, timeout)
+        return _gh["diff"]
+    if cmd[:2] == ["gh", "api"]: return _gh["api"]
+    if cmd[:3] == ["gh", "pr", "edit"] or cmd[:3] == ["gh", "pr", "ready"]: _calls.append(cmd); return RR(0)
+    return _real_sh(cmd, cwd, env, timeout, input)
+bq.sh = _gh_sh
+def _pcf(diff, api=None, id="pcf-a", head="a" * 40):
+    bq._pr_files_cache.clear(); _gh.update(diff=diff, api=api or RR(1, "", "boom"), n=0, head=head)
+    bq.sset(id, "pr", "https://github.com/o/r/pull/7"); bq.sset(id, "pushed-sha", head)
+    return bq.pr_changed_files(id)
+_406 = RR(1, "", "could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of files (300). (https://api.github.com/repos/o/r/pulls/7)")
+_301 = "\n".join([f"docs/n{i}.md" for i in range(300)] + ["packages/orderentry/src/sign.ts"]) + "\n"
+check("bq7-002 gh error gives unknown (None)", _pcf(RR(1, "", "HTTP 502: Bad Gateway")) is None)
+check("bq6-003 gh timeout gives unknown (None)", _pcf("timeout") is None)
+check("bq7-002 301-file PR read from the paginated API", len(_pcf(_406, RR(0, _301)) or []) == 301)
+check("bq7-002 301-file PR: API failure gives unknown", _pcf(_406, RR(1, "", "HTTP 500")) is None)
+check("bq7-002 API list at its 3,000-file cap gives unknown", _pcf(_406, RR(0, "\n".join(f"f{i}" for i in range(3000)))) is None)
+_pcf(_406, RR(0, _301))
+check("bq7-002 301-file PR with a money file is money", bq.money_item("pcf-a", "docs/x.md"))
+_pcf(RR(1, "", "HTTP 502"))
+check("rf7-001 gh failure: money_item fails closed", bq.money_item("pcf-a", "docs/x.md"))
+_pcf(RR(0, "docs/a.md\nscripts/x.mjs\n"))
+check("bq7-002 definite non-money list is not money", not bq.money_item("pcf-a", "docs/x.md"))
+_n0 = _gh["n"]; bq.pr_changed_files("pcf-a"); bq.pr_changed_files("pcf-a")
+check("bq7-002 definite answer cached per run and head", _gh["n"] == _n0)
+_gh["diff"] = RR(0, "packages/quote/src/x.ts\n"); _gh["head"] = "b" * 40; bq.sset("pcf-a", "pushed-sha", "b" * 40)
+check("rf7-003 a new push reads the files again", bq.money_item("pcf-a", "docs/x.md") and _gh["n"] == _n0 + 1)
+_gh.update(diff=RR(1, "", "HTTP 502"), n=0); bq._pr_files_cache.clear()
+bq.pr_changed_files("pcf-a"); bq.pr_changed_files("pcf-a")
+check("bq6-003 unknown is never cached (asked again)", _gh["n"] == 2)
+# queue-22 review: the list is cached under a head only when GitHub reports that head before and after the read
+_HA, _HB = "a" * 40, "b" * 40
+_pcf(RR(0, "scripts/x.mjs\n"), head=_HA)                                    # the old head was read and cached
+bq.sset("pcf-a", "pushed-sha", _HB); _gh.update(head=_HA, n=0)                # a push to B; GitHub still shows A with A's files
+check("cache race: GitHub still at the old head gives unknown (money)", bq.pr_changed_files("pcf-a") is None and bq.money_item("pcf-a", "docs/x.md"))
+check("cache race: nothing cached under the new head", ("https://github.com/o/r/pull/7", _HB) not in bq._pr_files_cache)
+_gh.update(head=_HB, diff=RR(0, "scripts/x.mjs\npackages/orderentry/src/sign.ts\n"), n=0)   # GitHub catches up; the push added a money file
+check("cache race: the label step at the new head reads again and sees the money file", bq.money_item("pcf-a", "docs/x.md", head=_HB) and _gh["n"] == 1)
+_pcf(RR(0, "scripts/x.mjs\n"), head=_HB); _gh.update(head=[_HB, _HA], n=0); bq._pr_files_cache.clear()   # head moves during the read
+check("cache race: head moved during the read gives unknown, nothing cached", bq.pr_changed_files("pcf-a") is None and not bq._pr_files_cache)
+_gh.update(head=[_HA, _HB], n=0)                                               # GitHub lags one read, then shows the push
+check("cache race: a short lag is retried and the list cached", bq.pr_changed_files("pcf-a") == ["scripts/x.mjs"] and ("https://github.com/o/r/pull/7", _HB) in bq._pr_files_cache)
+# every caller treats None as money: reviewers_for, M11 pacing, the P4 hold after a fallback review, the label step
+def _revs2(id, areas, model="opus", title="t"):
+    x = it(id, areas); x["model"] = model; x["title"] = title
+    return [r["model"] for r in bq.reviewers_for(x, bq.resolve_model(model))]
+_pcf(RR(1, "", "HTTP 502"), id="pcf-rev")
+check("rf7-001 gh failure: broad-area opus item gets the Fable seat", _revs2("pcf-rev", "review-tests/,docs/review/") == ["opus", "fable"])
+_fable_out(True); _pcf(RR(1, "", "HTTP 502"), id="pcf-hold")
+check("rf7-001 gh failure while Fable is out: P4 hold", _revs2("pcf-hold", "review-tests/") == ["opus"] and bool(bq.sget("pcf-hold", "needs-fable-review")))
+_fable_out(False)
+bq.DRY = True; _pcf_real = bq.pr_changed_files
+bq.pr_changed_files = lambda id, head=None: None
+check("bq7-002 gh failure in M11 priority mode keeps Fable", _ran("pcf-m11", "priority", "scripts/x.mjs") == ("fable", None))
+_fable_out(True)
+check("bq7-002 gh failure after a fallback review sets the P4 hold", _ran("pcf-fb", "all", "scripts/x.mjs") == ("opus", "fable") and bool(bq.sget("pcf-fb", "needs-fable-review")))
+_fable_out(False)
+bq.pr_changed_files = _pcf_real; bq.parse_tsv = _pt; bq.DRY = False
+
+# --- step 4, bq7-001: M10 and second_review for OpenCode-routed items ---
+bq.pr_changed_files = lambda id, head=None: ["review-tests/money-ledger/a.test.ts"] if id == "oc-broad" else []
+check("bq7-001 OpenCode money item gets Argon, Opus and the Fable seat",
+      _revs2("oc-money", "packages/execution/src/order-state.ts", "go") == ["opencode-go/gemini-4-argon", "opus", "fable"])
+check("bq7-001 OpenCode money by PR files only", _revs2("oc-broad", "review-tests/", "go") == ["opencode-go/gemini-4-argon", "opus", "fable"])
+check("bq7-001 OpenCode non-money item: Argon only", _revs2("oc-plain", "scripts/x.mjs", "go") == ["opencode-go/gemini-4-argon"])
+_fable_out(True)
+check("bq7-001 OpenCode money item while Fable is out: P4 hold", _revs2("oc-out", "packages/quote/src/x.ts", "go") == ["opencode-go/gemini-4-argon", "opus"] and bool(bq.sget("oc-out", "needs-fable-review")))
+bq.SETTINGS["opus_for_fable_while_out"] = True
+check("R7 stand-in on: the Fable seat stays (runs on Opus), no hold", _revs2("oc-standin", "packages/quote/src/x.ts", "go")[-1] == "fable" and not bq.sget("oc-standin", "needs-fable-review"))
+bq.SETTINGS.pop("opus_for_fable_while_out"); _fable_out(False)
+bq.SETTINGS["second_review"] = {"oc-crit-*": "fable"}
+check("bq7-001 OpenCode item gets its second_review", _revs2("oc-crit-a", "scripts/x.mjs", "go") == ["opencode-go/gemini-4-argon", "fable"])
+bq.SETTINGS.pop("second_review")
+bq.SETTINGS["review_same_model"] = True
+check("R2 review_same_model on: no automatic Fable seat, no hold", _revs2("oc-r2", "packages/quote/src/x.ts", "go") == ["opencode-go/gemini-4-argon", "opus"]
+      and _revs2("cl-r2", "packages/quote/src/x.ts") == ["opus"] and not bq.sget("oc-r2", "needs-fable-review"))
+bq.SETTINGS.pop("review_same_model")
+check("R2 switched back off: the Fable seat returns", _revs2("cl-r2b", "packages/quote/src/x.ts") == ["opus", "fable"])
+
+# --- step 5, bq7-003: the shared path list covers the trunk's money, wallet and on-chain packages ---
+for a in ["packages/orderentry/src/guards.ts", "packages/bags/src/ix.ts", "packages/embedded/src/x.ts", "packages/venues/src/dexscreener.ts",
+          "packages/frontier-migration/src/x.ts", "packages/frontier-e2e/test/x.test.ts", "review-tests/decoders/x.test.ts",
+          "config/programs.json", "scripts/program-drift.mjs"]:
+    check("bq7-003 P4 covers " + a, bq.p4_money_areas(a))
+import re as _re
+_KW = _re.compile(r"\b(orders?|wallets?|keys?|fees?|curves?|ledgers?|settlements?)\b", _re.I)
+def _p4_pkg_misses(rows):
+    return [p for p, d in rows if _KW.search(d) and not bq.p4_money_areas(p + "/src/index.ts")]
+_snap = [tuple(l.rstrip("\n").split("\t", 1)) for l in open(os.path.join(_here, "p4_trunk_packages.tsv"), encoding="utf-8") if l.strip() and not l.startswith("#")]
+check("bq7-003 snapshot has the trunk packages", len(_snap) > 60)
+check("bq7-003 every trunk money package (snapshot) is in P4_RE: " + ",".join(_p4_pkg_misses(_snap)), not _p4_pkg_misses(_snap))
+check("bq7-003 the package probe catches a new money package", _p4_pkg_misses([("packages/newthing", "Fee router for partner wallets.")]) == ["packages/newthing"])
+def _live_trunk_rows():
+    """The bark-recon trunk's packages when a clone is readable (the runner host); None elsewhere (CI uses the snapshot)."""
+    try: rj = json.load(open(os.path.join(_here, "..", "repos.json")))["bark-recon"]
+    except Exception: return None
+    ref = "origin/" + rj["trunk"]
+    for path in [os.environ.get("BQ_RECON_REPO"), "/srv/bark-work/repos/bark-recon", rj.get("path")]:
+        if not path or not os.path.isdir(path): continue
+        ls = _sp.run(["git", "--no-optional-locks", "-C", path, "ls-tree", "--name-only", "-r", ref], capture_output=True, text=True)
+        if ls.returncode != 0: continue
+        rows = []
+        for f in ls.stdout.splitlines():
+            if not _re.fullmatch(r"(packages|apps)/[^/]+/package\.json", f): continue
+            sh_ = _sp.run(["git", "--no-optional-locks", "-C", path, "show", f"{ref}:{f}"], capture_output=True, text=True)
+            try: rows.append((f[:-len("/package.json")], str(json.loads(sh_.stdout).get("description") or "")))
+            except Exception: continue
+        return rows
+    return None
+_live = _live_trunk_rows()
+if _live is not None:
+    check("bq7-003 every trunk money package (live trunk) is in P4_RE: " + ",".join(_p4_pkg_misses(_live)), not _p4_pkg_misses(_live))
+
+# --- step 6, bq7-005 / rf7-003: M10 at label time, by the files at the current head ---
+_saved_l = (bq.pr_info, bq.status, bq.ci_unexpected_failures, bq.parse_tsv, bq.pr_comment)
+bq.pr_changed_files = _pcf_real
+bq.parse_tsv = lambda f: [it("lt-x", "packages/a/"), it("rev-fable-lt-x", "packages/a/")]
+bq.status = lambda i: "done"; bq.pr_comment = lambda *a, **k: None; bq.ci_unexpected_failures = lambda id, url, head: []
+_calls = []
+def _lt(head, files, seat=None, other_seat=None, diff=None):
+    for i in ("lt-x", "rev-fable-lt-x"):
+        for f in os.listdir(bq.sdir(i)): os.remove(os.path.join(bq.sdir(i), f))
+    bq.sset("lt-x", "pr", "https://github.com/o/r/pull/11"); bq.sset("lt-x", "reviewed-sha", head)
+    if seat: bq.sset("lt-x", "fable-reviewed-sha", seat)
+    if other_seat: bq.sset("rev-fable-lt-x", "pr", "https://github.com/o/r/pull/11"); bq.sset("rev-fable-lt-x", "fable-reviewed-sha", other_seat)
+    bq._pr_files_cache.clear(); _gh.update(diff=diff or RR(0, "\n".join(files) + "\n"), api=RR(1, "", "x"), n=0)
+    bq.pr_info = lambda url: {"state": "OPEN", "isDraft": True, "labels": [], "headRefOid": head}
+    _calls.clear(); bq.sync_merge_label("lt-x")
+    adds = [c[c.index("--add-label") + 1] for c in _calls if "--add-label" in c]
+    return adds[-1] if adds else None
+H1, H2 = "1" * 40, "2" * 40
+check("bq7-005 non-money PR goes green without a Fable seat", _lt(H1, ["scripts/x.mjs"]) == "ready-to-merge")
+check("bq7-005 money PR without a Fable-seat review stays in-progress", _lt(H1, ["packages/quote/src/disclosure.ts"]) == "in-progress"
+      and (bq.sget("lt-x", "note") or "").startswith("P4/M10:"))
+check("bq7-005 money PR with a Fable-seat review at this head goes green", _lt(H1, ["packages/quote/src/disclosure.ts"], seat=H1) == "ready-to-merge")
+check("bq7-005 a rev-fable row's Fable-seat review on the same PR counts", _lt(H1, ["packages/quote/src/disclosure.ts"], other_seat=H1) == "ready-to-merge")
+check("rf7-003 fix push adds money files: old Fable-seat review does not count", _lt(H2, ["scripts/x.mjs", "packages/orderentry/src/sign.ts"], seat=H1) == "in-progress")
+check("bq7-005 gh failure at label time holds (fail closed)", _lt(H1, [], diff=RR(1, "", "HTTP 502")) == "in-progress")
+check("bq7-005 301-file money PR at label time holds", _lt(H1, [], diff=_406) == "in-progress")
+bq.SETTINGS["review_same_model"] = True
+check("R2 review_same_model on: label step honours it", _lt(H1, ["packages/quote/src/disclosure.ts"]) == "ready-to-merge")
+bq.SETTINGS.pop("review_same_model")
+bq.sset("lt-x", "owner-approved", "owner 2026-12-10 Q1 A")
+bq.pr_info, bq.status, bq.ci_unexpected_failures, bq.parse_tsv, bq.pr_comment = _saved_l
+# the review loop: the reviewer set is recomputed after a fix push, and the Fable-seat review is recorded for the label step
+check("bq7-005 seat: real Fable run counts", bq.fable_seat_counts({"model": "fable"}))
+check("bq7-005 seat: M11-paced Opus run does not count", not bq.fable_seat_counts({"model": "opus", "fallback": "fable-pace"}))
+check("bq7-005 seat: Opus fallback without the R7 stand-in does not count", not bq.fable_seat_counts({"model": "opus", "fallback": "fable"}))
+_fable_out(True); bq.SETTINGS["opus_for_fable_while_out"] = True
+check("R7 seat: Opus stand-in while Fable is out counts", bq.fable_seat_counts({"model": "opus", "fallback": "fable"}))
+bq.SETTINGS.pop("opus_for_fable_while_out"); _fable_out(False)
+bq.DRY = True
+os.makedirs(os.path.join(home, "templates"), exist_ok=True)
+for _t in ("implement.md", "review.md", "fix.md", "research.md"): shutil.copy(os.path.join(_here, "..", "templates", _t), os.path.join(home, "templates", _t))
+_fid = "lt-fix-money"
+_dwt = bq.P("dry-wt", _fid); os.makedirs(_dwt, exist_ok=True)
+for _a in (["init", "-q"], ["config", "user.email", "q@x"], ["config", "user.name", "q"], ["commit", "-q", "--allow-empty", "-m", "c"]):
+    _sp.run(["git", "-C", _dwt] + _a, check=True, capture_output=True)
+_fitem = {"id": _fid, "repo": "r", "base": "@trunk", "model": "opus", "prompt_file": "p.md", "areas": "scripts/", "depends": "-",
+          "commit_subject": "x", "title": "t", "adopt": "-", "kind": "code"}
+bq.parse_tsv = lambda f: [_fitem]
+# the fix round adds a money file: the PR's files turn money after the first review
+bq.pr_changed_files = lambda id, head=None: ["scripts/x.mjs"] + (["packages/orderentry/src/sign.ts"] if int(bq.sget(id, "dry-reviews") or 0) >= 1 else [])
+bq.SETTINGS["fable_pace"] = {"mode": "all"}
+bq._run_item(_fitem)
+check("rf7-003 round 0 (no money files) had one reviewer", os.path.exists(bq.P("reviews", f"{_fid}.round0.md")) and not os.path.exists(bq.P("reviews", f"{_fid}.round0.r2.md")))
+check("rf7-003 re-review after a fix that adds money files gets the Fable seat", os.path.exists(bq.P("reviews", f"{_fid}.round1.r2.md")) and bq.status(_fid) == "done")
+check("bq7-005 clean Fable-seat review records its head", bq.sget(_fid, "fable-reviewed-sha") == _sp.run(["git", "-C", _dwt, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip())
+bq.parse_tsv = _pt; bq.pr_changed_files = _pcf_real
+
+# --- step 7, bq7-006: a key deleted from settings.json leaves the running settings on reload ---
+_sf = os.path.join(home, "settings.json"); _sorig = open(_sf).read()
+json.dump({"fable_pace": {"mode": "priority"}, "x_extra": 1, "claude_slots": 5,
+           "boost": {"until": (datetime.datetime.now().astimezone() + datetime.timedelta(hours=1)).isoformat(), "claude_slots": 9}}, open(_sf, "w"))
+bq.reload_settings()
+check("bq7-006 reload reads the file", bq.fable_pace_mode() == "priority" and bq.SETTINGS.get("x_extra") == 1 and bq.SETTINGS["claude_slots"] == 9)
+json.dump({"claude_slots": 5}, open(_sf, "w")); bq.reload_settings()
+check("bq7-006 deleted fable_pace is gone", "fable_pace" not in bq.SETTINGS and bq.fable_pace_mode() == "all")
+check("bq7-006 deleted boost is gone and its lanes end", "boost" not in bq.SETTINGS and bq.SETTINGS["claude_slots"] == 5 and bq.boost_until() == 0)
+check("bq7-006 deleted top-level key is gone", "x_extra" not in bq.SETTINGS)
+check("bq7-006 defaults stay", bq.SETTINGS["max_fix_rounds"] == 2 and bq.SETTINGS["poll_seconds"] == 30)
+open(_sf, "w").write("{ not json"); bq.reload_settings()
+check("bq7-006 unreadable file keeps the last good settings", bq.SETTINGS["claude_slots"] == 5)
+open(_sf, "w").write(_sorig)
+bq.SETTINGS.clear(); bq.SETTINGS.update(_S0)
+shutil.rmtree(_vg, ignore_errors=True)
+
+# ======== queue-23-owner-ok-ci-gate (owner t183u, 10 Dec 2026): an owner approval never turns a red or pending CI head green ========
+# Incident 03:06: bark-recon #67 kept ready-to-merge at f116d8eb (T3's trunk merge after the approval; ready-sha moved by hand) while
+# gates (22) and (24) failed there on the 30-min job limit, because owner_ok() skipped the CI check. These probes run the real
+# sync_merge_label and ci_unexpected_failures against a fake gh that keeps the PR's labels and draft state between syncs.
+_saved_q = (bq.pr_info, bq.sh, bq.verify_later_gates, bq.parse_tsv, bq.pr_changed_files, bq.DRY, bq._IS_RUNNER[0], bq.NODE24, bq.later_gates_cmd)
+bq.DRY = False
+bq.SETTINGS["known_trunk_red_gates"] = []; bq.SETTINGS.pop("known_trunk_red_lines", None)   # as live since #52: only a waiver masks a gate
+bq.parse_tsv = lambda f: [it("q23-own", "scripts/"), it("q23-plain", "scripts/")]
+bq.pr_changed_files = lambda id, head=None: ["scripts/x.mjs"]   # not money: the M10 label-time hold stays out of these probes
+_qg = {"rc": 8, "checks": [], "logs": {}, "head": "", "labels": [], "draft": True, "calls": []}
+_ql = {"res": [], "calls": []}   # the later-gates run: its answer, and what it was asked
+bq.verify_later_gates = lambda id, head, at, jobs=None: (_ql["calls"].append((list(at), jobs)), _ql["res"])[1]
+bq.pr_info = lambda url: {"state": "OPEN", "isDraft": _qg["draft"], "labels": [{"name": l} for l in _qg["labels"]], "headRefOid": _qg["head"]}
+def _q_sh(cmd, cwd=None, env=None, timeout=300, input=None):
+    _qg["calls"].append(cmd)
+    if cmd[:3] == ["gh", "pr", "checks"]: return RR(_qg["rc"], json.dumps(_qg["checks"]))
+    if cmd[:2] == ["gh", "api"] and cmd[-1].endswith("/logs"): return RR(0, _qg["logs"].get(cmd[-1].split("/jobs/")[1].split("/")[0], ""))
+    if cmd[:3] == ["gh", "pr", "edit"]:
+        for a, b in zip(cmd, cmd[1:]):
+            if a == "--add-label": _qg["labels"].append(b)
+            if a == "--remove-label" and b in _qg["labels"]: _qg["labels"].remove(b)
+        return RR(0)
+    if cmd[:3] == ["gh", "pr", "ready"]: _qg["draft"] = "--undo" in cmd; return RR(0)
+    if cmd[:3] == ["gh", "pr", "comment"]: return RR(0)
+    return RR(1, "", "probe: unexpected command " + " ".join(cmd[:3]))
+bq.sh = _q_sh
+def _job(name, job, bucket="fail", state="FAILURE"):
+    return {"name": name, "bucket": bucket, "state": state, "link": f"https://github.com/o/r/actions/runs/48441636155/job/{job}"}
+def _flog(*gates):   # a gates job log in which check-all names its red gates
+    return ("".join(f"2026-12-10T01:50:0{i}.0Z FAIL {g} (730000ms)\n" for i, g in enumerate(gates))
+            + f"2026-12-10T01:51:00.0Z failed: {', '.join(gates)}\n2026-12-10T01:51:00.1Z ##[error]Process completed with exit code 1.\n")
+_TLOG = ("2026-12-10T02:13:00.0Z ok   lockfile (1200ms)\n"   # the 30-min job limit: no gate is named
+         "2026-12-10T02:43:00.0Z ##[error]The job running on runner netcup-recon-2 has exceeded the maximum execution time of 30 minutes.\n")
+def _ci(kind, *gates, state="FAILURE"):
+    """CI on the head: pending, green, cancel, timeout (both gates jobs fail, no gate named), gate (both fail naming `gates`)."""
+    if kind == "pending": return 8, [_job("gates (22)", 1, "pending", "IN_PROGRESS"), _job("gates (24)", 2, "pending", "QUEUED")], {}
+    if kind == "green": return 0, [_job("gates (22)", 1, "pass", "SUCCESS"), _job("gates (24)", 2, "pass", "SUCCESS")], {}
+    if kind == "cancel": return 8, [_job("gates (22)", 1, "cancel", "CANCELLED"), _job("gates (24)", 2, "pass", "SUCCESS")], {}
+    if kind == "timeout": return 8, [_job("gates (22)", 1, state=state), _job("gates (24)", 2, state=state)], {"1": _TLOG, "2": _TLOG}
+    return 8, [_job("gates (22)", 1, state=state), _job("gates (24)", 2, state=state)], {"1": _flog(*gates), "2": _flog(*gates)}
+_QA, _QB = "f116d8eb" + "a" * 32, "0c3b2a33" + "b" * 32
+OWN = "owner 2026-12-10 (Charlie t173u/t183u): merge as is"
+WAIVE = OWN + "\nwaive-gates: perf-budgets"
+def _q(id, ci, approved=None, head=None, reviewed=None, ready=None, cleared=False, st=None, fresh=True):
+    """One label sync of `id` with CI `ci` on PR head `head`; returns the label the runner chose. fresh: new item state and PR."""
+    if fresh:
+        for f in os.listdir(bq.sdir(id)): os.remove(os.path.join(bq.sdir(id), f))
+        _qg.update(labels=[], draft=True)
+        bq.sset(id, "pr", "https://github.com/o/r/pull/67"); bq.sset(id, "status", st or ("done-blocked" if approved else "done"))
+        if approved: bq.sset(id, "owner-approved", approved)
+        if cleared: bq.sset(id, "cleared", "T3 2026-12-10: the follow-up is queued")
+        for k, v in (("reviewed-sha", reviewed), ("ready-sha", ready)):
+            if v: bq.sset(id, k, v)
+    if head is not None: _qg["head"] = head
+    _qg["rc"], _qg["checks"], _qg["logs"] = ci
+    _qg["calls"].clear(); _ql["calls"].clear()
+    return bq.sync_merge_label(id)
+_note = lambda id: bq.sget(id, "note") or ""
+_ci_read = lambda: any(c[:3] == ["gh", "pr", "checks"] for c in _qg["calls"])
+
+# 1. the CI check runs on the current head, owner-approved or not
+check("q23 owner-approved with pending CI gives in-progress", _q("q23-own", _ci("pending"), OWN, _QA) == "in-progress" and "ready-to-merge" not in _qg["labels"])
+check("q23 owner-approved with a failed gates job (gate named, not waived) gives needs-attention, check names in the note",
+      _q("q23-own", _ci("gate", "perf-budgets"), OWN, _QA) == "needs-attention"
+      and "gates (22): perf-budgets; gates (24): perf-budgets" in _note("q23-own") and "owner-approved" in _note("q23-own"))
+check("q23 owner-approved with a job timeout (no gate name) gives needs-attention, check names in the note",
+      _q("q23-own", _ci("timeout"), OWN, _QA) == "needs-attention" and _note("q23-own").endswith(": gates (22); gates (24)"))
+check("q23 owner-approved with no head from GitHub is not green", _q("q23-own", _ci("green"), OWN, "") == "in-progress" and not _ci_read())
+_qg["head"] = _QA
+# 2. waive-gates: only the named gates, only on a plain job failure, and the later gates must still pass
+check("q23 owner-approved with a waived named gate gives ready-to-merge (later gates verified from it)",
+      _q("q23-own", _ci("gate", "perf-budgets"), WAIVE, _QA) == "ready-to-merge" and _ql["calls"] == [(["perf-budgets"], None)])
+_ql["res"] = ["local check-all --from openapi (node 22): openapi"]
+check("q23 waiver: a later gate that fails still blocks", _q("q23-own", _ci("gate", "perf-budgets"), WAIVE, _QA) == "needs-attention" and "openapi" in _note("q23-own"))
+_ql["res"] = None
+check("q23 waiver: later gates still running keep in-progress", _q("q23-own", _ci("gate", "perf-budgets"), WAIVE, _QA) == "in-progress")
+_ql["res"] = []
+check("q23 waiver: a failure outside the waived gates blocks", _q("q23-own", _ci("gate", "perf-budgets", "urls"), WAIVE, _QA) == "needs-attention"
+      and "gates (22): urls" in _note("q23-own") and "gates (22): perf-budgets" not in _note("q23-own"))
+check("q23 waiver: exact gate names only", _q("q23-own", _ci("gate", "perf-budgets"), OWN + "\nwaive-gates: perf", _QA) == "needs-attention")
+check("q23 waiver: a job with no gate name (30-min limit) is never waived", _q("q23-own", _ci("timeout"), WAIVE, _QA) == "needs-attention")
+check("q23 waiver: a timed-out job is never waived, even when its log names the gate",
+      _q("q23-own", _ci("gate", "perf-budgets", state="TIMED_OUT"), WAIVE, _QA) == "needs-attention")
+check("q23 waiver: a cancelled job is never waived", _q("q23-own", _ci("cancel"), WAIVE, _QA) == "needs-attention")
+bq.sset("q23-parse", "owner-approved", "owner 2026-12-10 t183u: merge\nwaive-gates: perf-budgets, protected-regions\n  waive-gates:urls,\nnot a waive-gates: x")
+check("q23 waive-gates lines are read", bq.owner_waived_gates("q23-parse") == {"perf-budgets", "protected-regions", "urls"})
+bq.sset("q23-parse", "owner-approved", "owner 2026-12-10 t183u: merge, waive-gates: perf-budgets")
+check("q23 waive-gates must be a line of its own", bq.owner_waived_gates("q23-parse") == set())
+bq.sset("q23-parse", "owner-approved", "T3 2026-12-10: Charlie said ok\nwaive-gates: perf-budgets")
+check("q23 waive-gates needs a dated owner decision", bq.owner_waived_gates("q23-parse") == set())
+_c1 = _q("q23-own", _ci("gate", "perf-budgets"), OWN, _QA)                     # red, and cached for this head
+bq.sset("q23-own", "owner-approved", WAIVE)                                     # Charlie then waives perf-budgets
+_c2 = _q("q23-own", _ci("gate", "perf-budgets"), fresh=False)
+check("q23 waiver given after a red result: CI is read again under it", _c1 == "needs-attention" and _c2 == "ready-to-merge" and _ci_read())
+_c1 = _q("q23-own", _ci("gate", "perf-budgets"), WAIVE, _QA)                   # green under the waiver, and cached
+bq.sset("q23-own", "owner-approved", OWN)                                       # the waiver is withdrawn
+_c2 = _q("q23-own", _ci("gate", "perf-budgets"), fresh=False)
+check("q23 waiver withdrawn: the green result cached under it is not reused", _c1 == "ready-to-merge" and _c2 == "needs-attention")
+bq.SETTINGS["known_trunk_red_gates"] = ["protected-regions"]
+bq.SETTINGS["known_trunk_red_lines"] = {"protected-regions": ["whole:packages/execution/: protected digest changed (expected aa, got bb)"]}
+_P12 = ("2026-12-10T01:50:00.0Z FAIL protected-regions (10ms)\n2026-12-10T01:50:00.1Z protected regions check failed: "
+        "whole:packages/launch/: protected digest changed (expected dd, got ee)\n2026-12-10T01:50:00.2Z \n2026-12-10T01:51:00.0Z failed: protected-regions\n")
+_ci_p12 = (8, [_job("gates (22)", 1), _job("gates (24)", 2)], {"1": _P12, "2": _P12})
+check("q23 owner-approved: a known gate with a new red line still blocks (P12)", _q("q23-own", _ci_p12, OWN, _QA) == "needs-attention")
+check("q23 owner-approved: a known gate the owner names in waive-gates does not block", _q("q23-own", _ci_p12, OWN + "\nwaive-gates: protected-regions", _QA) == "ready-to-merge")
+bq.SETTINGS["known_trunk_red_gates"] = []; bq.SETTINGS.pop("known_trunk_red_lines", None)
+# check-all stops at its first red gate: jobs that stopped at different waived gates must not skip each other's later gates
+_ord = ["lockfile", "protected-regions", "urls", "perf-budgets", "openapi"]
+check("q23 later gates: one stop (as before)", bq.later_gates_from(_ord, ["protected-regions"]) == "urls")
+check("q23 later gates: jobs with the same stops start after the last (as before)", bq.later_gates_from(_ord, ["protected-regions", "perf-budgets"]) == "openapi")
+check("q23 later gates: jobs that stopped at different gates start after the earliest stop",
+      bq.later_gates_from(_ord, ["perf-budgets", "protected-regions"], [["protected-regions"], ["perf-budgets"]]) == "urls")
+check("q23 later gates: a keep-going job's last red gate is its stop",
+      bq.later_gates_from(_ord, ["perf-budgets", "protected-regions"], [["perf-budgets", "protected-regions"], ["perf-budgets"]]) == "openapi")
+check("q23 later gates: nothing after the last gate; an unknown stop is unknown", bq.later_gates_from(_ord, ["openapi"]) == ""
+      and bq.later_gates_from(_ord, ["nope"]) is None and bq.later_gates_from(_ord, ["perf-budgets"], [["perf-budgets"], ["nope"]]) is None)
+_ci_jobs = (8, [_job("gates (22)", 1), _job("gates (24)", 2)], {"1": _flog("protected-regions"), "2": _flog("perf-budgets")})
+_q("q23-own", _ci_jobs, OWN + "\nwaive-gates: protected-regions, perf-budgets", _QA)
+check("q23 waived gates on different jobs: each job's stop goes to the later-gates run",
+      _ql["calls"] == [(["perf-budgets", "protected-regions"], [["protected-regions"], ["perf-budgets"]])])
+_lg = tempfile.mkdtemp(prefix="bqlg-")
+def glg(*a): return _sp.run(["git", "-C", _lg] + list(a), capture_output=True, text=True, check=True).stdout.strip()
+glg("init", "-q", "-b", "main"); glg("config", "user.email", "q@x"); glg("config", "user.name", "q"); os.makedirs(os.path.join(_lg, "scripts"))
+open(os.path.join(_lg, "scripts", "check-all.mjs"), "w").write("const G = [\n" + "".join(f'  ["{g}", ["x"]],\n' for g in _ord) + "];\n")
+glg("add", "scripts"); glg("commit", "-q", "-m", "gates"); _lgh = glg("rev-parse", "HEAD")
+bq.sset("q23-lg", "wt-started", _lg); bq.sset("q23-lg", "pr", "https://github.com/o/r/pull/67")
+bq.sh = lambda cmd, cwd=None, env=None, timeout=300, input=None: RR(0, _lgh + "\n") if cmd[:3] == ["gh", "pr", "view"] else _real_sh(cmd, cwd, env, timeout, input)
+bq._IS_RUNNER[0] = True; bq.NODE24 = "/bin/true"; _lnxt = []
+bq.later_gates_cmd = lambda nxt, b, d: (_lnxt.append(nxt), "true")[1]
+_real_verify_later_gates("q23-lg", _lgh, ["perf-budgets", "protected-regions"], [["protected-regions"], ["perf-budgets"]])
+if bq._verify.get("q23-lg"): bq._verify["q23-lg"].join(60)
+check("q23 the real later-gates run starts after the earliest job's stop", _lnxt == ["urls"])
+bq.sh = _q_sh; bq._IS_RUNNER[0], bq.NODE24, bq.later_gates_cmd = _saved_q[6:9]
+shutil.rmtree(_lg, ignore_errors=True); shutil.rmtree("/tmp/bq-q23-lg", ignore_errors=True)
+# 3. a new head drops the label at once, owner-approved or not, until CI on the new head is green (the #67 sequence)
+_s1 = _q("q23-own", _ci("green"), OWN, _QB)                                     # approved and green at 0c3b2a33: the label is given
+_ok1 = _s1 == "ready-to-merge" and bq.sget("q23-own", "ready-sha") == _QB and not _qg["draft"]
+_s2 = _q("q23-own", _ci("pending"), head=_QA, fresh=False)                      # T3's trunk merge f116d8eb; CI pending
+_ok2 = (_s2 == "needs-attention" and "ready-to-merge" not in _qg["labels"] and _qg["draft"] and not _ci_read()
+        and "now f116d8eb" in _note("q23-own"))
+bq.sset("q23-own", "ready-sha", _QA)                                            # T3 re-checks the merge and moves ready-sha (as on 10 Dec)
+_s3 = _q("q23-own", _ci("pending"), fresh=False)
+_ok3 = _s3 == "in-progress" and "ready-to-merge" not in _qg["labels"] and _qg["draft"] and _ci_read()
+_s4 = _q("q23-own", _ci("timeout"), fresh=False)                                # gates (22) and (24) hit the 30-min job limit
+_ok4 = _s4 == "needs-attention" and "ready-to-merge" not in _qg["labels"] and _qg["draft"] and _note("q23-own").endswith(": gates (22); gates (24)")
+bq.sdel("q23-own", "ci-" + _QA[:12])                                            # T3 re-runs the failed jobs and clears the cached result
+_s5 = _q("q23-own", _ci("green"), fresh=False)
+_ok5 = _s5 == "ready-to-merge" and _qg["labels"] == ["ready-to-merge"] and not _qg["draft"]
+check("q23 owner-approved: the label is given at the approved head when CI is green", _ok1)
+check("q23 owner-approved, then a new head with pending CI: the label drops at once, before CI is read", _ok2)
+check("q23 owner-approved: ready-sha moved to the new head, CI still pending: no label (#67 replay)", _ok3)
+check("q23 owner-approved: the new head's gates jobs time out: needs-attention", _ok4)
+check("q23 owner-approved: green CI on the new head gives the label back", _ok5)
+check("q23 a new head takes the same path with or without an approval",
+      _q("q23-own", _ci("pending"), OWN, _QA, ready=_QB) == _q("q23-plain", _ci("pending"), head=_QA, reviewed=_QB, ready=_QB) == "needs-attention")
+# review round 0 (both reviewers, high): the approval is bound to the PR head at the first label sync after it, before CI is read. Bound
+# only with the label, a push made while CI at the approved head was pending or red went green unreviewed once its own CI passed.
+for _k, _cia, _l1 in (("pending", _ci("pending"), "in-progress"), ("red", _ci("gate", "perf-budgets"), "needs-attention"),
+                      ("timed-out", _ci("timeout"), "needs-attention")):
+    _a1 = _q("q23-own", _cia, OWN, _QA)                                         # approved at f116d8eb; CI there is not green
+    _okA = _a1 == _l1 and bq.sget("q23-own", "ready-sha") == _QA and "ready-to-merge" not in _qg["labels"]
+    _a2 = _q("q23-own", _ci("green"), head=_QB, fresh=False)                    # then a push 0c3b2a33 whose own CI is green
+    _okB = (_a2 == "needs-attention" and "ready-to-merge" not in _qg["labels"] and _qg["draft"] and not _ci_read()
+            and "was f116d8eb, now 0c3b2a33" in _note("q23-own"))
+    bq.sset("q23-own", "ready-sha", _QB)                                        # T3 re-checks the pushed commits and moves ready-sha
+    _a3 = _q("q23-own", _ci("green"), fresh=False)
+    check(f"q23 owner-approved with {_k} CI at the approved head: the approval is bound to that head", _okA)
+    check(f"q23 owner-approved with {_k} CI at the approved head: a push with green CI needs a fresh look, not the label", _okB)
+    check(f"q23 owner-approved with {_k} CI at the approved head: green once T3 moves ready-sha to the push",
+          _a3 == "ready-to-merge" and _qg["labels"] == ["ready-to-merge"] and not _qg["draft"])
+# 4. non-owner paths behave as before
+check("q23 non-owner: pending CI gives in-progress", _q("q23-plain", _ci("pending"), head=_QA, reviewed=_QA) == "in-progress")
+check("q23 non-owner: CI not green yet binds no ready-sha (only the label binds it)", bq.sget("q23-plain", "ready-sha") is None)
+check("q23 non-owner: a failed named gate gives needs-attention with the same note as before",
+      _q("q23-plain", _ci("gate", "perf-budgets"), head=_QA, reviewed=_QA) == "needs-attention"
+      and _note("q23-plain") == "review clean but CI fails beyond the known trunk line: gates (22): perf-budgets; gates (24): perf-budgets")
+check("q23 non-owner: a job timeout gives needs-attention", _q("q23-plain", _ci("timeout"), head=_QA, reviewed=_QA) == "needs-attention")
+check("q23 non-owner: green CI gives ready-to-merge and binds ready-sha",
+      _q("q23-plain", _ci("green"), head=_QA, reviewed=_QA) == "ready-to-merge" and bq.sget("q23-plain", "ready-sha") == _QA)
+check("q23 non-owner: a head the review did not see is refused before CI is read", _q("q23-plain", _ci("green"), head=_QA, reviewed=_QB) == "needs-attention" and not _ci_read())
+check("q23 non-owner: a push after the label needs a fresh look", _q("q23-plain", _ci("green"), head=_QA, reviewed=_QA, ready=_QB) == "needs-attention")
+check("q23 non-owner: cleared still needs CI", _q("q23-plain", _ci("pending"), head=_QA, reviewed=_QA, cleared=True, st="done-blocked") == "in-progress")
+check("q23 non-owner: an undated waive-gates line waives nothing",
+      _q("q23-plain", _ci("gate", "perf-budgets"), "T3 2026-12-10: Charlie said ok\nwaive-gates: perf-budgets", _QA, reviewed=_QA, st="done") == "needs-attention")
+(bq.pr_info, bq.sh, bq.verify_later_gates, bq.parse_tsv, bq.pr_changed_files, bq.DRY) = _saved_q[:6]
+bq.SETTINGS.clear(); bq.SETTINGS.update(_S0)
+print("FAIL: " + ", ".join(fails) if fails else "all probes passed"); sys.exit(1 if fails else 0)

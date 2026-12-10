@@ -1,0 +1,2 @@
+#id	repo	base	model	prompt_file	areas	depends	commit_subject	title	adopt
+tests-01-tmpdir-per-run	bark-recon	@trunk	opus	tests-01-tmpdir-per-run.md	package.json,scripts/with-tmpdir.mjs,scripts/with-tmpdir.synthetic.test.mjs,docs/verification.md,docs/verification.json,docs/commands.md	-	test(<id>): <summary>	Test runs remove their temp folders (40k/day left in RAM-backed /tmp)	-	code

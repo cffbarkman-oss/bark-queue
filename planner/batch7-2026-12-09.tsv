@@ -1,0 +1,2 @@
+#id	repo	base	model	prompt_file	areas	depends	commit_subject	title	adopt	kind
+ci-03-cancel-superseded-runs	bark-recon	@trunk	opus	ci-03-cancel-superseded-runs.md	.github/workflows/ci.yml,scripts/ci-workflow-schema.mjs,scripts/ci-workflow-schema.synthetic.test.mjs,docs/ci.md,docs/verification.md,docs/verification.json	-	ci(<id>): <summary>	CI: cancel a PR's superseded runs (median job queue wait 65 min on 8-9 Dec)	-	code
