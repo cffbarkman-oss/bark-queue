@@ -853,8 +853,18 @@ def fable_pace_mode():
     or inside the ~15% reserve: only P4 re-reviews (fable_only) and money/wallet/on-chain/authority items use Fable."""
     return str((SETTINGS.get("fable_pace") or {}).get("mode") or "all")
 def owner_ok(id):
-    """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule)."""
+    """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule).
+    queue-23 (owner t183u, 10 Dec 2026): it lifts the review-binding check and the P4/M10 Fable hold at label time, never CI."""
     return bool(OWNER_OK_RE.match((sget(id, "owner-approved") or "").strip()))
+WAIVE_GATES_RE = re.compile(r"^[ \t]*waive-gates:[ \t]*(.*)$", re.M)
+def owner_waived_gates(id):
+    """queue-23 (owner t183u, 10 Dec 2026): the CI gates the owner waived for this item, from lines `waive-gates: <gate>[, <gate>]`
+    in state/<id>/owner-approved. Only under a dated owner decision (owner_ok); exact gate names, as check-all names them in the log."""
+    if not owner_ok(id): return set()
+    return {g.strip() for line in WAIVE_GATES_RE.findall(sget(id, "owner-approved") or "") for g in line.split(",") if g.strip()}
+def waiver_tag(waived):
+    """State-key suffix for a CI result worked out under owner waivers, so adding or removing a waiver never reuses an old result."""
+    return f"-w{zlib.crc32(','.join(sorted(waived)).encode()):08x}" if waived else ""
 PR_FILES_API_MAX = 3000   # GitHub lists at most 3,000 files of a PR; a list that long may be cut, so it counts as unknown
 _pr_files_cache = {}       # (pr url, head) -> (time, files); definite answers only
 def _pr_files_uncached(url):
@@ -1138,16 +1148,21 @@ def unknown_red_lines(gate, text):
     if not lines: return [f"{gate}: no error lines found in the log to compare with the trunk"]
     return [f"{gate}: new red line not on the trunk: {l[:160]}" for l in lines if l not in known]
 def ci_unexpected_failures(id, url, head):
-    """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates).
-    [] = CI fine; None = no conclusive result yet (no checks, one pending, a gh error, or the later gates still being verified).
-    Cached per head commit only when conclusive. 9 Dec 2026: #57 was labeled ready-to-merge while gate 11 failed on its commits.
+    """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates) and the gates the
+    owner waived for this item (owner_waived_gates).
+    [] = CI fine; None = no conclusive result yet (no checks, one pending, a gh error, no head, or the later gates still being verified).
+    Cached per head commit (and waiver set) only when conclusive. 9 Dec 2026: #57 was labeled ready-to-merge while gate 11 failed on its commits.
     rev-bq-03 bq3-002: pending/empty/gh-error never count as green; a cancelled check needs attention (not cached).
     rev-bq-03 bq3-001: check-all stops at the first red gate, so a known red gate hides every later one; the later gates are
-    then run locally at the same head (verify_later_gates) and must pass."""
-    if not head: return []
-    cached = sget(id, f"ci-{head[:12]}")
+    then run locally at the same head (verify_later_gates) and must pass.
+    queue-23 (owner t183u, 10 Dec 2026): a waived gate is masked the same way (so the later gates must still pass), but only on a
+    plain job failure (state FAILURE) that names it; a job with no gate name, a cancel, a timeout or a runner error is never waived."""
+    if not head: return None   # queue-23: no head to read CI on is inconclusive, never green
+    waived = owner_waived_gates(id)
+    key = f"ci-{head[:12]}" + waiver_tag(waived)
+    cached = sget(id, key)
     if cached is not None: return [x for x in cached.split("|") if x]
-    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link"], timeout=60)
+    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link,state"], timeout=60)
     if r.returncode not in (0, 8): return None   # 8 = some checks failed or pending; anything else is a gh error
     try: checks = json.loads(r.stdout)
     except Exception: return None
@@ -1169,7 +1184,7 @@ def ci_unexpected_failures(id, url, head):
             log(f"{id}: CI check '{c.get('name')}' failed in run {rid} but passed in another run; re-ran the failed jobs once ({'ok' if rr and rr.returncode == 0 else 'rerun failed'})")
     if reran: return None
     known = set(SETTINGS.get("known_trunk_red_gates", []))
-    bad, masked, transient = [], [], False
+    bad, masked, transient, jobs = [], [], False, []
     for c in checks:
         if c.get("bucket") == "cancel":
             bad.append(f"{c['name']}: cancelled (re-run it)"); transient = True; continue
@@ -1181,17 +1196,19 @@ def ci_unexpected_failures(id, url, head):
             lg = sh(["gh", "api", "--allow-escape-sequences", f"repos/{m.group(1)}/actions/jobs/{m.group(2)}/logs"], timeout=120)
             if lg.returncode != 0: return None   # log not readable now: inconclusive, try again later
             names = [n.strip() for x in GATE_FAILED_RE.findall(lg.stdout or "") for n in x.split(",") if n.strip()]
-        unknown = [n for n in names if n not in known]
-        newlines = [x for n in names if n in known for x in unknown_red_lines(n, lg.stdout)] if m else []
+        wv = waived if c.get("state") == "FAILURE" else set()   # queue-23: a timed-out, errored or startup-failed job is never waived
+        unknown = [n for n in names if n not in known and n not in wv]
+        newlines = [x for n in names if n in known and n not in wv for x in unknown_red_lines(n, lg.stdout)] if m else []
         if newlines: bad += [f"{c['name']}: {x}" for x in newlines] + [f"{c['name']}: {n}" for n in unknown]; continue
-        if names and not unknown: masked += names
+        if names and not unknown: masked += names; jobs.append(sorted(set(names)))
         bad += [f"{c['name']}: {n}" for n in unknown] if names else [c["name"]]
     bad = sorted(set(bad))
     if not bad and masked:
-        later = verify_later_gates(id, head, sorted(set(masked)))
+        # queue-23: with waivers, failed jobs can stop at different masked gates; then each job's own stop counts (later_gates_from)
+        later = verify_later_gates(id, head, sorted(set(masked)), jobs if len({tuple(j) for j in jobs}) > 1 else None)
         if later is None: return None
         bad = later
-    if not transient: sset(id, f"ci-{head[:12]}", "|".join(bad))
+    if not transient: sset(id, key, "|".join(bad))
     return bad
 _verify = {}
 NODE24 = "/usr/local/lib/bark-node24/bin/node"   # copy of CI's Node 24 tool (bark-recon CI runs Node 22 and 24); /srv is hidden in the sandbox
@@ -1215,9 +1232,24 @@ def later_gates_failures(o, rc, nxt):
         f = re.match(r"^failed: (.+)$", ln.strip())
         if f: out.append(f"local check-all --from {nxt} ({leg}): {f.group(1)}")
     return "|".join(out) or f"local check-all --from {nxt} ({leg}): setup or run failed rc={rc}"
-def verify_later_gates(id, head, stopped_at):
-    """CI stopped at a known red gate: run `check-all.mjs --from <next gate>` in the item worktree at the same head, one at a time,
-    in the background. Returns None while running or not possible yet, else the list of failures ([] = all later gates pass)."""
+def later_gates_from(order, stopped_at, jobs=None):
+    """The gate the local later-gates run starts at: "" when no gate follows, None when the stop cannot be placed in `order`.
+    check-all stops at its first red gate, so on a failed job every gate after its stop is unverified. One failed job, or jobs that
+    all stopped at the same gates: after the last masked gate (bq3-001). queue-23: owner waivers can make failed jobs stop at
+    different masked gates (`jobs`, one name list per job); then the run starts after the earliest job's stop, so no job's
+    unverified gates are skipped, even if that re-runs a masked gate (a failure there blocks: fail closed)."""
+    idx = [order.index(g) for g in stopped_at if g in order]
+    if not idx: return None
+    stop = max(idx)
+    for j in jobs or []:
+        ji = [order.index(g) for g in j if g in order]
+        if not ji: return None
+        stop = min(stop, max(ji))
+    return order[stop + 1] if stop + 1 < len(order) else ""
+def verify_later_gates(id, head, stopped_at, jobs=None):
+    """CI stopped at a known red (or owner-waived) gate: run `check-all.mjs --from <next gate>` in the item worktree at the same head,
+    one at a time, in the background. `jobs`: the masked names per failed job when they differ (later_gates_from).
+    Returns None while running or not possible yet, else the list of failures ([] = all later gates pass)."""
     key = f"later-gates-{head[:12]}"
     res = sget(id, key)
     if res is not None: return [x for x in res.split("|") if x]
@@ -1229,10 +1261,9 @@ def verify_later_gates(id, head, stopped_at):
     if untracked: return [f"later gates not verified: untracked files in the item worktree ({untracked.splitlines()[0][3:80]}); CI would not see them (bq4-003)"]
     try: order = re.findall(r'^\s*\["([^"]+)",\s*\[', open(os.path.join(wt, "scripts", "check-all.mjs"), encoding="utf-8").read(), re.M)
     except Exception: return ["later gates not verified: scripts/check-all.mjs not readable"]
-    idx = [order.index(g) for g in stopped_at if g in order]
-    if not idx: return [f"later gates not verified: {', '.join(stopped_at)} not in check-all.mjs"]
-    if max(idx) + 1 >= len(order): sset(id, key, ""); return []
-    nxt = order[max(idx) + 1]
+    nxt = later_gates_from(order, stopped_at, jobs)
+    if nxt is None: return [f"later gates not verified: {', '.join(stopped_at)} not in check-all.mjs"]
+    if not nxt: sset(id, key, ""); return []
     if not os.access(NODE24, os.X_OK): return [f"later gates not verified: Node 24 not found at {NODE24} (bq4-003)"]
     url = sget(id, "pr") or ""
     br = sh(["gh", "pr", "view", url, "--json", "baseRefOid", "-q", ".baseRefOid"], timeout=60) if url else None
@@ -1286,7 +1317,8 @@ def sync_merge_label(id, want=None):
     st = status(id) or "queued"
     note = sget(id, "note") or ""
     if not want and st in ("done", "done-blocked"):
-        # owner-approved lifts anything. cleared (T3's note) never lifts an item that waits on Charlie's decision (rev-bq-01 bq1-001).
+        # owner-approved lifts any blocked status (CI on the head is still read below, queue-23). cleared (T3's note) never lifts an item
+        # that waits on Charlie's decision (rev-bq-01 bq1-001).
         if owner_ok(id) or (sget(id, "cleared") and not OWNER_NOTE_RE.search(note)): want = "ready-to-merge"
     want = want or merge_signal_for(st, note)
     info = pr_info(url)
@@ -1309,7 +1341,8 @@ def sync_merge_label(id, want=None):
             if r.returncode == 0: log(f"{id}: on-hold: PR returned to draft {url}")
         return "on-hold"
     head = info.get("headRefOid") or ""
-    if want == "ready-to-merge" and head and not owner_ok(id):
+    owner = owner_ok(id)   # queue-23 (owner t183u, 10 Dec 2026): an approval lifts the review-binding check and the P4/M10 Fable hold below, never CI
+    if want == "ready-to-merge" and head and not owner:
         # rev-bq-04 bq1-002 (c): the green label needs the PR head to be the commit the last clean review saw, checked before CI
         # (CI can turn green an hour after the review). Fallback before the label is bound: the runner's own last push.
         rs = sget(id, "reviewed-sha") or ("" if sget(id, "ready-sha") else sget(id, "pushed-sha")) or ""
@@ -1320,35 +1353,42 @@ def sync_merge_label(id, want=None):
                 sset(id, "attention-reason", f"reviewed-{head}"); sset(id, "note", f"{why}: needs a fresh review before merge (T3 deletes state/{id}/reviewed-sha after re-checking)")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    if want == "ready-to-merge" and sget(id, "needs-fable-review") and not owner_ok(id) and not fable_rereview_done(id, url):
+    if want == "ready-to-merge" and sget(id, "needs-fable-review") and not owner and not fable_rereview_done(id, url):
         want = "in-progress"   # owner 9 Dec P4 / rev-bq-03 bq3-005: queue rev-fable-<id> (fable_only, adopts this PR) after the Fable reset
         if not str(note).startswith("P4:"): sset(id, "note", "P4: review clean on opus during the Fable fallback; waits for the extra Fable review after the reset (queue rev-fable-" + id[:38] + ")")
-    if want == "ready-to-merge" and head and not owner_ok(id) and m10_seat_on() and money_item(id, head=head) and not fable_seat_reviewed(id, url, head):
+    if want == "ready-to-merge" and head and not owner and m10_seat_on() and money_item(id, head=head) and not fable_seat_reviewed(id, url, head):
         # rev-bq-07 bq7-005: M10 again at label time, by the files at this head (unknown files count as money): a money PR goes green
         # only after a clean review that filled the Fable seat saw this exact head. Re-checked on every label sync, so a fix push
         # that adds money files needs that review again (rf7-003).
         want = "in-progress"
         if not str(sget(id, "note") or "").startswith("P4/M10:"):
             sset(id, "note", f"P4/M10: money PR with no clean Fable-seat review at head {head[:8]}; waits for one (queue rev-fable-{id[:38]}, or a dated owner decision)")
-    if want == "ready-to-merge" and head and not owner_ok(id):
+    seen = sget(id, "ready-sha")
+    if want == "ready-to-merge" and head and seen and seen != head:
+        # the green label is bound to the commit it was given for; later pushes need a fresh look (bq1-002). T3 deletes state/<id>/ready-sha after re-checking.
+        # queue-23: checked before CI is read and for owner-approved items too, so a push drops the label at once; after T3's re-check, CI on the new head decides.
+        want = "needs-attention"
+        if sget(id, "attention-reason") != head:
+            sset(id, "attention-reason", head); sset(id, "note", f"new commits since the review or approval (was {seen[:8]}, now {head[:8]}): needs a fresh review before merge")
+            try: os.remove(os.path.join(sdir(id), "attention-commented"))
+            except Exception: pass
+    if want == "ready-to-merge":
+        # queue-23 (owner t183u, 10 Dec 2026; bark-recon #67 was merged on this label while its gates jobs had failed at its head): CI on the
+        # current head is read for every item, owner-approved or not. An approval waives review findings or the gates it names, never CI.
         bad = ci_unexpected_failures(id, url, head)
         if bad is None: want = "in-progress"
         elif bad:
             want = "needs-attention"
-            if sget(id, "attention-reason") != f"ci-{head}":
-                sset(id, "attention-reason", f"ci-{head}"); sset(id, "note", f"review clean but CI fails beyond the known trunk line: {'; '.join(bad)[:200]}")
+            waived = owner_waived_gates(id)
+            if sget(id, "attention-reason") != f"ci-{head}" + waiver_tag(waived):
+                sset(id, "attention-reason", f"ci-{head}" + waiver_tag(waived))
+                why = "review clean but CI fails beyond the known trunk line"
+                if owner: why = (f"owner-approved, but CI on {head[:8]} fails beyond the known trunk line"
+                                 + (f" and the waived gates ({', '.join(sorted(waived))})" if waived else "") + " (an approval never stands in for CI)")
+                sset(id, "note", f"{why}: {'; '.join(bad)[:200]}")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    if want == "ready-to-merge" and head:
-        # the green label is bound to the commit it was given for; later pushes need a fresh look (bq1-002). T3 deletes state/<id>/ready-sha after re-checking.
-        seen = sget(id, "ready-sha")
-        if not seen: sset(id, "ready-sha", head)
-        elif seen != head:
-            want = "needs-attention"
-            if sget(id, "attention-reason") != head:
-                sset(id, "attention-reason", head); sset(id, "note", f"new commits since the review or approval (was {seen[:8]}, now {head[:8]}): needs a fresh review before merge")
-                try: os.remove(os.path.join(sdir(id), "attention-commented"))
-                except Exception: pass
+    if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # bound only when the green label is really given
     cmd = ["gh", "pr", "edit", url]
     if want not in have: cmd += ["--add-label", want]
     for other in MERGE_LABELS:
