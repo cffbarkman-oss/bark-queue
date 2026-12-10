@@ -1,0 +1,73 @@
+# bark-recon trunk packages (frontier/round3b-2026-12 at 51446839, read 2026-12-10): <dir>\t<package.json description>.
+# tests/test_bqueue.py (bq7-003) checks every package whose description names orders, wallets, keys, fees, a curve, a ledger or
+# settlement against P4_RE. It also reads the live trunk when a bark-recon clone is readable; refresh this file from it.
+apps/web	Fixture-only Night Orchard read workspace and accessible presentation components.
+packages/alerts	Alert rules over the event stream: first-touch, value thresholds and throttling.
+packages/api-client	Generated standalone typed HTTP client for recorded reads and drafts; financial effects denied locally.
+packages/api	The HTTP contract: routes, auth, pagination and rate-limit headers as data.
+packages/auth	API keys: issue, hash at rest, verify in constant time, scope.
+packages/authenticity	Creator-signed authenticity claims: canonical message, ed25519 verify, staleness.
+packages/bags	bags.fm on-chain surface: instruction shapes and discriminators for its two swap programs, as observed.
+packages/chart	Candles and event markers: the data contract behind every chart surface.
+packages/cli	Command-line inspector for pump.fun activity on Solana: decode a transaction, inspect a curve, reconcile settlement.
+packages/community	Offline project community, private-by-default social profiles and posts, and auditable moderation.
+packages/compliance	Synthetic-only eligibility matrix and fail-closed terms, promotion and retention contracts.
+packages/costs	Monthly operating cost from published provider terms, parameterised by usage.
+packages/curve	Configuration A planning values, curve contracts and a development-only property harness (engine unimplemented).
+packages/embed	Signed, allowlisted embed parameters for a Bark chart widget.
+packages/embedded	Requirements and selection for embedded wallet providers.
+packages/eval	Honest evaluation for detectors: temporal splits, activity-matched placebos, confusion matrices.
+packages/evidence	Typed provenance, coverage and model limitations for market research observations.
+packages/execution	Order lifecycle and settlement reconciliation: quoted, signed, submitted, landed, failed, expired.
+packages/frontier-compliance	Scoped terms acceptance and retention review for synthetic F14 qualification.
+packages/frontier-curve	Test-profile final-fill parity and synthetic integer comparisons.
+packages/frontier-e2e	Test-profile synthetic curve-to-claim composition.
+packages/frontier-fees	Synthetic fee waterfalls and atomic one-use consent reservations.
+packages/frontier-gates	Profile, cluster, key and owner-decision guards for isolated frontier composition.
+packages/frontier-ledger	Synthetic exact fee accrual, holder periods and segregated claim accounting.
+packages/frontier-liquidity	Synthetic fee-only controller custody and prefix verification.
+packages/frontier-localnet	Test-only loopback validator lifecycle and synthetic SPL fixtures.
+packages/frontier-migration	Provider-neutral synthetic migration coordination and fenced recovery.
+packages/frontier-reconcile	Test-profile evidence reconciliation, journal recovery and synthetic lifecycle guards.
+packages/frontier-settlement	Localnet-only synthetic fee-vault reconciliation and F10 destination assessment.
+packages/frontier-solana	Read-only Raydium instruction-data fixtures for F6 qualification.
+packages/frontier-wallet	Scoped external-wallet session and exact signing qualification for F9.
+packages/frontier	Shared pending-frontier error identity and fail-closed denial contract.
+packages/harness	Offline synthetic launchpad scenario harness and fixture checks; no execution authority.
+packages/i18n	Server message catalogues, locale negotiation and exact bigint display formatting.
+packages/indexer	Reference indexer: RPC transactions in, @bark/stream events out.
+packages/integration	One scenario that runs every path in sequence: index, store, chart, fills, labels, claim, keeper, page.
+packages/labels	Wallet labels with provenance: every label carries a source, a confidence and an evidence link.
+packages/launch	Launch configuration, decaying fee schedules and exact fee splitting for a bonding-curve launchpad.
+packages/ledger	Append-only ledger record contracts, evidence-qualified claim status and fail-closed policy stubs.
+packages/lifecycle	Launch lifecycle facts, declarative transitions, append-only event logs and fail-closed reconciliation stubs.
+packages/market-intel	Explainable market-intelligence primitives: holder concentration, wallet clustering, bundle detection, developer history and risk scoring.
+packages/market	Read-only marketplace discovery, listing, evidence and route preview contracts.
+packages/messaging	Private pull-only project rooms, gated channels, message requests and auditable DMs.
+packages/notify	Synthetic event-to-notification rules, private inbox and disabled delivery outbox.
+packages/orderentry	Order entry state machine: quote freshness, cost preview and signing guards.
+packages/orders	Conditional orders: trigger evaluation for price, event, time and trailing stops.
+packages/paper	Isolated paper accounts, append-only simulated receipts and disclosed reference analytics.
+packages/pnl	FIFO cost basis: realized and unrealized PnL from fills, in integer quote units.
+packages/project	Launchpad project domain, structural validation and append-only repositories.
+packages/projection	Synthetic project/discovery replay and opt-in read-only RPC observations.
+packages/pumpfun	pump.fun bonding-curve math, on-chain account and event decoders, transaction parser and launchpad integration surface.
+packages/pumpswap	PumpSwap AMM: pool and swap decoding plus constant-product pricing for post-graduation pump tokens.
+packages/quote	Quote, disclosure and consent contracts, structural checks and fail-closed frontier stubs.
+packages/rewards	Cashback tiers, multi-level referral splits and milestone creator fees.
+packages/rpc	A minimal Solana JSON-RPC client: signatures and transactions, in the shapes the indexer reads.
+packages/runner	Single-process runner: index to a file store, compose a token page from it.
+packages/search	Synthetic cross-entity visibility-filtered search index with explainable ranking.
+packages/series	Sampled metrics: parse a JSONL series, summarise it, and name the periods nobody watched.
+packages/server	HTTP server implementing the @bark/api read routes over the file store.
+packages/simulate	Sell-path simulation: build the request, classify the result, decide honeypot.
+packages/solana	Zero-dependency Solana primitives: base58, addresses, program-derived addresses, amount math and a resilient JSON-RPC client.
+packages/stream	The indexer event envelope: identity, ordering, deduplication and validation.
+packages/support	Offline support cases, append-only history, evidence references and response targets.
+packages/telemetry	Order timing, redacted structured logs, and bounded in-process operational metrics.
+packages/tokenpage	The token page view-model: one typed object every surface renders.
+packages/txbuilder	Instruction encoding for a Bark launch: create, configure, fund.
+packages/venues	Venue adapters for Bark: one interface over Jupiter, DexScreener and the closed trading terminals, with their integration status made explicit.
+packages/wallet-tracking	Private, synthetic wallet observation lists and read-only activity.
+packages/wallet	Wallet Standard capability checks and wallet selection.
+packages/webhooks	Scoped synthetic read-only webhook subscriptions and delivery worker.

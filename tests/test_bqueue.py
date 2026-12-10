@@ -5,6 +5,7 @@ os.makedirs(os.path.join(home, "state")); os.environ.update(BQ_HOME=home, BQ_DRY
 json.dump({"overlap_ignore_running": ["fold-*"]}, open(os.path.join(home, "settings.json"), "w"))
 spec = importlib.util.spec_from_file_location("bq", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bqueue.py"))
 bq = importlib.util.module_from_spec(spec); spec.loader.exec_module(bq)
+_real_verify_later_gates = bq.verify_later_gates   # the CI probes below stub it; the bq4-003 guard probes need the real one
 fails = []
 def check(name, cond):
     if not cond: fails.append(name)
@@ -227,7 +228,7 @@ _rm, _pcf = bq.resolve_model, bq.pr_changed_files
 _M = {"fable": {"runner": "claude", "model": "fable", "review": "fable"}, "opus": {"runner": "claude", "model": "opus", "review": "opus"},
       "haiku": {"runner": "claude", "model": "claude-haiku-5-5", "review": "haiku", "pool": "haiku"}}
 bq.resolve_model = lambda m: dict(_M[m], key=m) if m in _M else None
-bq.pr_changed_files = lambda id: ["review-tests/money-ledger/a.test.ts"] if id == "m10-broad" else []
+bq.pr_changed_files = lambda id, head=None: ["review-tests/money-ledger/a.test.ts"] if id == "m10-broad" else []
 def _revs(id, areas, model="opus"):
     x = it(id, areas); x["model"] = model; x["title"] = "t"
     return [r["model"] for r in bq.reviewers_for(x, bq.resolve_model(model))]
@@ -260,4 +261,273 @@ if _fp is None: bq.SETTINGS.pop("fable_pace", None)
 else: bq.SETTINGS["fable_pace"] = _fp
 if _fo is None: bq.SETTINGS.pop("fable_only", None)
 else: bq.SETTINGS["fable_only"] = _fo
-print("FAIL: " + ", ".join(fails) if fails else "all probes pass"); sys.exit(1 if fails else 0)
+
+# ======== queue-22-pr1-mustfix (rev-bq-07 / rev-fable-bq-07 must-fixes on PR #1) ========
+import shutil, stat, subprocess, types
+_here = os.path.dirname(os.path.abspath(__file__))
+_real_sh = lambda cmd, cwd=None, env=None, timeout=300, input=None: _sp.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
+class RR:
+    def __init__(s, rc, out="", err=""): s.returncode, s.stdout, s.stderr = rc, out, err
+_M2 = dict(_M, **{"go": {"runner": "opencode", "model": "opencode-go/kimi-k3.1-pro", "review": "go-review"},
+                  "go-review": {"runner": "opencode", "model": "opencode-go/gemini-4-argon"}})
+bq.resolve_model = lambda m: dict(_M2[m], key=m) if m in _M2 else None
+_S0 = dict(bq.SETTINGS)
+def _fable_out(on):
+    if on: open(bq.pause_file("fable"), "w").write(f"{time.time() + 3600}\n")
+    elif os.path.exists(bq.pause_file("fable")): os.remove(bq.pause_file("fable"))
+
+# --- step 1, bq6-001: the pacer never runs claude in the shared /tmp ---
+_ps = importlib.util.spec_from_file_location("pace", os.path.join(_here, "..", "hooks", "pace.py"))
+pace = importlib.util.module_from_spec(_ps); _ps.loader.exec_module(pace)
+pace.DRY = True; pace.PACE_CWD = os.path.join(home, "state", "pace-cwd")
+_pcalls = []
+pace.subprocess = types.SimpleNamespace(run=lambda cmd, **k: (_pcalls.append((cmd, k)), RR(0, "Current week (all models): 40% used · resets Dec 15, 7am (Europe/Stockholm)\n"))[1])
+os.makedirs(pace.PACE_CWD, mode=0o755); os.chmod(pace.PACE_CWD, 0o755)
+_u = pace.read_usage(datetime.datetime.now().astimezone())
+_cmd, _kw = _pcalls[-1] if _pcalls else ([], {})
+check("bq6-001 pacer passes --setting-sources user", _cmd[:3] == ["claude", "--setting-sources", "user"] and _cmd[-2:] == ["-p", "/usage"])
+check("bq6-001 pacer cwd is the private folder, not /tmp", _kw.get("cwd") == pace.PACE_CWD and _kw.get("cwd") != "/tmp")
+check("bq6-001 pacer gets its own TMPDIR", (_kw.get("env") or {}).get("TMPDIR") == os.path.join(pace.PACE_CWD, "tmp"))
+check("bq6-001 pacer folders are 0700", stat.S_IMODE(os.stat(pace.PACE_CWD).st_mode) == 0o700 and stat.S_IMODE(os.stat(os.path.join(pace.PACE_CWD, "tmp")).st_mode) == 0o700)
+check("bq6-001 pacer still reads /usage", _u is not None and _u["week"] == 40)
+os.makedirs(os.path.join(pace.PACE_CWD, ".claude")); _pcalls.clear()
+check("bq6-001 pacer refuses a folder with project settings", pace.read_usage(datetime.datetime.now().astimezone()) is None and not _pcalls)
+
+# --- step 2, bq4-003 guards in verify_later_gates: (ii) head must contain its base, (i) re-check after the run ---
+bq.DRY = False
+_vg = tempfile.mkdtemp(prefix="bqvg-")
+def gv(*a): return _sp.run(["git", "-C", _vg] + list(a), capture_output=True, text=True, check=True).stdout.strip()
+gv("init", "-q", "-b", "main"); gv("config", "user.email", "q@x"); gv("config", "user.name", "q")
+open(os.path.join(_vg, "a"), "w").write("a\n"); gv("add", "a"); gv("commit", "-q", "-m", "base"); _base = gv("rev-parse", "HEAD")
+gv("checkout", "-q", "-b", "side"); open(os.path.join(_vg, "s"), "w").write("s\n"); gv("add", "s"); gv("commit", "-q", "-m", "side"); _side = gv("rev-parse", "HEAD")
+gv("checkout", "-q", "main"); os.makedirs(os.path.join(_vg, "scripts"))
+open(os.path.join(_vg, "scripts", "check-all.mjs"), "w").write('const G = [\n  ["protected-regions", ["x"]],\n  ["urls", ["y"]],\n];\n')
+gv("add", "scripts"); gv("commit", "-q", "-m", "head"); _head = gv("rev-parse", "HEAD")
+_vbase = [_base]
+bq.sh = lambda cmd, cwd=None, env=None, timeout=300, input=None: RR(0, _vbase[0] + "\n") if cmd[:3] == ["gh", "pr", "view"] else _real_sh(cmd, cwd, env, timeout, input)
+_saved_v = (bq._IS_RUNNER[0], bq.NODE24, bq.later_gates_cmd)
+bq._IS_RUNNER[0] = True; bq.NODE24 = "/bin/true"
+def _vrun(id, script, base=None):
+    _vbase[0] = base or _base
+    bq.sset(id, "wt-started", _vg); bq.sset(id, "pr", "https://github.com/o/r/pull/5")
+    bq.later_gates_cmd = lambda nxt, b, d: script
+    r = _real_verify_later_gates(id, _head, ["protected-regions"])
+    th = bq._verify.get(id)
+    if th: th.join(60)
+    return r, bq.sget(id, f"later-gates-{_head[:12]}")
+_r, _k = _vrun("vg-behind", "true", base=_side)
+check("bq4-003 (ii) head without its base is refused", _r is not None and any("does not contain its PR base" in x for x in _r) and _k is None)
+_r, _k = _vrun("vg-pass", "echo '=== later gates on node 22 ==='; true")
+check("bq4-003 control: unchanged tree records the result", _r is None and _k == "")
+_r, _k = _vrun("vg-fail", "echo '=== later gates on node 22 ==='; echo 'failed: urls'; exit 1")
+check("bq4-003 control: a failure is recorded", _k == "local check-all --from urls (node 22): urls")
+_r, _k = _vrun("vg-moved", "git commit -q --allow-empty -m moved; true")
+check("bq4-003 (i) HEAD moved during the run: result discarded", _k is None)
+gv("reset", "-q", "--hard", _head)
+_r, _k = _vrun("vg-dirty", "echo x >> scripts/check-all.mjs; true")
+check("bq4-003 (i) tracked file changed during the run: result discarded", _k is None)
+gv("checkout", "-q", "--", ".")
+_r, _k = _vrun("vg-untracked", "touch stray; true")
+check("bq4-003 (i) untracked file appeared during the run: result discarded", _k is None)
+if os.path.exists(os.path.join(_vg, "stray")): os.remove(os.path.join(_vg, "stray"))
+bq._IS_RUNNER[0], bq.NODE24, bq.later_gates_cmd = _saved_v
+for _id in ("vg-behind", "vg-pass", "vg-fail", "vg-moved", "vg-dirty", "vg-untracked"): shutil.rmtree(f"/tmp/bq-{_id}", ignore_errors=True)
+
+# --- step 3, bq7-002 / bq6-003 / rf7-001: changed files fail closed; >300 files via the paginated API; cached per head ---
+_gh = {"diff": RR(0, ""), "api": RR(0, ""), "n": 0, "head": ""}
+bq.PR_HEAD_WAIT = 0
+def _gh_pr_info(url):
+    h = _gh["head"]
+    if isinstance(h, list): h = h.pop(0) if len(h) > 1 else h[0]   # a list: GitHub's head on each successive read
+    return {"state": "OPEN", "isDraft": True, "labels": [], "headRefOid": h}
+bq.pr_info = _gh_pr_info
+def _gh_sh(cmd, cwd=None, env=None, timeout=300, input=None):
+    if cmd[:3] == ["gh", "pr", "diff"]:
+        _gh["n"] += 1
+        if _gh["diff"] == "timeout": raise subprocess.TimeoutExpired(cmd, timeout)
+        return _gh["diff"]
+    if cmd[:2] == ["gh", "api"]: return _gh["api"]
+    if cmd[:3] == ["gh", "pr", "edit"] or cmd[:3] == ["gh", "pr", "ready"]: _calls.append(cmd); return RR(0)
+    return _real_sh(cmd, cwd, env, timeout, input)
+bq.sh = _gh_sh
+def _pcf(diff, api=None, id="pcf-a", head="a" * 40):
+    bq._pr_files_cache.clear(); _gh.update(diff=diff, api=api or RR(1, "", "boom"), n=0, head=head)
+    bq.sset(id, "pr", "https://github.com/o/r/pull/7"); bq.sset(id, "pushed-sha", head)
+    return bq.pr_changed_files(id)
+_406 = RR(1, "", "could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of files (300). (https://api.github.com/repos/o/r/pulls/7)")
+_301 = "\n".join([f"docs/n{i}.md" for i in range(300)] + ["packages/orderentry/src/sign.ts"]) + "\n"
+check("bq7-002 gh error gives unknown (None)", _pcf(RR(1, "", "HTTP 502: Bad Gateway")) is None)
+check("bq6-003 gh timeout gives unknown (None)", _pcf("timeout") is None)
+check("bq7-002 301-file PR read from the paginated API", len(_pcf(_406, RR(0, _301)) or []) == 301)
+check("bq7-002 301-file PR: API failure gives unknown", _pcf(_406, RR(1, "", "HTTP 500")) is None)
+check("bq7-002 API list at its 3,000-file cap gives unknown", _pcf(_406, RR(0, "\n".join(f"f{i}" for i in range(3000)))) is None)
+_pcf(_406, RR(0, _301))
+check("bq7-002 301-file PR with a money file is money", bq.money_item("pcf-a", "docs/x.md"))
+_pcf(RR(1, "", "HTTP 502"))
+check("rf7-001 gh failure: money_item fails closed", bq.money_item("pcf-a", "docs/x.md"))
+_pcf(RR(0, "docs/a.md\nscripts/x.mjs\n"))
+check("bq7-002 definite non-money list is not money", not bq.money_item("pcf-a", "docs/x.md"))
+_n0 = _gh["n"]; bq.pr_changed_files("pcf-a"); bq.pr_changed_files("pcf-a")
+check("bq7-002 definite answer cached per run and head", _gh["n"] == _n0)
+_gh["diff"] = RR(0, "packages/quote/src/x.ts\n"); _gh["head"] = "b" * 40; bq.sset("pcf-a", "pushed-sha", "b" * 40)
+check("rf7-003 a new push reads the files again", bq.money_item("pcf-a", "docs/x.md") and _gh["n"] == _n0 + 1)
+_gh.update(diff=RR(1, "", "HTTP 502"), n=0); bq._pr_files_cache.clear()
+bq.pr_changed_files("pcf-a"); bq.pr_changed_files("pcf-a")
+check("bq6-003 unknown is never cached (asked again)", _gh["n"] == 2)
+# queue-22 review: the list is cached under a head only when GitHub reports that head before and after the read
+_HA, _HB = "a" * 40, "b" * 40
+_pcf(RR(0, "scripts/x.mjs\n"), head=_HA)                                    # the old head was read and cached
+bq.sset("pcf-a", "pushed-sha", _HB); _gh.update(head=_HA, n=0)                # a push to B; GitHub still shows A with A's files
+check("cache race: GitHub still at the old head gives unknown (money)", bq.pr_changed_files("pcf-a") is None and bq.money_item("pcf-a", "docs/x.md"))
+check("cache race: nothing cached under the new head", ("https://github.com/o/r/pull/7", _HB) not in bq._pr_files_cache)
+_gh.update(head=_HB, diff=RR(0, "scripts/x.mjs\npackages/orderentry/src/sign.ts\n"), n=0)   # GitHub catches up; the push added a money file
+check("cache race: the label step at the new head reads again and sees the money file", bq.money_item("pcf-a", "docs/x.md", head=_HB) and _gh["n"] == 1)
+_pcf(RR(0, "scripts/x.mjs\n"), head=_HB); _gh.update(head=[_HB, _HA], n=0); bq._pr_files_cache.clear()   # head moves during the read
+check("cache race: head moved during the read gives unknown, nothing cached", bq.pr_changed_files("pcf-a") is None and not bq._pr_files_cache)
+_gh.update(head=[_HA, _HB], n=0)                                               # GitHub lags one read, then shows the push
+check("cache race: a short lag is retried and the list cached", bq.pr_changed_files("pcf-a") == ["scripts/x.mjs"] and ("https://github.com/o/r/pull/7", _HB) in bq._pr_files_cache)
+# every caller treats None as money: reviewers_for, M11 pacing, the P4 hold after a fallback review, the label step
+def _revs2(id, areas, model="opus", title="t"):
+    x = it(id, areas); x["model"] = model; x["title"] = title
+    return [r["model"] for r in bq.reviewers_for(x, bq.resolve_model(model))]
+_pcf(RR(1, "", "HTTP 502"), id="pcf-rev")
+check("rf7-001 gh failure: broad-area opus item gets the Fable seat", _revs2("pcf-rev", "review-tests/,docs/review/") == ["opus", "fable"])
+_fable_out(True); _pcf(RR(1, "", "HTTP 502"), id="pcf-hold")
+check("rf7-001 gh failure while Fable is out: P4 hold", _revs2("pcf-hold", "review-tests/") == ["opus"] and bool(bq.sget("pcf-hold", "needs-fable-review")))
+_fable_out(False)
+bq.DRY = True; _pcf_real = bq.pr_changed_files
+bq.pr_changed_files = lambda id, head=None: None
+check("bq7-002 gh failure in M11 priority mode keeps Fable", _ran("pcf-m11", "priority", "scripts/x.mjs") == ("fable", None))
+_fable_out(True)
+check("bq7-002 gh failure after a fallback review sets the P4 hold", _ran("pcf-fb", "all", "scripts/x.mjs") == ("opus", "fable") and bool(bq.sget("pcf-fb", "needs-fable-review")))
+_fable_out(False)
+bq.pr_changed_files = _pcf_real; bq.parse_tsv = _pt; bq.DRY = False
+
+# --- step 4, bq7-001: M10 and second_review for OpenCode-routed items ---
+bq.pr_changed_files = lambda id, head=None: ["review-tests/money-ledger/a.test.ts"] if id == "oc-broad" else []
+check("bq7-001 OpenCode money item gets Argon, Opus and the Fable seat",
+      _revs2("oc-money", "packages/execution/src/order-state.ts", "go") == ["opencode-go/gemini-4-argon", "opus", "fable"])
+check("bq7-001 OpenCode money by PR files only", _revs2("oc-broad", "review-tests/", "go") == ["opencode-go/gemini-4-argon", "opus", "fable"])
+check("bq7-001 OpenCode non-money item: Argon only", _revs2("oc-plain", "scripts/x.mjs", "go") == ["opencode-go/gemini-4-argon"])
+_fable_out(True)
+check("bq7-001 OpenCode money item while Fable is out: P4 hold", _revs2("oc-out", "packages/quote/src/x.ts", "go") == ["opencode-go/gemini-4-argon", "opus"] and bool(bq.sget("oc-out", "needs-fable-review")))
+bq.SETTINGS["opus_for_fable_while_out"] = True
+check("R7 stand-in on: the Fable seat stays (runs on Opus), no hold", _revs2("oc-standin", "packages/quote/src/x.ts", "go")[-1] == "fable" and not bq.sget("oc-standin", "needs-fable-review"))
+bq.SETTINGS.pop("opus_for_fable_while_out"); _fable_out(False)
+bq.SETTINGS["second_review"] = {"oc-crit-*": "fable"}
+check("bq7-001 OpenCode item gets its second_review", _revs2("oc-crit-a", "scripts/x.mjs", "go") == ["opencode-go/gemini-4-argon", "fable"])
+bq.SETTINGS.pop("second_review")
+bq.SETTINGS["review_same_model"] = True
+check("R2 review_same_model on: no automatic Fable seat, no hold", _revs2("oc-r2", "packages/quote/src/x.ts", "go") == ["opencode-go/gemini-4-argon", "opus"]
+      and _revs2("cl-r2", "packages/quote/src/x.ts") == ["opus"] and not bq.sget("oc-r2", "needs-fable-review"))
+bq.SETTINGS.pop("review_same_model")
+check("R2 switched back off: the Fable seat returns", _revs2("cl-r2b", "packages/quote/src/x.ts") == ["opus", "fable"])
+
+# --- step 5, bq7-003: the shared path list covers the trunk's money, wallet and on-chain packages ---
+for a in ["packages/orderentry/src/guards.ts", "packages/bags/src/ix.ts", "packages/embedded/src/x.ts", "packages/venues/src/dexscreener.ts",
+          "packages/frontier-migration/src/x.ts", "packages/frontier-e2e/test/x.test.ts", "review-tests/decoders/x.test.ts",
+          "config/programs.json", "scripts/program-drift.mjs"]:
+    check("bq7-003 P4 covers " + a, bq.p4_money_areas(a))
+import re as _re
+_KW = _re.compile(r"\b(orders?|wallets?|keys?|fees?|curves?|ledgers?|settlements?)\b", _re.I)
+def _p4_pkg_misses(rows):
+    return [p for p, d in rows if _KW.search(d) and not bq.p4_money_areas(p + "/src/index.ts")]
+_snap = [tuple(l.rstrip("\n").split("\t", 1)) for l in open(os.path.join(_here, "p4_trunk_packages.tsv"), encoding="utf-8") if l.strip() and not l.startswith("#")]
+check("bq7-003 snapshot has the trunk packages", len(_snap) > 60)
+check("bq7-003 every trunk money package (snapshot) is in P4_RE: " + ",".join(_p4_pkg_misses(_snap)), not _p4_pkg_misses(_snap))
+check("bq7-003 the package probe catches a new money package", _p4_pkg_misses([("packages/newthing", "Fee router for partner wallets.")]) == ["packages/newthing"])
+def _live_trunk_rows():
+    """The bark-recon trunk's packages when a clone is readable (the runner host); None elsewhere (CI uses the snapshot)."""
+    try: rj = json.load(open(os.path.join(_here, "..", "repos.json")))["bark-recon"]
+    except Exception: return None
+    ref = "origin/" + rj["trunk"]
+    for path in [os.environ.get("BQ_RECON_REPO"), "/srv/bark-work/repos/bark-recon", rj.get("path")]:
+        if not path or not os.path.isdir(path): continue
+        ls = _sp.run(["git", "--no-optional-locks", "-C", path, "ls-tree", "--name-only", "-r", ref], capture_output=True, text=True)
+        if ls.returncode != 0: continue
+        rows = []
+        for f in ls.stdout.splitlines():
+            if not _re.fullmatch(r"(packages|apps)/[^/]+/package\.json", f): continue
+            sh_ = _sp.run(["git", "--no-optional-locks", "-C", path, "show", f"{ref}:{f}"], capture_output=True, text=True)
+            try: rows.append((f[:-len("/package.json")], str(json.loads(sh_.stdout).get("description") or "")))
+            except Exception: continue
+        return rows
+    return None
+_live = _live_trunk_rows()
+if _live is not None:
+    check("bq7-003 every trunk money package (live trunk) is in P4_RE: " + ",".join(_p4_pkg_misses(_live)), not _p4_pkg_misses(_live))
+
+# --- step 6, bq7-005 / rf7-003: M10 at label time, by the files at the current head ---
+_saved_l = (bq.pr_info, bq.status, bq.ci_unexpected_failures, bq.parse_tsv, bq.pr_comment)
+bq.pr_changed_files = _pcf_real
+bq.parse_tsv = lambda f: [it("lt-x", "packages/a/"), it("rev-fable-lt-x", "packages/a/")]
+bq.status = lambda i: "done"; bq.pr_comment = lambda *a, **k: None; bq.ci_unexpected_failures = lambda id, url, head: []
+_calls = []
+def _lt(head, files, seat=None, other_seat=None, diff=None):
+    for i in ("lt-x", "rev-fable-lt-x"):
+        for f in os.listdir(bq.sdir(i)): os.remove(os.path.join(bq.sdir(i), f))
+    bq.sset("lt-x", "pr", "https://github.com/o/r/pull/11"); bq.sset("lt-x", "reviewed-sha", head)
+    if seat: bq.sset("lt-x", "fable-reviewed-sha", seat)
+    if other_seat: bq.sset("rev-fable-lt-x", "pr", "https://github.com/o/r/pull/11"); bq.sset("rev-fable-lt-x", "fable-reviewed-sha", other_seat)
+    bq._pr_files_cache.clear(); _gh.update(diff=diff or RR(0, "\n".join(files) + "\n"), api=RR(1, "", "x"), n=0)
+    bq.pr_info = lambda url: {"state": "OPEN", "isDraft": True, "labels": [], "headRefOid": head}
+    _calls.clear(); bq.sync_merge_label("lt-x")
+    adds = [c[c.index("--add-label") + 1] for c in _calls if "--add-label" in c]
+    return adds[-1] if adds else None
+H1, H2 = "1" * 40, "2" * 40
+check("bq7-005 non-money PR goes green without a Fable seat", _lt(H1, ["scripts/x.mjs"]) == "ready-to-merge")
+check("bq7-005 money PR without a Fable-seat review stays in-progress", _lt(H1, ["packages/quote/src/disclosure.ts"]) == "in-progress"
+      and (bq.sget("lt-x", "note") or "").startswith("P4/M10:"))
+check("bq7-005 money PR with a Fable-seat review at this head goes green", _lt(H1, ["packages/quote/src/disclosure.ts"], seat=H1) == "ready-to-merge")
+check("bq7-005 a rev-fable row's Fable-seat review on the same PR counts", _lt(H1, ["packages/quote/src/disclosure.ts"], other_seat=H1) == "ready-to-merge")
+check("rf7-003 fix push adds money files: old Fable-seat review does not count", _lt(H2, ["scripts/x.mjs", "packages/orderentry/src/sign.ts"], seat=H1) == "in-progress")
+check("bq7-005 gh failure at label time holds (fail closed)", _lt(H1, [], diff=RR(1, "", "HTTP 502")) == "in-progress")
+check("bq7-005 301-file money PR at label time holds", _lt(H1, [], diff=_406) == "in-progress")
+bq.SETTINGS["review_same_model"] = True
+check("R2 review_same_model on: label step honours it", _lt(H1, ["packages/quote/src/disclosure.ts"]) == "ready-to-merge")
+bq.SETTINGS.pop("review_same_model")
+bq.sset("lt-x", "owner-approved", "owner 2026-12-10 Q1 A")
+bq.pr_info, bq.status, bq.ci_unexpected_failures, bq.parse_tsv, bq.pr_comment = _saved_l
+# the review loop: the reviewer set is recomputed after a fix push, and the Fable-seat review is recorded for the label step
+check("bq7-005 seat: real Fable run counts", bq.fable_seat_counts({"model": "fable"}))
+check("bq7-005 seat: M11-paced Opus run does not count", not bq.fable_seat_counts({"model": "opus", "fallback": "fable-pace"}))
+check("bq7-005 seat: Opus fallback without the R7 stand-in does not count", not bq.fable_seat_counts({"model": "opus", "fallback": "fable"}))
+_fable_out(True); bq.SETTINGS["opus_for_fable_while_out"] = True
+check("R7 seat: Opus stand-in while Fable is out counts", bq.fable_seat_counts({"model": "opus", "fallback": "fable"}))
+bq.SETTINGS.pop("opus_for_fable_while_out"); _fable_out(False)
+bq.DRY = True
+os.makedirs(os.path.join(home, "templates"), exist_ok=True)
+for _t in ("implement.md", "review.md", "fix.md", "research.md"): shutil.copy(os.path.join(_here, "..", "templates", _t), os.path.join(home, "templates", _t))
+_fid = "lt-fix-money"
+_dwt = bq.P("dry-wt", _fid); os.makedirs(_dwt, exist_ok=True)
+for _a in (["init", "-q"], ["config", "user.email", "q@x"], ["config", "user.name", "q"], ["commit", "-q", "--allow-empty", "-m", "c"]):
+    _sp.run(["git", "-C", _dwt] + _a, check=True, capture_output=True)
+_fitem = {"id": _fid, "repo": "r", "base": "@trunk", "model": "opus", "prompt_file": "p.md", "areas": "scripts/", "depends": "-",
+          "commit_subject": "x", "title": "t", "adopt": "-", "kind": "code"}
+bq.parse_tsv = lambda f: [_fitem]
+# the fix round adds a money file: the PR's files turn money after the first review
+bq.pr_changed_files = lambda id, head=None: ["scripts/x.mjs"] + (["packages/orderentry/src/sign.ts"] if int(bq.sget(id, "dry-reviews") or 0) >= 1 else [])
+bq.SETTINGS["fable_pace"] = {"mode": "all"}
+bq._run_item(_fitem)
+check("rf7-003 round 0 (no money files) had one reviewer", os.path.exists(bq.P("reviews", f"{_fid}.round0.md")) and not os.path.exists(bq.P("reviews", f"{_fid}.round0.r2.md")))
+check("rf7-003 re-review after a fix that adds money files gets the Fable seat", os.path.exists(bq.P("reviews", f"{_fid}.round1.r2.md")) and bq.status(_fid) == "done")
+check("bq7-005 clean Fable-seat review records its head", bq.sget(_fid, "fable-reviewed-sha") == _sp.run(["git", "-C", _dwt, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip())
+bq.parse_tsv = _pt; bq.pr_changed_files = _pcf_real
+
+# --- step 7, bq7-006: a key deleted from settings.json leaves the running settings on reload ---
+_sf = os.path.join(home, "settings.json"); _sorig = open(_sf).read()
+json.dump({"fable_pace": {"mode": "priority"}, "x_extra": 1, "claude_slots": 5,
+           "boost": {"until": (datetime.datetime.now().astimezone() + datetime.timedelta(hours=1)).isoformat(), "claude_slots": 9}}, open(_sf, "w"))
+bq.reload_settings()
+check("bq7-006 reload reads the file", bq.fable_pace_mode() == "priority" and bq.SETTINGS.get("x_extra") == 1 and bq.SETTINGS["claude_slots"] == 9)
+json.dump({"claude_slots": 5}, open(_sf, "w")); bq.reload_settings()
+check("bq7-006 deleted fable_pace is gone", "fable_pace" not in bq.SETTINGS and bq.fable_pace_mode() == "all")
+check("bq7-006 deleted boost is gone and its lanes end", "boost" not in bq.SETTINGS and bq.SETTINGS["claude_slots"] == 5 and bq.boost_until() == 0)
+check("bq7-006 deleted top-level key is gone", "x_extra" not in bq.SETTINGS)
+check("bq7-006 defaults stay", bq.SETTINGS["max_fix_rounds"] == 2 and bq.SETTINGS["poll_seconds"] == 30)
+open(_sf, "w").write("{ not json"); bq.reload_settings()
+check("bq7-006 unreadable file keeps the last good settings", bq.SETTINGS["claude_slots"] == 5)
+open(_sf, "w").write(_sorig)
+bq.SETTINGS.clear(); bq.SETTINGS.update(_S0)
+shutil.rmtree(_vg, ignore_errors=True)
+print("FAIL: " + ", ".join(fails) if fails else "all probes passed"); sys.exit(1 if fails else 0)
