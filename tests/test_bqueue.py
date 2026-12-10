@@ -686,8 +686,24 @@ check("q23 owner-approved: the new head's gates jobs time out: needs-attention",
 check("q23 owner-approved: green CI on the new head gives the label back", _ok5)
 check("q23 a new head takes the same path with or without an approval",
       _q("q23-own", _ci("pending"), OWN, _QA, ready=_QB) == _q("q23-plain", _ci("pending"), head=_QA, reviewed=_QB, ready=_QB) == "needs-attention")
+# review round 0 (both reviewers, high): the approval is bound to the PR head at the first label sync after it, before CI is read. Bound
+# only with the label, a push made while CI at the approved head was pending or red went green unreviewed once its own CI passed.
+for _k, _cia, _l1 in (("pending", _ci("pending"), "in-progress"), ("red", _ci("gate", "perf-budgets"), "needs-attention"),
+                      ("timed-out", _ci("timeout"), "needs-attention")):
+    _a1 = _q("q23-own", _cia, OWN, _QA)                                         # approved at f116d8eb; CI there is not green
+    _okA = _a1 == _l1 and bq.sget("q23-own", "ready-sha") == _QA and "ready-to-merge" not in _qg["labels"]
+    _a2 = _q("q23-own", _ci("green"), head=_QB, fresh=False)                    # then a push 0c3b2a33 whose own CI is green
+    _okB = (_a2 == "needs-attention" and "ready-to-merge" not in _qg["labels"] and _qg["draft"] and not _ci_read()
+            and "was f116d8eb, now 0c3b2a33" in _note("q23-own"))
+    bq.sset("q23-own", "ready-sha", _QB)                                        # T3 re-checks the pushed commits and moves ready-sha
+    _a3 = _q("q23-own", _ci("green"), fresh=False)
+    check(f"q23 owner-approved with {_k} CI at the approved head: the approval is bound to that head", _okA)
+    check(f"q23 owner-approved with {_k} CI at the approved head: a push with green CI needs a fresh look, not the label", _okB)
+    check(f"q23 owner-approved with {_k} CI at the approved head: green once T3 moves ready-sha to the push",
+          _a3 == "ready-to-merge" and _qg["labels"] == ["ready-to-merge"] and not _qg["draft"])
 # 4. non-owner paths behave as before
 check("q23 non-owner: pending CI gives in-progress", _q("q23-plain", _ci("pending"), head=_QA, reviewed=_QA) == "in-progress")
+check("q23 non-owner: CI not green yet binds no ready-sha (only the label binds it)", bq.sget("q23-plain", "ready-sha") is None)
 check("q23 non-owner: a failed named gate gives needs-attention with the same note as before",
       _q("q23-plain", _ci("gate", "perf-budgets"), head=_QA, reviewed=_QA) == "needs-attention"
       and _note("q23-plain") == "review clean but CI fails beyond the known trunk line: gates (22): perf-budgets; gates (24): perf-budgets")

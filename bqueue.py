@@ -1364,9 +1364,15 @@ def sync_merge_label(id, want=None):
         if not str(sget(id, "note") or "").startswith("P4/M10:"):
             sset(id, "note", f"P4/M10: money PR with no clean Fable-seat review at head {head[:8]}; waits for one (queue rev-fable-{id[:38]}, or a dated owner decision)")
     seen = sget(id, "ready-sha")
+    if want == "ready-to-merge" and head and owner and not seen:
+        # queue-23 review: an owner approval skips the reviewed-sha check, so it is bound to the PR head at the first label sync after it,
+        # before CI is read (where the label used to be given at once). Otherwise a push made while CI at the approved head is pending or
+        # red would go green unreviewed once its own CI passed. Non-owner items get ready-sha with the label, as before.
+        sset(id, "ready-sha", head); seen = head
     if want == "ready-to-merge" and head and seen and seen != head:
         # the green label is bound to the commit it was given for; later pushes need a fresh look (bq1-002). T3 deletes state/<id>/ready-sha after re-checking.
-        # queue-23: checked before CI is read and for owner-approved items too, so a push drops the label at once; after T3's re-check, CI on the new head decides.
+        # queue-23: checked before CI is read and for owner-approved items too, so a push after the label or the approval needs a fresh look at once;
+        # after T3's re-check, CI on the new head decides.
         want = "needs-attention"
         if sget(id, "attention-reason") != head:
             sset(id, "attention-reason", head); sset(id, "note", f"new commits since the review or approval (was {seen[:8]}, now {head[:8]}): needs a fresh review before merge")
@@ -1388,7 +1394,7 @@ def sync_merge_label(id, want=None):
                 sset(id, "note", f"{why}: {'; '.join(bad)[:200]}")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # bound only when the green label is really given
+    if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # non-owner items: bound only when the green label is really given
     cmd = ["gh", "pr", "edit", url]
     if want not in have: cmd += ["--add-label", want]
     for other in MERGE_LABELS:
