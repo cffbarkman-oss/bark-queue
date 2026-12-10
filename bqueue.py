@@ -877,7 +877,7 @@ def _pr_files_uncached(url):
     return files
 def pr_changed_files(id, head=None):
     """rev-bq-05 bq5-001: the files the item's PR really changes (a broad declared area can hide money paths).
-    [] when the item has no PR yet; None when unknown (gh error, timeout, list too long). Every caller treats None as money
+    [] when the item has no PR yet; None when unknown (gh error, timeout, list too long, GitHub not at `head`). Every caller treats None as money
     (rev-bq-07 bq7-002, bq6-003, rf7-001: fail closed). A definite answer is cached for the run, per PR head: `head` (the
     label step passes the PR head), else the runner's last push, so a fix push makes the next call read the files again (rf7-003)."""
     url = sget(id, "pr")
@@ -885,9 +885,25 @@ def pr_changed_files(id, head=None):
     head = head or sget(id, "pushed-sha") or ""
     c = _pr_files_cache.get((url, head))
     if c and (head or time.time() - c[0] < SETTINGS["gh_poll_seconds"]): return list(c[1])
-    files = _pr_files_uncached(url)
-    if files is not None: _pr_files_cache[(url, head)] = (time.time(), files)
-    return files
+    if not head:
+        files = _pr_files_uncached(url)
+        if files is not None: _pr_files_cache[(url, head)] = (time.time(), files)
+        return files
+    # queue-22 review: `gh pr diff` lists the files at whatever head GitHub has for the PR right now, which can still be the old
+    # head just after a push. The list counts (and is cached under `head`) only when GitHub reports `head` before and after the read.
+    for n in range(PR_HEAD_TRIES):
+        if n: time.sleep(PR_HEAD_WAIT)
+        if _pr_head(url) != head: continue
+        files = _pr_files_uncached(url)
+        if files is None: return None
+        if _pr_head(url) == head:
+            _pr_files_cache[(url, head)] = (time.time(), files); return list(files)
+    log(f"P4: {url} is not at head {head[:12]} on GitHub yet; changed files unknown"); return None
+PR_HEAD_TRIES, PR_HEAD_WAIT = 3, 5   # GitHub usually shows a push within seconds
+def _pr_head(url):
+    """The PR's head commit as GitHub reports it, or "" when unknown."""
+    try: return str((pr_info(url) or {}).get("headRefOid") or "")
+    except subprocess.TimeoutExpired: return ""
 def fable_rereview_done(id, url):
     """A fable_only item on the same PR finished clean (the P4 extra Fable review)."""
     return any(fable_only(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)

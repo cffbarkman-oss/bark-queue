@@ -334,7 +334,13 @@ bq._IS_RUNNER[0], bq.NODE24, bq.later_gates_cmd = _saved_v
 for _id in ("vg-behind", "vg-pass", "vg-fail", "vg-moved", "vg-dirty", "vg-untracked"): shutil.rmtree(f"/tmp/bq-{_id}", ignore_errors=True)
 
 # --- step 3, bq7-002 / bq6-003 / rf7-001: changed files fail closed; >300 files via the paginated API; cached per head ---
-_gh = {"diff": RR(0, ""), "api": RR(0, ""), "n": 0}
+_gh = {"diff": RR(0, ""), "api": RR(0, ""), "n": 0, "head": ""}
+bq.PR_HEAD_WAIT = 0
+def _gh_pr_info(url):
+    h = _gh["head"]
+    if isinstance(h, list): h = h.pop(0) if len(h) > 1 else h[0]   # a list: GitHub's head on each successive read
+    return {"state": "OPEN", "isDraft": True, "labels": [], "headRefOid": h}
+bq.pr_info = _gh_pr_info
 def _gh_sh(cmd, cwd=None, env=None, timeout=300, input=None):
     if cmd[:3] == ["gh", "pr", "diff"]:
         _gh["n"] += 1
@@ -345,7 +351,7 @@ def _gh_sh(cmd, cwd=None, env=None, timeout=300, input=None):
     return _real_sh(cmd, cwd, env, timeout, input)
 bq.sh = _gh_sh
 def _pcf(diff, api=None, id="pcf-a", head="a" * 40):
-    bq._pr_files_cache.clear(); _gh.update(diff=diff, api=api or RR(1, "", "boom"), n=0)
+    bq._pr_files_cache.clear(); _gh.update(diff=diff, api=api or RR(1, "", "boom"), n=0, head=head)
     bq.sset(id, "pr", "https://github.com/o/r/pull/7"); bq.sset(id, "pushed-sha", head)
     return bq.pr_changed_files(id)
 _406 = RR(1, "", "could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of files (300). (https://api.github.com/repos/o/r/pulls/7)")
@@ -363,11 +369,23 @@ _pcf(RR(0, "docs/a.md\nscripts/x.mjs\n"))
 check("bq7-002 definite non-money list is not money", not bq.money_item("pcf-a", "docs/x.md"))
 _n0 = _gh["n"]; bq.pr_changed_files("pcf-a"); bq.pr_changed_files("pcf-a")
 check("bq7-002 definite answer cached per run and head", _gh["n"] == _n0)
-_gh["diff"] = RR(0, "packages/quote/src/x.ts\n"); bq.sset("pcf-a", "pushed-sha", "b" * 40)
+_gh["diff"] = RR(0, "packages/quote/src/x.ts\n"); _gh["head"] = "b" * 40; bq.sset("pcf-a", "pushed-sha", "b" * 40)
 check("rf7-003 a new push reads the files again", bq.money_item("pcf-a", "docs/x.md") and _gh["n"] == _n0 + 1)
 _gh.update(diff=RR(1, "", "HTTP 502"), n=0); bq._pr_files_cache.clear()
 bq.pr_changed_files("pcf-a"); bq.pr_changed_files("pcf-a")
 check("bq6-003 unknown is never cached (asked again)", _gh["n"] == 2)
+# queue-22 review: the list is cached under a head only when GitHub reports that head before and after the read
+_HA, _HB = "a" * 40, "b" * 40
+_pcf(RR(0, "scripts/x.mjs\n"), head=_HA)                                    # the old head was read and cached
+bq.sset("pcf-a", "pushed-sha", _HB); _gh.update(head=_HA, n=0)                # a push to B; GitHub still shows A with A's files
+check("cache race: GitHub still at the old head gives unknown (money)", bq.pr_changed_files("pcf-a") is None and bq.money_item("pcf-a", "docs/x.md"))
+check("cache race: nothing cached under the new head", ("https://github.com/o/r/pull/7", _HB) not in bq._pr_files_cache)
+_gh.update(head=_HB, diff=RR(0, "scripts/x.mjs\npackages/orderentry/src/sign.ts\n"), n=0)   # GitHub catches up; the push added a money file
+check("cache race: the label step at the new head reads again and sees the money file", bq.money_item("pcf-a", "docs/x.md", head=_HB) and _gh["n"] == 1)
+_pcf(RR(0, "scripts/x.mjs\n"), head=_HB); _gh.update(head=[_HB, _HA], n=0); bq._pr_files_cache.clear()   # head moves during the read
+check("cache race: head moved during the read gives unknown, nothing cached", bq.pr_changed_files("pcf-a") is None and not bq._pr_files_cache)
+_gh.update(head=[_HA, _HB], n=0)                                               # GitHub lags one read, then shows the push
+check("cache race: a short lag is retried and the list cached", bq.pr_changed_files("pcf-a") == ["scripts/x.mjs"] and ("https://github.com/o/r/pull/7", _HB) in bq._pr_files_cache)
 # every caller treats None as money: reviewers_for, M11 pacing, the P4 hold after a fallback review, the label step
 def _revs2(id, areas, model="opus", title="t"):
     x = it(id, areas); x["model"] = model; x["title"] = title
