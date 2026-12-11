@@ -14,11 +14,21 @@ def deny(why):
 def main():
     a = sys.argv[1:]
     if a in (["--version"], ["version"], ["--help"], ["help"]): return
+    # The guard must find the same subcommand as gh. cobra treats an unknown flag without "=" as taking the next argument while it looks
+    # for the subcommand, so `gh pr -F view merge 3` is `pr merge` to gh (live-reconcile-b review round 0). Before the second command
+    # word only -R/--repo/--hostname with a value (or --repo=..., --hostname=..., -R...) are accepted; any other dash argument there is
+    # refused. After the second word flags are free: every allowed pair is a leaf command, so no later word can change the subcommand.
     words = []; i = 0
     while i < len(a):
         t = a[i]
-        if t in VALUE_FLAGS: i += 2; continue
-        if t.startswith("-"): i += 1; continue
+        if len(words) >= 2:
+            if not t.startswith("-"): words.append(t)
+            i += 1; continue
+        if t in VALUE_FLAGS:
+            if i + 1 >= len(a): deny(f"{t} needs a value")
+            i += 2; continue
+        if t.startswith(("--repo=", "--hostname=")) or (t.startswith("-R") and not t.startswith("-R=") and len(t) > 2): i += 1; continue
+        if t.startswith("-"): deny(f"flag {t!r} before the subcommand (only -R/--repo/--hostname may come first)")
         words.append(t); i += 1
     if not words: deny("no subcommand")
     # t234d / t227 (T3, 11 Dec 2026): `gh api` and `gh auth` are closed for every role, reads included. `gh api` could carry a method or a

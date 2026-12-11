@@ -684,9 +684,17 @@ GH_REFUSED = ["gh pr merge 3", "gh pr create", "gh pr comment 3", "gh pr close 3
               "gh auth status --json hosts", "gh auth token",
               # t234d: `gh api` and `gh auth` are closed outright, reads included
               "gh api repos/x/y/pulls/3", "gh api -X GET repos/x/y", "gh api -XGET repos/x/y", "gh api --method GET repos/x/y", "gh api --help",
-              "gh -R o/r api repos/x/y", "gh --hostname github.com api user", "gh auth status", "gh auth status -a", "gh auth status --hostname github.com"]
+              "gh -R o/r api repos/x/y", "gh --hostname github.com api user", "gh auth status", "gh auth status -a", "gh auth status --hostname github.com",
+              # live-reconcile-b review round 0: a flag before the second command word could hide the real subcommand (cobra takes the
+              # next argument as the unknown flag's value), so any flag there other than -R/--repo/--hostname is refused
+              "gh -p pr -q view api -X PUT repos/o/r/pulls/3/merge", "gh --jq x pr --preview y view api user", "gh -x pr view",
+              "gh pr -F view merge 3", "gh pr --body-file view merge 3", "gh pr -b view comment 3", "gh run --job view rerun 5",
+              "gh workflow --ref view run ci.yml", "gh pr --title list create", "gh -q pr view 3", "gh pr -- view 3", "gh -R", "gh pr -R",
+              "gh -R= pr view 3", "gh --help pr view"]
 GH_PASSED = ["gh pr view 3", "gh pr diff 3", "gh pr list", "gh pr checks 3", "gh run list --commit abc", "gh run view 5 --log-failed", "gh -R o/r pr view 3",
-             "gh workflow list", "gh search prs x", "gh run view 5 --json jobs", "gh repo view o/r", "gh issue list"]
+             "gh workflow list", "gh search prs x", "gh run view 5 --json jobs", "gh repo view o/r", "gh issue list",
+             "gh --repo o/r pr view 3", "gh --repo=o/r pr view 3", "gh -Ro/r pr view 3", "gh pr -R o/r view 3", "gh pr view 3 -R o/r --json title",
+             "gh pr view 3 --comments", "gh run view 5 --job 7 --log"]
 for c in GH_REFUSED:
     rc, out = shim_run(c)
     check(f"shim gh v2: `{c}` is refused by the guard itself", rc == 126 and "REACHED" not in out and "is not allowed in queue sessions" in out)
