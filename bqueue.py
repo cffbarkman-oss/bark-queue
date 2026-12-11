@@ -2079,6 +2079,13 @@ TB_SETUP = "npm ci --no-audit --no-fund && npm run build"
 TB_CHECKS = (("protected", "protected.txt", "node scripts/check-protected.mjs"),
              ("check-from-audit-status", "check-from-audit-status.txt", "node scripts/check-all.mjs --from audit-status"))
 TB_SHA_RE = re.compile(r"[0-9a-f]{40}")
+def tb_pinned(cmd, sha):
+    """queue-10b (review finding round 2 r2 of queue-10): every baseline step runs with BARK_BASE_REF and BARK_COMMIT_SCOPE_BASE
+    pinned to the trunk SHA itself. Without them check-protected.mjs and base-ref.mjs fall back to origin/main, a ref in the shared
+    agent clone that the baseline no longer fetches (tb_ref) and that every agent sandbox can move. The reviewer's fallback clones
+    origin/<base> fresh, so there origin/main is exactly that SHA: pinning to the SHA computes the cached result the same way."""
+    if not TB_SHA_RE.fullmatch(str(sha)): raise ValueError(f"bad trunk baseline SHA {sha!r}")
+    return f"export BARK_BASE_REF={sha} BARK_COMMIT_SCOPE_BASE={sha}; {cmd}"
 TB_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 def tb_cfg():
     """settings.trunk_baseline with its defaults. Only false (or 0, "false", "off", "no") switches it off."""
@@ -2108,7 +2115,8 @@ def tb_repo_path(repo):
     return rpath
 def tb_worktree(repo):
     """Inside the baseline unit's own private tmp (bark-agent, mode 700; bound as /tmp only into bqv-baseline-<repo>), never under
-    the shared wt/ that every agent sandbox mounts read-write: no other lane can change the trunk side of P12 during the run."""
+    the shared wt/ that every agent sandbox mounts read-write, so no other lane can change the trunk tree during the run. The refs
+    live in the shared clone; the base the checks compare against is pinned to the SHA by environment variable (tb_pinned)."""
     return f"{agent_tmpdir('baseline-' + repo)}/wt"
 def tb_sandbox_path(repo, wt):
     """The path the sandbox sees for a host path inside the unit's tmp (its tmp is mounted at /tmp)."""
@@ -2181,7 +2189,7 @@ def tb_run_step(repo, wt, cmd, timeout):
         except Exception: o, e = "", ""
         return 124, o or "", (e or "") + f"\n(timed out after {timeout} s)\n"
 def tb_output(repo, sha, cmd, rc, out, err):
-    return (f"# bark-queue trunk baseline (queue-10): {repo} at {sha}\n# command: {cmd}\n# exit code: {rc}\n"
+    return (f"# bark-queue trunk baseline (queue-10): {repo} at {sha}\n# command: {cmd}\n# base: BARK_BASE_REF={sha} BARK_COMMIT_SCOPE_BASE={sha}\n# exit code: {rc}\n"
             f"# --- stdout ---\n{out}{'' if not out or out.endswith(chr(10)) else chr(10)}# --- stderr ---\n{err}")
 def tb_compute(repo, sha):
     """Make a fresh worktree at `sha`, run the setup and the two trunk checks in it, and publish. Returns "published",
@@ -2201,15 +2209,16 @@ def tb_compute(repo, sha):
     started = time.time()
     log(f"trunk baseline {repo}: running the trunk checks once at {sha[:12]} (setup, check-protected, check-all --from audit-status; queue-10)")
     codes = {"repo": repo, "sha": sha, "started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-             "commands": {"setup": c["setup"], **{k: cmd for k, _, cmd in TB_CHECKS}}}
-    rc, o, e = tb_run_step(repo, wt, c["setup"], c["timeout_s"])
+             "commands": {"setup": c["setup"], **{k: cmd for k, _, cmd in TB_CHECKS}},
+             "base": {"BARK_BASE_REF": sha, "BARK_COMMIT_SCOPE_BASE": sha}}
+    rc, o, e = tb_run_step(repo, wt, tb_pinned(c["setup"], sha), c["timeout_s"])
     codes["setup"] = rc
     if rc != 0:
         log(f"trunk baseline {repo} at {sha[:12]}: setup failed rc={rc}: {scrub(' '.join((e or o).split())[-300:])}; reviewers fall back to running the trunk checks")
         return "timeout" if rc == 124 else "setup-failed"
     outputs = {}
     for key, fname, cmd in TB_CHECKS:
-        rc, o, e = tb_run_step(repo, wt, cmd, c["timeout_s"])
+        rc, o, e = tb_run_step(repo, wt, tb_pinned(cmd, sha), c["timeout_s"])
         if rc == 124:
             log(f"trunk baseline {repo} at {sha[:12]}: {cmd} timed out; nothing published"); return "timeout"
         codes[key] = rc; outputs[fname] = tb_output(repo, sha, cmd, rc, o, e)

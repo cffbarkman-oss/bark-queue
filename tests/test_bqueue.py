@@ -795,11 +795,27 @@ _sp.run(["git", "clone", "-q", _org, _agent], check=True, capture_output=True)
 bq.REPOS["tbr"] = {"trunk": "trunk", "slug": "x/tbr", "path": _org}
 bq.SETTINGS["trunk_baseline"] = {"root": _tbroot, "repos": ["tbr"]}
 bq.tb_repo_path = lambda repo: _agent; bq.tb_worktree = lambda repo: _bwt
-_steps = []
+_steps = []; _pins = []
 _mode = {"setup": 0, "secret": False}
+# queue-10b: the shared clone's refs/remotes/origin/main is stale (it points at a commit that is not the trunk SHA) and another lane
+# moves it during every step. check-protected.mjs and base-ref.mjs compare against BARK_COMMIT_SCOPE_BASE, then BARK_BASE_REF, then
+# origin/main; each step must resolve both to the worktree's own SHA, as the reviewer's fresh fallback clone (origin/main = SHA) does.
+_et = gt(_agent, "hash-object", "-t", "tree", "-w", "--stdin")
+_stale = [gt(_agent, "commit-tree", _et, "-m", f"stale{_n}") for _n in range(2)]
+gt(_agent, "update-ref", "refs/remotes/origin/main", _stale[0])
+_ENVQ = {k: v for k, v in os.environ.items() if k not in ("BARK_BASE_REF", "BARK_COMMIT_SCOPE_BASE")}
+def _resolved_bases(wt, prefix):
+    o = _sp.run(["bash", "-c", prefix + 'printf "%s %s" "${BARK_COMMIT_SCOPE_BASE:-${BARK_BASE_REF:-origin/main}}" "${BARK_BASE_REF:-origin/main}"'],
+                cwd=wt, env=_ENVQ, capture_output=True, text=True, check=True).stdout.split()
+    return tuple(gt(wt, "rev-parse", x) for x in o)
 def _fake_step(repo, wt, cmd, timeout):
-    _steps.append((cmd, gt(wt, "rev-parse", "HEAD")))
-    if cmd == bq.tb_cfg()["setup"]: return _mode["setup"], "installed\n", ""
+    raw = next((r for r in [bq.tb_cfg()["setup"]] + [c for _, _, c in bq.TB_CHECKS] if cmd.endswith(r)), cmd)
+    head = gt(wt, "rev-parse", "HEAD")
+    cur = gt(_agent, "rev-parse", "refs/remotes/origin/main")   # another lane moves the shared origin/main during the run
+    gt(_agent, "update-ref", "refs/remotes/origin/main", _stale[1] if cur == _stale[0] else _stale[0])
+    _pins.append((raw, head, _resolved_bases(wt, cmd[:len(cmd) - len(raw)])))
+    _steps.append((raw, head))
+    if raw == bq.tb_cfg()["setup"]: return _mode["setup"], "installed\n", ""
     if "check-protected" in cmd: return 1, "protected regions check failed: whole:packages/execution/: protected digest changed (expected aa, got bb)\n", "warn\n"
     return 0, ("ok\nAPI_KEY=" + "Zq9" * 8 + "x!\n" if _mode["secret"] else "ok: audit-status\n"), ""
 bq.tb_run_step = _fake_step
@@ -813,12 +829,26 @@ check("queue-10 setup and both checks ran in a worktree at exactly that SHA", [c
 check("queue-10 protected.txt keeps stdout, stderr and the exit code", all(x in open(os.path.join(_d1, "protected.txt")).read() for x in ("got bb)", "warn", "# exit code: 1")))
 _ec = json.load(open(os.path.join(_d1, "exit-codes.json")))
 check("queue-10 exit-codes.json: setup 0, protected 1, check-all 0, the SHA", _ec["setup"] == 0 and _ec["protected"] == 1 and _ec["check-from-audit-status"] == 0 and _ec["sha"] == _t1)
+check("queue-10b the shared origin/main was stale and moved during every step (the test is not vacuous)",
+      len(_pins) == 3 and gt(_agent, "rev-parse", "refs/remotes/origin/main") in _stale and _t1 not in _stale)
+check("queue-10b every baseline step (setup and both checks) compares against the trunk SHA, not the stale or moving origin/main",
+      [p[0] for p in _pins] == [bq.TB_SETUP, "node scripts/check-protected.mjs", "node scripts/check-all.mjs --from audit-status"]
+      and all(p[2] == (_t1, _t1) for p in _pins))
+check("queue-10b exit-codes.json and the output headers record the pinned base",
+      _ec["base"] == {"BARK_BASE_REF": _t1, "BARK_COMMIT_SCOPE_BASE": _t1}
+      and f"# base: BARK_BASE_REF={_t1} BARK_COMMIT_SCOPE_BASE={_t1}" in open(os.path.join(_d1, "protected.txt")).read())
+check("queue-10b tb_pinned exports both variables before the command", bq.tb_pinned("true", _S1) == f"export BARK_BASE_REF={_S1} BARK_COMMIT_SCOPE_BASE={_S1}; true")
+for _bad in ("abc", "origin/main", "1" * 39 + ";", "$(id)"):
+    try: bq.tb_pinned("true", _bad); _ok = False
+    except ValueError: _ok = True
+    check(f"queue-10b tb_pinned refuses a base that is not a full SHA {_bad!r}", _ok)
 check("queue-10 a second tick inside poll_seconds starts nothing", bq.trunk_baseline_tick() is False)
 _steps.clear(); bq._tb["last"] = 0; bq.trunk_baseline_tick(); bq._tb["thread"].join(60)
 check("queue-10 the same SHA is never computed twice", _steps == [])
 open(os.path.join(_org, "f"), "w").write("two\n"); gt(_org, "commit", "-q", "-am", "two"); _t2 = gt(_org, "rev-parse", "HEAD")
 bq._tb["last"] = 0; bq.trunk_baseline_tick(); bq._tb["thread"].join(60)
 check("queue-10 a new trunk SHA gets its own baseline at the next poll", bq.tb_ready("tbr", _t2) and _steps and all(h == _t2 for _, h in _steps) and bq.tb_ready("tbr", _t1))
+check("queue-10b the new SHA's steps are pinned to the new SHA", _pins[-3:] and all(p[1] == _t2 and p[2] == (_t2, _t2) for p in _pins[-3:]))
 # review round 1: the baseline fetch writes only refs/bark-baseline/<trunk>, never origin/<trunk> (items' prepare_wt fetches that
 # ref in the same clone; two writers raced on its lock and failed the item) and never FETCH_HEAD
 check("queue-10 the baseline fetch leaves refs/remotes/origin/<trunk> and FETCH_HEAD alone",
