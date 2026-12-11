@@ -6,7 +6,7 @@ import os, sys, re
 REAL = "/usr/local/libexec/bark-gh-real"   # copy of /usr/bin/gh; in the sandbox /usr/bin/gh is this guard (bind mount)
 ALLOW = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"), ("pr", "status"),
          ("run", "list"), ("run", "view"), ("run", "watch"), ("issue", "view"), ("issue", "list"), ("issue", "status"),
-         ("repo", "view"), ("auth", "status"), ("workflow", "list"), ("workflow", "view"), ("release", "list"), ("release", "view"),
+         ("repo", "view"), ("workflow", "list"), ("workflow", "view"), ("release", "list"), ("release", "view"),
          ("search", "prs"), ("search", "issues"), ("search", "commits"), ("search", "repos"), ("search", "code")}
 VALUE_FLAGS = {"-R", "--repo", "--hostname"}   # global flags that take a value and may precede the subcommand
 def deny(why):
@@ -21,28 +21,10 @@ def main():
         if t.startswith("-"): i += 1; continue
         words.append(t); i += 1
     if not words: deny("no subcommand")
-    if words[0] == "api":
-        if "graphql" in " ".join(words[1:]).lower() or any("graphql" in t.lower() for t in a): deny("graphql is not allowed")
-        for j, t in enumerate(a):
-            tl = t.lower()
-            # gh (pflag) reads a single-dash cluster letter by letter: `-iXPUT` is -i -X PUT and `-iF k=v` is -i -F k=v, so a cluster
-            # would carry a method or a body past the checks below. Only the plain `-XGET` form is a cluster that may pass.
-            if t.startswith("-") and not t.startswith("--") and len(t) > 2 and not re.fullmatch(r"-X(?i:GET)", t):
-                deny("grouped short flags are not allowed with gh api")
-            if tl in ("-x", "--method"):
-                m = (a[j + 1] if j + 1 < len(a) else "").upper()
-                if m != "GET": deny(f"method {m or '?'}")
-            elif re.match(r"^-x.+", tl) and not tl.startswith("--"):
-                if tl[2:].upper() != "GET": deny("method flag")
-            elif tl.startswith("--method="):
-                if tl.split("=", 1)[1].upper() != "GET": deny("method flag")
-            elif tl in ("-f", "-F".lower(), "--field", "--raw-field", "--input") or re.match(r"^-[fF].+", t) or tl.startswith(("--field=", "--raw-field=", "--input=")):
-                deny("request body flag (implies a write)")
-        return
+    # t234d / t227 (T3, 11 Dec 2026): `gh api` and `gh auth` are closed for every role, reads included. `gh api` could carry a method or a
+    # body in forms a flag check misses (`-iXPUT` is -i -X PUT), and `gh auth status -t` prints the token. Nothing legitimate needs either:
+    # CI is read with `gh run list|view` and a PR with `gh pr view|diff`.
+    if words[0] in ("api", "auth"): deny(f"gh {words[0]} is closed for every role (t227, t234d)")
     if len(words) < 2 or (words[0], words[1]) not in ALLOW: deny("not on the read-only allowlist")
-    if (words[0], words[1]) == ("auth", "status"):   # `-t` / `--show-token` (also `-at`) print the token; --json/--jq/--template are not needed
-        for t in a:
-            if t.startswith("-") and t not in ("-a", "--active", "-h", "--hostname") and not t.startswith(("--active=", "--hostname=")):
-                deny(f"flag {t[:40]} is not allowed with gh auth status")
 main()
 os.execv(REAL, [REAL] + sys.argv[1:])

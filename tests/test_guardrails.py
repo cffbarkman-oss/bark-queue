@@ -681,10 +681,12 @@ GH_REFUSED = ["gh pr merge 3", "gh pr create", "gh pr comment 3", "gh pr close 3
               "gh api -iXPUT repos/o/r/pulls/3/merge", "gh api -iX PUT repos/o/r/pulls/3/merge", "gh api -iFtitle=x repos/o/r/issues",
               "gh api -iF title=x repos/o/r/issues", "gh api -if title=x repos/o/r/issues", "gh api -X=PUT repos/o/r", "gh api repos/o/r -iXPOST",
               "gh auth status -t", "gh auth status --show-token", "gh auth status --show-token=true", "gh auth status -at", "gh auth status -ta",
-              "gh auth status --json hosts", "gh auth token"]
+              "gh auth status --json hosts", "gh auth token",
+              # t234d: `gh api` and `gh auth` are closed outright, reads included
+              "gh api repos/x/y/pulls/3", "gh api -X GET repos/x/y", "gh api -XGET repos/x/y", "gh api --method GET repos/x/y", "gh api --help",
+              "gh -R o/r api repos/x/y", "gh --hostname github.com api user", "gh auth status", "gh auth status -a", "gh auth status --hostname github.com"]
 GH_PASSED = ["gh pr view 3", "gh pr diff 3", "gh pr list", "gh pr checks 3", "gh run list --commit abc", "gh run view 5 --log-failed", "gh -R o/r pr view 3",
-             "gh auth status", "gh api repos/x/y/pulls/3", "gh api -X GET repos/x/y", "gh workflow list", "gh search prs x",
-             "gh api -XGET repos/x/y", "gh api --method GET repos/x/y", "gh auth status -a", "gh auth status --hostname github.com"]
+             "gh workflow list", "gh search prs x", "gh run view 5 --json jobs", "gh repo view o/r", "gh issue list"]
 for c in GH_REFUSED:
     rc, out = shim_run(c)
     check(f"shim gh v2: `{c}` is refused by the guard itself", rc == 126 and "REACHED" not in out and "is not allowed in queue sessions" in out)
