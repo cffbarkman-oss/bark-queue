@@ -25,6 +25,10 @@ def main():
         if "graphql" in " ".join(words[1:]).lower() or any("graphql" in t.lower() for t in a): deny("graphql is not allowed")
         for j, t in enumerate(a):
             tl = t.lower()
+            # gh (pflag) reads a single-dash cluster letter by letter: `-iXPUT` is -i -X PUT and `-iF k=v` is -i -F k=v, so a cluster
+            # would carry a method or a body past the checks below. Only the plain `-XGET` form is a cluster that may pass.
+            if t.startswith("-") and not t.startswith("--") and len(t) > 2 and not re.fullmatch(r"-X(?i:GET)", t):
+                deny("grouped short flags are not allowed with gh api")
             if tl in ("-x", "--method"):
                 m = (a[j + 1] if j + 1 < len(a) else "").upper()
                 if m != "GET": deny(f"method {m or '?'}")
@@ -36,5 +40,9 @@ def main():
                 deny("request body flag (implies a write)")
         return
     if len(words) < 2 or (words[0], words[1]) not in ALLOW: deny("not on the read-only allowlist")
+    if (words[0], words[1]) == ("auth", "status"):   # `-t` / `--show-token` (also `-at`) print the token; --json/--jq/--template are not needed
+        for t in a:
+            if t.startswith("-") and t not in ("-a", "--active", "-h", "--hostname") and not t.startswith(("--active=", "--hostname=")):
+                deny(f"flag {t[:40]} is not allowed with gh auth status")
 main()
 os.execv(REAL, [REAL] + sys.argv[1:])

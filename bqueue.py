@@ -861,6 +861,13 @@ def agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report=None):
     cmd = [OPENCODE, "run"] + (["--standalone"] if SETTINGS.get("opencode_standalone", True) else []) + \
           ["--model", oc_model_arg(runner), "--auto", "--format", "json", "--archived", "--title", f"{id}", p]
     return cmd, {"PATH": P("guard") + ":" + os.environ["PATH"], "BQ_GUARD": "1"}
+def gh_guard_missing():
+    """guard/gh is a symlink to the root-owned installed v2 allowlist (/usr/local/libexec/bark-guard/gh). If the target is missing,
+    PATH lookup skips the dangling link and runs the real gh, so OpenCode's second layer would be gone without a word: "" when it
+    resolves to an executable file, else the reason (no OpenCode start then; live-reconcile review round 0)."""
+    g = P("guard", "gh")
+    if os.path.isfile(g) and os.access(g, os.X_OK): return ""
+    return f"{g} does not resolve to an executable file (T3 installs /usr/local/libexec/bark-guard/gh from guard/gh.v2)"
 OPENCODE_RULES, OPENCODE_CONFIG = "opencode-permissions.json", "opencode.jsonc"
 OPENCODE_MARK = "// Bark queue guardrails (queue-08)"
 def opencode_config_text():
@@ -987,7 +994,9 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None):
                 try: os.remove(pf)
                 except Exception: pass
     env = dict(os.environ); env.update(env_extra or {})
-    if id and P("guard") not in env.get("PATH", "") and os.path.isdir(P("guard-gh")): env["PATH"] = P("guard-gh") + ":" + env.get("PATH", "")   # read-only gh for every agent (9 Dec)
+    if id and P("guard") not in env.get("PATH", "").split(":"):   # read-only gh for every agent (9 Dec); OpenCode has guard/ (gh + git) instead
+        if os.path.isfile(P("guard", "ro", "gh")): env["PATH"] = P("guard", "ro") + ":" + env.get("PATH", "")
+        else: log(f"{id}: warning: {P('guard', 'ro', 'gh')} does not resolve (the installed v2 gh guard is missing); this agent has no PATH gh guard")
     if etherscan_item(id):
         try:
             for line in open(ETHERSCAN_ENV, encoding="utf-8"):
@@ -1122,6 +1131,10 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             if why:   # no OpenCode run without its deny rules in place
                 log(f"{id}: OpenCode not started for {tag}: its permission configuration is not in place ({why})")
                 return False, f"OpenCode permission configuration not in place: {why}"
+            why = gh_guard_missing()
+            if why:   # no OpenCode run without the PATH gh guard (the second layer)
+                log(f"{id}: OpenCode not started for {tag}: the gh guard is missing ({why})")
+                return False, f"OpenCode gh guard missing: {why}"
         if DRY:
             with open(P("state", id, f"dry-cmd-{tag}.json"), "w") as f: json.dump({"cmd": cmd, "env": env_extra, "cwd": wt}, f)
             rc = dry_agent(id, role, json_out, attempt)

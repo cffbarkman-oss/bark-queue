@@ -624,6 +624,15 @@ os.rename(bq.P("opencode-permissions.json.off"), bq.P("opencode-permissions.json
 bq.SETTINGS["opencode_permissions"] = False
 check("opencode install: settings opencode_permissions = false skips it (rollback to the shim alone)", bq.install_opencode_config(dwt) == "" and not os.path.exists(dest))
 bq.SETTINGS.pop("opencode_permissions")
+# live-reconcile review round 0: guard/gh is a symlink to the installed v2 guard; a dangling link would let PATH fall through to the
+# real gh, so OpenCode does not start without it.
+os.makedirs(bq.P("guard"), exist_ok=True)
+os.symlink(os.path.join(home, "no-such-installed-gh"), bq.P("guard", "gh"))
+ok, msg = bq.run_agent("oc-x", "implement", vol, dwt, "p", "implement", "r")
+check("opencode: no run while guard/gh does not resolve (dangling symlink, fail closed)",
+      ok is False and "gh guard missing" in msg and not os.path.exists(bq.P("logs", "oc-x", "implement.json")))
+os.remove(bq.P("guard", "gh")); shutil.copy(os.path.join(ROOT, "guard", "gh.v2"), bq.P("guard", "gh")); os.chmod(bq.P("guard", "gh"), 0o755)
+check("opencode: gh_guard_missing is empty once guard/gh resolves", bq.gh_guard_missing() == "")
 ok, msg = bq.run_agent("oc-x", "implement", vol, dwt, "p", "implement", "r")
 c = rec("oc-x", "implement")
 check("opencode: the run starts once the rules are installed", ok is True and open(dest).read() == text)
@@ -638,8 +647,13 @@ GH_INSTALLED = "/usr/local/libexec/bark-guard/gh"
 check("opencode: the shim guard/git is still in the repository", os.access(os.path.join(ROOT, "guard", "git"), os.X_OK))
 check("opencode: guard/gh is the symlink to the installed v2 allowlist", os.path.islink(os.path.join(ROOT, "guard", "gh")) and os.readlink(os.path.join(ROOT, "guard", "gh")) == GH_INSTALLED)
 check("opencode: guard/gh.v2 (the repository copy of the v2 allowlist) is there", os.path.isfile(os.path.join(ROOT, "guard", "gh.v2")))
-if os.path.exists(GH_INSTALLED):   # on the queue host: the installed guard must be byte-identical to the repository copy
-    check("opencode: the installed v2 guard equals guard/gh.v2", open(GH_INSTALLED, "rb").read() == open(os.path.join(ROOT, "guard", "gh.v2"), "rb").read())
+check("guard/ro/gh (the read-only gh every agent gets on PATH) is the tracked symlink to the installed v2 allowlist",
+      os.path.islink(os.path.join(ROOT, "guard", "ro", "gh")) and os.readlink(os.path.join(ROOT, "guard", "ro", "gh")) == GH_INSTALLED
+      and sorted(os.listdir(os.path.join(ROOT, "guard", "ro"))) == ["gh"])
+# Whether the installed copy equals guard/gh.v2 is a property of the host, not of the repository: hooks/live-drift.sh checks it at
+# deploy (it must print "live equals main"), because a change to guard/gh.v2 can only reach the root-owned file by T3's reinstall.
+if os.path.exists(GH_INSTALLED) and open(GH_INSTALLED, "rb").read() != open(os.path.join(ROOT, "guard", "gh.v2"), "rb").read():
+    print(f"NOTE: {GH_INSTALLED} differs from guard/gh.v2: T3 must reinstall it (hooks/live-drift.sh reports DIFF until then)")
 # The shims, run for real: each must refuse what it must on its own (the configuration may not be loaded, or opencode_permissions may
 # be false). Each guard is run as a copy that starts a stub in place of the real tool, so a command the guard lets through prints
 # REACHED here and never starts the real gh or git. v2 gh: a read-only allowlist (exit 126 for anything not on it); it calls the real
@@ -662,9 +676,15 @@ def shim_run(c):
 GH_REFUSED = ["gh pr merge 3", "gh pr create", "gh pr comment 3", "gh pr close 3", "gh pr edit 3", "gh pr ready 3", "gh pr review 3 --approve", "gh pr reopen 3",
               "gh repo delete x", "gh secret list", "gh release create v1", "gh workflow run ci.yml", "gh run rerun 5", "gh auth token", "gh -R o/r pr merge 3",
               "gh api -X POST repos/x/y/issues", "gh api -XPUT repos/x/y/pulls/3/merge", "gh api --method=PUT repos/x/y", "gh api repos/x/y/issues -f title=t",
-              "gh api graphql", "gh api repos/x/y --input body.json", "gh issue create", "gh gist create f"]
+              "gh api graphql", "gh api repos/x/y --input body.json", "gh issue create", "gh gist create f",
+              # live-reconcile review round 0: grouped short flags (pflag reads -iXPUT as -i -X PUT) and token-printing auth flags
+              "gh api -iXPUT repos/o/r/pulls/3/merge", "gh api -iX PUT repos/o/r/pulls/3/merge", "gh api -iFtitle=x repos/o/r/issues",
+              "gh api -iF title=x repos/o/r/issues", "gh api -if title=x repos/o/r/issues", "gh api -X=PUT repos/o/r", "gh api repos/o/r -iXPOST",
+              "gh auth status -t", "gh auth status --show-token", "gh auth status --show-token=true", "gh auth status -at", "gh auth status -ta",
+              "gh auth status --json hosts", "gh auth token"]
 GH_PASSED = ["gh pr view 3", "gh pr diff 3", "gh pr list", "gh pr checks 3", "gh run list --commit abc", "gh run view 5 --log-failed", "gh -R o/r pr view 3",
-             "gh auth status", "gh api repos/x/y/pulls/3", "gh api -X GET repos/x/y", "gh workflow list", "gh search prs x"]
+             "gh auth status", "gh api repos/x/y/pulls/3", "gh api -X GET repos/x/y", "gh workflow list", "gh search prs x",
+             "gh api -XGET repos/x/y", "gh api --method GET repos/x/y", "gh auth status -a", "gh auth status --hostname github.com"]
 for c in GH_REFUSED:
     rc, out = shim_run(c)
     check(f"shim gh v2: `{c}` is refused by the guard itself", rc == 126 and "REACHED" not in out and "is not allowed in queue sessions" in out)
