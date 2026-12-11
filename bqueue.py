@@ -394,7 +394,7 @@ def secret_scan_targets(id):
     out = [os.path.join(dp, f) for dp, _, fn in os.walk(P("logs", id)) for f in fn]
     out += glob.glob(P("reviews", glob.escape(id) + ".round*"))
     out += [p for p in glob.glob(P("reports", "*", glob.escape(id) + ".md")) if plain_under_home(p)]   # never through a folder link (run_research refuses those)
-    out += [P("state", id, n) for n in ("implement-summary.md", "implement-summary-comment.md", "fix-pending.json", "attention-comment.md")]
+    out += [P("state", id, n) for n in ("implement-summary.md", "implement-summary-comment.md", "fix-pending.json", "attention-comment.md", "review-verdicts.json")]
     return sorted(p for p in set(out) if os.path.lexists(p))
 def secret_sweep(id, paths=None):
     """Scan the given files (default: all of the item's, secret_scan_targets) and redact them in place. A file with a hit, or
@@ -518,37 +518,77 @@ def sh(cmd, cwd=None, env=None, timeout=300, input=None):
 def fixture():
     p = os.environ.get("BQ_FIXTURE_PRS")
     return json.load(open(p)) if p else None
+# queue-02 (research-12 F5/F6, owner Q2 8 Dec): the scheduler thread's gh calls are bounded. Each poll may make at most
+# settings gh_calls_per_poll of them (open_prs and pr_merged), each with a gh_timeout_seconds timeout instead of sh()'s 300 s,
+# so one hung call cannot stall every lane for minutes. A call the budget refuses, or one that fails or times out, is an
+# unknown answer, and unknown never lets anything start: an unknown PR list starts nothing in its repo, an unknown merge
+# state keeps the dependency waiting.
+_gh_budget = {"left": None, "refused": 0}
+_gh_note_at = {}
+def gh_budget_reset():
+    """Called at the start of every scheduler poll."""
+    _gh_budget["left"] = int(SETTINGS.get("gh_calls_per_poll", 20)); _gh_budget["refused"] = 0
+def gh_note(key, msg, every=60):
+    """Log msg at most once per `every` seconds per key (the unknown-PR-list reason is logged once a minute)."""
+    if time.time() - _gh_note_at.get(key, 0) >= every:
+        _gh_note_at[key] = time.time(); log(msg)
+def gh_sched(cmd):
+    """A gh call made by the scheduler: counted against the poll's budget and given the short timeout. Returns the
+    CompletedProcess (a timeout comes back as returncode 124), or None when the poll's budget is used up and gh was not
+    called. Callers treat both None and a failure as unknown."""
+    if _gh_budget["left"] is not None:
+        if _gh_budget["left"] <= 0:
+            _gh_budget["refused"] += 1; return None
+        _gh_budget["left"] -= 1
+    t = int(SETTINGS.get("gh_timeout_seconds", 60))
+    try: return sh(cmd, timeout=t)
+    except subprocess.TimeoutExpired:
+        log(f"gh call timed out after {t} s: {' '.join(cmd[:3])} (counted as unknown)")
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {t} s")
+def last_open_prs(repo):
+    """The last PR list of repo that was read in full (any age), or None if none was. The brake counts with it while the
+    repo's list is unknown; scheduling never does."""
+    c = _prcache.get(repo)
+    return c[1] if c else None
 def open_prs(repo):
-    """[{number,url,files}] for open PRs of repo. Cached SETTINGS['gh_poll_seconds']."""
+    """[{number,url,files}] for open PRs of repo. Cached SETTINGS['gh_poll_seconds']. None = unknown (gh failed, timed out,
+    or the poll's gh budget ran out): callers start nothing in the repo. A stale list is not returned in its place (queue-02)."""
     fx = fixture()
     if fx is not None: return fx.get("prs", {}).get(repo, [])
     c = _prcache.get(repo)
     if c and time.time() - c[0] < SETTINGS["gh_poll_seconds"]: return c[1]
     slug = REPOS[repo]["slug"]
-    r = sh(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName,labels"])
-    if r.returncode != 0:
-        log(f"gh pr list failed for {repo}: {r.stderr.strip()[:200]}")
-        return c[1] if c else None  # None = unknown; callers must not start anything on unknown
+    r = gh_sched(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName,labels"])
+    if r is None or r.returncode != 0:
+        if r is not None: log(f"gh pr list failed for {repo}: {r.stderr.strip()[:200]}")
+        return None  # None = unknown; callers must not start anything on unknown
+    try: listed = json.loads(r.stdout)
+    except ValueError:
+        log(f"gh pr list for {repo} returned unreadable output (counted as unknown)"); return None
     out = []
-    for pr in json.loads(r.stdout):
+    for pr in listed:
         key = (repo, pr["number"], pr["headRefOid"])
-        if key not in _prcache:
-            f = sh(["gh", "api", f"repos/{slug}/pulls/{pr['number']}/files", "--paginate", "--jq", ".[].filename"])
-            _prcache[key] = (0, f.stdout.split() if f.returncode == 0 else None)
+        if key not in _prcache:   # a failed files read is not cached, so the next poll tries again (it used to stay unknown for good)
+            f = gh_sched(["gh", "api", f"repos/{slug}/pulls/{pr['number']}/files", "--paginate", "--jq", ".[].filename"])
+            if f is None or f.returncode != 0: return None
+            _prcache[key] = (0, f.stdout.split())
         files = _prcache[key][1]
-        if files is None: return c[1] if c else None
         out.append({"number": pr["number"], "url": pr["url"], "base": pr["baseRefName"], "head": pr["headRefName"], "files": files,
                     "labels": [l.get("name") for l in (pr.get("labels") or [])]})
     _prcache[repo] = (time.time(), out)
     return out
 def pr_merged(url):
+    """True only when GitHub said MERGED. A merged PR stays merged, so True is kept; any other answer (open, closed, gh
+    failure, timeout, budget used up) is kept for settings pr_merged_ttl_seconds (120 s) and counts as not merged, so the
+    dependency keeps waiting (fail closed). audit 2026-12-08 / research-12 F6: one gh call per dependency per loop."""
     fx = fixture()
     if fx is not None: return fx.get("states", {}).get(url) == "MERGED"
     c = _merged.get(url)
-    if c is True or (c and time.time() - c < SETTINGS["gh_poll_seconds"]): return c is True
-    r = sh(["gh", "pr", "view", url, "--json", "state", "--jq", ".state"])
+    if c is True or (c and time.time() - c < int(SETTINGS.get("pr_merged_ttl_seconds", 120))): return c is True
+    r = gh_sched(["gh", "pr", "view", url, "--json", "state", "--jq", ".state"])
+    if r is None: return False   # budget used up, gh not asked: not merged for now, and nothing cached, so the next poll asks
     ok = r.returncode == 0 and r.stdout.strip() == "MERGED"
-    _merged[url] = True if ok else time.time()   # audit 2026-12-08: one gh call per dependency per loop made every loop slow
+    _merged[url] = True if ok else time.time()
     return ok
 _merged = {}
 
@@ -1618,6 +1658,49 @@ def run_research(it, base, wt, runner, item_prompt, research_t, resume):
         setstatus(id, "failed", "no report produced" + ("" if ok else f": {text[:120]}"))
 
 # ---------- the worker ----------
+# ---------- review rounds kept across restarts (queue-02, research-12 F1, owner Q2 8 Dec) ----------
+# A restart used to re-run the review from round 0: paid reviews were redone, reviews/<id>.round0.md was overwritten and posted
+# again, and an item could get more than max_fix_rounds fix rounds (owner 7 Dec 20:18: at most 2). state/<id>/ now keeps
+#   review-round          the round the item is in (rev-bq-01 bq1-012)
+#   fix-rounds            how many fix rounds were started; never lowered, kept after the item ends; the loop never goes below it
+#   review-verdicts.json  each reviewer's verdict, text and review file per round, with the head it reviewed
+#   fix-pending.json      the review an interrupted fix round was working from
+# On resume a reviewer whose verdict is recorded for this round and this head is not run again; a review file is never overwritten.
+VERDICTS_FILE = "review-verdicts.json"
+def load_verdicts(id):
+    try: d = json.load(open(P("state", id, VERDICTS_FILE)))
+    except Exception: return {}
+    return d if isinstance(d, dict) else {}
+def save_verdict(id, rnd, sha, ri, entry):
+    """Record reviewer ri's result for round rnd at head sha (written whole and renamed, so a kill leaves the old file or the new)."""
+    with LOCK:
+        d = load_verdicts(id)
+        r = d.get(str(rnd))
+        if not isinstance(r, dict) or r.get("sha") != sha: r = {"sha": sha, "reviewers": {}}
+        r.setdefault("reviewers", {})[str(ri)] = entry; d[str(rnd)] = r
+        tmp = os.path.join(sdir(id), VERDICTS_FILE + ".tmp")
+        with open(tmp, "w") as f: json.dump(d, f)
+        os.replace(tmp, P("state", id, VERDICTS_FILE))
+def saved_review(id, rnd, sha, ri, key):
+    """Reviewer ri's recorded result for round rnd, if it reviewed this exact commit with the same reviewer; else None. A dirty
+    or unknown head never matches, so such a review runs again."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""): return None
+    r = load_verdicts(id).get(str(rnd))
+    if not isinstance(r, dict) or r.get("sha") != sha: return None
+    e = (r.get("reviewers") or {}).get(str(ri))
+    if not isinstance(e, dict) or e.get("key") != key: return None
+    v = e.get("verdict")
+    if not (isinstance(v, list) and len(v) == 3 and all(type(x) is int and x >= 0 for x in v)): return None
+    return e
+def new_review_file(id, rnd, ri):
+    """The first free name among reviews/<id>.roundN[.rK].md, then .run2.md, .run3.md, ...: an existing review is never overwritten."""
+    base = f"{id}.round{rnd}" + ("" if ri == 0 else f".r{ri+1}")
+    p = P("reviews", base + ".md"); n = 2
+    while os.path.lexists(p): p = P("reviews", f"{base}.run{n}.md"); n += 1
+    return p
+def fix_rounds_used(id):
+    try: return max(0, int(sget(id, "fix-rounds") or 0))
+    except ValueError: return 0
 def run_item(it):
     id = it["id"]
     try: _run_item(it)
@@ -1629,7 +1712,7 @@ def run_item(it):
             shutil.rmtree(item_tmpdir(id), ignore_errors=True)
             if not DRY and os.path.isdir(agent_tmpdir(id)) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", id):
                 subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", agent_tmpdir(id)], cwd="/", capture_output=True)
-            sdel(id, "review-round"); sdel(id, "fix-pending.json")
+            sdel(id, "review-round"); sdel(id, "fix-pending.json"); sdel(id, VERDICTS_FILE)   # fix-rounds stays: the cap is per item (queue-02)
             for f in glob.glob(P("state", id, "session-*")):
                 try: os.remove(f)
                 except Exception: pass
@@ -1682,14 +1765,20 @@ def _run_item(it):
     # money files gets the Fable seat or the P4 hold on its re-review
     rev_runners = []
     rounds = SETTINGS["max_fix_rounds"]; verdict = None; last_review = ""
-    # a restart continues at the round it was in instead of starting again at round 0 with fresh fix rounds (rev-bq-01 bq1-012)
-    start_rnd = 0; pend = None
+    # a restart continues at the round it was in instead of starting again at round 0 with fresh fix rounds (rev-bq-01 bq1-012).
+    # queue-02: the recorded fix-round count is a floor for the round, also when review-round is gone (an item run again after it
+    # ended, or a lost write), so the fix rounds of one item never add up to more than max_fix_rounds (owner 7 Dec 20:18).
+    used = fix_rounds_used(id); rec_rnd = 0; pend = None
     if resume:
-        try: start_rnd = max(0, min(int(sget(id, "review-round") or 0), rounds))
-        except ValueError: start_rnd = 0
+        try: rec_rnd = max(0, int(sget(id, "review-round") or 0))
+        except ValueError: rec_rnd = 0
         try: pend = json.load(open(P("state", id, "fix-pending.json")))
         except Exception: pend = None
-        if start_rnd or pend: log(f"{id}: continuing at review round {start_rnd}" + (f"; fix round {pend.get('round')} was in progress" if pend else ""))
+        if not isinstance(pend, dict): pend = None
+    floor = used - 1 if pend and pend.get("round") == used else used   # fix round `used` was started and never pushed: finish it
+    start_rnd = min(max(rec_rnd, floor), rounds)
+    if pend and pend.get("round") != start_rnd + 1: pend = None   # a stale record (its fix was pushed before the restart)
+    if start_rnd or pend: log(f"{id}: continuing at review round {start_rnd} ({used} of {rounds} fix round(s) used)" + (f"; fix round {pend.get('round')} was in progress" if pend else ""))
     for rnd in range(start_rnd, rounds + 1):
         sset(id, "review-round", rnd)
         before = None
@@ -1703,6 +1792,18 @@ def _run_item(it):
             rev_runners = reviewers_for(it, runner)
             for ri, rev_runner in enumerate(rev_runners):
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
+                saved = saved_review(id, rnd, rsha, ri, rev_runner["key"])
+                if saved:   # queue-02: this reviewer already reviewed this head in this round before the restart: not paid twice
+                    v = tuple(saved["verdict"]); text = str(saved.get("text", ""))
+                    log(f"{id}: review round {rnd} reviewer {ri+1} ({rev_runner['key']}) kept from before the restart: {saved.get('file')}")
+                    if saved.get("seat"): seat_ok = True
+                    if not saved.get("posted"):   # the restart came between writing the file and posting it
+                        rf = P(saved["file"]) if saved.get("file") else ""
+                        if rf and os.path.isfile(rf):
+                            posted = post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in saved.get("tags", []) for x in (".json", ".err")])
+                            save_verdict(id, rnd, rsha, ri, dict(saved, posted=True if posted else "withheld"))
+                    texts.append(f"## Reviewer {ri+1}: {saved.get('model') or rev_runner['model']}\n\n{text}"); verdicts.append(v)
+                    continue
                 v = None; text = ""; rtags = []
                 for attempt in range(2):  # one retry if the verdict line is missing
                     setstatus(id, ("reviewing" if rnd == 0 else f"re-review-{rnd}") + ("" if ri == 0 else f" ({rev_runner['key']})"))
@@ -1711,17 +1812,22 @@ def _run_item(it):
                     ok, text = run_agent(id, "review", rev_runner, wt, prompt, rtags[-1], resume_note)
                     v = parse_review(text) if ok else None
                     if v: break
-                if v and fable_seat_counts(LAST_EFF.get(id) or {}): seat_ok = True   # bq7-005: this review filled the M10 Fable seat
+                seat = bool(v and fable_seat_counts(LAST_EFF.get(id) or {}))
+                if seat: seat_ok = True   # bq7-005: this review filled the M10 Fable seat
                 os.makedirs(REVIEWS, exist_ok=True)
-                rf = P("reviews", f"{id}.round{rnd}" + ("" if ri == 0 else f".r{ri+1}") + ".md")
+                rf = new_review_file(id, rnd, ri)   # queue-02: never overwrites an earlier reviews/<id>.roundN*.md
                 hdr = (f"**Fresh-session review, round {rnd}" + ("" if len(rev_runners) == 1 else f", reviewer {ri+1} of {len(rev_runners)}") +
                        f"** by `{(LAST_EFF.get(id) or rev_runner)['model']}` ({rev_runner.get('effort','default')})" +
                        ({"fable": " **running as the Fable-limit fallback (owner 8 Dec 11:51)**", "fable-pace": " **running on Opus because Fable is paced (owner 9 Dec M11)**"}.get((LAST_EFF.get(id) or {}).get("fallback"), "")) +
                        f" of an item implemented by `{runner['key']}`. "
                        "Same-model or cross-model AI review is not an independent or human audit.\n\n")
-                open(rf, "w").write(hdr + (text if v else (text or "(no review output)") + "\n\nREVIEW OUTPUT UNPARSABLE"))
+                with open(rf, "x") as f: f.write(hdr + (text if v else (text or "(no review output)") + "\n\nREVIEW OUTPUT UNPARSABLE"))
+                entry = {"key": rev_runner["key"], "model": rev_runner["model"], "verdict": list(v) if v else None, "text": text,
+                         "file": relhome(rf), "tags": rtags, "seat": seat, "posted": False, "at": now_s()}
+                if v: save_verdict(id, rnd, rsha, ri, entry)   # recorded before posting, so a restart neither re-runs nor re-writes it
                 # queue-08: a review whose file or transcript had a secret-shaped hit is never posted to GitHub
-                post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in rtags for x in (".json", ".err")])
+                posted = post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in rtags for x in (".json", ".err")])
+                if v: save_verdict(id, rnd, rsha, ri, dict(entry, posted=True if posted else "withheld"))
                 texts.append(f"## Reviewer {ri+1}: {rev_runner['model']}\n\n{text}"); verdicts.append(v)
             text = "\n\n".join(texts) if len(texts) > 1 else (texts[0].split("\n\n", 1)[1] if texts else ""); last_review = text
             if any(v is None for v in verdicts):
@@ -1736,15 +1842,21 @@ def _run_item(it):
                           + (f"; residual-high={high}" if high else "")); return
             if rnd == rounds: break
         pend = None
-        setstatus(id, f"fix-{rnd+1}"); log(f"{id}: fix round {rnd+1} (blocking={blocking} high={high})")
+        if rnd + 1 > rounds or fix_rounds_used(id) > rnd + 1:   # queue-02: never past the per-item cap (cannot happen after the floor above; fail closed)
+            setstatus(id, "done-blocked", f"fix-round cap reached ({fix_rounds_used(id)} of {rounds} used); review still blocking (blocking={blocking} high={high} owner-decision={owner_dec}); PR left draft"); return
+        setstatus(id, f"fix-{rnd+1}"); log(f"{id}: fix round {rnd+1} of {rounds} (blocking={blocking} high={high})")
         fprompt = fix_t + f"\n\nFix round {rnd+1} of {rounds}.\n\n# REVIEW FINDINGS TO FIX\n\n{text}\n\n---\n\n# ITEM PROMPT\n\n{item_prompt}"
         if before is None: before = commits_ahead(wt, base)
-        json.dump({"round": rnd + 1, "verdict": list(verdict), "before": before, "text": text}, open(P("state", id, "fix-pending.json"), "w"))
+        # fix-pending first, then the count: a restart in between finds the record and finishes this same fix round
+        tmp = P("state", id, "fix-pending.json.tmp")
+        with open(tmp, "w") as f: json.dump({"round": rnd + 1, "verdict": list(verdict), "before": before, "text": text}, f)
+        os.replace(tmp, P("state", id, "fix-pending.json"))
+        if fix_rounds_used(id) < rnd + 1: sset(id, "fix-rounds", rnd + 1)
         ok, ftext = run_agent(id, "fix", runner, wt, fprompt, f"fix{rnd+1}", resume_note)
         if not ok and commits_ahead(wt, base) == before:
             setstatus(id, "done-blocked", f"fix round {rnd+1} failed: {ftext[:120]}"); return
         if not push(it, wt, branch): setstatus(id, "failed", "push failed after fix"); return
-        sdel(id, "fix-pending.json"); sset(id, "review-round", rnd + 1)
+        sset(id, "review-round", rnd + 1); sdel(id, "fix-pending.json")   # round first: a restart in between re-reviews, it does not re-fix
     setstatus(id, "done-blocked", f"review still blocking after {rounds} fix rounds (blocking={verdict[0]} high={verdict[1]} owner-decision={verdict[2]}); PR left draft")
 
 # ---------- merge signals (labels + ready) for Charlie (owner 2026-12-08 10:35) ----------
@@ -2452,6 +2564,21 @@ def owner_wait_count(items, prs_by_repo):
     q = queue_pr_urls(items)
     return len([p for ps in prs_by_repo.values() if ps for p in ps
                 if p["url"] in q and any(l in OWNER_WAIT_LABELS for l in p.get("labels") or [])])
+def unknown_repo_reasons(prs_by_repo):
+    """queue-02 (research-12 F5): {repo: reason} for every repo whose open-PR list is unknown this poll. Nothing starts there."""
+    return {r: f"open-PR list for {r} unknown (gh failed, timed out or this poll's gh budget ran out); starting nothing in {r} until it is read (fail closed, queue-02)"
+            for r, v in prs_by_repo.items() if v is None}
+def brake_counts(items, prs_by_repo):
+    """(owner-wait count, open queue PR count, repos never read) for the brake. research-12 F5: an unknown list used to make
+    both counts 0, so new code could start past the brake. Now a repo whose list is unknown this poll is counted with the last
+    list read in full; a repo never read in full makes the count unknown, and the caller holds code starts (fail closed)."""
+    lists, never = {}, []
+    for r, v in prs_by_repo.items():
+        if v is None: v = last_open_prs(r)
+        if v is None: never.append(r)
+        else: lists[r] = v
+    openurls = {p["url"] for ps in lists.values() for p in ps}
+    return owner_wait_count(items, lists), brake_count(items, openurls), sorted(never)
 def base_of(it):
     r = REPOS[it["repo"]]
     return r["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
@@ -2815,16 +2942,21 @@ def render_status(items, reason, workers, brake, fan_lines=None):
         L.append(f"| {id} | {st} | {model_label(it)} | {sget(id,'pr') or '-'} | {(note or '')[:120]} |")
     open(P("STATUS.md.tmp"), "w").write("\n".join(L) + "\n"); os.replace(P("STATUS.md.tmp"), P("STATUS.md"))
 
+def requeue_interrupted(items):
+    """Items left mid-run by a dead runner resume from their worktree: only the status goes; the round state in state/<id>/
+    (review-round, fix-rounds, review-verdicts.json, fix-pending.json) stays, so _run_item continues at the recorded round."""
+    for it in items:
+        st = status(it["id"])
+        if st and st not in TERMINAL:
+            rnd = sget(it["id"], "review-round"); fx = sget(it["id"], "fix-rounds")
+            log(f"{it['id']}: was '{st}' when the runner stopped; will resume" + (f" (review round {rnd}, {fx or 0} fix round(s) used)" if rnd or fx else ""))
+            os.remove(P("state", it["id"], "status"))
 def run_loop():
     lock = acquire_runner_lock()
     for d in (PROMPTS, STATE, LOGS, REVIEWS): os.makedirs(d, exist_ok=True)
     log(f"bqueue runner start pid={os.getpid()} dry={DRY}")
     kill_leftover_agents()
-    # items left mid-run by a dead runner resume from their worktree
-    for it in parse_tsv(QUEUE_TSV):
-        st = status(it["id"])
-        if st and st not in TERMINAL: log(f"{it['id']}: was '{st}' when the runner stopped; will resume"); 
-        if st and st not in TERMINAL: os.remove(P("state", it["id"], "status"))
+    requeue_interrupted(parse_tsv(QUEUE_TSV))
     workers = {}; running = {}
     while True:
         try:
@@ -2883,14 +3015,17 @@ def _loop_once(workers, running):
             log("queue empty; stopping. No new prompts are generated automatically."); sync_md()
             render_status(items, "finished (list empty)", workers, (0, SETTINGS["brake_open_prs"], 0, SETTINGS.get("brake_total_prs", SETTINGS["brake_open_prs"]))); return True
         reason = global_reason(items)   # STOP file / wait-for-process gate only (applies to every pool)
-        prs_by_repo = {r: open_prs(r) for r in {it["repo"] for it in pending if it["repo"] in REPOS}}
-        openurls = {p["url"] for ps in prs_by_repo.values() if ps for p in ps}
-        bc = brake_count(items, openurls) if all(v is not None for v in prs_by_repo.values()) else 0
+        gh_budget_reset()   # queue-02: at most gh_calls_per_poll scheduler gh calls in this poll
+        prs_by_repo = {r: open_prs(r) for r in sorted({it["repo"] for it in pending if it["repo"] in REPOS})}
+        unknown = unknown_repo_reasons(prs_by_repo)
+        for r, why in unknown.items(): gh_note("unknown-prs:" + r, f"{r}: {why}")
+        if _gh_budget["refused"]: gh_note("gh-budget", f"gh call budget for this poll used up ({SETTINGS.get('gh_calls_per_poll', 20)} calls, {_gh_budget['refused']} refused); the rest waits for the next poll")
+        ow, bc, brake_unknown = brake_counts(items, prs_by_repo)
         bc += len([i for i in workers if not sget(i, "pr") and kind_of(running[i]) != "research"])  # running code items will open a PR
-        ow = owner_wait_count(items, prs_by_repo) if all(v is not None for v in prs_by_repo.values()) else 0
         total_cap = SETTINGS.get("brake_total_prs", SETTINGS["brake_open_prs"])
-        brake = ow >= SETTINGS["brake_open_prs"] or bc >= total_cap
-        brake_why = (f"brake: {ow} queue PRs wait on Charlie (limit {SETTINGS['brake_open_prs']})" if ow >= SETTINGS["brake_open_prs"]
+        brake = bool(brake_unknown) or ow >= SETTINGS["brake_open_prs"] or bc >= total_cap
+        brake_why = (f"brake: open-PR list of {', '.join(brake_unknown)} never read, so the queue PR count is unknown (fail closed, queue-02)" if brake_unknown
+                     else f"brake: {ow} queue PRs wait on Charlie (limit {SETTINGS['brake_open_prs']})" if ow >= SETTINGS["brake_open_prs"]
                      else f"brake: {bc} queue PRs open in total (safety cap {total_cap})")
         pool_used = {"claude": 0, "opencode": 0, "haiku": 0}
         for i in workers: pool_used[item_provider(running[i])] += 1
@@ -2924,6 +3059,8 @@ def _loop_once(workers, running):
                     r = f"server load high ({load_per_cpu():.1f} per CPU); holding OpenCode starts so Claude work keeps its speed"
                 elif pool in ("claude", "haiku") and claude_load_high:
                     r = f"server load very high ({load_per_cpu():.1f} per CPU); holding Claude starts"
+                elif it["repo"] in unknown:   # queue-02: nothing starts in a repo whose open-PR list is unknown, research included
+                    r = unknown[it["repo"]]
                 elif brake and kind_of(it) != "research":
                     r = brake_why
                 else:
