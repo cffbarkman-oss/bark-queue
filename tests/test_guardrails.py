@@ -313,7 +313,7 @@ for role in ("implement", "review", "fix", "research"):
         check(f"perms {tag}: the new denies are there", all(r in deny for r in REQUIRED))
         check(f"perms {tag}: every gh and git deny is also there in its path-qualified and wrapper forms, and bare export is denied",
               all(f"Bash({f})" in deny for r in bq.DENY_COMMON + ["Bash(gh api:*)", "Bash(gh auth:*)"] if r.startswith("Bash(")
-                  for f in bq.wrapped_forms(r[5:-3])) and len(bq.WRAPPED_CMDS) == 10 and all(r in deny for r in bq.DENY_WRAPPED) and "Bash(export)" in deny)
+                  for f in bq.wrapped_forms(r[5:-3])) and len(bq.WRAPPED_CMDS) == len([r for r in bq.DENY_COMMON if r.startswith("Bash(")]) + 2 and all(r in deny for r in bq.DENY_WRAPPED) and "Bash(export)" in deny)
         for c in DENIED_CMDS: check(f"perms {tag}: `{c}` is denied", bash_denied(deny, c))
         for c in ALLOWED_CMDS: check(f"perms {tag}: `{c}` is not denied", not bash_denied(deny, c))
         for uh in ("/home/bark", "/home/" + bq.AGENT_USER):
@@ -572,8 +572,9 @@ SHIM = ["gh pr merge 3", "gh pr create", "gh pr comment 3", "gh pr close 3", "gh
         "git push", "git push origin x", "git reset --hard"]
 SHIM_WRAPPED = ["/usr/bin/gh repo delete x", "command -p gh secret list", "bash -c 'gh release create v1'", "/usr/bin/gh pr merge", "command -p git push"]
 OC_BASE = [r["resource"][:-2] for r in perms if r["action"] == "shell" and re.fullmatch(r"(gh|git) [a-z -]+ \*", r["resource"])]
+# every Claude gh/git deny is the OpenCode deny or narrower than one (gh api -X and gh api --method sit under gh api)
 check("opencode config: every gh and git deny is also there in its path-qualified and wrapper forms",
-      len(OC_BASE) == 13 and set(OC_BASE) >= set(bq.WRAPPED_CMDS) and all(f in [r["resource"] for r in perms if r["action"] == "shell"] for c in OC_BASE for f in bq.wrapped_forms(c)))
+      all(any(c == b or c.startswith(b + " ") for b in OC_BASE) for c in bq.WRAPPED_CMDS) and set(OC_BASE) <= set(bq.WRAPPED_CMDS) and all(f in [r["resource"] for r in perms if r["action"] == "shell"] for c in OC_BASE for f in bq.wrapped_forms(c)))
 for name, rules in (("permissions", perms), ("policies", pols)):
     for c in DENIED_CMDS + SHIM + SHIM_WRAPPED:   # a compound command is checked part by part; one denied part denies it
         check(f"opencode {name}: `{c}` is denied", any(oc_effect(rules, "shell", part.strip()) == "deny" for part in re.split(r"&&|\|\||;|\|", c)))
@@ -631,28 +632,51 @@ check("opencode: private server, auto-approve of what is not denied, and the PAT
 bq.SETTINGS["opencode_standalone"] = False
 check("opencode: settings opencode_standalone = false drops the flag", "--standalone" not in bq.agent_cmd("oc-x", "implement", vol, vol, dwt, "p", None, False)[0])
 bq.SETTINGS.pop("opencode_standalone")
-for g in ("gh", "git"):
-    check(f"opencode: the shim guard/{g} is still in the repository", os.access(os.path.join(ROOT, "guard", g), os.X_OK))
-# The shim itself, run for real: it must refuse every gh and git deny on its own (the configuration may not be loaded, or
-# opencode_permissions may be false). Each guard is run as a copy whose last line starts a stub in place of /usr/bin/<tool>,
-# so a command the guard lets through prints REACHED here and never starts the real gh or git.
+# guard/git is the PATH shim as before. guard/gh is a symlink to the root-owned v2 read-only allowlist that live installs at
+# /usr/local/libexec/bark-guard/gh (T3 t234: live and main must not drift); the repository keeps the same file as guard/gh.v2 so CI can run it.
+GH_INSTALLED = "/usr/local/libexec/bark-guard/gh"
+check("opencode: the shim guard/git is still in the repository", os.access(os.path.join(ROOT, "guard", "git"), os.X_OK))
+check("opencode: guard/gh is the symlink to the installed v2 allowlist", os.path.islink(os.path.join(ROOT, "guard", "gh")) and os.readlink(os.path.join(ROOT, "guard", "gh")) == GH_INSTALLED)
+check("opencode: guard/gh.v2 (the repository copy of the v2 allowlist) is there", os.path.isfile(os.path.join(ROOT, "guard", "gh.v2")))
+if os.path.exists(GH_INSTALLED):   # on the queue host: the installed guard must be byte-identical to the repository copy
+    check("opencode: the installed v2 guard equals guard/gh.v2", open(GH_INSTALLED, "rb").read() == open(os.path.join(ROOT, "guard", "gh.v2"), "rb").read())
+# The shims, run for real: each must refuse what it must on its own (the configuration may not be loaded, or opencode_permissions may
+# be false). Each guard is run as a copy that starts a stub in place of the real tool, so a command the guard lets through prints
+# REACHED here and never starts the real gh or git. v2 gh: a read-only allowlist (exit 126 for anything not on it); it calls the real
+# binary only through `os.execv(REAL, ...)`, where REAL is the path on its `REAL = ` line.
 import shlex
 shimdir = tempfile.mkdtemp(prefix="bqshim-")
 stub = os.path.join(shimdir, "stub"); open(stub, "w").write("#!/bin/sh\necho REACHED \"$@\"\n"); os.chmod(stub, 0o755)
-for g in ("gh", "git"):
-    src = open(os.path.join(ROOT, "guard", g)).read(); last = f'exec /usr/bin/{g} "$@"'
-    check(f"shim guard/{g}: one way out, the real /usr/bin/{g}", src.count("/usr/bin/" + g) == 1 and src.rstrip().endswith(last))
-    open(os.path.join(shimdir, g), "w").write(src.replace(last, f'exec {stub} "$@"') if src.count(last) == 1 else "#!/bin/sh\nexit 99\n")
+src = open(os.path.join(ROOT, "guard", "git")).read(); last = 'exec /usr/bin/git "$@"'
+check("shim guard/git: one way out, the real /usr/bin/git", src.count("/usr/bin/git") == 1 and src.rstrip().endswith(last))
+open(os.path.join(shimdir, "git"), "w").write(src.replace(last, f'exec {stub} "$@"') if src.count(last) == 1 else "#!/bin/sh\nexit 99\n")
+v2 = open(os.path.join(ROOT, "guard", "gh.v2")).read()
+real_lines = re.findall(r'^REAL = "([^"]+)"', v2, re.M)
+check("shim guard/gh.v2: one REAL line and one exec of it, at the end", len(real_lines) == 1 and v2.count("os.execv(") == 1 and v2.rstrip().endswith("os.execv(REAL, [REAL] + sys.argv[1:])"))
+open(os.path.join(shimdir, "gh"), "w").write(v2.replace(f'REAL = "{real_lines[0]}"', f'REAL = "{stub}"') if len(real_lines) == 1 else "#!/bin/sh\nexit 99\n")
 def shim_run(c):
     a = shlex.split(c)
-    r = subprocess.run(["bash", os.path.join(shimdir, a[0])] + a[1:], capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin"}, cwd=shimdir)
+    cmd = ["python3", os.path.join(shimdir, "gh")] if a[0] == "gh" else ["bash", os.path.join(shimdir, "git")]
+    r = subprocess.run(cmd + a[1:], capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin"}, cwd=shimdir)
     return r.returncode, r.stdout + r.stderr
-for c in SHIM + ["gh api user", "gh api", "gh api --help", "gh api repos/x/y/pulls/3 --jq .title", "gh auth token", "gh auth status", "gh api -X POST repos/x/y/issues"]:
+GH_REFUSED = ["gh pr merge 3", "gh pr create", "gh pr comment 3", "gh pr close 3", "gh pr edit 3", "gh pr ready 3", "gh pr review 3 --approve", "gh pr reopen 3",
+              "gh repo delete x", "gh secret list", "gh release create v1", "gh workflow run ci.yml", "gh run rerun 5", "gh auth token", "gh -R o/r pr merge 3",
+              "gh api -X POST repos/x/y/issues", "gh api -XPUT repos/x/y/pulls/3/merge", "gh api --method=PUT repos/x/y", "gh api repos/x/y/issues -f title=t",
+              "gh api graphql", "gh api repos/x/y --input body.json", "gh issue create", "gh gist create f"]
+GH_PASSED = ["gh pr view 3", "gh pr diff 3", "gh pr list", "gh pr checks 3", "gh run list --commit abc", "gh run view 5 --log-failed", "gh -R o/r pr view 3",
+             "gh auth status", "gh api repos/x/y/pulls/3", "gh api -X GET repos/x/y", "gh workflow list", "gh search prs x"]
+for c in GH_REFUSED:
     rc, out = shim_run(c)
-    check(f"shim: `{c}` is refused by the guard itself", rc == 126 and "REACHED" not in out and "is not allowed in queue sessions" in out)
-for c in ("gh pr view 3", "gh pr diff 3", "gh run list --commit abc", "gh run view 5 --log-failed", "git status", "git diff origin/main...HEAD", "git commit -m x"):
+    check(f"shim gh v2: `{c}` is refused by the guard itself", rc == 126 and "REACHED" not in out and "is not allowed in queue sessions" in out)
+for c in GH_PASSED:
     rc, out = shim_run(c)
-    check(f"shim: `{c}` is passed on", rc == 0 and out.strip() == "REACHED " + c.split(" ", 1)[1])
+    check(f"shim gh v2: `{c}` is passed on", rc == 0 and out.strip() == "REACHED " + c.split(" ", 1)[1])
+for c in ("git push", "git push origin x", "git reset --hard"):
+    rc, out = shim_run(c)
+    check(f"shim git: `{c}` is refused by the guard itself", rc == 126 and "REACHED" not in out and "is not allowed in queue sessions" in out)
+for c in ("git status", "git diff origin/main...HEAD", "git commit -m x"):
+    rc, out = shim_run(c)
+    check(f"shim git: `{c}` is passed on", rc == 0 and out.strip() == "REACHED " + c.split(" ", 1)[1])
 shutil.rmtree(shimdir)
 # bqueue agent-flags prints what an agent gets (for a live check of the rules against the installed Claude Code)
 buf = io.StringIO()

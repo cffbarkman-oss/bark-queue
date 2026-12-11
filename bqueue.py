@@ -24,18 +24,12 @@ def load_json(name, default):
         return json.load(open(P(name)))
     except Exception:
         return default
-DEFAULT_SETTINGS = {"max_parallel": 3, "brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds": 120,
+SETTINGS = {"max_parallel": 3, "brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds": 120,
             "wait_for_processes": ["review-fixes/run.sh"], "overlap_ignore_prs": [], "overlap_ignore_by_item": {}, "max_fix_rounds": 2,
             "rate_limit_max_retries": 8, "agent_timeout_min": 300,
             "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0, "opencode_usage_pause_pct": 90,
             "bloom_imported": False}   # true once bark-recon is imported into BLOOM main: BLOOM rows then need gate-11 subjects (import-04 F2)
-def env_settings():
-    """Overrides from the environment (tests and one-off runs); they win over settings.json on every reload."""
-    o = {}
-    if os.environ.get("BQ_MAX_PARALLEL"): o["max_parallel"] = int(os.environ["BQ_MAX_PARALLEL"])
-    if os.environ.get("BQ_POLL"): o["poll_seconds"] = o["gh_poll_seconds"] = int(os.environ["BQ_POLL"])
-    return o
-SETTINGS = dict(DEFAULT_SETTINGS)
+DEFAULT_SETTINGS = dict(SETTINGS)   # t221: defaults before settings.json (name used by bark-queue main / PR #6 tests)
 SETTINGS.update(load_json("settings.json", {}))
 BOOST_KEYS = ("claude_slots", "haiku_slots", "claude_max_load_per_cpu", "agent_cpus")
 EFFORT_BOOST_FILE = "/srv/bark-queue/effort-boost-until"
@@ -52,17 +46,8 @@ def boost_effort(model):
     e = (SETTINGS.get("boost") or {}).get("effort")
     return e if e and boost_until() and "haiku" not in str(model) else None
 def reload_settings():
-    """Re-read settings.json every loop so edits apply without a runner restart (glitch 2026-12-07: #10 ignore not picked up).
-    rev-bq-07 bq7-006: the running settings are rebuilt from the defaults plus the file, so a key deleted from settings.json
-    (a boost the pacer ended, fable_pace, a hand edit) is gone after the next reload. An unreadable file keeps the last good copy.
-    Stale keys are dropped only after the new values are in, so other threads never see a default key missing."""
-    new = load_json("settings.json", None)
-    if not isinstance(new, dict):
-        log("settings.json unreadable or not an object; keeping the last good settings")
-    else:
-        fresh = dict(DEFAULT_SETTINGS); fresh.update(new); fresh.update(env_settings())
-        SETTINGS.update(fresh)
-        for k in [k for k in SETTINGS if k not in fresh]: SETTINGS.pop(k, None)
+    """Re-read settings.json every loop so edits apply without a runner restart (glitch 2026-12-07: #10 ignore not picked up)."""
+    SETTINGS.update(load_json("settings.json", {}))
     u = boost_until()
     if u: SETTINGS.update({k: v for k, v in SETTINGS["boost"].items() if k in BOOST_KEYS})
     if DRY or HOME != "/home/bark/code/bark-queue": return
@@ -72,7 +57,8 @@ def reload_settings():
                 open(EFFORT_BOOST_FILE, "w").write(str(int(u)))
         elif os.path.exists(EFFORT_BOOST_FILE): os.remove(EFFORT_BOOST_FILE)
     except Exception as e: log(f"effort boost file: {str(e)[:120]}")
-SETTINGS.update(env_settings())
+if os.environ.get("BQ_MAX_PARALLEL"): SETTINGS["max_parallel"] = int(os.environ["BQ_MAX_PARALLEL"])
+if os.environ.get("BQ_POLL"): SETTINGS["poll_seconds"] = int(os.environ["BQ_POLL"]); SETTINGS["gh_poll_seconds"] = int(os.environ["BQ_POLL"])
 REPOS = load_json("repos.json", {})
 MODELS = load_json("models.json", {})
 
@@ -492,6 +478,11 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False):
              f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/claude.env", f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/github.env",
              "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120)] + cfg.get("extra_properties", [])
     if etherscan and os.path.exists(ETHERSCAN_ENV): props.append("EnvironmentFile=" + ETHERSCAN_ENV)
+    it_ = next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
+    if cfg.get("programs_enabled") and it_ and cfg.get("exclude_areas_re") and re.search(cfg["exclude_areas_re"], it_.get("areas", "")):
+        pt = cfg.get("programs_toolchain", {})   # Rust/Solana/Anchor read-only from bark's install; CARGO_HOME is per item (/tmp is the item's own folder)
+        props += ["BindReadOnlyPaths=" + " ".join(pt.get("ro", ["/home/bark/.cargo", "/home/bark/.rustup", "/home/bark/.avm", "/home/bark/.local/share/solana", "/home/bark/.cache/solana"])),
+                  "Environment=" + " ".join(pt.get("env", ["RUSTUP_HOME=/home/bark/.rustup", "CARGO_HOME=/tmp/cargo-home", "PATH=/home/bark/.cargo/bin:/home/bark/.local/share/solana/install/active_release/bin:/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin"]))]
     out = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec", f"--unit={prefix}-{id}"]
     for pr in props: out += ["-p", pr]
     return out + ["--"] + list(cmd)
@@ -503,7 +494,7 @@ def agent_mode_for(it):
     if DRY or not cfg.get("enabled") or it.get("adopt") not in ("-", "", None): return False
     if (resolve_model(it["model"]) or {}).get("runner") != "claude": return False
     if any(fnmatch.fnmatch(it["id"], g) for g in cfg.get("exclude", [])): return False
-    if cfg.get("exclude_areas_re") and re.search(cfg["exclude_areas_re"], it.get("areas", "")): return False
+    if cfg.get("exclude_areas_re") and not cfg.get("programs_enabled") and re.search(cfg["exclude_areas_re"], it.get("areas", "")): return False
     return kind_of(it) in cfg.get("kinds", []) or any(fnmatch.fnmatch(it["id"], g) for g in cfg.get("items", []))
 def sh(cmd, cwd=None, env=None, timeout=300, input=None):
     if len(cmd) > 2 and cmd[0] == "git" and cmd[1] == "-C" and in_agent_root(cmd[2]):
@@ -622,7 +613,19 @@ def sync_md():
         os.replace(tmp, QUEUE_MD)
 
 # ---------- models / runners ----------
+_HAIKU_WARNED = set()
+def haiku_retired(spec):
+    """Owner 9 Dec 22:28 (Charlie): Haiku is no longer used. settings.haiku_retired = true routes every Haiku row (queued or
+    new) to Opus 5.5 high, and `bqueue add` refuses new Haiku rows. Rows already running keep the model they started with
+    only for the phase in progress; the next phase resolves to Opus."""
+    return bool(SETTINGS.get("haiku_retired")) and "haiku" in str(spec).lower()
 def resolve_model(spec):
+    if haiku_retired(spec) or haiku_retired((MODELS.get(spec) or {}).get("model", "")):
+        if spec not in _HAIKU_WARNED:
+            _HAIKU_WARNED.add(spec)
+            try: log(f"model {spec}: Haiku is retired (owner 9 Dec 22:28); running it on opus (high)")
+            except Exception: pass
+        return dict(MODELS.get("opus") or {"runner": "claude", "model": "opus", "effort": "high", "review": "opus"}, key="opus", retired_from=spec)
     if spec in MODELS: return dict(MODELS[spec], key=spec)
     m = re.match(r"^(claude|opencode):(.+)$", spec)
     if m:
@@ -630,6 +633,19 @@ def resolve_model(spec):
         if m.group(1) == "claude": r["effort"] = "xhigh"
         return dict(r, key=spec)
     return None
+OC_MAX_VARIANT = {"kimi-k3.1-pro": "max", "qwen4-max": "xhigh", "minimax-m4": "max", "gemini-4-argon": "high"}   # highest variant each model offers (opencode api GET /api/model, 9 Dec 2026)
+def oc_model_arg(runner):
+    """`provider/model#variant` for opencode run. Owner 9 Dec 21:04: every OpenCode model runs at its highest reasoning variant.
+    settings.opencode_variant overrides the table above; a model with no known variant runs bare (logged once)."""
+    m = runner["model"]
+    if "#" in m: return m
+    base = m.split("/")[-1]
+    v = runner.get("variant") or (SETTINGS.get("opencode_variant") or {}).get(base) or OC_MAX_VARIANT.get(base)
+    if not v:
+        if base not in _OC_WARNED: _OC_WARNED.add(base); log(f"opencode model {base} has no known reasoning variant; running it without one (add it to settings.opencode_variant)")
+        return m
+    return f"{m}#{v}"
+_OC_WARNED = set()
 _ocache = [0, None]
 def opencode_ready():
     if DRY: return os.environ.get("BQ_OPENCODE_READY") == "1"
@@ -708,9 +724,30 @@ def wait_pause(id=None, provider="claude"):
         if id: sset(id, "waiting", f"{provider} usage limit until " + datetime.datetime.fromtimestamp(pause_until(provider)).astimezone().strftime("%H:%M %Z"))
         time.sleep(min(30, max(1, pause_until(provider) - time.time())))
 def provider_of(runner): return "opencode" if runner and runner.get("runner") == "opencode" else "claude"
-def fable_only(id):
-    """Items that must run on Fable itself (owner 9 Dec P4: the extra Fable review of money/wallet/on-chain/authority items)."""
+def p4_rereview(id):
+    """A settings.fable_only row (rev-fable-*): the P4 extra review of a money PR. fable_rereview_done counts it whatever model ran it."""
     return any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("fable_only", []))
+def review_same_model():
+    """Owner 9 Dec 22:28 (Charlie): Claude work is reviewed by the same Claude model that implemented it (Opus-built -> Opus,
+    Fable-built -> Fable, with the Opus stand-in while Fable is out); OpenCode work keeps Gemini Argon (+ Opus on money paths).
+    Fable is kept for hard money code and very hard engineering only. settings.review_same_model = true turns it on."""
+    return bool(SETTINGS.get("review_same_model"))
+def fable_only(id):
+    """Items that must run on Fable itself (owner 9 Dec P4: the extra Fable review of money/wallet/on-chain/authority items).
+    With review_same_model on, only while the row is still routed to Fable (model column): a rev-fable row the owner moved to
+    Opus (9 Dec 22:28) runs as a normal Opus review and never waits for Fable."""
+    if not p4_rereview(id): return False
+    if not review_same_model(): return True
+    m = next((x["model"] for x in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV) if x["id"] == id), "fable")
+    return "fable" in str((resolve_model(m) or {}).get("model", m))
+def fable_standin():
+    """Owner 9 Dec 21:45: while the Fable allowance is out, Opus 5.5 (high) does everything meant for Fable, P4 re-reviews and
+    money reviews included, and that Opus run counts as the Fable review. settings.opus_for_fable_while_out = true turns it on
+    (re-read every loop, no restart). Ends by itself when the Fable pause ends (Fable runs again after the reset)."""
+    return bool(SETTINGS.get("opus_for_fable_while_out")) and time.time() < pause_until("fable")
+def fable_wait(id):
+    """A fable_only item has to wait for Fable: Fable is out and no Opus stand-in is allowed."""
+    return fable_only(id) and time.time() < pause_until("fable") and not fable_standin()
 def item_provider(it):
     """The lane pool an item runs in. Haiku items have their own pool (owner 9 Dec 2026), so they never take an Opus/Fable lane."""
     r = resolve_model(it["model"]) or {}
@@ -743,6 +780,7 @@ CLAUDE = os.path.expanduser("~/.local/bin/claude")
 OPENCODE = os.path.expanduser("~/.opencode/bin/opencode")
 TMUX = ["tmux", "-L", "bqueue"]   # own tmux server, so systemd-run --scope really holds it (rev-bq-03 bq3-007)
 DENY_COMMON = ["Bash(gh pr merge:*)", "Bash(gh pr create:*)", "Bash(gh pr comment:*)", "Bash(gh pr edit:*)", "Bash(gh pr ready:*)", "Bash(gh pr close:*)",
+               "Bash(gh pr review:*)", "Bash(gh pr reopen:*)", "Bash(gh api -X:*)", "Bash(gh api --method:*)", "Bash(gh repo:*)", "Bash(gh release:*)", "Bash(gh workflow run:*)", "Bash(gh run rerun:*)", "Bash(gh secret:*)",
                "Bash(git push:*)", "Bash(git reset --hard:*)", "WebFetch", "WebSearch"]
 # ---------- agent guardrails (queue-08, owner Q2 8 Dec 2026; research-12 F11) ----------
 # Denied for every role, on top of DENY_COMMON: gh api, gh auth, dumps of the environment, and reads of the credential folders
@@ -816,7 +854,7 @@ def agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report=None):
     # a second layer. OpenCode's shared background service does not get the caller's environment, so the shim only reaches the
     # tools of a private server: --standalone (settings opencode_standalone = false turns it off).
     cmd = [OPENCODE, "run"] + (["--standalone"] if SETTINGS.get("opencode_standalone", True) else []) + \
-          ["--model", runner["model"], "--auto", "--format", "json", "--archived", "--title", f"{id}", p]
+          ["--model", oc_model_arg(runner), "--auto", "--format", "json", "--archived", "--title", f"{id}", p]
     return cmd, {"PATH": P("guard") + ":" + os.environ["PATH"], "BQ_GUARD": "1"}
 OPENCODE_RULES, OPENCODE_CONFIG = "opencode-permissions.json", "opencode.jsonc"
 OPENCODE_MARK = "// Bark queue guardrails (queue-08)"
@@ -903,7 +941,7 @@ def agent_cpus(id):
     worker pools from the affinity, so one lane's test burst no longer starts a process per CPU (audit 9 Dec: 15 per lane)."""
     k = int(SETTINGS.get("agent_cpus", 0) or 0); n = os.cpu_count() or 1
     if not id or k <= 0 or k >= n: return None
-    start = (zlib.crc32(id.encode()) % max(1, n // 4)) * 4 % n
+    start = zlib.crc32(id.encode()) % n   # any of the n CPUs: lanes spread over the whole machine (was 4 windows)
     return ",".join(str((start + i) % n) for i in range(k))
 _swept = [0.0]
 def sweep_tmp(items, now=None):
@@ -944,6 +982,7 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None):
                 try: os.remove(pf)
                 except Exception: pass
     env = dict(os.environ); env.update(env_extra or {})
+    if id and P("guard") not in env.get("PATH", "") and os.path.isdir(P("guard-gh")): env["PATH"] = P("guard-gh") + ":" + env.get("PATH", "")   # read-only gh for every agent (9 Dec)
     if etherscan_item(id):
         try:
             for line in open(ETHERSCAN_ENV, encoding="utf-8"):
@@ -954,6 +993,8 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None):
     if use_token:
         cmd = ["bash", "-c", 'set -a; [ -f "$HOME/.config/bark/claude.env" ] && . "$HOME/.config/bark/claude.env"; set +a; exec "$@"', "_"] + cmd
     if cpus: cmd = ["taskset", "-c", cpus] + cmd
+    nv = int(SETTINGS.get("agent_nice", 0) or 0)
+    if id and nv > 0 and shutil.which("nice"): cmd = ["nice", "-n", str(nv)] + (["ionice", "-c2", "-n", "6"] if shutil.which("ionice") else []) + cmd   # agents yield to CI and interactive work
     pf = P("state", id, "agent.pid") if id else None
     with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
         p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
@@ -1058,8 +1099,8 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             sid = str(uuid.uuid4()); sset(id, skey, sid)
         if resuming: log(f"{id}: resuming the interrupted {tag} session {sid[:8]} (it keeps its memory)")
         eff = runner
-        if fable_only(id): wait_pause(id, "fable")   # owner 9 Dec P4: no Opus fallback for these
-        if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and not fable_only(id):
+        if fable_only(id) and not fable_standin(): wait_pause(id, "fable")   # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on)
+        if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and (not fable_only(id) or fable_standin()):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
         elif runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and fable_pace_mode() == "priority" and \
@@ -1104,8 +1145,8 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             log(f"{id}: API overloaded during {tag} (transient, not a usage limit); retrying in {wait_s} s ({overload_n})")
             time.sleep(wait_s); continue   # the session id stays: the retry resumes it
         overload_n = 0
-        if role == "review" and eff.get("fallback") == "fable" and not fable_standin() and not sget(id, "needs-fable-review") and money_item(id):
-            # money_item fails closed: unknown changed files count as money (rev-bq-07 bq7-002)
+        if role == "review" and eff.get("fallback") == "fable" and not fable_standin() and not sget(id, "needs-fable-review") and \
+           (p4_money_areas(next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")) or p4_money_areas(",".join(pr_changed_files(id)))):
             sset(id, "needs-fable-review", now_s())   # rev-bq-03 bq3-005: P4 hold until a Fable re-review is clean
             log(f"{id}: money-path review ran on opus while Fable is out; the PR stays in-progress until a Fable re-review (P4)")
         if is_limit_error(d, text, err_text, rc):
@@ -1118,7 +1159,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             until = datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z') + ("" if known else " (reset time not given; trying again in 30 minutes)")
             if provider == "claude" and "fable" in str(eff.get("model")):
                 set_pause(ep, "fable")
-                if fable_only(id): log(f"{id}: Fable limit hit during {tag}; this item waits for Fable until {until}"); continue
+                if fable_only(id) and not fable_standin(): log(f"{id}: Fable limit hit during {tag}; this item waits for Fable until {until}"); continue
                 log(f"{id}: Fable limit hit during {tag}; switching Fable work to opus (high) until {until}")
                 continue
             set_pause(ep, provider)
@@ -1149,6 +1190,22 @@ def worktree_of_branch(repo_path, branch):
         if line.startswith("worktree "): cur = line[9:]
         elif line == f"branch refs/heads/{branch}" and cur and os.path.isdir(cur): return cur
     return None
+def adopt_migratable(it, wt, branch):
+    """An adopted bark-owned worktree can continue as bark-agent only when nothing would be lost: Claude runner, not a programs item
+    (unless programs_enabled), setting agent_user.adopted on, the tree clean (no uncommitted or untracked files) and its HEAD equal to
+    origin/<branch> on GitHub. Otherwise it keeps running as bark exactly as before."""
+    cfg = SETTINGS.get("agent_user", {})
+    try:
+        if DRY or not cfg.get("enabled") or not cfg.get("adopted"): return False
+        if (resolve_model(it["model"]) or {}).get("runner") != "claude": return False
+        if cfg.get("exclude_areas_re") and not cfg.get("programs_enabled") and re.search(cfg["exclude_areas_re"], it.get("areas", "")): return False
+        if not os.path.isdir(wt): return False
+        if sget(it["id"], "wt-started") and in_agent_root(sget(it["id"], "wt-started")): return False
+        if git(wt, "status", "--porcelain").stdout.strip(): return False
+        head = git(wt, "rev-parse", "HEAD").stdout.strip()
+        rem = git(wt, "ls-remote", "origin", f"refs/heads/{branch}").stdout.split()
+        return bool(head) and bool(rem) and rem[0] == head
+    except Exception: return False
 class StartAborted(RuntimeError):
     """prepare_wt refused to start an item in a reused worktree (queue-09); nothing in that worktree was changed."""
 def sync_reused_wt(id, wt, branch, own=False):
@@ -1207,6 +1264,9 @@ def prepare_wt(it, base, resume):
     date = datetime.date.today().isoformat()
     if it["adopt"] not in ("-", ""):
         wt, branch = it["adopt"].split("|", 1)
+        if not in_agent_root(wt) and adopt_migratable(it, wt, branch):
+            log(f"{id}: adopted worktree {wt} is clean and fully pushed; continuing on {branch} as bark-agent in {AGENT_ROOT}/wt/bq-{id} (9 Dec: no agent as bark)")
+            wt = f"{AGENT_ROOT}/wt/bq-{id}"
     elif sget(id, "branch"):  # adopted PR branch, or the branch an earlier run created (possibly on another day)
         branch = sget(id, "branch"); wt = sget(id, "wt-started") or f"/home/bark/code/wt/bq-{id}"
     else:
@@ -1338,6 +1398,9 @@ def tpl(name, **kw):
     return s
 def build_prompts(it, base, wt, branch, runner):
     item_prompt = open(os.path.join(PROMPTS, it["prompt_file"]), encoding="utf-8").read()
+    if bloom_imported() and it["repo"] == "BLOOM" and SETTINGS.get("recon_closed"):   # t226: items written for bark-recon now run in BLOOM
+        item_prompt = ("Runner note (t226): BLOOM main is the single trunk; bark-recon was imported into it (99f9e652) and takes no new work. "
+                       "Where the task text below says bark-recon or frontier/round3b-2026-12, read BLOOM and main: same tree, same gates (npm run check).\n\n" + item_prompt)
     if bloom_imported() and it["repo"] == "BLOOM" and kind_of(it) != "research":
         # import-04 F2 review: most BLOOM prompt files still name docs(<id>) in their own text; gate 11 rejects it on BLOOM main
         # and a fix round may not rewrite a commit, so the runner's subject is stated first and wins over the task text.
@@ -1364,148 +1427,63 @@ def parse_review(text):
     return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2] or 0)) if m else None
 
 MONEY_RE = re.compile(r"bqueue\.py|guard/|templates/|settings\.json|models\.json|wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
-P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity|txbuilder|signer|jupiter|\bswap|packages/solana/|frontier-solana|verify-chain|recovery|devnet|simulat|packages/quote/|packages/pnl/|money-"
-                   r"|orderentry|packages/bags/|packages/embedded/|packages/venues/|packages/frontier-|review-tests/decoders/|config/programs\.json|program-drift"
-                   r"|packages/cli/|packages/labels/|packages/market-intel/|packages/telemetry/", re.I)
-# rev-bq-04 bq4-004 (+ quote/pnl and money review tests: bq5-001, owner 9 Dec M10): + txbuilder/signer, Jupiter swap, Solana ws/rpc, chain evidence, recovery, devnet.
-# rev-bq-07 bq7-003: + the bark-recon trunk's order entry (signing guards), bags (swap programs), embedded wallets, venue adapters, every
-# frontier-* package, the decoder review tests, the program IDs they trust and the program drift check; and every trunk package whose
-# package.json description names orders, wallets, keys, fees, a curve, a ledger or settlement (cli, labels, market-intel, telemetry).
-# tests/test_bqueue.py checks the trunk packages against this list, so a new money package fails the probes until it is classified.
+P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity|txbuilder|signer|jupiter|\bswap|packages/solana/|frontier-solana|verify-chain|recovery|devnet|simulat|packages/quote/|packages/pnl/|money-", re.I)  # rev-bq-04 bq4-004 (+ quote/pnl and money review tests: bq5-001, owner 9 Dec M10): + txbuilder/signer, Jupiter swap, Solana ws/rpc, chain evidence, recovery, devnet
 def p4_money_areas(areas):
     """Owner 9 Dec P4: money, wallet, on-chain program or authority code (docs, gates and runner files excluded)."""
     return any(P4_RE.search(a) for a in str(areas or "").split(",") if a.strip() and not a.strip().startswith("docs/") and not a.strip().endswith(".md"))
 OWNER_OK_RE = re.compile(r"^owner 20\d\d-\d\d-\d\d\b")
-def money_item(id, areas=None, head=None):
+def money_item(id, areas=None):
     """Owner 9 Dec M10: the item changes money, wallet, on-chain or authority code, or the tests and review tests for them,
-    by its declared areas or by the files its PR really changes (a broad area can hide money paths).
-    rev-bq-07 bq7-002 / bq6-003 / rf7-001: fails closed. When the PR's files cannot be read (gh error, timeout, list too long),
-    the item counts as money, so it gets the Fable seat or the P4 hold, never less."""
+    by its declared areas or by the files its PR really changes (a broad area can hide money paths)."""
     if areas is None: areas = next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")
-    if p4_money_areas(areas): return True
-    files = pr_changed_files(id, head)
-    if files is None:
-        log(f"{id}: P4: changed files unknown; treated as money (fail closed)"); return True
-    return p4_money_areas(",".join(files))
+    return p4_money_areas(areas) or p4_money_areas(",".join(pr_changed_files(id)))
 def fable_pace_mode():
     """Owner 9 Dec M11: hooks/pace.py writes settings.fable_pace.mode. 'priority' = Fable is ahead of its line to the reset
     or inside the ~15% reserve: only P4 re-reviews (fable_only) and money/wallet/on-chain/authority items use Fable."""
     return str((SETTINGS.get("fable_pace") or {}).get("mode") or "all")
 def owner_ok(id):
-    """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule).
-    queue-23 (owner t183u, 10 Dec 2026): it lifts the review-binding check and the P4/M10 Fable hold at label time, never CI."""
+    """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule)."""
     return bool(OWNER_OK_RE.match((sget(id, "owner-approved") or "").strip()))
-WAIVE_GATES_RE = re.compile(r"^[ \t]*waive-gates:[ \t]*(.*)$", re.M)
-def owner_waived_gates(id):
-    """queue-23 (owner t183u, 10 Dec 2026): the CI gates the owner waived for this item, from lines `waive-gates: <gate>[, <gate>]`
-    in state/<id>/owner-approved. Only under a dated owner decision (owner_ok); exact gate names, as check-all names them in the log."""
-    if not owner_ok(id): return set()
-    return {g.strip() for line in WAIVE_GATES_RE.findall(sget(id, "owner-approved") or "") for g in line.split(",") if g.strip()}
-def waiver_tag(waived):
-    """State-key suffix for a CI result worked out under owner waivers, so adding or removing a waiver never reuses an old result."""
-    return f"-w{zlib.crc32(','.join(sorted(waived)).encode()):08x}" if waived else ""
-PR_FILES_API_MAX = 3000   # GitHub lists at most 3,000 files of a PR; a list that long may be cut, so it counts as unknown
-_pr_files_cache = {}       # (pr url, head) -> (time, files); definite answers only
-def _pr_files_uncached(url):
-    """The PR's changed files, or None when unknown. `gh pr diff` refuses PRs over 300 files (HTTP 406); those are read from
-    the paginated files API instead (rev-bq-07 bq7-002)."""
-    try: r = sh(["gh", "pr", "diff", url, "--name-only"], timeout=120)
-    except subprocess.TimeoutExpired: log(f"P4: gh pr diff timed out for {url}; changed files unknown"); return None
-    if r.returncode == 0: return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
-    err = (r.stderr or "") + (r.stdout or "")
-    if not re.search(r"HTTP 406|too_large|maximum number of files|diff exceeded", err, re.I):
-        log(f"P4: gh pr diff failed for {url}: {err.strip()[:160]}; changed files unknown"); return None
-    m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)", url)
-    if not m: return None
-    try: a = sh(["gh", "api", "--paginate", f"repos/{m.group(1)}/pulls/{m.group(2)}/files?per_page=100", "--jq", ".[].filename"], timeout=300)
-    except subprocess.TimeoutExpired: log(f"P4: files API timed out for {url}; changed files unknown"); return None
-    if a.returncode != 0: log(f"P4: files API failed for {url}: {(a.stderr or '').strip()[:160]}; changed files unknown"); return None
-    files = [x.strip() for x in (a.stdout or "").splitlines() if x.strip()]
-    if not files or len(files) >= PR_FILES_API_MAX:
-        log(f"P4: files API gave {len(files)} files for {url}; changed files unknown"); return None
-    return files
-def pr_changed_files(id, head=None):
-    """rev-bq-05 bq5-001: the files the item's PR really changes (a broad declared area can hide money paths).
-    [] when the item has no PR yet; None when unknown (gh error, timeout, list too long, GitHub not at `head`). Every caller treats None as money
-    (rev-bq-07 bq7-002, bq6-003, rf7-001: fail closed). A definite answer is cached for the run, per PR head: `head` (the
-    label step passes the PR head), else the runner's last push, so a fix push makes the next call read the files again (rf7-003)."""
+def pr_changed_files(id):
+    """rev-bq-05 bq5-001: the files the item's PR really changes (a broad declared area can hide money paths). [] if unknown."""
     url = sget(id, "pr")
     if not url or DRY: return []
-    head = head or sget(id, "pushed-sha") or ""
-    c = _pr_files_cache.get((url, head))
-    if c and (head or time.time() - c[0] < SETTINGS["gh_poll_seconds"]): return list(c[1])
-    if not head:
-        files = _pr_files_uncached(url)
-        if files is not None: _pr_files_cache[(url, head)] = (time.time(), files)
-        return files
-    # queue-22 review: `gh pr diff` lists the files at whatever head GitHub has for the PR right now, which can still be the old
-    # head just after a push. The list counts (and is cached under `head`) only when GitHub reports `head` before and after the read.
-    for n in range(PR_HEAD_TRIES):
-        if n: time.sleep(PR_HEAD_WAIT)
-        if _pr_head(url) != head: continue
-        files = _pr_files_uncached(url)
-        if files is None: return None
-        if _pr_head(url) == head:
-            _pr_files_cache[(url, head)] = (time.time(), files); return list(files)
-    log(f"P4: {url} is not at head {head[:12]} on GitHub yet; changed files unknown"); return None
-PR_HEAD_TRIES, PR_HEAD_WAIT = 3, 5   # GitHub usually shows a push within seconds
-def _pr_head(url):
-    """The PR's head commit as GitHub reports it, or "" when unknown."""
-    try: return str((pr_info(url) or {}).get("headRefOid") or "")
-    except subprocess.TimeoutExpired: return ""
+    r = sh(["gh", "pr", "diff", url, "--name-only"], timeout=120)
+    return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()] if r.returncode == 0 else []
 def fable_rereview_done(id, url):
     """A fable_only item on the same PR finished clean (the P4 extra Fable review)."""
-    return any(fable_only(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
-def review_same_model():
-    """Owner 9 Dec 22:28 R2 (and 23:26 R7): settings.review_same_model = true turns M10's automatic extra Fable review off.
-    Only that switch is read here; the rest of the R2 routing lives on its own branch. False (the default) = the M10 Fable seat
-    is on and fails closed."""
-    return bool(SETTINGS.get("review_same_model"))
-def fable_standin():
-    """Owner 9 Dec 21:45 / 23:26 R7: while the Fable allowance is out, an Opus 5.5 high run of a Fable seat counts as the
-    Fable review. settings.opus_for_fable_while_out = true turns it on; it ends by itself when the Fable pause ends."""
-    return bool(SETTINGS.get("opus_for_fable_while_out")) and time.time() < pause_until("fable")
-def m10_seat_on():
-    """The M10 Fable seat applies (owner 9 Dec M10), unless the owner turned it off (R2 review_same_model)."""
-    return not review_same_model()
+    return any(p4_rereview(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
 def reviewers_for(it, runner):
     """Fresh reviewers, in order. Claude items: the same Claude model. OpenCode items: Gemini Argon (go-review); if the item
-    touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus).
-    second_review and the M10 Fable seat apply to every runner, OpenCode included (rev-bq-07 bq7-001)."""
+    touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus)."""
     if runner["runner"] == "opencode":
         revs = [resolve_model(runner.get("review", "go-review")) or resolve_model("opus")]
-        if it["model"] == "fable" or MONEY_RE.search(it["areas"] + " " + it["title"]) or money_item(it["id"], it["areas"]):
+        if it["model"] == "fable" or MONEY_RE.search(it["areas"] + " " + it["title"]):
             op = resolve_model("opus")
             if op and op.get("model") != revs[0].get("model"): revs.append(op)
-    else:
-        revs = [resolve_model(runner.get("review", "opus")) or resolve_model("opus")]
-        if runner.get("pool") == "haiku" and MONEY_RE.search(it["areas"] + " " + it["title"]):
-            revs.append(resolve_model("opus"))   # Haiku items on money/wallet/on-chain/auth/runner paths: extra Opus review (same rule as OpenCode, 8 Dec 19:10)
-    # CRITICAL items get a second, different-model reviewer (owner 6 Dec #17 B, 8 Dec G10/N5/R6): settings.second_review = {id glob: model key}
+        return revs
+    revs = [resolve_model(runner.get("review", "opus")) or resolve_model("opus")]
+    if runner.get("pool") == "haiku" and MONEY_RE.search(it["areas"] + " " + it["title"]):
+        revs.append(resolve_model("opus"))   # Haiku items on money/wallet/on-chain/auth/runner paths: extra Opus review (same rule as OpenCode, 8 Dec 19:10)
+    # CRITICAL Claude items get a second, different-model reviewer (owner 6 Dec #17 B, 8 Dec G10/N5/R6): settings.second_review = {id glob: model key}
     for pat, key in SETTINGS.get("second_review", {}).items():
         if fnmatch.fnmatch(it["id"], pat):
+            if review_same_model():
+                revs.append(dict(revs[0]))   # owner 9 Dec 22:28: the second review is a fresh session of the implementing model
+                break
             x = resolve_model(key)
             if x and x.get("model") == revs[0].get("model"): x = resolve_model("fable" if "opus" in str(x.get("model")) else "opus")
             if x: revs.append(x)
             break
-    if m10_seat_on() and not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
-        if time.time() < pause_until("fable") and not fable_standin():   # Fable is out and no stand-in counts: hold for a rev-fable row instead
+    if review_same_model():
+        return revs   # owner 9 Dec 22:28 replaces M10's extra Fable review: Fable-built items already get Fable; others keep their own model
+    if not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
+        if time.time() < pause_until("fable") and not fable_standin():   # Fable is out: an Opus stand-in would not count, so hold for a rev-fable row instead
             if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
         else:
             fx = resolve_model("fable")
             if fx: revs.append(fx)   # owner 9 Dec M10: every money/wallet/on-chain/authority PR gets one Fable review, whatever its routing
     return revs
-def fable_seat_counts(eff):
-    """The review an agent call really ran fills the M10 Fable seat: it ran on Fable, or on the Opus stand-in while the owner's
-    stand-in rule is on (R7). A run moved to Opus by M11 pacing ('fable-pace') does not count."""
-    if "fable" in str(eff.get("model")) and not eff.get("fallback"): return True
-    return eff.get("fallback") == "fable" and fable_standin()
-def fable_seat_reviewed(id, url, head):
-    """rev-bq-07 bq7-005: a clean review that filled the Fable seat saw exactly this PR head (this item, or another item on the
-    same PR such as its rev-fable row). state/<id>/fable-reviewed-sha is written by the review loop."""
-    if not head: return False
-    if sget(id, "fable-reviewed-sha") == head: return True
-    return any(x["id"] != id and sget(x["id"], "pr") == url and sget(x["id"], "fable-reviewed-sha") == head for x in parse_tsv(QUEUE_TSV))
 def reviewer_for(it, runner): return reviewers_for(it, runner)[0]
 
 def run_research(it, base, wt, runner, item_prompt, research_t, resume):
@@ -1592,9 +1570,7 @@ def _run_item(it):
     try: sync_merge_label(id)
     except Exception as e: log(f"{id}: merge-label sync failed: {str(e)[:200]}")
     # review + up to N fix rounds (fresh sessions; reviewer on claude per runner['review'])
-    # rev-bq-07 rf7-003: the reviewer set (and the M10 money decision) is recomputed at every review round, so a fix push that adds
-    # money files gets the Fable seat or the P4 hold on its re-review
-    rev_runners = []
+    rev_runners = reviewers_for(it, runner)
     rounds = SETTINGS["max_fix_rounds"]; verdict = None; last_review = ""
     # a restart continues at the round it was in instead of starting again at round 0 with fresh fix rounds (rev-bq-01 bq1-012)
     start_rnd = 0; pend = None
@@ -1611,10 +1587,8 @@ def _run_item(it):
             text = pend.get("text", ""); verdict = tuple(pend.get("verdict", (1, 0, 0))); before = pend.get("before"); last_review = text
             blocking, high, owner_dec = verdict
         else:
-            texts = []; verdicts = []; seat_ok = False
-            rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
-            sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
-            rev_runners = reviewers_for(it, runner)
+            texts = []; verdicts = []
+            sset(id, "reviewed-sha", ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip())   # rev-bq-04 bq1-002 (c)
             for ri, rev_runner in enumerate(rev_runners):
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
                 v = None; text = ""; rtags = []
@@ -1625,7 +1599,6 @@ def _run_item(it):
                     ok, text = run_agent(id, "review", rev_runner, wt, prompt, rtags[-1], resume_note)
                     v = parse_review(text) if ok else None
                     if v: break
-                if v and fable_seat_counts(LAST_EFF.get(id) or {}): seat_ok = True   # bq7-005: this review filled the M10 Fable seat
                 os.makedirs(REVIEWS, exist_ok=True)
                 rf = P("reviews", f"{id}.round{rnd}" + ("" if ri == 0 else f".r{ri+1}") + ".md")
                 hdr = (f"**Fresh-session review, round {rnd}" + ("" if len(rev_runners) == 1 else f", reviewer {ri+1} of {len(rev_runners)}") +
@@ -1643,7 +1616,6 @@ def _run_item(it):
             verdict = tuple(sum(v[k] for v in verdicts) for k in range(3))  # combined: every reviewer must be clean
             blocking, high, owner_dec = verdict
             if blocking == 0 and high == 0 and owner_dec == 0:
-                if seat_ok and re.fullmatch(r"[0-9a-f]{40}", rsha): sset(id, "fable-reviewed-sha", rsha)   # read by the label step (bq7-005)
                 setstatus(id, "done", f"clean after review round {rnd}"); return
             if blocking == 0 and owner_dec > 0:  # only Charlie can clear these; a fix round cannot (glitch 2026-12-08: rf-venue-quotes burned 2 rounds)
                 setstatus(id, "done-blocked", f"needs Charlie's decision on {owner_dec} item(s) (scope/gate/waiver; see the round-{rnd} review comment); no fix round run"
@@ -1705,21 +1677,16 @@ def unknown_red_lines(gate, text):
     if not lines: return [f"{gate}: no error lines found in the log to compare with the trunk"]
     return [f"{gate}: new red line not on the trunk: {l[:160]}" for l in lines if l not in known]
 def ci_unexpected_failures(id, url, head):
-    """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates) and the gates the
-    owner waived for this item (owner_waived_gates).
-    [] = CI fine; None = no conclusive result yet (no checks, one pending, a gh error, no head, or the later gates still being verified).
-    Cached per head commit (and waiver set) only when conclusive. 9 Dec 2026: #57 was labeled ready-to-merge while gate 11 failed on its commits.
+    """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates).
+    [] = CI fine; None = no conclusive result yet (no checks, one pending, a gh error, or the later gates still being verified).
+    Cached per head commit only when conclusive. 9 Dec 2026: #57 was labeled ready-to-merge while gate 11 failed on its commits.
     rev-bq-03 bq3-002: pending/empty/gh-error never count as green; a cancelled check needs attention (not cached).
     rev-bq-03 bq3-001: check-all stops at the first red gate, so a known red gate hides every later one; the later gates are
-    then run locally at the same head (verify_later_gates) and must pass.
-    queue-23 (owner t183u, 10 Dec 2026): a waived gate is masked the same way (so the later gates must still pass), but only on a
-    plain job failure (state FAILURE) that names it; a job with no gate name, a cancel, a timeout or a runner error is never waived."""
-    if not head: return None   # queue-23: no head to read CI on is inconclusive, never green
-    waived = owner_waived_gates(id)
-    key = f"ci-{head[:12]}" + waiver_tag(waived)
-    cached = sget(id, key)
+    then run locally at the same head (verify_later_gates) and must pass."""
+    if not head: return []
+    cached = sget(id, f"ci-{head[:12]}")
     if cached is not None: return [x for x in cached.split("|") if x]
-    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link,state"], timeout=60)
+    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link"], timeout=60)
     if r.returncode not in (0, 8): return None   # 8 = some checks failed or pending; anything else is a gh error
     try: checks = json.loads(r.stdout)
     except Exception: return None
@@ -1741,7 +1708,7 @@ def ci_unexpected_failures(id, url, head):
             log(f"{id}: CI check '{c.get('name')}' failed in run {rid} but passed in another run; re-ran the failed jobs once ({'ok' if rr and rr.returncode == 0 else 'rerun failed'})")
     if reran: return None
     known = set(SETTINGS.get("known_trunk_red_gates", []))
-    bad, masked, transient, jobs = [], [], False, []
+    bad, masked, transient = [], [], False
     for c in checks:
         if c.get("bucket") == "cancel":
             bad.append(f"{c['name']}: cancelled (re-run it)"); transient = True; continue
@@ -1753,19 +1720,17 @@ def ci_unexpected_failures(id, url, head):
             lg = sh(["gh", "api", "--allow-escape-sequences", f"repos/{m.group(1)}/actions/jobs/{m.group(2)}/logs"], timeout=120)
             if lg.returncode != 0: return None   # log not readable now: inconclusive, try again later
             names = [n.strip() for x in GATE_FAILED_RE.findall(lg.stdout or "") for n in x.split(",") if n.strip()]
-        wv = waived if c.get("state") == "FAILURE" else set()   # queue-23: a timed-out, errored or startup-failed job is never waived
-        unknown = [n for n in names if n not in known and n not in wv]
-        newlines = [x for n in names if n in known and n not in wv for x in unknown_red_lines(n, lg.stdout)] if m else []
+        unknown = [n for n in names if n not in known]
+        newlines = [x for n in names if n in known for x in unknown_red_lines(n, lg.stdout)] if m else []
         if newlines: bad += [f"{c['name']}: {x}" for x in newlines] + [f"{c['name']}: {n}" for n in unknown]; continue
-        if names and not unknown: masked += names; jobs.append(sorted(set(names)))
+        if names and not unknown: masked += names
         bad += [f"{c['name']}: {n}" for n in unknown] if names else [c["name"]]
     bad = sorted(set(bad))
     if not bad and masked:
-        # queue-23: with waivers, failed jobs can stop at different masked gates; then each job's own stop counts (later_gates_from)
-        later = verify_later_gates(id, head, sorted(set(masked)), jobs if len({tuple(j) for j in jobs}) > 1 else None)
+        later = verify_later_gates(id, head, sorted(set(masked)))
         if later is None: return None
         bad = later
-    if not transient: sset(id, key, "|".join(bad))
+    if not transient: sset(id, f"ci-{head[:12]}", "|".join(bad))
     return bad
 _verify = {}
 NODE24 = "/usr/local/lib/bark-node24/bin/node"   # copy of CI's Node 24 tool (bark-recon CI runs Node 22 and 24); /srv is hidden in the sandbox
@@ -1789,24 +1754,9 @@ def later_gates_failures(o, rc, nxt):
         f = re.match(r"^failed: (.+)$", ln.strip())
         if f: out.append(f"local check-all --from {nxt} ({leg}): {f.group(1)}")
     return "|".join(out) or f"local check-all --from {nxt} ({leg}): setup or run failed rc={rc}"
-def later_gates_from(order, stopped_at, jobs=None):
-    """The gate the local later-gates run starts at: "" when no gate follows, None when the stop cannot be placed in `order`.
-    check-all stops at its first red gate, so on a failed job every gate after its stop is unverified. One failed job, or jobs that
-    all stopped at the same gates: after the last masked gate (bq3-001). queue-23: owner waivers can make failed jobs stop at
-    different masked gates (`jobs`, one name list per job); then the run starts after the earliest job's stop, so no job's
-    unverified gates are skipped, even if that re-runs a masked gate (a failure there blocks: fail closed)."""
-    idx = [order.index(g) for g in stopped_at if g in order]
-    if not idx: return None
-    stop = max(idx)
-    for j in jobs or []:
-        ji = [order.index(g) for g in j if g in order]
-        if not ji: return None
-        stop = min(stop, max(ji))
-    return order[stop + 1] if stop + 1 < len(order) else ""
-def verify_later_gates(id, head, stopped_at, jobs=None):
-    """CI stopped at a known red (or owner-waived) gate: run `check-all.mjs --from <next gate>` in the item worktree at the same head,
-    one at a time, in the background. `jobs`: the masked names per failed job when they differ (later_gates_from).
-    Returns None while running or not possible yet, else the list of failures ([] = all later gates pass)."""
+def verify_later_gates(id, head, stopped_at):
+    """CI stopped at a known red gate: run `check-all.mjs --from <next gate>` in the item worktree at the same head, one at a time,
+    in the background. Returns None while running or not possible yet, else the list of failures ([] = all later gates pass)."""
     key = f"later-gates-{head[:12]}"
     res = sget(id, key)
     if res is not None: return [x for x in res.split("|") if x]
@@ -1818,21 +1768,15 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
     if untracked: return [f"later gates not verified: untracked files in the item worktree ({untracked.splitlines()[0][3:80]}); CI would not see them (bq4-003)"]
     try: order = re.findall(r'^\s*\["([^"]+)",\s*\[', open(os.path.join(wt, "scripts", "check-all.mjs"), encoding="utf-8").read(), re.M)
     except Exception: return ["later gates not verified: scripts/check-all.mjs not readable"]
-    nxt = later_gates_from(order, stopped_at, jobs)
-    if nxt is None: return [f"later gates not verified: {', '.join(stopped_at)} not in check-all.mjs"]
-    if not nxt: sset(id, key, ""); return []
+    idx = [order.index(g) for g in stopped_at if g in order]
+    if not idx: return [f"later gates not verified: {', '.join(stopped_at)} not in check-all.mjs"]
+    if max(idx) + 1 >= len(order): sset(id, key, ""); return []
+    nxt = order[max(idx) + 1]
     if not os.access(NODE24, os.X_OK): return [f"later gates not verified: Node 24 not found at {NODE24} (bq4-003)"]
     url = sget(id, "pr") or ""
     br = sh(["gh", "pr", "view", url, "--json", "baseRefOid", "-q", ".baseRefOid"], timeout=60) if url else None
     base = (br.stdout.strip() if br and br.returncode == 0 else "")
     if not re.fullmatch(r"[0-9a-f]{40}", base): return None   # PR base unknown right now: inconclusive, try again later
-    # rev-bq-06 bq4-003 guard (ii) / bq6-002: CI tests GitHub's merge of the head into its base, this run tests the head. They are the
-    # same tree only when the head already contains its base; otherwise no local pass. Conclusive: the CI step keeps it for this
-    # head, so the PR stays needs-attention until the branch is updated (a new head).
-    if git(wt, "cat-file", "-e", base + "^{commit}").returncode != 0: git(wt, "fetch", "-q", "origin")
-    anc = git(wt, "merge-base", "--is-ancestor", base, head).returncode
-    if anc == 1: return [f"later gates not verified: head {head[:8]} does not contain its PR base {base[:8]}; update the branch (bq4-003)"]
-    if anc != 0: return None   # base commit not readable here yet: inconclusive, try again later
     def work():
         log(f"{id}: CI stopped at the known red gate ({', '.join(stopped_at)}); running the later gates locally from '{nxt}' at {head[:8]} on Node 22 and 24 with PR base {base[:8]} (bq3-001, bq4-003)")
         tmp = f"/tmp/bq-{id}"; os.makedirs(tmp, exist_ok=True)
@@ -1856,13 +1800,6 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
                 except Exception: pass
                 if secret_sweep(id, [lg]): secret_block_if_hit(id)   # queue-08: this log is written after the item ended
         except Exception as e: out = f"local check-all --from {nxt}: {e}"
-        # rev-bq-06 bq4-003 guard (i): the worktree must still be exactly `head`, clean, with no untracked files, after the run;
-        # otherwise the result is about some other tree and is discarded (the next label sync checks again)
-        now_head = git(wt, "rev-parse", "HEAD").stdout.strip()
-        changed = now_head != head or is_dirty(wt) or bool(git(wt, "status", "--porcelain", "--untracked-files=normal").stdout.strip())
-        if changed:
-            log(f"{id}: later gates at {head[:8]}: the worktree changed during the run (HEAD now {now_head[:8]}, or files changed); result discarded (bq4-003)")
-            return
         sset(id, key, out)
         log(f"{id}: later gates from '{nxt}' at {head[:8]}: {'all pass' if not out else out[:200]}")
     th = threading.Thread(target=work, daemon=True); _verify[id] = th; th.start()
@@ -1876,8 +1813,7 @@ def sync_merge_label(id, want=None):
     st = status(id) or "queued"
     note = sget(id, "note") or ""
     if not want and st in ("done", "done-blocked"):
-        # owner-approved lifts any blocked status (CI on the head is still read below, queue-23). cleared (T3's note) never lifts an item
-        # that waits on Charlie's decision (rev-bq-01 bq1-001).
+        # owner-approved lifts anything. cleared (T3's note) never lifts an item that waits on Charlie's decision (rev-bq-01 bq1-001).
         if owner_ok(id) or (sget(id, "cleared") and not OWNER_NOTE_RE.search(note)): want = "ready-to-merge"
     want = want or merge_signal_for(st, note)
     secret_hit = os.path.lexists(P("state", id, "secret-hit"))
@@ -1905,8 +1841,7 @@ def sync_merge_label(id, want=None):
             if r.returncode == 0: log(f"{id}: on-hold: PR returned to draft {url}")
         return "on-hold"
     head = info.get("headRefOid") or ""
-    owner = owner_ok(id)   # queue-23 (owner t183u, 10 Dec 2026): an approval lifts the review-binding check and the P4/M10 Fable hold below, never CI
-    if want == "ready-to-merge" and head and not owner:
+    if want == "ready-to-merge" and head and not owner_ok(id):
         # rev-bq-04 bq1-002 (c): the green label needs the PR head to be the commit the last clean review saw, checked before CI
         # (CI can turn green an hour after the review). Fallback before the label is bound: the runner's own last push.
         rs = sget(id, "reviewed-sha") or ("" if sget(id, "ready-sha") else sget(id, "pushed-sha")) or ""
@@ -1917,48 +1852,28 @@ def sync_merge_label(id, want=None):
                 sset(id, "attention-reason", f"reviewed-{head}"); sset(id, "note", f"{why}: needs a fresh review before merge (T3 deletes state/{id}/reviewed-sha after re-checking)")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    if want == "ready-to-merge" and sget(id, "needs-fable-review") and not owner and not fable_rereview_done(id, url):
+    if want == "ready-to-merge" and sget(id, "needs-fable-review") and not owner_ok(id) and not fable_rereview_done(id, url):
         want = "in-progress"   # owner 9 Dec P4 / rev-bq-03 bq3-005: queue rev-fable-<id> (fable_only, adopts this PR) after the Fable reset
         if not str(note).startswith("P4:"): sset(id, "note", "P4: review clean on opus during the Fable fallback; waits for the extra Fable review after the reset (queue rev-fable-" + id[:38] + ")")
-    if want == "ready-to-merge" and head and not owner and m10_seat_on() and money_item(id, head=head) and not fable_seat_reviewed(id, url, head):
-        # rev-bq-07 bq7-005: M10 again at label time, by the files at this head (unknown files count as money): a money PR goes green
-        # only after a clean review that filled the Fable seat saw this exact head. Re-checked on every label sync, so a fix push
-        # that adds money files needs that review again (rf7-003).
-        want = "in-progress"
-        if not str(sget(id, "note") or "").startswith("P4/M10:"):
-            sset(id, "note", f"P4/M10: money PR with no clean Fable-seat review at head {head[:8]}; waits for one (queue rev-fable-{id[:38]}, or a dated owner decision)")
-    seen = sget(id, "ready-sha")
-    if want == "ready-to-merge" and head and owner and not seen:
-        # queue-23 review: an owner approval skips the reviewed-sha check, so it is bound to the PR head at the first label sync after it,
-        # before CI is read (where the label used to be given at once). Otherwise a push made while CI at the approved head is pending or
-        # red would go green unreviewed once its own CI passed. Non-owner items get ready-sha with the label, as before.
-        sset(id, "ready-sha", head); seen = head
-    if want == "ready-to-merge" and head and seen and seen != head:
-        # the green label is bound to the commit it was given for; later pushes need a fresh look (bq1-002). T3 deletes state/<id>/ready-sha after re-checking.
-        # queue-23: checked before CI is read and for owner-approved items too, so a push after the label or the approval needs a fresh look at once;
-        # after T3's re-check, CI on the new head decides.
-        want = "needs-attention"
-        if sget(id, "attention-reason") != head:
-            sset(id, "attention-reason", head); sset(id, "note", f"new commits since the review or approval (was {seen[:8]}, now {head[:8]}): needs a fresh review before merge")
-            try: os.remove(os.path.join(sdir(id), "attention-commented"))
-            except Exception: pass
-    if want == "ready-to-merge":
-        # queue-23 (owner t183u, 10 Dec 2026; bark-recon #67 was merged on this label while its gates jobs had failed at its head): CI on the
-        # current head is read for every item, owner-approved or not. An approval waives review findings or the gates it names, never CI.
+    if want == "ready-to-merge" and head and not owner_ok(id):
         bad = ci_unexpected_failures(id, url, head)
         if bad is None: want = "in-progress"
         elif bad:
             want = "needs-attention"
-            waived = owner_waived_gates(id)
-            if sget(id, "attention-reason") != f"ci-{head}" + waiver_tag(waived):
-                sset(id, "attention-reason", f"ci-{head}" + waiver_tag(waived))
-                why = "review clean but CI fails beyond the known trunk line"
-                if owner: why = (f"owner-approved, but CI on {head[:8]} fails beyond the known trunk line"
-                                 + (f" and the waived gates ({', '.join(sorted(waived))})" if waived else "") + " (an approval never stands in for CI)")
-                sset(id, "note", f"{why}: {'; '.join(bad)[:200]}")
+            if sget(id, "attention-reason") != f"ci-{head}":
+                sset(id, "attention-reason", f"ci-{head}"); sset(id, "note", f"review clean but CI fails beyond the known trunk line: {'; '.join(bad)[:200]}")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # non-owner items: bound only when the green label is really given
+    if want == "ready-to-merge" and head:
+        # the green label is bound to the commit it was given for; later pushes need a fresh look (bq1-002). T3 deletes state/<id>/ready-sha after re-checking.
+        seen = sget(id, "ready-sha")
+        if not seen: sset(id, "ready-sha", head)
+        elif seen != head:
+            want = "needs-attention"
+            if sget(id, "attention-reason") != head:
+                sset(id, "attention-reason", head); sset(id, "note", f"new commits since the review or approval (was {seen[:8]}, now {head[:8]}): needs a fresh review before merge")
+                try: os.remove(os.path.join(sdir(id), "attention-commented"))
+                except Exception: pass
     cmd = ["gh", "pr", "edit", url]
     if want not in have: cmd += ["--add-label", want]
     for other in MERGE_LABELS:
@@ -2036,6 +1951,135 @@ def global_reason(items):
 def load_per_cpu():
     try: return os.getloadavg()[0] / (os.cpu_count() or 1)
     except Exception: return 0.0
+
+# ---------- host health and the start guard (load guard v2, 9 Dec 2026 audit) ----------
+# Why: the old guard held every Claude start while the 1-minute load average was over 1.5 per CPU. The load average counts runnable
+# AND uninterruptible (disk-wait) tasks and spikes with bursts of short test processes, so it said "very high" for hours while
+# CPUs were not the limit, it had no hysteresis, it ran before the real blocker check (so every waiting item was labelled
+# "server load" instead of "depends on X"), and its reason text carried the number (a new log line per item per poll: 25k lines).
+# v2 measures real utilisation (/proc/stat busy%) and real CPU pressure (PSI), holds only items that are otherwise ready, uses
+# hysteresis, always lets one start through every trickle_minutes (throttle, never block) and only blocks hard on low memory.
+HOST_DEFAULTS = {"enabled": True,
+                 "claude_psi_hold": 85.0, "claude_psi_release": 60.0, "claude_busy_hold": 97.0, "claude_busy_release": 90.0,
+                 "opencode_psi_hold": 65.0, "opencode_psi_release": 40.0, "opencode_busy_hold": 95.0, "opencode_busy_release": 85.0,
+                 "mem_hold_mb": 2500, "mem_release_mb": 4000, "mem_hard_mb": 1200, "io_full_hold": 30.0,
+                 "trickle_minutes": 4, "stall_alert_minutes": 30}
+def host_cfg():
+    d = dict(HOST_DEFAULTS); d.update(SETTINGS.get("host_guard") or {}); return d
+_HOST = {"cpu": None, "busy": None, "hold": {"claude": False, "opencode": False, "mem": False}, "since": {}, "trickle": {}, "snap": {}}
+def _read_psi(name):
+    out = {}
+    try:
+        for line in open(f"/proc/pressure/{name}"):
+            p = line.split()
+            out[p[0]] = {kv.split("=")[0]: float(kv.split("=")[1]) for kv in p[1:] if kv.split("=")[0].startswith("avg")}
+    except Exception: pass
+    return out
+def _cpu_times():
+    v = [int(x) for x in open("/proc/stat").readline().split()[1:9]]   # user nice system idle iowait irq softirq steal (guest is inside user)
+    return v[3] + v[4], sum(v)   # iowait is idle CPU, not work
+def _kv_file(path):
+    d = {}
+    for line in open(path):
+        k, _, rest = line.partition(":")
+        try: d[k.strip()] = int(rest.split()[0])
+        except Exception: pass
+    return d
+def host_sample(now=None):
+    """Sample once per loop. busy% is an exponential average (~2 min) of real CPU use; PSI is the kernel's own pressure figure."""
+    now = now or time.time(); h = {"t": now}
+    try: h["load1"], h["load5"], _ = os.getloadavg()
+    except Exception: pass
+    try:
+        idle, total = _cpu_times(); prev = _HOST["cpu"]; _HOST["cpu"] = (idle, total, now)
+        if prev and total > prev[1] and now - prev[2] >= 1:
+            inst = 100.0 * (1.0 - (idle - prev[0]) / float(total - prev[1])); dt = now - prev[2]
+            a = 1.0 - 2.718281828 ** (-dt / 120.0); b = _HOST["busy"]
+            _HOST["busy"] = inst if b is None else b + a * (inst - b)
+            h["busy_now"] = inst
+        h["busy"] = _HOST["busy"]
+    except Exception: pass
+    cpu, io, mem = _read_psi("cpu"), _read_psi("io"), _read_psi("memory")
+    h["psi_cpu10"] = cpu.get("some", {}).get("avg10"); h["psi_cpu60"] = cpu.get("some", {}).get("avg60")
+    h["psi_io_full60"] = io.get("full", {}).get("avg60"); h["psi_mem_full60"] = mem.get("full", {}).get("avg60")
+    try:
+        m = _kv_file("/proc/meminfo"); h["mem_avail_mb"] = m["MemAvailable"] // 1024
+        h["swap_used_mb"] = (m.get("SwapTotal", 0) - m.get("SwapFree", 0)) // 1024
+    except Exception: pass
+    try:
+        for line in open("/proc/stat"):
+            if line.startswith("procs_running"): h["runnable"] = int(line.split()[1]) - 1
+            elif line.startswith("procs_blocked"): h["d_state"] = int(line.split()[1])
+    except Exception: pass
+    _HOST["snap"] = h; return h
+def host_update(h=None, cfg=None):
+    """Apply hysteresis to the snapshot and flip the per-pool hold flags. Logs only when a flag flips."""
+    h = h or _HOST["snap"] or host_sample(); cfg = cfg or host_cfg(); now = h.get("t", time.time())
+    psi10, psi60, busy = h.get("psi_cpu10"), h.get("psi_cpu60"), h.get("busy")
+    def flip(key, on, why):
+        if _HOST["hold"][key] != on:
+            _HOST["hold"][key] = on; _HOST["since"][key] = now
+            log(f"host guard: {key} starts {'held' if on else 'released'} ({why})")
+    for pool in ("claude", "opencode"):
+        hold, rel = cfg[f"{pool}_psi_hold"], cfg[f"{pool}_psi_release"]; bh, br = cfg[f"{pool}_busy_hold"], cfg[f"{pool}_busy_release"]
+        cur = _HOST["hold"][pool]
+        if psi60 is None or busy is None: flip(pool, False, "no pressure data"); continue
+        if not cur and psi60 >= hold and busy >= bh: flip(pool, True, f"CPU saturated: pressure {psi60:.0f}%, busy {busy:.0f}%")
+        elif cur and (psi10 is not None and psi10 <= rel or busy <= br): flip(pool, False, f"CPU headroom back: pressure {psi10}%, busy {busy:.0f}%")
+    avail = h.get("mem_avail_mb")
+    if avail is not None:
+        cur = _HOST["hold"]["mem"]
+        if not cur and (avail < cfg["mem_hold_mb"] or (h.get("psi_io_full60") or 0) >= cfg["io_full_hold"]):
+            flip("mem", True, f"memory {avail} MB available, I/O stall {h.get('psi_io_full60')}%")
+        elif cur and avail >= cfg["mem_release_mb"] and (h.get("psi_io_full60") or 0) < cfg["io_full_hold"] / 2: flip("mem", False, f"memory {avail} MB available")
+def host_hold_reason(pool, now=None):
+    """None = a start is allowed now. Otherwise a short, stable reason (no numbers: the loop logs a changed reason once).
+    CPU or I/O holds are a throttle: one start per trickle_minutes still passes. Memory below mem_hard_mb is a hard stop."""
+    cfg = host_cfg()
+    if not cfg["enabled"]: return None
+    now = now or time.time(); hd = _HOST["hold"]; snap = _HOST["snap"]
+    p = "claude" if pool in ("claude", "haiku") else pool
+    if (snap.get("mem_avail_mb") or 10**9) < cfg["mem_hard_mb"]: return "host memory critically low: new starts stopped until memory frees up"
+    if not (hd.get(p) or hd["mem"]): return None
+    if now - _HOST["trickle"].get(p, 0) >= cfg["trickle_minutes"] * 60: return None
+    return "host busy (CPU, memory or disk pressure): starts throttled to one every few minutes until it eases"
+def host_note_start(pool, now=None):
+    p = "claude" if pool in ("claude", "haiku") else pool
+    _HOST["trickle"][p] = now or time.time()   # recorded for every start, so a hold that begins right after one still spaces the next
+def host_line():
+    h = _HOST["snap"]; hd = _HOST["hold"]
+    f = lambda v, u="": "n/a" if v is None else f"{v:.0f}{u}"
+    held = [k for k in ("claude", "opencode", "mem") if hd.get(k)]
+    return (f"CPU busy {f(h.get('busy'), '%')} (2-min average), CPU pressure {f(h.get('psi_cpu60'), '%')} (1 min) / {f(h.get('psi_cpu10'), '%')} (10 s), "
+            f"memory free {f(h.get('mem_avail_mb'), ' MB')}, I/O stall {f(h.get('psi_io_full60'), '%')}, load average {f(h.get('load1'))} on {os.cpu_count()} CPUs, "
+            f"runnable {h.get('runnable', 'n/a')}, in disk wait {h.get('d_state', 'n/a')}; start guard: "
+            + ("THROTTLING " + "/".join(held) + " (one start per few minutes)" if held else "open"))
+
+# ---------- start watchdog: nothing started for 30 minutes while runnable items wait ----------
+_LAST_START = [0.0]
+LAST_START_FILE = P("state", "last-start")
+def note_start(now=None):
+    _LAST_START[0] = now or time.time()
+    try: open(LAST_START_FILE, "w").write(f"{int(_LAST_START[0])}\n")
+    except Exception: pass
+def last_start_ts():
+    if not _LAST_START[0]:
+        try: _LAST_START[0] = float(open(LAST_START_FILE).read().strip())
+        except Exception: _LAST_START[0] = time.time()
+    return _LAST_START[0]
+def blocker_summary(items):
+    """Counts of what every waiting queued item waits on, to show why lanes are idle."""
+    c = {}
+    for it in items:
+        if status(it["id"]) is not None: continue
+        w = sget(it["id"], "waiting") or "not evaluated yet"
+        k = ("dependencies (a merge or a finished item)" if w.startswith("depends on") else
+             "overlap with an open PR or running item" if w.startswith(("areas overlap", "both edit")) else
+             "Fable usage window" if "Fable" in w else "owner-wait brake" if w.startswith("brake") else
+             "usage-limit pause" if "pause" in w else "a free lane (normal)" if w.startswith("ready:") else
+             "host load throttle" if w.startswith(("host busy", "host memory")) else "other: " + w[:50])
+        c[k] = c.get(k, 0) + 1
+    return c
 OWNER_WAIT_LABELS = ("ready-to-merge", "needs-owner-decision")
 def brake_count(items, openurls):
     return len([u for u in queue_pr_urls(items) if u in openurls])
@@ -2056,7 +2100,7 @@ def item_reason(it, items, running, openprs_by_repo):
     rn = resolve_model(it["model"])
     if not rn: return f"unknown model {it['model']}"
     if rn["runner"] == "opencode" and not opencode_ready(): return "volume model not ready (opencode not logged in)"
-    if fable_only(id) and time.time() < pause_until("fable"):
+    if fable_wait(id):
         return "waiting for Fable (owner 9 Dec P4: this review must run on Fable, no Opus fallback)"
     prs = openprs_by_repo.get(it["repo"])
     if prs is None: return "GitHub PR list unavailable"
@@ -2066,7 +2110,13 @@ def item_reason(it, items, running, openprs_by_repo):
         if u and not pr_merged(u): return f"depends on {d}: PR not merged yet"
     A = areas_of(it)
     if not A and kind_of(it) != "research": return "no areas declared"
-    if it["repo"] == "BLOOM" and kind_of(it) != "research" and any(not a.startswith("docs/") for a in A): return "held: BLOOM code work is blocked until the recon import (owner 2026-12-08); build it in bark-recon"
+    if it["repo"] == "BLOOM" and kind_of(it) != "research" and not bloom_imported():   # t224: the docs-only/area guard ends with the import (Q6 b)
+        bg = SETTINGS.get("bloom_guard") or {}
+        if bg.get("mode") == "area":   # owner 9 Dec 21:04: lots of BLOOM work now, but never in what bark-recon covers (its trees reach BLOOM through the Saturday import)
+            pre = tuple(bg.get("recon_covered_prefixes", []))
+            bad = [a for a in A if pre and a.startswith(pre)]
+            if bad: return f"held: BLOOM area {bad[0]} is covered by bark-recon until the import (owner 9 Dec 21:04); build it in bark-recon or pick an area it does not cover"
+        elif any(not a.startswith("docs/") for a in A): return "held: BLOOM code work is blocked until the recon import (owner 2026-12-08); build it in bark-recon"
     if subject_needs_gate11(it): return f"commit_subject {it['commit_subject']} fails gate 11 on BLOOM main after the import; run `bqueue bloom-subjects --apply`"
     if kind_of(it) == "research": return None  # read-only research never conflicts (owner 2026-12-08)
     own = sget(id, "pr")
@@ -2119,10 +2169,35 @@ def model_label(it):
     rn = resolve_model(it["model"]) or {}
     k = " [research]" if kind_of(it) == "research" else ""
     return (it["model"] if rn.get("model", it["model"]) == it["model"] else f"{it['model']} ({rn['model'].split('/')[-1]})") + k
+STALL_STATE = {"alert": "", "logged": 0.0}
+HEARTBEAT_FILE = P("state", "loop-heartbeat")
+def write_heartbeat():
+    open(HEARTBEAT_FILE, "w").write(f"{int(time.time())}\n")
+def check_stall(items, ready_free, held_by_host, global_reason_text):
+    """Start watchdog (owner 9 Dec: a stall must be visible, never silent). Alert when nothing has started for stall_alert_minutes
+    while runnable items wait for a free lane that exists, or the runner is held by a global reason (STOP, wait-for-process).
+    Shown at the top of STATUS.md / `bqueue status`, written to state/stall-alert and logged every 15 minutes."""
+    cfg = host_cfg(); idle_s = time.time() - last_start_ts(); msg = ""
+    if idle_s > cfg["stall_alert_minutes"] * 60:
+        if ready_free:
+            why = (f"{len(held_by_host)} held by the host guard" if held_by_host else "lanes free but not claimed (see the log)")
+            msg = f"STALL: nothing has started for {int(idle_s // 60)} min while {len(ready_free)} runnable item(s) wait ({why}): {', '.join(ready_free[:4])}"
+        elif global_reason_text:
+            msg = f"STALL: nothing has started for {int(idle_s // 60)} min; global hold: {global_reason_text}"
+    STALL_STATE["alert"] = msg
+    try:
+        if msg: open(P("state", "stall-alert"), "w").write(msg + "\n")
+        elif os.path.exists(P("state", "stall-alert")): os.remove(P("state", "stall-alert"))
+    except Exception: pass
+    if msg and time.time() - STALL_STATE["logged"] > 900: STALL_STATE["logged"] = time.time(); log(msg)
 def render_status(items, reason, workers, brake):
     L = ["# Bark queue status", "", f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
          "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
-         f"- Global: {reason or 'running'}", f"- Brake: {brake[0]} of {brake[1]} queue PRs wait on Charlie (ready-to-merge or needs-owner-decision); {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)",
+         f"- Global: {reason or 'running'}",
+         f"- Host: {host_line()}",
+         f"- Last start: {max(0, int((time.time() - last_start_ts()) // 60))} min ago" + (f"; **{STALL_STATE['alert']}**" if STALL_STATE.get("alert") else ""),
+         "- Waiting on: " + ("; ".join(f"{n} {k}" for k, n in sorted(blocker_summary(items).items(), key=lambda kv: -kv[1])) or "nothing queued"),
+         f"- Brake: {brake[0]} of {brake[1]} queue PRs wait on Charlie (ready-to-merge or needs-owner-decision); {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)",
          f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
     try:
         ready = ready_items(items)
@@ -2222,8 +2297,12 @@ def _loop_once(workers, running):
                      else f"brake: {bc} queue PRs open in total (safety cap {total_cap})")
         pool_used = {"claude": 0, "opencode": 0, "haiku": 0}
         for i in workers: pool_used[item_provider(running[i])] += 1
-        load_high = load_per_cpu() > SETTINGS["max_load_per_cpu"]
-        claude_load_high = load_per_cpu() > SETTINGS.get("claude_max_load_per_cpu", 1.5)
+        legacy_guard = not host_cfg()["enabled"]   # set host_guard.enabled=false to get the old load-average guard back
+        load_high = legacy_guard and load_per_cpu() > SETTINGS["max_load_per_cpu"]
+        claude_load_high = legacy_guard and load_per_cpu() > SETTINGS.get("claude_max_load_per_cpu", 1.5)
+        try: host_update(host_sample())
+        except Exception as e: log(f"host sample failed (guard open): {type(e).__name__}: {str(e)[:100]}")
+        held_by_host = []; ready_free = []
         tier_rank = {"hard": 1, "standard": 2, "simple": 3}
         pending.sort(key=lambda x: 0 if item_provider(x) in ("claude", "haiku") else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2))  # stable: queue order within a tier
         if not reason:
@@ -2245,13 +2324,17 @@ def _loop_once(workers, running):
                     if not full: adopt_own_pr(it, prs_by_repo.get(it["repo"]))
                     r = item_reason(it, items, running, prs_by_repo)
                 if not r and full: r = f"ready: waiting for a free {pool} lane ({cap} in use)"   # audit 2026-12-08: stale reasons stayed in the status
+                if not r:
+                    ready_free.append(it["id"])
+                    r = host_hold_reason(pool)   # load guard v2: only an item that is otherwise ready can be held, and only as a throttle
+                    if r: held_by_host.append(it["id"])
                 if r:
                     if sget(it["id"], "waiting") != r: sset(it["id"], "waiting", r); log(f"{it['id']}: waiting - {r}")
                     continue
                 sset(it["id"], "waiting", ""); sset(it["id"], "claimed", f"queue-runner {now_s()}")
                 setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool)")
                 t = threading.Thread(target=run_item, args=(it,), daemon=True); workers[it["id"]] = t; running[it["id"]] = it; t.start()
-                pool_used[pool] += 1; started.add(pool)
+                pool_used[pool] += 1; started.add(pool); note_start(); host_note_start(pool)
                 time.sleep(2)
         if time.time() - _resync[0] > SETTINGS.get("label_resync_seconds", 600):
             _resync[0] = time.time()
@@ -2264,6 +2347,8 @@ def _loop_once(workers, running):
                     try:
                         if sync_merge_label(i) == "closed": _final_prs.add(u)
                     except Exception as e: log(f"{i}: label resync failed: {str(e)[:150]}")
+        try: write_heartbeat(); check_stall(items, ready_free if not reason else [], held_by_host, reason)
+        except Exception as e: log(f"stall check failed: {type(e).__name__}: {str(e)[:100]}")
         render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap)); sync_md()
         return False
 _resync = [0.0]
@@ -2390,6 +2475,7 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
         if it["repo"] not in REPOS: errs.append(f"{loc}: unknown repo {it['repo']} (known: {', '.join(REPOS)})")
         if not resolve_model(it["model"]): errs.append(f"{loc}: unknown model {it['model']} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m>)")
         if it["model"] == "sonnet" or it["model"].endswith(":sonnet"): errs.append(f"{loc}: sonnet is not used (owner decision 7 Dec 20:24)")
+        if haiku_retired(it["model"]) or haiku_retired((MODELS.get(it["model"]) or {}).get("model", "")): errs.append(f"{loc}: Haiku is retired (owner 9 Dec 22:28); use opus")
         if not areas_of(it) and kind_of(it) != "research": errs.append(f"{loc}: areas required")
         if not find_prompt(src_dir, it["prompt_file"]): errs.append(f"{loc}: prompt file {it['prompt_file']} not found")
         if it["commit_subject"] == "-" and kind_of(it) != "research": errs.append(f"{loc}: commit_subject required")
@@ -2421,6 +2507,8 @@ def cmd_add(a):
     rows = parse_tsv(src)
     existing = {i["id"] for i in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)}
     errs, warns = validate_rows(rows, existing, sd)
+    if SETTINGS.get("recon_closed"):   # t226: BLOOM main is the single trunk; bark-recon takes no new items
+        errs += [f"{r['id']}: repo bark-recon is closed for new items since t226; use repo BLOOM (base @trunk = main)" for r in rows if r.get("repo") == "bark-recon"]
     for w in warns: print("warn:", w)
     if errs:
         for e in errs: print("error:", e)
@@ -2478,7 +2566,14 @@ def cmd_status(a):
         print("Only merge PRs that are out of draft and labeled `ready-to-merge`. On bark-recon the `gates` check shows the trunk's known red line (`whole:packages/execution/`) until #52 merges and records its digest; the runner labels `ready-to-merge` only when every other gate is green.\n")
     except Exception as e:
         print(f"(merge-now list unavailable: {str(e)[:120]})")
+    if os.path.exists(P("state", "stall-alert")): print("!! " + open(P("state", "stall-alert")).read().strip() + "\n")
     print(open(P("STATUS.md")).read() if os.path.exists(P("STATUS.md")) else "(runner has not written STATUS.md yet)")
+def cmd_health(a):
+    """Host health and the start guard, read live (no runner needed)."""
+    host_sample(); time.sleep(3); host_sample(); host_update()
+    print(host_line()); print(f"last start: {max(0, int((time.time() - last_start_ts()) // 60))} min ago")
+    if os.path.exists(P("state", "stall-alert")): print(open(P("state", "stall-alert")).read().strip())
+    print("guard settings:", json.dumps(host_cfg()))
 def cmd_pause(a):
     h, m = a.hhmm.split(":"); n = datetime.datetime.now().astimezone()
     t = n.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
@@ -2488,6 +2583,12 @@ def cmd_watchdog(a):
     """Cron, every 5 minutes and at boot: start the runner if it is not running while unfinished items wait (audit 2026-12-08:
     a crash or a reboot left the queue idle until someone noticed). Never starts while STOP exists; never adds prompts."""
     try: open(P("state", "watchdog-last"), "w").write(now_s() + "\n")   # heartbeat: shows cron really runs it
+    except Exception: pass
+    try:   # a runner whose loop stopped beating is alive but doing nothing (never restarted automatically: that would stop running agents)
+        age = time.time() - float(open(HEARTBEAT_FILE).read().strip())
+        if age > 600 and subprocess.run(TMUX + ["has-session", "-t", "bqueue"], capture_output=True).returncode == 0:
+            open(P("state", "stall-alert"), "w").write(f"STALL: the runner loop has not completed a pass for {int(age // 60)} min (hung?). Check logs/runner.log; do not restart while agents run.\n")
+            log(f"watchdog: runner loop heartbeat is {int(age // 60)} min old; stall alert written")
     except Exception: pass
     if os.path.exists(STOPFILE): return
     if subprocess.run(TMUX + ["has-session", "-t", "bqueue"], capture_output=True).returncode == 0: return
@@ -2548,6 +2649,7 @@ def main():
     sp.add_parser("start").set_defaults(f=cmd_start); sp.add_parser("run").set_defaults(f=lambda a: run_loop())
     sp.add_parser("status").set_defaults(f=cmd_status)
     sp.add_parser("labels").set_defaults(f=cmd_labels)
+    sp.add_parser("health").set_defaults(f=cmd_health)
     sp.add_parser("watchdog").set_defaults(f=cmd_watchdog)
     s = sp.add_parser("bloom-subjects", help="after the bark-recon import: BLOOM rows docs(<id>) -> ci(<id>) (dry run unless --apply)")
     s.add_argument("--apply", action="store_true"); s.set_defaults(f=cmd_bloom_subjects)

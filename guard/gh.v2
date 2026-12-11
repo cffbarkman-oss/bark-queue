@@ -1,0 +1,40 @@
+#!/usr/bin/python3
+# Bark queue gh guard v2 (9 Dec 2026). Read-only allowlist: queue agents may LOOK at GitHub, never change it.
+# Replaces the v1 deny-list (7 Dec), which let `gh api -XPUT .../merge`, `--method=PUT` and `gh pr review --approve` through.
+# Everything not on the allowlist exits 126. The real binary is called only after every argument has been checked.
+import os, sys, re
+REAL = "/usr/local/libexec/bark-gh-real"   # copy of /usr/bin/gh; in the sandbox /usr/bin/gh is this guard (bind mount)
+ALLOW = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"), ("pr", "status"),
+         ("run", "list"), ("run", "view"), ("run", "watch"), ("issue", "view"), ("issue", "list"), ("issue", "status"),
+         ("repo", "view"), ("auth", "status"), ("workflow", "list"), ("workflow", "view"), ("release", "list"), ("release", "view"),
+         ("search", "prs"), ("search", "issues"), ("search", "commits"), ("search", "repos"), ("search", "code")}
+VALUE_FLAGS = {"-R", "--repo", "--hostname"}   # global flags that take a value and may precede the subcommand
+def deny(why):
+    sys.stderr.write(f"bqueue guard: 'gh {' '.join(sys.argv[1:])[:120]}' is not allowed in queue sessions ({why}); queue agents have read-only GitHub access.\n"); sys.exit(126)
+def main():
+    a = sys.argv[1:]
+    if a in (["--version"], ["version"], ["--help"], ["help"]): return
+    words = []; i = 0
+    while i < len(a):
+        t = a[i]
+        if t in VALUE_FLAGS: i += 2; continue
+        if t.startswith("-"): i += 1; continue
+        words.append(t); i += 1
+    if not words: deny("no subcommand")
+    if words[0] == "api":
+        if "graphql" in " ".join(words[1:]).lower() or any("graphql" in t.lower() for t in a): deny("graphql is not allowed")
+        for j, t in enumerate(a):
+            tl = t.lower()
+            if tl in ("-x", "--method"):
+                m = (a[j + 1] if j + 1 < len(a) else "").upper()
+                if m != "GET": deny(f"method {m or '?'}")
+            elif re.match(r"^-x.+", tl) and not tl.startswith("--"):
+                if tl[2:].upper() != "GET": deny("method flag")
+            elif tl.startswith("--method="):
+                if tl.split("=", 1)[1].upper() != "GET": deny("method flag")
+            elif tl in ("-f", "-F".lower(), "--field", "--raw-field", "--input") or re.match(r"^-[fF].+", t) or tl.startswith(("--field=", "--raw-field=", "--input=")):
+                deny("request body flag (implies a write)")
+        return
+    if len(words) < 2 or (words[0], words[1]) not in ALLOW: deny("not on the read-only allowlist")
+main()
+os.execv(REAL, [REAL] + sys.argv[1:])
