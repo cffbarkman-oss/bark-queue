@@ -1434,6 +1434,7 @@ def build_prompts(it, base, wt, branch, runner):
     kw = dict(id=it["id"], repo=it["repo"], base=base, areas=it["areas"], subject=it["commit_subject"].replace("<id>", it["id"]),
               wt=wt, branch=branch, title=it["title"], model=runner["key"], check=REPOS[it["repo"]].get("check", "see CLAUDE.md / AGENTS.md"))
     kw["reportdir"] = report_dir()
+    kw["baseline"] = tb_cfg()["root"]   # queue-10: review.md point 4 reads <baseline>/<repo>/<sha>/ when its `done` exists
     return item_prompt, tpl("implement.md", **kw), tpl("review.md", **kw), tpl("fix.md", **kw), tpl("research.md", **kw)
 def report_dir():
     d = P("reports", datetime.date.today().isoformat()); os.makedirs(d, exist_ok=True); return d
@@ -1952,6 +1953,173 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
         log(f"{id}: later gates from '{nxt}' at {head[:8]}: {'all pass' if not out else out[:200]}")
     th = threading.Thread(target=work, daemon=True); _verify[id] = th; th.start()
     return None
+
+# ---------- trunk baseline (queue-10, T3 server audit 9 Dec 2026 15:15: CPU is the queue's limit) ----------
+# Every bark-recon reviewer used to run the protected-regions check and `check-all --from audit-status` on origin/<base> in a
+# throwaway clone, and every one got the same result for the same trunk commit. The runner now runs them once per trunk SHA,
+# in the bark-agent sandbox (unit bqv-baseline-<repo>, one at a time), and publishes the output read-only for agents under
+# <root>/<repo>/<sha>/: protected.txt, check-from-audit-status.txt, exit-codes.json, and `done` written last. A folder without
+# `done` is never complete. templates/review.md point 4 reads it when `done` exists and otherwise falls back to the old way.
+# Off switch: settings trunk_baseline.enabled = false (HOWTO "Trunk baseline").
+TB_ROOT = "/srv/bark-queue/baseline"
+TB_SETUP = "npm ci --no-audit --no-fund && npm run build"
+TB_CHECKS = (("protected", "protected.txt", "node scripts/check-protected.mjs"),
+             ("check-from-audit-status", "check-from-audit-status.txt", "node scripts/check-all.mjs --from audit-status"))
+TB_SHA_RE = re.compile(r"[0-9a-f]{40}")
+TB_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+def tb_cfg():
+    """settings.trunk_baseline with its defaults. Only false (or 0, "false", "off", "no") switches it off."""
+    c = SETTINGS.get("trunk_baseline")
+    c = c if isinstance(c, dict) else {}
+    def num(k, d):
+        try: return max(1, int(c.get(k, d)))
+        except Exception: return d
+    return {"enabled": c.get("enabled", True) not in (False, 0, "false", "off", "no"),
+            "repos": [r for r in (c.get("repos") if isinstance(c.get("repos"), list) else ["bark-recon"]) if isinstance(r, str)],
+            "root": str(c.get("root") or TB_ROOT), "keep": num("keep", 20), "poll_seconds": num("poll_seconds", SETTINGS.get("gh_poll_seconds", 120)),
+            "timeout_s": num("timeout_s", SETTINGS.get("later_gates_timeout_s", 5400)), "max_attempts": num("max_attempts", 2),
+            "setup": str(c.get("setup") or TB_SETUP)}
+def tb_dir(repo, sha, root=None):
+    """<root>/<repo>/<sha>. Refuses anything that is not a plain repo name and a full 40-hex SHA, so no path can leave the root."""
+    if not TB_REPO_RE.fullmatch(str(repo)) or not TB_SHA_RE.fullmatch(str(sha)): raise ValueError(f"bad trunk baseline key {repo!r} {sha!r}")
+    return os.path.join(root or tb_cfg()["root"], repo, sha)
+def tb_ready(repo, sha, root=None):
+    try: return os.path.isfile(os.path.join(tb_dir(repo, sha, root), "done"))
+    except ValueError: return False
+def tb_repo_path(repo):
+    """The bark-agent clone the baseline worktree is made from (the same one items use); cloned like prepare_wt when missing."""
+    rpath = agent_repo_path(repo)
+    if not os.path.isdir(os.path.join(rpath, ".git")):
+        r = sh(agent_git_cmd(["clone", "-q", f"https://github.com/{REPOS[repo]['slug']}.git", rpath]), cwd="/")
+        if r.returncode != 0: raise RuntimeError("agent clone failed: " + r.stderr.strip()[-300:])
+    return rpath
+def tb_worktree(repo): return f"{AGENT_ROOT}/wt/bqbase-{repo}"   # not bq-<id>: prune_worktrees never touches it
+def tb_trunk_sha(repo):
+    """Fetch the repo's trunk into the agent clone and return its SHA ("" when it cannot be read; raises when the fetch fails)."""
+    trunk = REPOS[repo]["trunk"]; rpath = tb_repo_path(repo)
+    f = git(rpath, "fetch", "-q", "origin", f"+refs/heads/{trunk}:refs/remotes/origin/{trunk}")
+    if f.returncode != 0: raise RuntimeError(f"git fetch origin {trunk} failed: {' '.join(f.stderr.split())[:200] or 'rc ' + str(f.returncode)}")
+    sha = git(rpath, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{trunk}^{{commit}}").stdout.strip()
+    return sha if TB_SHA_RE.fullmatch(sha) else ""
+def _tb_write(d, name, text):
+    """One published file: written beside, then renamed in, mode 0644 (agents read it; only the runner can write it)."""
+    tmp = os.path.join(d, f".{name}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f: f.write(text)
+    os.chmod(tmp, 0o644); os.replace(tmp, os.path.join(d, name))
+def tb_publish(repo, sha, outputs, codes, root=None):
+    """Publish one baseline: any leftover folder for this SHA (an interrupted run; it has no `done`) is removed first, then the
+    output files and exit-codes.json are written, and `done` last, so a reader that sees `done` sees every other file complete."""
+    d = tb_dir(repo, sha, root); parent = os.path.dirname(d)
+    os.makedirs(parent, exist_ok=True); os.chmod(parent, 0o755)
+    if os.path.islink(d): os.unlink(d)
+    elif os.path.lexists(d): shutil.rmtree(d)
+    os.makedirs(d); os.chmod(d, 0o755)
+    for name, text in outputs.items(): _tb_write(d, name, text)
+    _tb_write(d, "exit-codes.json", json.dumps(codes, indent=2, sort_keys=True) + "\n")
+    _tb_write(d, "done", f"{sha}\n{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}\n")
+    return d
+def tb_prune(repo, root=None, keep=None):
+    """Keep the newest `keep` (settings trunk_baseline.keep, 20) SHA folders of the repo, newest by the time of `done` (the folder's
+    own time when it has none); remove the rest. Only 40-hex folder names are ever removed. Returns the removed SHAs."""
+    base = os.path.join(root or tb_cfg()["root"], repo)
+    keep = keep or tb_cfg()["keep"]
+    if not TB_REPO_RE.fullmatch(str(repo)) or not os.path.isdir(base) or os.path.islink(base): return []
+    def when(s):
+        try: return os.path.getmtime(os.path.join(base, s, "done"))
+        except OSError:
+            try: return os.lstat(os.path.join(base, s)).st_mtime
+            except OSError: return 0
+    shas = sorted((s for s in os.listdir(base) if TB_SHA_RE.fullmatch(s)), key=lambda s: (when(s), s), reverse=True)
+    gone = []
+    for s in shas[keep:]:
+        p = os.path.join(base, s)
+        try:
+            if os.path.islink(p) or not os.path.isdir(p): os.unlink(p)
+            else: shutil.rmtree(p)
+            gone.append(s)
+        except OSError as e: log(f"trunk baseline {repo}: could not remove {s[:12]}: {str(e)[:120]}")
+    return gone
+def tb_run_step(repo, wt, cmd, timeout):
+    """One command in the baseline worktree as bark-agent in the sandbox (like verify_later_gates' bqv unit). (rc, stdout, stderr);
+    rc 124 on a timeout."""
+    id = f"baseline-{repo}"
+    full = sandbox_cmd(id, wt, ["bash", "-c", cmd], "bqv")
+    cpus = agent_cpus(id)
+    if cpus: full = full[:full.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + full[full.index("--"):]
+    p = subprocess.Popen(full, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    try: o, e = p.communicate(timeout=timeout); return p.returncode, o or "", e or ""
+    except subprocess.TimeoutExpired:
+        stop_unit(f"bqv-{id}")
+        try: o, e = p.communicate(timeout=60)
+        except Exception: o, e = "", ""
+        return 124, o or "", (e or "") + f"\n(timed out after {timeout} s)\n"
+def tb_output(repo, sha, cmd, rc, out, err):
+    return (f"# bark-queue trunk baseline (queue-10): {repo} at {sha}\n# command: {cmd}\n# exit code: {rc}\n"
+            f"# --- stdout ---\n{out}{'' if not out or out.endswith(chr(10)) else chr(10)}# --- stderr ---\n{err}")
+def tb_compute(repo, sha):
+    """Make a fresh worktree at `sha`, run the setup and the two trunk checks in it, and publish. Returns "published",
+    "setup-failed", "timeout", "moved" (HEAD changed during the run) or "withheld" (a secret-shaped span in the output: nothing is
+    published, the reviewers fall back to running the trunk checks themselves)."""
+    c = tb_cfg(); rpath = tb_repo_path(repo); wt = tb_worktree(repo)
+    if os.path.lexists(wt): git(rpath, "worktree", "remove", "--force", wt)
+    if os.path.lexists(wt): raise RuntimeError(f"could not remove the old baseline worktree {wt}")
+    git(rpath, "worktree", "prune")
+    git(rpath, "worktree", "add", "-q", "--detach", wt, sha, check=True)
+    if git(wt, "rev-parse", "HEAD").stdout.strip() != sha: raise RuntimeError(f"baseline worktree {wt} is not at {sha[:12]}")
+    started = time.time()
+    log(f"trunk baseline {repo}: running the trunk checks once at {sha[:12]} (setup, check-protected, check-all --from audit-status; queue-10)")
+    codes = {"repo": repo, "sha": sha, "started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+             "commands": {"setup": c["setup"], **{k: cmd for k, _, cmd in TB_CHECKS}}}
+    rc, o, e = tb_run_step(repo, wt, c["setup"], c["timeout_s"])
+    codes["setup"] = rc
+    if rc != 0:
+        log(f"trunk baseline {repo} at {sha[:12]}: setup failed rc={rc}: {scrub(' '.join((e or o).split())[-300:])}; reviewers fall back to running the trunk checks")
+        return "timeout" if rc == 124 else "setup-failed"
+    outputs = {}
+    for key, fname, cmd in TB_CHECKS:
+        rc, o, e = tb_run_step(repo, wt, cmd, c["timeout_s"])
+        if rc == 124:
+            log(f"trunk baseline {repo} at {sha[:12]}: {cmd} timed out; nothing published"); return "timeout"
+        codes[key] = rc; outputs[fname] = tb_output(repo, sha, cmd, rc, o, e)
+    if git(wt, "rev-parse", "HEAD").stdout.strip() != sha:
+        log(f"trunk baseline {repo}: the worktree left {sha[:12]} during the run; result discarded"); return "moved"
+    codes["tracked_changes"] = [x[3:] for x in git(wt, "status", "--porcelain", "--untracked-files=no").stdout.splitlines() if x.strip()][:50]
+    codes["finished"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    codes["seconds"] = int(time.time() - started)
+    # queue-08: agents read these files; a secret-shaped span (a false hit included) means nothing is published for this SHA
+    kinds = sorted({k for t in outputs.values() for k in ss_redact(t)[1]})
+    if kinds:
+        log(f"trunk baseline {repo} at {sha[:12]}: secret-shaped output ({', '.join(kinds)}; the value is not logged); not published, reviewers fall back"); return "withheld"
+    tb_publish(repo, sha, outputs, codes)
+    log(f"trunk baseline {repo} at {sha[:12]}: published (protected rc={codes['protected']}, check-all --from audit-status rc={codes['check-from-audit-status']}, {codes['seconds']} s)")
+    return "published"
+_tb = {"thread": None, "last": 0.0, "tries": {}, "err": {}}
+def trunk_baseline_pass():
+    """One pass over the configured repos: fetch the trunk, compute the baseline for a SHA not done yet (at most max_attempts runs
+    per SHA per runner process), prune old SHAs. Runs in the single baseline thread, never in parallel with itself."""
+    c = tb_cfg()
+    for repo in c["repos"]:
+        if repo not in REPOS or not TB_REPO_RE.fullmatch(repo): continue
+        try:
+            sha = tb_trunk_sha(repo)
+            _tb["err"].pop(repo, None)
+            if sha and not tb_ready(repo, sha) and _tb["tries"].get((repo, sha), 0) < c["max_attempts"]:
+                _tb["tries"][(repo, sha)] = _tb["tries"].get((repo, sha), 0) + 1
+                if tb_compute(repo, sha) == "withheld": _tb["tries"][(repo, sha)] = c["max_attempts"]
+            tb_prune(repo)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {str(e)[:200]}"
+            if _tb["err"].get(repo) != msg: log(f"trunk baseline {repo}: {msg} (tries again in {c['poll_seconds']} s)")
+            _tb["err"][repo] = msg
+def trunk_baseline_tick(now=None):
+    """Called every runner loop: start a baseline pass when none is running and poll_seconds passed since the last start, so a
+    new trunk SHA is picked up within one poll and is usually ready before the first review on it. True when a pass started."""
+    c = tb_cfg(); now = now or time.time()
+    if DRY or not c["enabled"] or not _IS_RUNNER[0]: return False
+    if (_tb["thread"] and _tb["thread"].is_alive()) or now - _tb["last"] < c["poll_seconds"]: return False
+    _tb["last"] = now
+    th = threading.Thread(target=trunk_baseline_pass, daemon=True, name="trunk-baseline"); _tb["thread"] = th; th.start()
+    return True
 def sync_merge_label(id, want=None):
     """Make the PR's merge-signal label (and draft state) match the item status. Never raises on gh errors; logs them."""
     if DRY: return None
@@ -2684,6 +2852,8 @@ def _loop_once(workers, running):
         except Exception as e: log(f"worktree prune failed: {str(e)[:150]}")
         try: sweep_tmp(items)
         except Exception as e: log(f"tmp sweep failed: {str(e)[:150]}")
+        try: trunk_baseline_tick()   # queue-10: one trunk-check run per new trunk SHA, in the background
+        except Exception as e: log(f"trunk baseline start failed: {str(e)[:150]}")
         pending = [it for it in items if status(it["id"]) is None]
         if not pending and not workers:
             log("queue empty; stopping. No new prompts are generated automatically."); sync_md()
