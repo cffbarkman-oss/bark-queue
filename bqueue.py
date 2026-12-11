@@ -1961,6 +1961,7 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
 # <root>/<repo>/<sha>/: protected.txt, check-from-audit-status.txt, exit-codes.json, and `done` written last. A folder without
 # `done` is never complete. templates/review.md point 4 reads it when `done` exists and otherwise falls back to the old way.
 # Off switch: settings trunk_baseline.enabled = false (HOWTO "Trunk baseline").
+# Default repo: BLOOM (t226, 11 Dec 2026: BLOOM main is the single trunk; bark-recon is read-only and takes no new items).
 TB_ROOT = "/srv/bark-queue/baseline"
 TB_SETUP = "npm ci --no-audit --no-fund && npm run build"
 TB_CHECKS = (("protected", "protected.txt", "node scripts/check-protected.mjs"),
@@ -1975,7 +1976,7 @@ def tb_cfg():
         try: return max(1, int(c.get(k, d)))
         except Exception: return d
     return {"enabled": c.get("enabled", True) not in (False, 0, "false", "off", "no"),
-            "repos": [r for r in (c.get("repos") if isinstance(c.get("repos"), list) else ["bark-recon"]) if isinstance(r, str)],
+            "repos": [r for r in (c.get("repos") if isinstance(c.get("repos"), list) else ["BLOOM"]) if isinstance(r, str)],
             "root": str(c.get("root") or TB_ROOT), "keep": num("keep", 20), "poll_seconds": num("poll_seconds", SETTINGS.get("gh_poll_seconds", 120)),
             "timeout_s": num("timeout_s", SETTINGS.get("later_gates_timeout_s", 5400)), "max_attempts": num("max_attempts", 2),
             "setup": str(c.get("setup") or TB_SETUP)}
@@ -1993,7 +1994,14 @@ def tb_repo_path(repo):
         r = sh(agent_git_cmd(["clone", "-q", f"https://github.com/{REPOS[repo]['slug']}.git", rpath]), cwd="/")
         if r.returncode != 0: raise RuntimeError("agent clone failed: " + r.stderr.strip()[-300:])
     return rpath
-def tb_worktree(repo): return f"{AGENT_ROOT}/wt/bqbase-{repo}"   # not bq-<id>: prune_worktrees never touches it
+def tb_worktree(repo):
+    """Inside the baseline unit's own private tmp (bark-agent, mode 700; bound as /tmp only into bqv-baseline-<repo>), never under
+    the shared wt/ that every agent sandbox mounts read-write: no other lane can change the trunk side of P12 during the run."""
+    return f"{agent_tmpdir('baseline-' + repo)}/wt"
+def tb_sandbox_path(repo, wt):
+    """The path the sandbox sees for a host path inside the unit's tmp (its tmp is mounted at /tmp)."""
+    tdir = agent_tmpdir(f"baseline-{repo}")
+    return "/tmp" + wt[len(tdir):] if wt == tdir or wt.startswith(tdir + "/") else wt
 def tb_trunk_sha(repo):
     """Fetch the repo's trunk into the agent clone and return its SHA ("" when it cannot be read; raises when the fetch fails)."""
     trunk = REPOS[repo]["trunk"]; rpath = tb_repo_path(repo)
@@ -2043,7 +2051,7 @@ def tb_run_step(repo, wt, cmd, timeout):
     """One command in the baseline worktree as bark-agent in the sandbox (like verify_later_gates' bqv unit). (rc, stdout, stderr);
     rc 124 on a timeout."""
     id = f"baseline-{repo}"
-    full = sandbox_cmd(id, wt, ["bash", "-c", cmd], "bqv")
+    full = sandbox_cmd(id, tb_sandbox_path(repo, wt), ["bash", "-c", cmd], "bqv")
     cpus = agent_cpus(id)
     if cpus: full = full[:full.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + full[full.index("--"):]
     p = subprocess.Popen(full, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
@@ -2059,12 +2067,17 @@ def tb_output(repo, sha, cmd, rc, out, err):
 def tb_compute(repo, sha):
     """Make a fresh worktree at `sha`, run the setup and the two trunk checks in it, and publish. Returns "published",
     "setup-failed", "timeout", "moved" (HEAD changed during the run) or "withheld" (a secret-shaped span in the output: nothing is
-    published, the reviewers fall back to running the trunk checks themselves)."""
-    c = tb_cfg(); rpath = tb_repo_path(repo); wt = tb_worktree(repo)
-    if os.path.lexists(wt): git(rpath, "worktree", "remove", "--force", wt)
-    if os.path.lexists(wt): raise RuntimeError(f"could not remove the old baseline worktree {wt}")
+    published, the reviewers fall back to running the trunk checks themselves), or "changed" (a tracked or untracked, not ignored,
+    file differs from the commit after the run: nothing is published, like verify_later_gates' bq4-003 guard (i))."""
+    c = tb_cfg(); rpath = tb_repo_path(repo); wt = tb_worktree(repo); tdir = agent_tmpdir(f"baseline-{repo}")
+    private = wt.startswith(tdir + "/")
+    if private:   # the unit's own tmp (bark-agent, 700): the runner (bark) cannot look inside, so everything there runs as bark-agent
+        subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", AGENT_USER, "-g", AGENT_USER, tdir], cwd="/", capture_output=True)
+    git(rpath, "worktree", "remove", "--force", wt)   # the previous SHA's worktree (rc ignored when there is none)
+    if private: subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", wt], cwd="/", capture_output=True)   # a leftover git does not know
+    elif os.path.lexists(wt): raise RuntimeError(f"could not remove the old baseline worktree {wt}")
     git(rpath, "worktree", "prune")
-    git(rpath, "worktree", "add", "-q", "--detach", wt, sha, check=True)
+    git(rpath, "worktree", "add", "-q", "--detach", wt, sha, check=True)   # refuses a folder that is still there and not empty
     if git(wt, "rev-parse", "HEAD").stdout.strip() != sha: raise RuntimeError(f"baseline worktree {wt} is not at {sha[:12]}")
     started = time.time()
     log(f"trunk baseline {repo}: running the trunk checks once at {sha[:12]} (setup, check-protected, check-all --from audit-status; queue-10)")
@@ -2083,7 +2096,11 @@ def tb_compute(repo, sha):
         codes[key] = rc; outputs[fname] = tb_output(repo, sha, cmd, rc, o, e)
     if git(wt, "rev-parse", "HEAD").stdout.strip() != sha:
         log(f"trunk baseline {repo}: the worktree left {sha[:12]} during the run; result discarded"); return "moved"
-    codes["tracked_changes"] = [x[3:] for x in git(wt, "status", "--porcelain", "--untracked-files=no").stdout.splitlines() if x.strip()][:50]
+    st = git(wt, "status", "--porcelain", "--untracked-files=normal")
+    changed = [x[3:] for x in st.stdout.splitlines() if x.strip()]
+    if st.returncode != 0 or changed:   # review finding (round 0): a result from a tree that is not the trunk commit is never published
+        why = f"git status rc={st.returncode}" if st.returncode != 0 else f"{len(changed)} changed or untracked file(s), first {changed[0][:80]}"
+        log(f"trunk baseline {repo} at {sha[:12]}: the tree changed during the run ({scrub(why)}); nothing published, reviewers fall back"); return "changed"
     codes["finished"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     codes["seconds"] = int(time.time() - started)
     # queue-08: agents read these files; a secret-shaped span (a false hit included) means nothing is published for this SHA

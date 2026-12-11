@@ -738,7 +738,7 @@ bq.sh = _real_sh
 _tbr = tempfile.mkdtemp(prefix="bqtb-"); _tbroot = os.path.join(_tbr, "baseline")
 bq.SETTINGS["trunk_baseline"] = {"root": _tbroot}
 _c = bq.tb_cfg()
-check("queue-10 defaults: on, bark-recon, keep 20, setup is npm ci + build", _c["enabled"] and _c["repos"] == ["bark-recon"] and _c["keep"] == 20
+check("queue-10 defaults: on, BLOOM (t226 single trunk), keep 20, setup is npm ci + build", _c["enabled"] and _c["repos"] == ["BLOOM"] and _c["keep"] == 20
       and _c["setup"] == "npm ci --no-audit --no-fund && npm run build")
 check("queue-10 default root is /srv/bark-queue/baseline", bq.TB_ROOT == "/srv/bark-queue/baseline")
 for _off in (False, "false", "off", 0):
@@ -831,6 +831,34 @@ open(os.path.join(_org, "f"), "w").write("four\n"); gt(_org, "commit", "-q", "-a
 for _ in range(2): bq._tb["last"] = 0; bq.trunk_baseline_tick(); bq._tb["thread"].join(60)
 check("queue-10 secret-shaped output is withheld (no folder, no done)", not os.path.exists(bq.tb_dir("tbr", _t4)))
 check("queue-10 a withheld SHA is not run again", len(_steps) == 3)
+# review round 0: a tree that changed during the run (tracked edit, or a new untracked file that is not ignored) publishes nothing
+_mode.update(secret=False)
+for _n, _how in ((5, "tracked"), (6, "untracked")):
+    open(os.path.join(_org, "f"), "w").write(f"{_n}\n"); gt(_org, "commit", "-q", "-am", str(_n)); _tn = gt(_org, "rev-parse", "HEAD")
+    def _tamper(repo, wt, cmd, timeout, _how=_how):
+        r = _fake_step(repo, wt, cmd, timeout)
+        if "check-all" in cmd: open(os.path.join(wt, "f" if _how == "tracked" else "planted.txt"), "w").write("changed\n")
+        return r
+    bq.tb_run_step = _tamper; _steps.clear()
+    for _ in range(2): bq._tb["last"] = 0; bq.trunk_baseline_tick(); bq._tb["thread"].join(60)
+    check(f"queue-10 a {_how} change during the run: nothing published (no folder, no done)", len(_steps) == 6 and not os.path.exists(bq.tb_dir("tbr", _tn)))
+bq.tb_run_step = _fake_step
+# the baseline worktree lives in the unit's own private tmp (bound as /tmp only into bqv-baseline-<repo>), not in the shared wt/
+check("queue-10 baseline worktree is in the unit's private tmp, not the shared wt/",
+      _tbs[2]("BLOOM") == bq.agent_tmpdir("baseline-BLOOM") + "/wt" and not _tbs[2]("BLOOM").startswith(bq.AGENT_ROOT + "/wt/"))
+check("queue-10 the sandbox sees that worktree as /tmp/wt", bq.tb_sandbox_path("BLOOM", _tbs[2]("BLOOM")) == "/tmp/wt"
+      and bq.tb_sandbox_path("BLOOM", "/elsewhere/wt") == "/elsewhere/wt")
+_rs = (bq.sandbox_cmd, bq.agent_cpus, bq.subprocess.Popen); _seen = {}
+def _fake_sandbox(id, wt, cmd, prefix="bqa", etherscan=False): _seen.update(id=id, wt=wt, prefix=prefix); return ["systemd-run", "--", *cmd]
+class _FakePopen:
+    def __init__(self, cmd, **kw): _seen["cmd"] = cmd; self.returncode = 0
+    def communicate(self, timeout=None): return "out\n", ""
+bq.sandbox_cmd, bq.agent_cpus, bq.subprocess.Popen = _fake_sandbox, (lambda id: "3,4"), _FakePopen
+try: _r = _tbs[3]("BLOOM", _tbs[2]("BLOOM"), "true", 10)
+finally: bq.sandbox_cmd, bq.agent_cpus, bq.subprocess.Popen = _rs
+check("queue-10 tb_run_step: unit bqv-baseline-<repo>, working directory /tmp/wt, CPU affinity before --",
+      _r == (0, "out\n", "") and _seen.get("id") == "baseline-BLOOM" and _seen.get("prefix") == "bqv" and _seen.get("wt") == "/tmp/wt"
+      and _seen["cmd"][:4] == ["systemd-run", "-p", "CPUAffinity=3 4", "--"])
 # the review prompt: point 4 uses the baseline when done exists and falls back otherwise; P12 is unchanged
 _rv = bq.build_prompts(dict(it("tb-rev", "scripts/"), repo="r", commit_subject="x", title="t"), "t", "/wt", "b", {"key": "opus"})[2]
 check("queue-10 review prompt names <root>/<repo>/<sha>/done", f"`{_tbroot}/r/<sha>/done` exists" in _rv and "git rev-parse origin/t" in _rv)
