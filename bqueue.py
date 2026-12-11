@@ -1149,6 +1149,59 @@ def worktree_of_branch(repo_path, branch):
         if line.startswith("worktree "): cur = line[9:]
         elif line == f"branch refs/heads/{branch}" and cur and os.path.isdir(cur): return cur
     return None
+class StartAborted(RuntimeError):
+    """prepare_wt refused to start an item in a reused worktree (queue-09); nothing in that worktree was changed."""
+def sync_reused_wt(id, wt, branch, own=False):
+    """queue-09 (T3 t232, 11 Dec 2026): a reused worktree starts from origin/<branch>, never from a stale tree. A continuation
+    started in another item's worktree still at 31c443d while origin had T3's merge 1632c71, and push() re-committed the stale
+    tree on top of origin, undoing the merge in the tree. Fails closed (StartAborted, nothing changed) when:
+    - `git fetch origin <branch>` fails (the tree may be stale), or the worktree does not have <branch> checked out;
+    - not own (another item's worktree, an adopted one, a worktree made from a local branch): there is any local commit not on
+      origin/<branch>, any uncommitted tracked change or any untracked file that is not ignored, or <branch> is not on origin;
+    - own (the item's own worktree of an interrupted earlier run, whose unpushed commits and edits are what the resume continues
+      and are kept): the worktree and origin diverged, or it is behind with edits a fast-forward would overwrite.
+    Otherwise a worktree behind origin is synced: `git reset --hard origin/<branch>` (nothing local to lose; a fast-forward
+    merge for an own worktree with edits), and the old and new SHA are logged."""
+    def abort(why):
+        log(f"{id}: start aborted in {wt}: {why}; nothing in the worktree was changed (queue-09)"); raise StartAborted(why)
+    def lines(r): return [x for x in r.stdout.splitlines() if x.strip()]
+    def few(xs): return ", ".join(xs[:8]) + (f" (+{len(xs) - 8} more)" if len(xs) > 8 else "")
+    cur = git(wt, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    if cur != branch: abort(f"the worktree has {cur or 'a detached HEAD'} checked out, not {branch}")
+    f = git(wt, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+    if f.returncode != 0:
+        if git(wt, "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}").returncode != 2:   # 2: reachable, no such branch
+            abort(f"git fetch origin {branch} failed ({' '.join(f.stderr.split())[:200] or 'rc ' + str(f.returncode)}); the tree may be stale")
+        if not own: abort(f"{branch} is not on origin, so the worktree cannot be shown to be current")
+        log(f"{id}: {branch} is not on origin yet; the item's own worktree is kept as it is"); return
+    remote = git(wt, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}^{{commit}}").stdout.strip()
+    head = git(wt, "rev-parse", "--verify", "-q", "HEAD^{commit}").stdout.strip()
+    lc, bc = git(wt, "log", "--format=%h %s", f"{remote}..HEAD"), git(wt, "rev-list", "--count", f"HEAD..{remote}")
+    st = git(wt, "status", "--porcelain")   # tracked changes, and untracked files that are not ignored ('??')
+    if not remote or not head or lc.returncode or bc.returncode or st.returncode:
+        abort(f"could not compare the worktree with origin/{branch} ({(lc.stderr or bc.stderr or st.stderr).strip()[:200]})")
+    local, behind = lines(lc), int(bc.stdout.strip() or 0)
+    tracked = [x[3:] for x in lines(st) if not x.startswith("??")]; untracked = [x[3:] for x in lines(st) if x.startswith("??")]
+    if own:
+        if not behind:
+            if local: log(f"{id}: own worktree keeps {len(local)} unpushed commit(s) of its earlier run on top of origin/{branch} ({remote[:8]})")
+            return
+        if local: abort(f"{len(local)} local commit(s) not on origin/{branch} ({few(local)}) and origin has {behind} commit(s) "
+                        f"the worktree lacks (diverged, {head[:8]} vs {remote[:8]}); needs a hand merge")
+    else:
+        if local: abort(f"{len(local)} local commit(s) not on origin/{branch} ({remote[:8]}): {few(local)}")
+        if tracked: abort(f"uncommitted tracked changes: {few(tracked)}")
+        if untracked: abort(f"untracked files that are not ignored: {few(untracked)}")
+        if not behind: return
+    if tracked or untracked:   # own worktree only: git refuses (and changes nothing) if an edit would be overwritten
+        r = git(wt, "merge", "-q", "--ff-only", remote)
+        if r.returncode != 0: abort(f"behind origin/{branch} by {behind} commit(s) with uncommitted edits a fast-forward would touch ({r.stderr.strip()[:200]})")
+    else:
+        r = git(wt, "reset", "-q", "--hard", remote)
+        if r.returncode != 0: why = f"git reset --hard {remote[:8]} failed: {r.stderr.strip()[:200]}"; log(f"{id}: start aborted in {wt}: {why}"); raise StartAborted(why)
+    new = git(wt, "rev-parse", "HEAD").stdout.strip()
+    if new != remote: why = f"the worktree is at {new[:8]} after the sync, not origin/{branch} ({remote[:8]})"; log(f"{id}: start aborted in {wt}: {why}"); raise StartAborted(why)
+    log(f"{id}: worktree {wt} synced to origin/{branch}: {head[:8]} -> {new[:8]} ({behind} commit(s) behind; nothing local was lost)")
 def prepare_wt(it, base, resume):
     id, repo = it["id"], REPOS[it["repo"]]
     date = datetime.date.today().isoformat()
@@ -1167,24 +1220,26 @@ def prepare_wt(it, base, resume):
             r = sh(agent_git_cmd(["clone", "-q", f"https://github.com/{repo['slug']}.git", rpath]), cwd="/")
             if r.returncode != 0: raise RuntimeError("agent clone failed: " + r.stderr.strip()[-300:])
     git(rpath, "fetch", "-q", "origin", base, check=True)
-    if os.path.isdir(wt):  # resume: trust the branch that is really checked out there
+    # queue-09 (T3 t232): every worktree or local branch that already existed is synced to origin/<branch> before the agent
+    # starts (sync_reused_wt); only one made fresh from origin here needs nothing. own: the item's own worktree of an earlier run.
+    own = lambda: bool(resume and sget(id, "wt-started")) and os.path.realpath(sget(id, "wt-started")) == os.path.realpath(wt)
+    if os.path.isdir(wt):  # resume, or an adopted worktree: trust the branch that is really checked out there
         cur = git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         if cur and cur != "HEAD": branch = cur
-        # rev-bq-03 bq3-004: pick up commits others pushed (T3 hand-fix, a second item on the same PR) before the agent works
-        if git(wt, "fetch", "-q", "origin", branch).returncode == 0 and \
-           git(wt, "merge-base", "--is-ancestor", f"origin/{branch}", "HEAD").returncode != 0 and \
-           git(wt, "merge-base", "--is-ancestor", "HEAD", f"origin/{branch}").returncode == 0:
-            if git(wt, "merge", "-q", "--ff-only", f"origin/{branch}").returncode == 0: log(f"{id}: worktree fast-forwarded to origin/{branch}")
-            else: log(f"{id}: worktree is behind origin/{branch} and could not fast-forward (local edits?)")
+        sync_reused_wt(id, wt, branch, own())
     else:
         other = worktree_of_branch(rpath, branch)
-        if other: wt = other
+        if other:   # another item's worktree (a continuation): the incident of 11 Dec 2026 started here on a stale tree
+            wt = other; sync_reused_wt(id, wt, branch, own())
         elif git(rpath, "rev-parse", "--verify", "-q", f"refs/heads/{branch}").returncode == 0:
-            git(rpath, "worktree", "add", "-q", wt, branch, check=True)
+            git(rpath, "worktree", "add", "-q", wt, branch, check=True)   # a local branch can be as stale as a worktree
+            sync_reused_wt(id, wt, branch, own())
         elif git(rpath, "fetch", "-q", "origin", f"{branch}:refs/remotes/origin/{branch}").returncode == 0:
             git(rpath, "worktree", "add", "-q", "-b", branch, wt, f"origin/{branch}", check=True)
         else:
             git(rpath, "worktree", "add", "-q", "-b", branch, wt, f"origin/{base}", check=True)
+    # queue-09: the commit this run starts from; push() re-commits a tree only for a rewrite made after it (see push)
+    sset(id, "run-base", git(wt, "rev-parse", "HEAD", check=True).stdout.strip())
     sset(id, "branch", branch)
     if repo.get("setup") and in_agent_root(wt):   # B1: no hard links into bark's files; install as bark-agent in the sandbox
         if not os.path.isdir(os.path.join(wt, "node_modules")):
@@ -1224,6 +1279,15 @@ def push(it, wt, branch):
             log(f"{id}: push refused: origin/{branch} ({remote[:8]}) has commits the runner did not push and the worktree is not based on them; "
                 "needs a hand merge (nothing was rewritten)")
             return False
+        # queue-09 (T3 t232): the re-commit is only for an agent that rewrote its own commits in THIS run, i.e. this run started
+        # (or last pushed) from a commit that holds the remote tip. A worktree that started on a tree older than origin (the
+        # 11 Dec incident: 31c443d under T3's merge 1632c71) is stale, not rewritten: re-committing it would undo origin's work.
+        start = sget(id, "run-base") or ""; head = git(wt, "rev-parse", "HEAD").stdout.strip()
+        if not (re.fullmatch(r"[0-9a-f]{40}", start) and git(wt, "merge-base", "--is-ancestor", remote, start).returncode == 0):
+            log(f"{id}: push refused: the worktree HEAD ({head[:8]}) is not a descendant of origin/{branch} ({remote[:8]}) and this run "
+                f"did not start from it (run base {start[:8] or 'not recorded'}): a stale tree, not the agent's own rewrite; nothing "
+                "was re-committed or pushed (queue-09)")
+            return False
         tree = git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
         msg = git(wt, "log", "-1", "--format=%B", "HEAD").stdout
         a = git(wt, "log", "-1", "--format=%an%x00%ae%x00%ad", "--date=raw", "HEAD").stdout.strip().split("\x00")
@@ -1237,10 +1301,12 @@ def push(it, wt, branch):
         old = git(wt, "rev-parse", "HEAD").stdout.strip()
         if git(wt, "reset", "-q", "--soft", new).returncode != 0:
             git(wt, "reset", "-q", "--soft", old); log(f"{id}: push repair could not move HEAD; restored {old[:8]}; nothing pushed"); return False
-        log(f"{id}: the agent rewrote its own pushed commit; its final tree was re-committed as {new[:8]} on top of origin/{branch} (no force-push; was {old[:8]})")
+        log(f"{id}: the agent rewrote its own commits in this run (it started from {start[:8]}, which holds origin/{branch} {remote[:8]}); "
+            f"its final tree was re-committed as {new[:8]} on top of origin/{branch} (no force-push; was {old[:8]})")
     r = sh(["git", "-C", wt, "push", "-u", "origin", branch])
     if r.returncode != 0: log(f"{id}: push failed: {r.stderr.strip()[:300]}"); return False
     sset(id, "pushed-sha", git(wt, "rev-parse", "HEAD").stdout.strip())
+    sset(id, "run-base", sget(id, "pushed-sha"))   # queue-09: the next session of this run continues from this push
     return True
 _prn = [900]
 def open_pr(it, wt, branch, base, model_key):
@@ -1488,7 +1554,10 @@ def _run_item(it):
     runner = resolve_model(it["model"])
     resume = os.path.exists(P("state", id, "wt-started"))
     setstatus(id, "preparing"); sset(id, "start", now_s())
-    wt, branch = prepare_wt(it, base, resume); sset(id, "wt-started", wt)
+    try: wt, branch = prepare_wt(it, base, resume)
+    except StartAborted as e:   # queue-09: a reused worktree that is stale in a way the runner must not fix by itself
+        setstatus(id, "failed", f"start aborted (reused worktree, nothing changed): {str(e)[:300]}"); return
+    sset(id, "wt-started", wt)
     item_prompt, impl_t, rev_t, fix_t, research_t = build_prompts(it, base, wt, branch, runner)
     if kind_of(it) == "research":
         return run_research(it, base, wt, runner, item_prompt, research_t, resume)
