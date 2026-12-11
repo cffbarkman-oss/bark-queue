@@ -2002,12 +2002,19 @@ def tb_sandbox_path(repo, wt):
     """The path the sandbox sees for a host path inside the unit's tmp (its tmp is mounted at /tmp)."""
     tdir = agent_tmpdir(f"baseline-{repo}")
     return "/tmp" + wt[len(tdir):] if wt == tdir or wt.startswith(tdir + "/") else wt
+def tb_ref(trunk):
+    """The ref only the baseline fetches into. Review finding (round 1): fetching into refs/remotes/origin/<trunk> raced the
+    `git fetch origin <base>` every item start runs in the same clone (prepare_wt; "cannot lock ref" failed the item) and moved
+    origin/<trunk> under live reviewers; nothing else in the runner writes refs/bark-baseline/."""
+    return f"refs/bark-baseline/{trunk}"
 def tb_trunk_sha(repo):
-    """Fetch the repo's trunk into the agent clone and return its SHA ("" when it cannot be read; raises when the fetch fails)."""
+    """Fetch the repo's trunk into the agent clone's private baseline ref (tb_ref; refs/remotes/ and FETCH_HEAD are left alone)
+    and return its SHA ("" when it cannot be read; raises when the fetch fails). `--refmap=` is needed as well: without it git also
+    updates refs/remotes/origin/<trunk> through the configured fetch refspec (the "opportunistic" update), and the race stays."""
     trunk = REPOS[repo]["trunk"]; rpath = tb_repo_path(repo)
-    f = git(rpath, "fetch", "-q", "origin", f"+refs/heads/{trunk}:refs/remotes/origin/{trunk}")
+    f = git(rpath, "fetch", "-q", "--no-write-fetch-head", "--refmap=", "origin", f"+refs/heads/{trunk}:{tb_ref(trunk)}")
     if f.returncode != 0: raise RuntimeError(f"git fetch origin {trunk} failed: {' '.join(f.stderr.split())[:200] or 'rc ' + str(f.returncode)}")
-    sha = git(rpath, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{trunk}^{{commit}}").stdout.strip()
+    sha = git(rpath, "rev-parse", "--verify", "-q", f"{tb_ref(trunk)}^{{commit}}").stdout.strip()
     return sha if TB_SHA_RE.fullmatch(sha) else ""
 def _tb_write(d, name, text):
     """One published file: written beside, then renamed in, mode 0644 (agents read it; only the runner can write it)."""

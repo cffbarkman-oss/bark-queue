@@ -819,6 +819,19 @@ check("queue-10 the same SHA is never computed twice", _steps == [])
 open(os.path.join(_org, "f"), "w").write("two\n"); gt(_org, "commit", "-q", "-am", "two"); _t2 = gt(_org, "rev-parse", "HEAD")
 bq._tb["last"] = 0; bq.trunk_baseline_tick(); bq._tb["thread"].join(60)
 check("queue-10 a new trunk SHA gets its own baseline at the next poll", bq.tb_ready("tbr", _t2) and _steps and all(h == _t2 for _, h in _steps) and bq.tb_ready("tbr", _t1))
+# review round 1: the baseline fetch writes only refs/bark-baseline/<trunk>, never origin/<trunk> (items' prepare_wt fetches that
+# ref in the same clone; two writers raced on its lock and failed the item) and never FETCH_HEAD
+check("queue-10 the baseline fetch leaves refs/remotes/origin/<trunk> and FETCH_HEAD alone",
+      gt(_agent, "rev-parse", "refs/remotes/origin/trunk") == _t1 and gt(_agent, "rev-parse", "refs/bark-baseline/trunk") == _t2
+      and not os.path.exists(os.path.join(_agent, ".git", "FETCH_HEAD")) and bq.tb_ref("main") == "refs/bark-baseline/main")
+_race = []
+for _n in range(6):   # the item-start fetch and the baseline fetch at the same moment, the trunk moved each round: both succeed
+    open(os.path.join(_org, "f"), "w").write(f"race{_n}\n"); gt(_org, "commit", "-q", "-am", f"race{_n}")
+    _th = bq.threading.Thread(target=lambda: _race.append(bq.tb_trunk_sha("tbr"))); _th.start()
+    _race.append(_sp.run(["git", "-C", _agent, "fetch", "-q", "origin", "trunk"], capture_output=True, text=True).returncode); _th.join(60)
+check("queue-10 an item-start fetch running with the baseline fetch never fails (no shared ref lock)",
+      len(_race) == 12 and _race.count(0) == 6 and all(isinstance(x, str) and bq.TB_SHA_RE.fullmatch(x) for x in _race if x != 0))
+gt(_org, "reset", "-q", "--hard", _t2); gt(_agent, "fetch", "-q", "origin", "+trunk:refs/bark-baseline/trunk")
 # a failed setup publishes nothing (reviewers fall back) and is tried at most max_attempts times per SHA
 open(os.path.join(_org, "f"), "w").write("three\n"); gt(_org, "commit", "-q", "-am", "three"); _t3 = gt(_org, "rev-parse", "HEAD")
 _mode["setup"] = 1; _steps.clear()
