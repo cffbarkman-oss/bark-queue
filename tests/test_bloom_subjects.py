@@ -1,8 +1,9 @@
 """Probe tests for queue-bloom-subjects-after-import (import-04 F2): BLOOM rows use gate-11 subjects once bark-recon is
 imported into BLOOM main. Run: python3 -I tests/test_bloom_subjects.py (no network, scratch BQ_HOME, never the live queue)."""
-import os, sys, tempfile, importlib.util, json, glob, io, contextlib, subprocess, shutil
+import os, sys, tempfile, importlib.util, json, glob, io, contextlib, subprocess, shutil, atexit
 BQ_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bqueue.py")
 home = tempfile.mkdtemp(prefix="bqtest-bloom-")
+atexit.register(shutil.rmtree, home, True)
 for d in ("state", "prompts"): os.makedirs(os.path.join(home, d))
 os.environ.update(BQ_HOME=home, BQ_DRY="1", BQ_QUEUE_MD=os.path.join(home, "QUEUE.md"))
 os.environ.pop("BQ_PUBLISHED_AREAS", None)
@@ -35,7 +36,11 @@ QUEUE = ("#" + "\t".join(COLS) + "\n"
          # a row that continues an existing branch: its earlier commits keep their docs() subjects
          + row("bloom-adopt", "BLOOM", "docs(<id>): <summary>", adopt="/wt/bloom-adopt|feat/bloom-adopt") + "\n"
          # a pending row whose subject is already fine but whose prompt text still names docs(<id>)
-         + row("bloom-p", "BLOOM", "ci(<id>): <summary>", prompt="bp.md") + "\n")
+         + row("bloom-p", "BLOOM", "ci(<id>): <summary>", prompt="bp.md") + "\n"
+         # what a runner restart leaves: pr and branch state but no status file (queue-bloom-fix3 fix 1)
+         + row("bloom-r", "BLOOM", "docs(<id>): <summary>") + "\n"
+         # a subject with no type(scope): prefix: its text would be lost, so it is flagged, never rewritten (fix 3)
+         + row("bloom-free", "BLOOM", "free text no type") + "\n")
 HELD = "#" + "\t".join(COLS) + "\n" + row("bloom-held", "BLOOM", "docs(<id>): <summary>") + "\n"
 def reset_queue():
     for f in glob.glob(os.path.join(home, "queue*.tsv*")): os.remove(f)
@@ -43,6 +48,9 @@ def reset_queue():
 reset_queue()
 os.makedirs(os.path.join(home, "state", "bloom-done")); open(os.path.join(home, "state", "bloom-done", "status"), "w").write("done\n")
 open(os.path.join(home, "state", "bloom-done", "pr"), "w").write("https://example.invalid/BLOOM/pull/7\n")
+os.makedirs(os.path.join(home, "state", "bloom-r"))
+open(os.path.join(home, "state", "bloom-r", "pr"), "w").write("https://example.invalid/BLOOM/pull/9\n")
+open(os.path.join(home, "state", "bloom-r", "branch"), "w").write("queue/bloom-r\n")
 
 spec = importlib.util.spec_from_file_location("bq", BQ_PY)
 bq = importlib.util.module_from_spec(spec); spec.loader.exec_module(bq)
@@ -99,6 +107,11 @@ check("on: the runner does not hold a BLOOM ci row", "gate 11" not in str(bq.ite
 ip = prompts_for(bloom_p)[0]
 check("on: BLOOM item prompt starts with the runner's subject, then the unchanged task text",
       ip.startswith("Runner note: commit subject `ci(bloom-p): <summary>`") and "overrides any commit subject the task text" in ip and ip.endswith("\n\n" + BP))
+# fix 2: a row whose own subject fails gate 11 gets a plain note for T3, never "this subject overrides"
+bloom_a_ip = prompts_for(bloom_a)[0]
+check("on: a row whose subject fails gate 11 gets the needs-T3 note, not the override note",
+      bloom_a_ip.startswith("Runner note: this row's commit subject `docs(bloom-a): <summary>` fails gate 11")
+      and "needs T3" in bloom_a_ip and "overrides" not in bloom_a_ip and bloom_a_ip.endswith("\n\nx"))
 check("on: implement and fix templates still carry the runner's subject", all("ci(bloom-p): <summary>" in t for t in prompts_for(bloom_p)[1:4]))
 recon_a = [r for r in qrows if r["id"] == "recon-a"][0]
 check("on: bark-recon item prompt unchanged", prompts_for(recon_a)[0] == "x")
@@ -124,27 +137,35 @@ check("dry run lists held rows", "queue-held.tsv:2\tbloom-held\tdocs(<id>): <sum
 check("dry run names the started row but leaves it", "bloom-done\tunchanged: status done, PR https://example.invalid/BLOOM/pull/7" in out
       and "bloom-done\tdocs" not in out)
 check("dry run skips research, ok and bark-recon rows", not any(x in out for x in ("bloom-res", "bloom-ok", "recon-a")))
-check("dry run lists the adopted row apart, with its branch", "bloom-adopt\tdocs(<id>): <summary>\t->\tci(<id>): <summary>\tadopts feat/bloom-adopt: "
-      "its existing commits keep their subjects" in out and "1 of these row(s) adopt an existing branch" in out)
+check("dry run leaves the adopted row alone and names its branch", "bloom-adopt\tunchanged: adopts feat/bloom-adopt, PR -" in out
+      and "bloom-adopt\tdocs" not in out)
+check("dry run: pr and branch state without status counts as started", "bloom-r\tunchanged: state pr, branch, PR https://example.invalid/BLOOM/pull/9 "
+      "(already started; check its commits by hand" in out and "bloom-r\tdocs" not in out)
+check("dry run flags a subject with no type(scope) prefix", "queue.tsv:13\tbloom-free\tfree text no type\tunchanged: no 'type(scope): ' prefix" in out
+      and "bloom-free\tfree text no type\t->" not in out and "1 row(s) have a subject with no 'type(scope): ' prefix" in out)
+check("dry run counts the started rows", "3 started row(s) need a new subject but are left alone" in out)
 check("dry run lists a pending row whose prompt names docs(<id>)", "queue.tsv:11\tbloom-p\tprompt bp.md names docs(<id>), feat(x): not rewritten" in out
       and "1 pending row(s) have prompt text naming a subject gate 11 rejects" in out)
 check("prompt listing: not for started rows or rows with a clean prompt", not any(f"{x}\tprompt " in out for x in ("bloom-done", "bloom-a", "bloom-b")))
-check("dry run says nothing written", "dry run: 4 row(s) would change; nothing written" in out)
+check("dry run says nothing written", "dry run: 3 row(s) would change; nothing written" in out)
 check("dry run: files untouched, no backup", open(bq.QUEUE_TSV).read() == QUEUE and open(bq.HELD_TSV).read() == HELD
       and not glob.glob(os.path.join(home, "queue*.tsv.bak-*")))
 
 # apply: backup first, then only the commit_subject column changes
 rc, out = cli("bloom-subjects", "--apply")
-check("apply exit 0", rc == 0 and "done: 4 row(s) now use ci(<id>); check the 1 adopted branch(es) above by hand" in out)
-check("apply also lists the adopted row apart", "bloom-adopt\tdocs(<id>): <summary>\t->\tci(<id>): <summary>\tadopts feat/bloom-adopt" in out)
+check("apply exit 0", rc == 0 and "done: 3 row(s) now use ci(<id>); check the 3 started row(s) above by hand" in out)
+check("apply also lists the adopted, restarted and unprefixed rows as unchanged", all(f"{x}\tunchanged: " in out for x in ("bloom-adopt", "bloom-r"))
+      and "bloom-free\tfree text no type\tunchanged: " in out)
 qb = glob.glob(os.path.join(home, "queue.tsv.bak-*-bloom-subjects")); hb = glob.glob(os.path.join(home, "queue-held.tsv.bak-*-bloom-subjects"))
 check("apply wrote one backup per file", len(qb) == 1 and len(hb) == 1)
 check("backups hold the old bytes", qb and open(qb[0]).read() == QUEUE and hb and open(hb[0]).read() == HELD)
 new_q, new_h = open(bq.QUEUE_TSV).read(), open(bq.HELD_TSV).read()
 check("apply: exactly the planned changes", new_q == QUEUE.replace(row("bloom-a", "BLOOM", "docs(<id>): <summary>"), row("bloom-a", "BLOOM", "ci(<id>): <summary>"))
-      .replace("docs(bloom-b): keep this text", "ci(<id>): keep this text")
-      .replace(row("bloom-adopt", "BLOOM", "docs(<id>): <summary>", adopt="/wt/bloom-adopt|feat/bloom-adopt"),
-               row("bloom-adopt", "BLOOM", "ci(<id>): <summary>", adopt="/wt/bloom-adopt|feat/bloom-adopt")))
+      .replace("docs(bloom-b): keep this text", "ci(<id>): keep this text"))
+check("apply: adopted, restarted (pr+branch, no status) and unprefixed rows unchanged",
+      all(r in new_q for r in (row("bloom-adopt", "BLOOM", "docs(<id>): <summary>", adopt="/wt/bloom-adopt|feat/bloom-adopt"),
+                               row("bloom-r", "BLOOM", "docs(<id>): <summary>"), row("bloom-free", "BLOOM", "free text no type")))
+      and not os.path.exists(os.path.join(home, "state", "bloom-r", "status")))
 check("apply: prompt files are never rewritten", open(os.path.join(home, "prompts", "bp.md")).read() == BP)
 check("apply: held row rewritten", new_h == HELD.replace("docs(<id>)", "ci(<id>)"))
 check("apply: done row and its history untouched", row("bloom-done", "BLOOM", "docs(<id>): <summary>", prompt="bd.md") in new_q
@@ -152,7 +173,7 @@ check("apply: done row and its history untouched", row("bloom-done", "BLOOM", "d
 ol, nl = QUEUE.split("\n"), new_q.split("\n")
 check("apply: same lines, only column 8 differs", len(ol) == len(nl) and all(
     a == b or (a.split("\t")[:7] == b.split("\t")[:7] and a.split("\t")[8:] == b.split("\t")[8:]) for a, b in zip(ol, nl)))
-check("apply: validator now passes for every BLOOM row", not any(bq.subject_needs_gate11(r) for r in bq.parse_tsv(bq.QUEUE_TSV) + bq.parse_tsv(bq.HELD_TSV) if r["id"] != "bloom-done"))
+check("apply: validator now passes for every BLOOM row", not any(bq.subject_needs_gate11(r) for r in bq.parse_tsv(bq.QUEUE_TSV) + bq.parse_tsv(bq.HELD_TSV) if r["id"] not in ("bloom-done", "bloom-adopt", "bloom-r", "bloom-free")))
 rc, out = cli("bloom-subjects", "--apply")
 check("second apply changes nothing and writes no backup", rc == 0 and "no BLOOM row needs a new commit_subject" in out
       and len(glob.glob(os.path.join(home, "queue*.tsv.bak-*"))) == 2 and open(bq.QUEUE_TSV).read() == new_q)
