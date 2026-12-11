@@ -812,6 +812,12 @@ def tpl(name, **kw):
     return s
 def build_prompts(it, base, wt, branch, runner):
     item_prompt = open(os.path.join(PROMPTS, it["prompt_file"]), encoding="utf-8").read()
+    if bloom_imported() and it["repo"] == "BLOOM" and kind_of(it) != "research":
+        # import-04 F2 review: most BLOOM prompt files still name docs(<id>) in their own text; gate 11 rejects it on BLOOM main
+        # and a fix round may not rewrite a commit, so the runner's subject is stated first and wins over the task text.
+        item_prompt = (f"Runner note: commit subject `{it['commit_subject'].replace('<id>', it['id'])}` (replace <summary>) overrides "
+                       "any commit subject the task text below names, such as docs(...): BLOOM main runs bark-recon's gate 11 since "
+                       "the import, and it rejects every other subject.\n\n" + item_prompt)
     kw = dict(id=it["id"], repo=it["repo"], base=base, areas=it["areas"], subject=it["commit_subject"].replace("<id>", it["id"]),
               wt=wt, branch=branch, title=it["title"], model=runner["key"], check=REPOS[it["repo"]].get("check", "see CLAUDE.md / AGENTS.md"))
     kw["reportdir"] = report_dir()
@@ -1721,18 +1727,36 @@ def bloom_subject_new(subject):
     """docs(<id>): <summary> -> ci(<id>): <summary>; the text after the first 'type(scope): ' is kept."""
     m = re.match(r"^[A-Za-z][\w-]*(?:\([^)]*\))?!?: (.+)$", subject)
     return "ci(<id>): " + (m.group(1) if m else "<summary>")
+PROMPT_SUBJECT_RE = re.compile(r"\b([a-z]+)\(([^()\s`]*)\)!?: ")
+def prompt_bad_subjects(it):
+    """Commit subjects the row's prompt file names in its own text that gate 11 would reject (the row's id counts as <id>).
+    build_prompts tells the implementer the runner's subject wins; this list is for T3 to read, prompts are never rewritten."""
+    try: text = open(os.path.join(PROMPTS, it["prompt_file"]), encoding="utf-8").read()
+    except OSError: return []
+    bad = []
+    for typ, scope in PROMPT_SUBJECT_RE.findall(text):
+        s = f"{typ}({scope.replace(it['id'], '<id>')})"
+        if not GATE11_SUBJECT_RE.match(s + ": ") and s not in bad: bad.append(s)
+    return bad
 def bloom_subject_plan():
-    """(path, changes, skipped) per queue file. changes: [(line_no, id, old, new)] for BLOOM rows not yet started;
-    skipped: [(id, status, pr)] for BLOOM rows that need the change but have a status (their history is left alone)."""
+    """(path, changes, skipped, adopted, prompts) per queue file. changes: [(line_no, id, old, new)] for BLOOM rows not yet
+    started; skipped: [(id, status, pr)] for BLOOM rows that need the change but have a status (their history is left alone);
+    adopted: {id: branch} for the changes whose row adopts an existing branch (its earlier commits keep their old subjects);
+    prompts: [(line_no, id, prompt_file, [subjects])] for pending BLOOM code rows whose prompt text names a rejected subject."""
     plan = []
     for path in (QUEUE_TSV, HELD_TSV):
-        changes, skipped = [], []
+        changes, skipped, adopted, prompts = [], [], {}, []
         for it in parse_tsv(path):
-            if not subject_needs_gate11(it): continue
+            if it.get("repo") != "BLOOM" or kind_of(it) == "research": continue
             st = status(it["id"])
+            if not st:
+                bad = prompt_bad_subjects(it)
+                if bad: prompts.append((it["_line"], it["id"], it["prompt_file"], bad))
+            if not subject_needs_gate11(it): continue
             if st: skipped.append((it["id"], st, sget(it["id"], "pr") or "-")); continue
             changes.append((it["_line"], it["id"], it["commit_subject"], bloom_subject_new(it["commit_subject"])))
-        plan.append((path, changes, skipped))
+            if it.get("adopt") not in ("-", "", None): adopted[it["id"]] = it["adopt"].split("|", 1)[-1]
+        plan.append((path, changes, skipped, adopted, prompts))
     return plan
 def rewrite_subjects(path, changes):
     """Rewrite only column 8 (commit_subject) of the given lines; every other byte of the file stays as it was.
@@ -1761,19 +1785,27 @@ def cmd_bloom_subjects(a):
     if not bloom_imported():
         print("refused: settings.json bloom_imported is not true. Set it only after the bark-recon import has merged into BLOOM main.")
         sys.exit(2)
-    total = 0
-    for path, changes, skipped in bloom_subject_plan():
+    total = nadopt = nprompt = 0
+    for path, changes, skipped, adopted, prompts in bloom_subject_plan():
         name = os.path.basename(path)
-        for n, id, was, new in changes: print(f"{name}:{n}\t{id}\t{was}\t->\t{new}")
+        for n, id, was, new in changes:
+            if id in adopted:
+                print(f"{name}:{n}\t{id}\t{was}\t->\t{new}\tadopts {adopted[id]}: its existing commits keep their subjects; "
+                      "check them by hand before it merges into BLOOM main")
+            else: print(f"{name}:{n}\t{id}\t{was}\t->\t{new}")
         for id, st, pr in skipped:
             print(f"{name}\t{id}\tunchanged: status {st}, PR {pr} (already started; check its commits by hand before it merges into BLOOM main)")
+        for n, id, pf, bad in prompts:
+            print(f"{name}:{n}\t{id}\tprompt {pf} names {', '.join(bad)}: not rewritten; the runner tells the implementer its own subject wins")
         if changes and a.apply:
             bak = rewrite_subjects(path, changes)
             print(f"{name}: backup {bak}; rewrote commit_subject on {len(changes)} row(s)")
-        total += len(changes)
+        total += len(changes); nadopt += len(adopted); nprompt += len(prompts)
+    if nadopt: print(f"{nadopt} of these row(s) adopt an existing branch: their earlier commits keep their old subjects (listed above)")
+    if nprompt: print(f"{nprompt} pending row(s) have prompt text naming a subject gate 11 rejects (listed above; prompts are never rewritten)")
     if not total: print("no BLOOM row needs a new commit_subject")
     elif not a.apply: print(f"dry run: {total} row(s) would change; nothing written. Run `bqueue bloom-subjects --apply` to write them (backup first).")
-    else: print(f"done: {total} row(s) now use ci(<id>)")
+    else: print(f"done: {total} row(s) now use ci(<id>)" + (f"; check the {nadopt} adopted branch(es) above by hand" if nadopt else ""))
 
 # ---------- CLI ----------
 def validate_rows(rows, existing_ids, src_dir, strict=True):
