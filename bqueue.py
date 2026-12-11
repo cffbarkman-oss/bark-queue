@@ -28,6 +28,7 @@ DEFAULT_SETTINGS = {"max_parallel": 3, "brake_open_prs": 10, "poll_seconds": 30,
             "wait_for_processes": ["review-fixes/run.sh"], "overlap_ignore_prs": [], "overlap_ignore_by_item": {}, "max_fix_rounds": 2,
             "rate_limit_max_retries": 8, "agent_timeout_min": 300,
             "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0, "opencode_usage_pause_pct": 90,
+            "fan_in_alert": 5, "fan_in_alert_minutes": 60, "fan_in_show": 5, "max_chain": 4,   # queue-26 (owner t193u, 10 Dec 2026)
             "bloom_imported": False}   # true once bark-recon is imported into BLOOM main: BLOOM rows then need gate-11 subjects (import-04 F2)
 def env_settings():
     """Overrides from the environment (tests and one-off runs); they win over settings.json on every reload."""
@@ -2259,10 +2260,7 @@ def item_reason(it, items, running, openprs_by_repo):
         return "waiting for Fable (owner 9 Dec P4: this review must run on Fable, no Opus fallback)"
     prs = openprs_by_repo.get(it["repo"])
     if prs is None: return "GitHub PR list unavailable"
-    for d in deps_of(it):
-        if status(d) not in TERMINAL_OK: return f"depends on {d} (not done)"
-        u = sget(d, "pr")
-        if u and not pr_merged(u): return f"depends on {d}: PR not merged yet"
+    for _d, _key, why in dep_blocks(it): return why
     A = areas_of(it)
     if not A and kind_of(it) != "research": return "no areas declared"
     if it["repo"] == "BLOOM" and kind_of(it) != "research" and not bloom_imported():   # t224: the docs-only/area guard ends with the import (Q6 b)
@@ -2274,6 +2272,23 @@ def item_reason(it, items, running, openprs_by_repo):
         elif any(not a.startswith("docs/") for a in A): return "held: BLOOM code work is blocked until the recon import (owner 2026-12-08); build it in bark-recon"
     if subject_needs_gate11(it): return f"commit_subject {it['commit_subject']} fails gate 11 on BLOOM main after the import; run `bqueue bloom-subjects --apply`"
     if kind_of(it) == "research": return None  # read-only research never conflicts (owner 2026-12-08)
+    for _key, why in overlap_blocks(it, running, prs): return why
+    return None
+def item_key(id):
+    """queue-26: the blocker key of an item: its PR once it has one (so a running item and its open PR count once), else item:<id>."""
+    return sget(id, "pr") or "item:" + id
+def dep_blocks(it):
+    """The item's unmet dependencies, in item_reason's order: yields (dep id, blocker key, reason). item_reason takes the first."""
+    for d in deps_of(it):
+        if status(d) not in TERMINAL_OK: yield d, item_key(d), f"depends on {d} (not done)"; continue
+        u = sget(d, "pr")
+        if u and not pr_merged(u): yield d, u, f"depends on {d}: PR not merged yet"
+def overlap_blocks(it, running, prs, claims=None):
+    """Everything the item's areas collide with, in the order item_reason has always checked it: open PRs, then running items (O1
+    before plain overlap), then manual claims in QUEUE.md. Yields (blocker key, reason), at most one per PR, running item or claim.
+    item_reason stops at the first; the fan-in count (queue-26) takes all. The rules are the ones from before queue-26: ignore
+    lists, PRs on other bases, skipped files, O1 (never_parallel_files) and the one-way fold rule. Nothing here is loosened."""
+    id = it["id"]; A = areas_of(it)
     own = sget(id, "pr")
     ignore = set(SETTINGS["overlap_ignore_prs"])
     for pat, nums in SETTINGS.get("overlap_ignore_by_item", {}).items():
@@ -2285,22 +2300,238 @@ def item_reason(it, items, running, openprs_by_repo):
         skip_files = set(SETTINGS.get("overlap_ignore_files", {}).get(str(pr["number"]), []))  # e.g. #12's own protected-changes rows (owner 2026-12-08 N6/N8)
         for f in pr["files"]:
             if f in skip_files: continue
-            if any(file_in_area(f, a) for a in A): return f"areas overlap open PR #{pr['number']} ({f})"
+            if any(file_in_area(f, a) for a in A): yield pr["url"], f"areas overlap open PR #{pr['number']} ({f})"; break
     solo = any(fnmatch.fnmatch(id, p) for p in SETTINGS.get("overlap_ignore_running", []))
     exclusive = SETTINGS.get("never_parallel_files", ["docs/audit/protected-changes.md"])
     for rid, rit in running.items():
         if rit["repo"] != it["repo"] or kind_of(rit) == "research": continue   # research writes nothing in the repo (audit 2026-12-09)
         B = areas_of(rit)
         # owner pick O1 (9 Dec): never two items on the protected-changes register at once, folds included (rev-bq-02 bq2-001)
-        for f in exclusive:
-            if any(file_in_area(f, a) for a in A) and any(file_in_area(f, b) for b in B): return f"both edit {f}: waits for running item {rid} (O1)"
+        o1 = next((f for f in exclusive if any(file_in_area(f, a) for a in A) and any(file_in_area(f, b) for b in B)), None)
+        if o1: yield item_key(rid), f"both edit {o1}: waits for running item {rid} (O1)"; continue
         # a trunk-merge (fold) item touches almost everything, so it does not wait for other running items (audit 2026-12-08);
         # the others still wait for a running fold (one-way, rev-bq-02 bq2-001)
         if solo: continue
-        if any_overlap(A, B): return f"areas overlap running item {rid}"
-    for who, st, by, areas in manual_claims():
-        if st in ("claimed", "running") and any_overlap(A, areas): return f"areas overlap manual claim {who} ({by}) in QUEUE.md"
-    return None
+        if any_overlap(A, B): yield item_key(rid), f"areas overlap running item {rid}"
+    for who, st, by, areas in (manual_claims() if claims is None else claims):
+        if st in ("claimed", "running") and any_overlap(A, areas): yield "claim:" + who, f"areas overlap manual claim {who} ({by}) in QUEUE.md"
+
+# ---------- blocker fan-in (queue-26, owner t193u 10 Dec 2026) ----------
+# "we don't have these problems where lots and lots of tasks are waiting on one PR". On 10 Dec 12:40, 12 items waited on fold-12b,
+# 6 on the fold-12 PR, 6 on bark-queue #1, 4 on bark-recon #72 and 10 on a linear prot-* chain. Each loop the runner counts, per
+# blocker (an open PR, a running item, a queued item others depend on, a manual claim), the queued items it holds; STATUS.md shows
+# the top ones, a free lane goes first to an item that clears the biggest one, and a blocker that holds fan_in_alert items for
+# over fan_in_alert_minutes goes to "Waiting for Charlie / T3". The counts use the overlap rules unchanged (overlap_blocks).
+FAN_IN_FILE = "fan-in.json"   # under state/: the last loop's counts and alert times; `bqueue add` reads it (admission check)
+FIX_ID_RE = re.compile(r"(.+?)-fix(?:\d+[a-z]?)?(?:-|$)")
+def fan_in_alert(): return int(SETTINGS.get("fan_in_alert", 5))
+def pr_ref(url):
+    m = re.search(r"/([^/]+)/pull/(\d+)/?$", url or "")
+    return f"{m.group(1)}#{m.group(2)}" if m else (url or "?")
+def blocker_label(key):
+    if key.startswith("item:"): return "item " + key[5:]
+    if key.startswith("claim:"): return "manual claim " + key[6:]
+    return pr_ref(key)
+def fan_ctx(items, prs_by_repo):
+    """State read once per loop for item_targets: each item's PR, and the PR recorded for each (repo, branch)."""
+    pr = {x["id"]: sget(x["id"], "pr") for x in items}
+    branch_pr = {}
+    for x in items:
+        b = sget(x["id"], "branch")
+        if b and pr[x["id"]]: branch_pr[(x["repo"], b)] = pr[x["id"]]
+    return {"pr": pr, "branch_pr": branch_pr, "prs": prs_by_repo, "items": items}
+def item_targets(it, ctx):
+    """queue-26: the blocker keys this item clears when it runs: item:<id> (items that depend on it), its own PR, the open PR on its
+    own queue branch or on the branch it adopts (a continuation or *-fix* row), and, for a *-fix* or rev-fable-* row that adopts
+    nothing, the PR of the item its id names when exactly one PR fits."""
+    id = it["id"]; out = {"item:" + id}
+    if ctx["pr"].get(id): out.add(ctx["pr"][id])
+    heads = {it["adopt"].split("|", 1)[1]} if it.get("adopt") not in ("-", "", None) and "|" in it["adopt"] else set()
+    if sget(id, "branch"): heads.add(sget(id, "branch"))
+    for h in heads:
+        if ctx["branch_pr"].get((it["repo"], h)): out.add(ctx["branch_pr"][(it["repo"], h)])
+    for pr in ctx["prs"].get(it["repo"]) or []:
+        h = pr.get("head") or ""
+        if h in heads or re.fullmatch(rf"queue/{re.escape(id)}-\d{{4}}-\d{{2}}-\d{{2}}", h): out.add(pr["url"])
+    if not heads:
+        m = FIX_ID_RE.match(id); stem = id[len("rev-fable-"):] if id.startswith("rev-fable-") else (m.group(1) if m else None)
+        if stem:
+            cand = {ctx["pr"][x["id"]] for x in ctx["items"] if x["id"] != id and x["repo"] == it["repo"] and ctx["pr"].get(x["id"])
+                    and (x["id"] == stem or x["id"].startswith(stem + "-") or (id.startswith("rev-fable-") and x["id"].startswith(stem)))}
+            if len(cand) == 1: out |= cand
+    return out
+def fan_in(items, running, prs_by_repo, ctx=None):
+    """queue-26 fan-in: {blocker key: sorted ids of the queued items it holds}. An item is held by its unmet dependencies and by
+    whatever its areas overlap (overlap_blocks, the scheduler's own rules), and, transitively, by whatever holds a queued item it
+    depends on (a linear chain counts on its root). A blocker the item itself clears (its own PR, the PR it continues) is not
+    counted for it. Research items are held only by dependencies. A repo whose PR list is unknown adds no PR overlaps."""
+    ctx = ctx or fan_ctx(items, prs_by_repo)
+    by_id = {x["id"]: x for x in items}
+    claims = manual_claims()
+    queued = lambda i: i in by_id and i not in running and status(i) is None
+    memo = {}
+    def held(x, path):
+        if x["id"] in memo: return memo[x["id"]]
+        out = {key for _d, key, _w in dep_blocks(x)}
+        if kind_of(x) != "research" and x["repo"] in REPOS:
+            out |= {key for key, _w in overlap_blocks(x, running, prs_by_repo.get(x["repo"]) or [], claims)}
+        for d in deps_of(x):
+            if queued(d) and d not in path: out |= held(by_id[d], path | {x["id"]})
+        out -= item_targets(x, ctx)
+        memo[x["id"]] = out
+        return out
+    fan = {}
+    for x in items:
+        if not queued(x["id"]): continue
+        for key in held(x, frozenset()): fan.setdefault(key, []).append(x["id"])
+    return {k: sorted(v) for k, v in fan.items()}
+def blocker_first(it, fan, ctx):
+    """(n, key): the largest number of queued items held by one blocker this item clears; (0, None) for an ordinary item."""
+    best = (0, None)
+    for k in sorted(item_targets(it, ctx)):
+        n = len(fan.get(k, ()))
+        if n > best[0]: best = (n, k)
+    return best
+def blocker_reason(key, items, running, prs_by_repo, ctx=None):
+    """Why a blocker still holds, for T3: needs-owner-decision, ready-to-merge (waits for the merge), lane (running / lane wait),
+    CI red, review blocking, needs-attention, in-progress. Read from the PR's labels and the owning item's state; no gh call."""
+    cut = lambda s: (s or "")[:160]
+    if key.startswith("claim:"): return "manual claim in QUEUE.md: the session that claimed it finishes or releases it"
+    if key.startswith("item:"):
+        i = key[5:]; st = status(i)
+        if i in running or (st and st not in TERMINAL): return f"lane: item {i} is running ({st or 'claimed'})"
+        if st is None:
+            w = sget(i, "waiting") or "not started yet"
+            return ("lane wait: " if w.startswith("ready: waiting for a free") else "queued, waiting: ") + cut(w)
+        return f"item {i} ended {st}: {cut(sget(i, 'note'))}"
+    ctx = ctx or fan_ctx(items, prs_by_repo)
+    labels = set()
+    for ps in prs_by_repo.values():
+        for p in ps or []:
+            if p["url"] == key: labels = set(p.get("labels") or [])
+    owners = [x["id"] for x in items if ctx["pr"].get(x["id"]) == key]
+    live = [i for i in owners if i in running or (status(i) and status(i) not in TERMINAL)]
+    if live: return f"lane: item {live[-1]} is working on it ({status(live[-1]) or 'claimed'})"
+    owner = owners[-1] if owners else None   # a PR shared by several items: the latest one labels it, as in the loop
+    note = sget(owner, "note") or "" if owner else ""
+    if "needs-owner-decision" in labels or (owner and merge_signal_for(status(owner) or "queued", note) == "needs-owner-decision"):
+        return "needs-owner-decision: Charlie answers the question in the PR's review comment"
+    if "ready-to-merge" in labels: return "ready-to-merge: waits for Charlie's merge"
+    if "on-hold" in labels: return "on-hold: parked on purpose; T3 decides whether the held items should wait for it"
+    clearers = [x["id"] for x in items if x["id"] not in running and status(x["id"]) is None and key in item_targets(x, ctx)]
+    if clearers:
+        w = sget(clearers[0], "waiting") or "not started yet"
+        return ("lane wait: " if w.startswith("ready: waiting for a free") else "continuation waiting: ") + f"{clearers[0]} ({cut(w)})"
+    if not owner: return "not a queue PR (hand-made): T3 checks it" + (f" (labels: {', '.join(sorted(labels))})" if labels else "")
+    if (sget(owner, "attention-reason") or "").startswith("ci-") or re.search(r"\bCI\b|gates?: ", note): return "CI red: " + cut(note)
+    if re.search(r"review still blocking|blocking=[1-9]", note): return "review blocking: " + cut(note)
+    if "needs-attention" in labels or status(owner) in ("done-blocked", "failed"): return "needs-attention: " + cut(note or status(owner))
+    return "in-progress (CI pending, P4 hold or label not synced yet): " + cut(note)
+def fan_in_track(fan, items, running, prs_by_repo, complete=True, now=None, ctx=None):
+    """Keep state/fan-in.json: per blocker the count, the held ids and since when it has held >= fan_in_alert items. Returns the
+    blockers past fan_in_alert_minutes (default 60) as [(key, ids, minutes, reason)], biggest first, and logs each once when it
+    starts. With an incomplete PR list (a gh error) a running alert clock is kept, never restarted by the missing overlaps."""
+    now = now or time.time(); limit = fan_in_alert(); mins = float(SETTINGS.get("fan_in_alert_minutes", 60))
+    path = P("state", FAN_IN_FILE)
+    try: old = json.load(open(path)).get("blockers", {})
+    except Exception: old = {}
+    pr_meta = {p["url"]: p for ps in prs_by_repo.values() for p in (ps or [])}
+    ctx = ctx or fan_ctx(items, prs_by_repo)
+    out, alerts = {}, []
+    keys = set(fan) | ({k for k, o in old.items() if o.get("since")} if not complete else set())
+    for key in keys:
+        o = old.get(key) or {}
+        ids = fan.get(key, [])
+        if not complete and o.get("since") and len(ids) < limit: ids = o.get("items") or ids
+        since = (o.get("since") or now) if len(ids) >= limit else None
+        rec = {"count": len(ids), "items": ids, "since": since}
+        if key in pr_meta: rec.update(number=pr_meta[key]["number"], base=pr_meta[key].get("base"), head=pr_meta[key].get("head"))
+        elif o.get("number"): rec.update({k: o[k] for k in ("number", "base", "head") if k in o})
+        if since and now - since > mins * 60:
+            why = blocker_reason(key, items, running, prs_by_repo, ctx)
+            rec.update(alerted=True, reason=why)
+            alerts.append((key, ids, int((now - since) // 60), why))
+            if not o.get("alerted"):
+                log(f"fan-in alert: {blocker_label(key)} has held {len(ids)} queued items for over {int(mins)} minutes ({why}); listed under Waiting for Charlie / T3 in STATUS.md")
+        out[key] = rec
+    try:
+        os.makedirs(STATE, exist_ok=True); tmp = path + ".tmp"
+        json.dump({"updated": now, "alert": limit, "blockers": out}, open(tmp, "w"), indent=1, sort_keys=True); os.replace(tmp, path)
+    except Exception as e: log(f"fan-in state not written: {str(e)[:150]}")
+    alerts.sort(key=lambda a: (-len(a[1]), a[0]))
+    return alerts
+def fan_in_status_lines(fan, alerts, items, running, prs_by_repo, ctx=None):
+    """STATUS.md lines: the Blockers header line (top fan_in_show) and the Waiting for Charlie / T3 section for fan-in alerts."""
+    top = sorted(fan.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:int(SETTINGS.get("fan_in_show", 5))]
+    head = "- Blockers: " + ("; ".join(f"{blocker_label(k)} holds {len(v)} item{'s' if len(v) != 1 else ''} ({', '.join(v[:4])}{', ...' if len(v) > 4 else ''})"
+                                         for k, v in top) if top else "none (no queued item waits on a PR, a running item or a dependency)")
+    sec = []
+    if alerts:
+        sec = [f"## Waiting for Charlie / T3 (fan-in alert: one blocker holds {fan_in_alert()} or more queued items for over {int(float(SETTINGS.get('fan_in_alert_minutes', 60)))} minutes)", ""]
+        for key, ids, mins, why in alerts:
+            where = "" if key.startswith(("item:", "claim:")) else f" {key}"
+            sec.append(f"- {blocker_label(key)}{where} holds {len(ids)} items for {mins} min: {why}. Held: {', '.join(ids[:12])}{' ...' if len(ids) > 12 else ''}")
+        sec.append("")
+    return head, sec
+def admission_warnings(rows, now=None):
+    """queue-26 admission check for `bqueue add` (warnings only, nothing is refused): (a) a new code row whose areas overlap an open
+    PR that already holds >= fan_in_alert queued items (from the runner's last count, state/fan-in.json; the PR's files are read
+    for that PR only, with the scheduler's overlap rules); (b) the add makes a dependency chain longer than max_chain items."""
+    warns = []; now = now or time.time(); limit = fan_in_alert()
+    try: snap = json.load(open(P("state", FAN_IN_FILE)))
+    except Exception: snap = {}
+    hot = {k: v for k, v in (snap.get("blockers") or {}).items() if not k.startswith(("item:", "claim:")) and v.get("count", 0) >= limit and v.get("number")}
+    age = f"runner count of {datetime.datetime.fromtimestamp(snap['updated']).astimezone().strftime('%d %b %H:%M')}" if snap.get("updated") else "runner count"
+    code = [r for r in rows if kind_of(r) != "research" and r["repo"] in REPOS]
+    for repo in sorted({r["repo"] for r in code}):
+        prs = []
+        for url, v in sorted(hot.items()):
+            if f"/{REPOS[repo]['slug']}/pull/" not in url: continue
+            files = pr_files_for(repo, v["number"])
+            if files is None: warns.append(f"could not read the files of {pr_ref(url)} (holds {v['count']} items) to check overlap with the new rows"); continue
+            prs.append({"number": v["number"], "url": url, "base": v.get("base"), "head": v.get("head"), "files": files})
+        for r in [r for r in code if r["repo"] == repo]:
+            for key, why in overlap_blocks(r, {}, prs, claims=[]):
+                warns.append(f"{r['id']}: {why}, and that PR already holds {hot[key]['count']} queued items ({age}; fan_in_alert {limit}). "
+                             "This row would wait behind it too: narrow its areas, split it, or queue it after the PR merges")
+    warns += chain_warnings(rows)
+    return warns
+def pr_files_for(repo, number):
+    """Changed files of one PR (the admission check reads only the PRs that hold many items), or None when unreadable."""
+    fx = fixture()
+    if fx is not None: return next((p["files"] for p in fx.get("prs", {}).get(repo, []) if p["number"] == number), None)
+    f = sh(["gh", "api", f"repos/{REPOS[repo]['slug']}/pulls/{number}/files", "--paginate", "--jq", ".[].filename"], timeout=120)
+    return f.stdout.split() if f.returncode == 0 else None
+def chain_warnings(rows):
+    """Dependency chains through a new row that are longer than max_chain (default 4) items. Every item in the chain counts while it
+    can still hold the next: queued, held, running, failed, or done with a PR the runner has not yet seen merged or closed."""
+    mx = int(SETTINGS.get("max_chain", 4))
+    allrows = {x["id"]: x for x in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)}
+    allrows.update({r["id"]: r for r in rows})
+    def holds(i):
+        if i in {r["id"] for r in rows}: return True
+        return not (status(i) in TERMINAL_OK and (not sget(i, "pr") or sget(i, "pr-closed-at")))
+    kids = {}
+    for x in allrows.values():
+        for d in deps_of(x): kids.setdefault(d, []).append(x["id"])
+    def longest(i, nxt, path):
+        best = [i]
+        for j in nxt(i):
+            if j in allrows and holds(j) and j not in path:
+                p = longest(j, nxt, path | {j})
+                if len(p) + 1 > len(best): best = [i] + p
+        return best
+    out, seen = [], set()
+    for r in rows:
+        up = longest(r["id"], lambda i: deps_of(allrows[i]), {r["id"]})[::-1]
+        down = longest(r["id"], lambda i: kids.get(i, []), {r["id"]} | set(up))
+        chain = tuple(up[:-1] + down)
+        if len(chain) > mx and chain not in seen:
+            seen.add(chain)
+            out.append(f"dependency chain of {len(chain)} items (max_chain {mx}): {' -> '.join(chain)}. Each step waits for the one before it to "
+                       "be done and merged, so everything after the first waits on one PR at a time: split the work or make the steps independent "
+                       "(areas that do not overlap, no depends)")
+    return out
 
 def adopt_own_pr(it, prs):
     """If an open PR's head is this item's own queue branch (queue/<id>-...), e.g. a manual session did the item,
@@ -2345,15 +2576,18 @@ def check_stall(items, ready_free, held_by_host, global_reason_text):
         elif os.path.exists(P("state", "stall-alert")): os.remove(P("state", "stall-alert"))
     except Exception: pass
     if msg and time.time() - STALL_STATE["logged"] > 900: STALL_STATE["logged"] = time.time(); log(msg)
-def render_status(items, reason, workers, brake):
+def render_status(items, reason, workers, brake, fan_lines=None):
+    """fan_lines (queue-26): (the "- Blockers:" header line, the "Waiting for Charlie / T3" fan-in alert section lines)."""
     L = ["# Bark queue status", "", f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
          "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
          f"- Global: {reason or 'running'}",
          f"- Host: {host_line()}",
          f"- Last start: {max(0, int((time.time() - last_start_ts()) // 60))} min ago" + (f"; **{STALL_STATE['alert']}**" if STALL_STATE.get("alert") else ""),
          "- Waiting on: " + ("; ".join(f"{n} {k}" for k, n in sorted(blocker_summary(items).items(), key=lambda kv: -kv[1])) or "nothing queued"),
-         f"- Brake: {brake[0]} of {brake[1]} queue PRs wait on Charlie (ready-to-merge or needs-owner-decision); {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)",
-         f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
+         f"- Brake: {brake[0]} of {brake[1]} queue PRs wait on Charlie (ready-to-merge or needs-owner-decision); {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)"]
+    if fan_lines: L.append(fan_lines[0])
+    L += [f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
+    if fan_lines and fan_lines[1]: L += fan_lines[1]
     try:
         ready = ready_items(items)
         if ready:
@@ -2459,7 +2693,16 @@ def _loop_once(workers, running):
         except Exception as e: log(f"host sample failed (guard open): {type(e).__name__}: {str(e)[:100]}")
         held_by_host = []; ready_free = []
         tier_rank = {"hard": 1, "standard": 2, "simple": 3}
-        pending.sort(key=lambda x: 0 if item_provider(x) in ("claude", "haiku") else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2))  # stable: queue order within a tier
+        # queue-26: count what each blocker holds; a free lane goes first to the item that clears the biggest blocker
+        fan, alerts, first, fctx = {}, [], {}, None
+        try:
+            fctx = fan_ctx(items, prs_by_repo)
+            fan = fan_in(items, running, prs_by_repo, fctx)
+            alerts = fan_in_track(fan, items, running, prs_by_repo, complete=all(v is not None for v in prs_by_repo.values()), ctx=fctx)
+            first = {it["id"]: blocker_first(it, fan, fctx) for it in pending}
+        except Exception as e: log(f"fan-in count failed (scheduling in file order): {type(e).__name__}: {str(e)[:150]}")
+        pending.sort(key=lambda x: (-first.get(x["id"], (0, None))[0],   # blocker-first; stable sort, so file order breaks ties
+                                    0 if item_provider(x) in ("claude", "haiku") else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2)))
         if not reason:
             opencode_usage_note()
             started = set()
@@ -2487,7 +2730,8 @@ def _loop_once(workers, running):
                     if sget(it["id"], "waiting") != r: sset(it["id"], "waiting", r); log(f"{it['id']}: waiting - {r}")
                     continue
                 sset(it["id"], "waiting", ""); sset(it["id"], "claimed", f"queue-runner {now_s()}")
-                setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool)")
+                bf = first.get(it["id"], (0, None))
+                setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool)" + (f"; blocker-first: clears {blocker_label(bf[1])}, which holds {bf[0]} queued item(s)" if bf[0] else ""))
                 t = threading.Thread(target=run_item, args=(it,), daemon=True); workers[it["id"]] = t; running[it["id"]] = it; t.start()
                 pool_used[pool] += 1; started.add(pool); note_start(); host_note_start(pool)
                 time.sleep(2)
@@ -2504,7 +2748,9 @@ def _loop_once(workers, running):
                     except Exception as e: log(f"{i}: label resync failed: {str(e)[:150]}")
         try: write_heartbeat(); check_stall(items, ready_free if not reason else [], held_by_host, reason)
         except Exception as e: log(f"stall check failed: {type(e).__name__}: {str(e)[:100]}")
-        render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap)); sync_md()
+        try: fan_lines = fan_in_status_lines(fan, alerts, items, running, prs_by_repo, fctx)
+        except Exception as e: fan_lines = (f"- Blockers: (unavailable: {str(e)[:120]})", [])
+        render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap), fan_lines); sync_md()
         return False
 _resync = [0.0]
 
@@ -2668,6 +2914,9 @@ def cmd_add(a):
     if errs:
         for e in errs: print("error:", e)
         print("nothing added"); sys.exit(2)
+    try: adm = admission_warnings(rows)   # queue-26: fan-in and chain length; warnings only, the rows are still added
+    except Exception as e: adm = [f"fan-in admission check failed ({type(e).__name__}: {str(e)[:120]}); rows added unchecked"]
+    for w in adm: print("warn (fan-in):", w)
     os.makedirs(PROMPTS, exist_ok=True)
     for it in rows:
         s = find_prompt(sd, it["prompt_file"])
