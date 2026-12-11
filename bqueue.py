@@ -27,8 +27,7 @@ def load_json(name, default):
 DEFAULT_SETTINGS = {"max_parallel": 3, "brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds": 120,
             "wait_for_processes": ["review-fixes/run.sh"], "overlap_ignore_prs": [], "overlap_ignore_by_item": {}, "max_fix_rounds": 2,
             "rate_limit_max_retries": 8, "agent_timeout_min": 300,
-            "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0, "opencode_usage_pause_pct": 90,
-            "bloom_imported": False}   # true once bark-recon is imported into BLOOM main: BLOOM rows then need gate-11 subjects (import-04 F2)
+            "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0, "opencode_usage_pause_pct": 90}
 def env_settings():
     """Overrides from the environment (tests and one-off runs); they win over settings.json on every reload."""
     o = {}
@@ -1272,18 +1271,6 @@ def tpl(name, **kw):
     return s
 def build_prompts(it, base, wt, branch, runner):
     item_prompt = open(os.path.join(PROMPTS, it["prompt_file"]), encoding="utf-8").read()
-    if bloom_imported() and it["repo"] == "BLOOM" and kind_of(it) != "research":
-        # import-04 F2 review: most BLOOM prompt files still name docs(<id>) in their own text; gate 11 rejects it on BLOOM main
-        # and a fix round may not rewrite a commit, so the runner's subject is stated first and wins over the task text.
-        subj = it['commit_subject'].replace('<id>', it['id'])
-        if GATE11_SUBJECT_RE.match(it["commit_subject"]):
-            item_prompt = (f"Runner note: commit subject `{subj}` (replace <summary>) overrides "
-                           "any commit subject the task text below names, such as docs(...): BLOOM main runs bark-recon's gate 11 since "
-                           "the import, and it rejects every other subject.\n\n" + item_prompt)
-        else:   # the row's own subject would fail gate 11 too: never tell the implementer to use it as if it were right
-            item_prompt = (f"Runner note: this row's commit subject `{subj}` fails gate 11, which BLOOM main runs since the import. "
-                           "It needs T3 to set a fix(review-<id>), review(<id>) or ci(<id>) subject on the queue row; "
-                           "report this in your final answer.\n\n" + item_prompt)
     kw = dict(id=it["id"], repo=it["repo"], base=base, areas=it["areas"], subject=it["commit_subject"].replace("<id>", it["id"]),
               wt=wt, branch=branch, title=it["title"], model=runner["key"], check=REPOS[it["repo"]].get("check", "see CLAUDE.md / AGENTS.md"))
     kw["reportdir"] = report_dir()
@@ -1998,7 +1985,6 @@ def item_reason(it, items, running, openprs_by_repo):
     A = areas_of(it)
     if not A and kind_of(it) != "research": return "no areas declared"
     if it["repo"] == "BLOOM" and kind_of(it) != "research" and any(not a.startswith("docs/") for a in A): return "held: BLOOM code work is blocked until the recon import (owner 2026-12-08); build it in bark-recon"
-    if subject_needs_gate11(it): return f"commit_subject {it['commit_subject']} fails gate 11 on BLOOM main after the import; run `bqueue bloom-subjects --apply`"
     if kind_of(it) == "research": return None  # read-only research never conflicts (owner 2026-12-08)
     own = sget(id, "pr")
     ignore = set(SETTINGS["overlap_ignore_prs"])
@@ -2199,116 +2185,6 @@ def _loop_once(workers, running):
         return False
 _resync = [0.0]
 
-# ---------- gate-11 commit subjects (bark-recon, and BLOOM after the import) ----------
-# bark-recon scripts/check-commit-scope.mjs:110,116-136 @ 41f1fabd classifies only these runner subjects (plus Sol, Astra and
-# runner-branch subjects the queue never writes). The push run on main checks event.before..HEAD, so one other subject turns it red.
-GATE11_SUBJECT_RE = re.compile(r"^(fix\(review-<id>\)|review\(<id>\)|ci\(<id>\)): ")
-def bloom_imported():
-    """settings.bloom_imported: only a JSON true turns it on (a typo or a string keeps the pre-import behaviour)."""
-    return SETTINGS.get("bloom_imported") is True
-def gate11_repos(): return {"bark-recon"} | ({"BLOOM"} if bloom_imported() else set())
-def subject_needs_gate11(it):
-    """A BLOOM code row whose subject gate 11 would reject, once the import is on main. Never true while bloom_imported is off."""
-    return (bloom_imported() and it.get("repo") == "BLOOM" and kind_of(it) != "research"
-            and it.get("commit_subject", "-") not in ("-", "") and not GATE11_SUBJECT_RE.match(it["commit_subject"]))
-def bloom_subject_new(subject):
-    """docs(<id>): <summary> -> ci(<id>): <summary>; the text after the first 'type(scope): ' is kept.
-    None when the subject has no 'type(scope): ' prefix: its text would be lost, so the row is flagged for T3, never rewritten."""
-    m = re.match(r"^[A-Za-z][\w-]*(?:\([^)]*\))?!?: (.+)$", subject)
-    return "ci(<id>): " + m.group(1) if m else None
-STARTED_STATE_KEYS = ("status", "pr", "branch", "pushed-sha")
-def bloom_row_started(it):
-    """Why a row counts as started ([] if it has not): any of state/<id>/status, pr, branch, pushed-sha exists, or the row
-    adopts an existing branch. A runner restart can leave pr and branch with no status, so status alone is not enough."""
-    why = []
-    st = status(it["id"])
-    if st: why.append(f"status {st}")
-    else:   # no status: the other state files still prove the row ran (an empty status file counts too)
-        keys = [k for k in STARTED_STATE_KEYS if os.path.exists(os.path.join(P("state", it["id"]), k))]
-        if keys: why.append("state " + ", ".join(keys))
-    if it.get("adopt") not in ("-", "", None): why.append("adopts " + it["adopt"].split("|", 1)[-1])
-    return why
-PROMPT_SUBJECT_RE = re.compile(r"\b([a-z]+)\(([^()\s`]*)\)!?: ")
-def prompt_bad_subjects(it):
-    """Commit subjects the row's prompt file names in its own text that gate 11 would reject (the row's id counts as <id>).
-    build_prompts tells the implementer the runner's subject wins; this list is for T3 to read, prompts are never rewritten."""
-    try: text = open(os.path.join(PROMPTS, it["prompt_file"]), encoding="utf-8").read()
-    except OSError: return []
-    bad = []
-    for typ, scope in PROMPT_SUBJECT_RE.findall(text):
-        s = f"{typ}({scope.replace(it['id'], '<id>')})"
-        if not GATE11_SUBJECT_RE.match(s + ": ") and s not in bad: bad.append(s)
-    return bad
-def bloom_subject_plan():
-    """(path, changes, skipped, unparsed, prompts) per queue file. changes: [(line_no, id, old, new)] for BLOOM rows not yet
-    started (bloom_row_started); skipped: [(id, why, pr)] for BLOOM rows that need the change but have started, including rows
-    that adopt an existing branch (their history is left alone and checked by hand); unparsed: [(line_no, id, subject)] for
-    rows not started whose subject has no 'type(scope): ' prefix (flagged, never rewritten, so their text is not lost);
-    prompts: [(line_no, id, prompt_file, [subjects])] for pending BLOOM code rows whose prompt text names a rejected subject."""
-    plan = []
-    for path in (QUEUE_TSV, HELD_TSV):
-        changes, skipped, unparsed, prompts = [], [], [], []
-        for it in parse_tsv(path):
-            if it.get("repo") != "BLOOM" or kind_of(it) == "research": continue
-            started = bloom_row_started(it)
-            if not started:
-                bad = prompt_bad_subjects(it)
-                if bad: prompts.append((it["_line"], it["id"], it["prompt_file"], bad))
-            if not subject_needs_gate11(it): continue
-            if started: skipped.append((it["id"], "; ".join(started), sget(it["id"], "pr") or "-")); continue
-            new = bloom_subject_new(it["commit_subject"])
-            if new is None: unparsed.append((it["_line"], it["id"], it["commit_subject"])); continue
-            changes.append((it["_line"], it["id"], it["commit_subject"], new))
-        plan.append((path, changes, skipped, unparsed, prompts))
-    return plan
-def rewrite_subjects(path, changes):
-    """Rewrite only column 8 (commit_subject) of the given lines; every other byte of the file stays as it was.
-    A timestamped backup is written first. Returns the backup path. Refuses if the file changed since it was planned."""
-    rd = lambda q: open(q, encoding="utf-8", newline="").read()   # exact bytes: no newline translation
-    old = rd(path)
-    lines = old.split("\n")
-    ci = COLS.index("commit_subject")
-    for n, id, was, new in changes:
-        f = lines[n - 1].split("\t")
-        if f[0] != id or len(f) <= ci or f[ci] != was:
-            raise SystemExit(f"{os.path.basename(path)} line {n} is not {id} with subject {was} any more; nothing written")
-        f[ci] = new; lines[n - 1] = "\t".join(f)
-    bak = path + ".bak-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-bloom-subjects"
-    k = 1
-    while os.path.exists(bak): bak = bak.rsplit("~", 1)[0] + f"~{k}"; k += 1
-    shutil.copy2(path, bak)
-    if rd(bak) != old: raise SystemExit(f"backup {bak} does not match {path}; nothing written")
-    if rd(path) != old: raise SystemExit(f"{path} changed while it was being rewritten; nothing written (backup {bak})")
-    write_rows(path, "\n".join(lines))
-    return bak
-def cmd_bloom_subjects(a):
-    """Dry run by default: list the BLOOM rows whose commit_subject gate 11 would reject and the new ci(<id>) value.
-    --apply backs up each changed file, then rewrites only that column. Rows that already have a status (claimed, running,
-    done, failed ...) are never changed; no row is ever added or deleted. Refuses while bloom_imported is off."""
-    if not bloom_imported():
-        print("refused: settings.json bloom_imported is not true. Set it only after the bark-recon import has merged into BLOOM main.")
-        sys.exit(2)
-    total = nskip = nunparsed = nprompt = 0
-    for path, changes, skipped, unparsed, prompts in bloom_subject_plan():
-        name = os.path.basename(path)
-        for n, id, was, new in changes: print(f"{name}:{n}\t{id}\t{was}\t->\t{new}")
-        for id, why, pr in skipped:
-            print(f"{name}\t{id}\tunchanged: {why}, PR {pr} (already started; check its commits by hand before it merges into BLOOM main)")
-        for n, id, was in unparsed:
-            print(f"{name}:{n}\t{id}\t{was}\tunchanged: no 'type(scope): ' prefix, so its text cannot be kept; T3 sets a ci(<id>) subject by hand")
-        for n, id, pf, bad in prompts:
-            print(f"{name}:{n}\t{id}\tprompt {pf} names {', '.join(bad)}: not rewritten; the runner tells the implementer its own subject wins")
-        if changes and a.apply:
-            bak = rewrite_subjects(path, changes)
-            print(f"{name}: backup {bak}; rewrote commit_subject on {len(changes)} row(s)")
-        total += len(changes); nskip += len(skipped); nunparsed += len(unparsed); nprompt += len(prompts)
-    if nskip: print(f"{nskip} started row(s) need a new subject but are left alone (listed above): check their commits by hand")
-    if nunparsed: print(f"{nunparsed} row(s) have a subject with no 'type(scope): ' prefix and are left alone (listed above): T3 fixes them by hand")
-    if nprompt: print(f"{nprompt} pending row(s) have prompt text naming a subject gate 11 rejects (listed above; prompts are never rewritten)")
-    if not total: print("no BLOOM row needs a new commit_subject")
-    elif not a.apply: print(f"dry run: {total} row(s) would change; nothing written. Run `bqueue bloom-subjects --apply` to write them (backup first).")
-    else: print(f"done: {total} row(s) now use ci(<id>)" + (f"; check the {nskip} started row(s) above by hand" if nskip else ""))
-
 # ---------- CLI ----------
 def validate_rows(rows, existing_ids, src_dir, strict=True):
     errs, warns = [], []
@@ -2324,10 +2200,9 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
         if not areas_of(it) and kind_of(it) != "research": errs.append(f"{loc}: areas required")
         if not find_prompt(src_dir, it["prompt_file"]): errs.append(f"{loc}: prompt file {it['prompt_file']} not found")
         if it["commit_subject"] == "-" and kind_of(it) != "research": errs.append(f"{loc}: commit_subject required")
-        # bark-recon gate 11 classifies only these subjects (9 Dec 2026: docs(<id>) subjects failed #54, #55, #57);
-        # once bark-recon is imported into BLOOM (setting bloom_imported), BLOOM main runs the same gate (import-04 F2)
-        if it.get("repo") in gate11_repos() and it["commit_subject"] != "-" and not GATE11_SUBJECT_RE.match(it["commit_subject"]):
-            errs.append(f"{loc}: {it['repo']} commit_subject must be fix(review-<id>), review(<id>) or ci(<id>) (gate 11 rejects others)")
+        # bark-recon gate 11 classifies only these subjects (9 Dec 2026: docs(<id>) subjects failed #54, #55, #57)
+        if it.get("repo") == "bark-recon" and it["commit_subject"] != "-" and not re.match(r"^(fix\(review-<id>\)|review\(<id>\)|ci\(<id>\)): ", it["commit_subject"]):
+            errs.append(f"{loc}: bark-recon commit_subject must be fix(review-<id>), review(<id>) or ci(<id>) (gate 11 rejects others)")
         if it["adopt"] not in ("-", "") and "|" not in it["adopt"]: errs.append(f"{loc}: adopt must be worktree|branch or -")
     for d in [dd for it in rows for dd in deps_of(it)]:
         if d not in existing_ids and d not in seen: errs.append(f"depends on unknown id {d}")
@@ -2480,8 +2355,6 @@ def main():
     sp.add_parser("status").set_defaults(f=cmd_status)
     sp.add_parser("labels").set_defaults(f=cmd_labels)
     sp.add_parser("watchdog").set_defaults(f=cmd_watchdog)
-    s = sp.add_parser("bloom-subjects", help="after the bark-recon import: BLOOM rows docs(<id>) -> ci(<id>) (dry run unless --apply)")
-    s.add_argument("--apply", action="store_true"); s.set_defaults(f=cmd_bloom_subjects)
     sp.add_parser("stop").set_defaults(f=lambda a: (open(STOPFILE, "w").write(now_s() + "\n"), print("STOP set: no new starts; running items finish")))
     sp.add_parser("resume").set_defaults(f=lambda a: (os.path.exists(STOPFILE) and os.remove(STOPFILE), print("STOP removed")))
     s = sp.add_parser("pause"); s.add_argument("hhmm"); s.set_defaults(f=cmd_pause)

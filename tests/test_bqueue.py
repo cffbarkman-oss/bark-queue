@@ -717,14 +717,8 @@ check("q23 non-owner: an undated waive-gates line waives nothing",
       _q("q23-plain", _ci("gate", "perf-budgets"), "T3 2026-12-10: Charlie said ok\nwaive-gates: perf-budgets", _QA, reviewed=_QA, st="done") == "needs-attention")
 (bq.pr_info, bq.sh, bq.verify_later_gates, bq.parse_tsv, bq.pr_changed_files, bq.DRY) = _saved_q[:6]
 bq.SETTINGS.clear(); bq.SETTINGS.update(_S0)
-# CI runs only this file, so the other probe files in tests/ run from here (review round 0 of queue-bloom-subjects-after-import:
-# tests/test_bloom_subjects.py never ran in CI). Each runs as its own python3 -I process with no BQ_* variables from this run.
-_tdir = os.path.dirname(os.path.abspath(__file__))
-_env = {k: v for k, v in os.environ.items() if not k.startswith("BQ_")}
-_others = sorted(f for f in os.listdir(_tdir) if f.startswith("test_") and f.endswith(".py") and f != os.path.basename(__file__))
-check("the other probe files in tests/ are found (test_bloom_subjects.py at least)", "test_bloom_subjects.py" in _others)
-for _f in _others:
-    _r = subprocess.run([sys.executable, "-I", os.path.join(_tdir, _f)], env=_env, capture_output=True, text=True, timeout=600)
-    if _r.returncode != 0: sys.stdout.write(_r.stdout[-4000:] + _r.stderr[-4000:])
-    check(f"{_f} passes (rc {_r.returncode})", _r.returncode == 0)
+# queue-08: CI runs this file only, so the guardrail probes (agent folders and denies, OpenCode rules, secret scan) run from here too
+import subprocess
+_g = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_guardrails.py")], capture_output=True, text=True, timeout=600)
+check("queue-08 guardrail probes (tests/test_guardrails.py): " + ((_g.stdout.strip().splitlines() or ["no output"])[-1][:400] if _g.returncode else "passed"), _g.returncode == 0)
 print("FAIL: " + ", ".join(fails) if fails else "all probes passed"); sys.exit(1 if fails else 0)
