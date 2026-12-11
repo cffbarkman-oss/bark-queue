@@ -1,0 +1,139 @@
+"""Probe tests for queue-bloom-subjects-after-import (import-04 F2): BLOOM rows use gate-11 subjects once bark-recon is
+imported into BLOOM main. Run: python3 -I tests/test_bloom_subjects.py (no network, scratch BQ_HOME, never the live queue)."""
+import os, sys, tempfile, importlib.util, json, glob, io, contextlib, subprocess
+BQ_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bqueue.py")
+home = tempfile.mkdtemp(prefix="bqtest-bloom-")
+for d in ("state", "prompts"): os.makedirs(os.path.join(home, d))
+os.environ.update(BQ_HOME=home, BQ_DRY="1", BQ_QUEUE_MD=os.path.join(home, "QUEUE.md"))
+os.environ.pop("BQ_PUBLISHED_AREAS", None)
+json.dump({"bark-recon": {"slug": "x/recon", "trunk": "t", "path": "/nonexistent"}, "BLOOM": {"slug": "x/bloom", "trunk": "main", "path": "/nonexistent"}},
+          open(os.path.join(home, "repos.json"), "w"))
+def settings(**kw): json.dump(kw, open(os.path.join(home, "settings.json"), "w"))
+settings()
+open(os.path.join(home, "prompts", "p.md"), "w").write("x")
+fails = []
+def check(name, cond):
+    if not cond: fails.append(name)
+
+COLS = ["id", "repo", "base", "model", "prompt_file", "areas", "depends", "commit_subject", "title", "adopt", "kind"]
+def row(id, repo, subject, kind="code", areas="docs/x/"):
+    return "\t".join([id, repo, "@trunk", "claude:opus", "p.md", areas, "-", subject, f"title {id}", "-", kind])
+QUEUE = ("#" + "\t".join(COLS) + "\n"
+         + row("recon-a", "bark-recon", "ci(<id>): <summary>") + "\n"
+         + "# a comment line stays as it is\n"
+         + row("bloom-done", "BLOOM", "docs(<id>): <summary>") + "\n"
+         + row("bloom-res", "BLOOM", "-", kind="research", areas="-") + "\n"
+         + row("bloom-a", "BLOOM", "docs(<id>): <summary>") + "\n"
+         + "\n"
+         + row("bloom-ok", "BLOOM", "ci(<id>): <summary>") + "\n"
+         # an old row with no kind column (kind defaults to code) and its own summary text
+         + "\t".join(["bloom-b", "BLOOM", "@trunk", "claude:opus", "p.md", "docs/y/", "-", "docs(bloom-b): keep this text", "title"]) + "\n")
+HELD = "#" + "\t".join(COLS) + "\n" + row("bloom-held", "BLOOM", "docs(<id>): <summary>") + "\n"
+def reset_queue():
+    for f in glob.glob(os.path.join(home, "queue*.tsv*")): os.remove(f)
+    open(os.path.join(home, "queue.tsv"), "w").write(QUEUE); open(os.path.join(home, "queue-held.tsv"), "w").write(HELD)
+reset_queue()
+os.makedirs(os.path.join(home, "state", "bloom-done")); open(os.path.join(home, "state", "bloom-done", "status"), "w").write("done\n")
+open(os.path.join(home, "state", "bloom-done", "pr"), "w").write("https://example.invalid/BLOOM/pull/7\n")
+
+spec = importlib.util.spec_from_file_location("bq", BQ_PY)
+bq = importlib.util.module_from_spec(spec); spec.loader.exec_module(bq)
+check("tests never publish the CI areas file", bq.PUBLISHED_AREAS_FILE == "")
+bq.resolve_model = lambda m: {"runner": "claude", "model": "opus", "key": "opus"}
+def cli(*args):
+    """The real command line, as a fresh process: settings.json is read at start."""
+    r = subprocess.run([sys.executable, "-I", BQ_PY, *args], capture_output=True, text=True, env=dict(os.environ), timeout=120)
+    return r.returncode, r.stdout + r.stderr
+def rows_of(text): return bq.parse_tsv(text)
+def tsv(text):
+    p = os.path.join(home, "add.tsv"); open(p, "w").write(text); return bq.parse_tsv(p)
+def verrs(line): return bq.validate_rows(tsv(line + "\n"), set(), home)[0]
+
+# ---- setting off: nothing changes ----
+check("default is off", bq.DEFAULT_SETTINGS["bloom_imported"] is False and bq.SETTINGS["bloom_imported"] is False and not bq.bloom_imported())
+check("off: BLOOM docs(<id>) passes the validator", verrs(row("new-bloom", "BLOOM", "docs(<id>): <summary>")) == [])
+check("off: bark-recon docs(<id>) still fails", any("gate 11" in e for e in verrs(row("new-recon", "bark-recon", "docs(<id>): <summary>"))))
+check("off: bark-recon ci(<id>) passes", verrs(row("new-recon", "bark-recon", "ci(<id>): <summary>")) == [])
+qrows = bq.parse_tsv(bq.QUEUE_TSV); bloom_a = [r for r in qrows if r["id"] == "bloom-a"][0]
+check("off: no BLOOM row needs a new subject", not any(bq.subject_needs_gate11(r) for r in qrows))
+check("off: the runner does not hold a BLOOM docs row", "gate 11" not in str(bq.item_reason(bloom_a, qrows, {}, {"BLOOM": []})))
+rc, out = cli("bloom-subjects")
+check("off: dry run refuses", rc == 2 and "refused" in out)
+rc, out = cli("bloom-subjects", "--apply")
+check("off: apply refuses", rc == 2 and "refused" in out)
+check("off: queue untouched, no backup", open(bq.QUEUE_TSV).read() == QUEUE and open(bq.HELD_TSV).read() == HELD
+      and not glob.glob(os.path.join(home, "queue*.tsv.bak-*")))
+settings(bloom_imported="true")   # only a JSON true turns it on
+bq.reload_settings()
+check("a string is not true", not bq.bloom_imported())
+rc, out = cli("bloom-subjects")
+check("string setting: refuses", rc == 2)
+rc, out = cli("status")
+check("off: status still works", rc == 0 and "counts:" in out)
+
+# ---- setting on ----
+settings(bloom_imported=True); bq.reload_settings()
+check("on: reload picks it up", bq.bloom_imported())
+check("on: BLOOM docs(<id>) is a validator error", any("BLOOM commit_subject must be" in e for e in verrs(row("new-bloom", "BLOOM", "docs(<id>): <summary>"))))
+for s in ("ci(<id>): <summary>", "fix(review-<id>): <summary>", "review(<id>): <summary>"):
+    check(f"on: BLOOM {s} passes", verrs(row("new-bloom", "BLOOM", s)) == [])
+check("on: BLOOM research row without a subject passes", verrs(row("new-res", "BLOOM", "-", kind="research", areas="-")) == [])
+check("on: bark-recon unchanged", any("gate 11" in e for e in verrs(row("new-recon", "bark-recon", "docs(<id>): <summary>"))))
+check("on: the runner holds a BLOOM docs row", "bloom-subjects --apply" in str(bq.item_reason(bloom_a, qrows, {}, {"BLOOM": []})))
+bloom_ok = [r for r in qrows if r["id"] == "bloom-ok"][0]
+check("on: the runner does not hold a BLOOM ci row", "gate 11" not in str(bq.item_reason(bloom_ok, qrows, {}, {"BLOOM": []})))
+
+# areas file: BLOOM code rows are published exactly as bark-recon rows (already the case before this change; kept)
+pub = os.path.join(home, "published-areas.tsv")
+_dry, _pub = bq.DRY, bq.PUBLISHED_AREAS_FILE
+bq.DRY, bq.PUBLISHED_AREAS_FILE = False, pub
+try: bq.write_areas_file()
+finally: bq.DRY, bq.PUBLISHED_AREAS_FILE = _dry, _pub
+pl = open(pub).read().splitlines() if os.path.exists(pub) else []
+check("areas file: published copy matches the state copy", pl == open(os.path.join(home, "state", "commit-scope-areas.tsv")).read().splitlines())
+for id, areas in (("recon-a", "docs/x/"), ("bloom-a", "docs/x/"), ("bloom-b", "docs/y/"), ("bloom-held", "docs/x/"), ("bloom-ok", "docs/x/")):
+    check(f"areas file has {id}", f"{id}\t{areas}" in pl)
+
+# dry run: lists each row that changes, writes nothing
+rc, out = cli("bloom-subjects")
+check("dry run exit 0", rc == 0)
+check("dry run lists bloom-a", "queue.tsv:6\tbloom-a\tdocs(<id>): <summary>\t->\tci(<id>): <summary>" in out)
+check("dry run keeps the summary text", "bloom-b\tdocs(bloom-b): keep this text\t->\tci(<id>): keep this text" in out)
+check("dry run lists held rows", "queue-held.tsv:2\tbloom-held\tdocs(<id>): <summary>\t->\tci(<id>): <summary>" in out)
+check("dry run names the started row but leaves it", "bloom-done\tunchanged: status done, PR https://example.invalid/BLOOM/pull/7" in out
+      and "bloom-done\tdocs" not in out)
+check("dry run skips research, ok and bark-recon rows", not any(x in out for x in ("bloom-res", "bloom-ok", "recon-a")))
+check("dry run says nothing written", "dry run: 3 row(s) would change; nothing written" in out)
+check("dry run: files untouched, no backup", open(bq.QUEUE_TSV).read() == QUEUE and open(bq.HELD_TSV).read() == HELD
+      and not glob.glob(os.path.join(home, "queue*.tsv.bak-*")))
+
+# apply: backup first, then only the commit_subject column changes
+rc, out = cli("bloom-subjects", "--apply")
+check("apply exit 0", rc == 0 and "done: 3 row(s) now use ci(<id>)" in out)
+qb = glob.glob(os.path.join(home, "queue.tsv.bak-*-bloom-subjects")); hb = glob.glob(os.path.join(home, "queue-held.tsv.bak-*-bloom-subjects"))
+check("apply wrote one backup per file", len(qb) == 1 and len(hb) == 1)
+check("backups hold the old bytes", qb and open(qb[0]).read() == QUEUE and hb and open(hb[0]).read() == HELD)
+new_q, new_h = open(bq.QUEUE_TSV).read(), open(bq.HELD_TSV).read()
+check("apply: exactly the planned changes", new_q == QUEUE.replace(row("bloom-a", "BLOOM", "docs(<id>): <summary>"), row("bloom-a", "BLOOM", "ci(<id>): <summary>"))
+      .replace("docs(bloom-b): keep this text", "ci(<id>): keep this text"))
+check("apply: held row rewritten", new_h == HELD.replace("docs(<id>)", "ci(<id>)"))
+check("apply: done row and its history untouched", row("bloom-done", "BLOOM", "docs(<id>): <summary>") in new_q
+      and open(os.path.join(home, "state", "bloom-done", "status")).read() == "done\n")
+ol, nl = QUEUE.split("\n"), new_q.split("\n")
+check("apply: same lines, only column 8 differs", len(ol) == len(nl) and all(
+    a == b or (a.split("\t")[:7] == b.split("\t")[:7] and a.split("\t")[8:] == b.split("\t")[8:]) for a, b in zip(ol, nl)))
+check("apply: validator now passes for every BLOOM row", not any(bq.subject_needs_gate11(r) for r in bq.parse_tsv(bq.QUEUE_TSV) + bq.parse_tsv(bq.HELD_TSV) if r["id"] != "bloom-done"))
+rc, out = cli("bloom-subjects", "--apply")
+check("second apply changes nothing and writes no backup", rc == 0 and "no BLOOM row needs a new commit_subject" in out
+      and len(glob.glob(os.path.join(home, "queue*.tsv.bak-*"))) == 2 and open(bq.QUEUE_TSV).read() == new_q)
+
+# a queue edited between plan and write is refused, nothing written
+reset_queue()
+plan = bq.bloom_subject_plan()[0]
+open(bq.QUEUE_TSV, "w").write(QUEUE.replace("bloom-a\tBLOOM", "bloom-z\tBLOOM"))
+try: bq.rewrite_subjects(plan[0], plan[1]); check("stale plan refused", False)
+except SystemExit as e: check("stale plan refused", "nothing written" in str(e))
+check("stale plan: file and backups untouched", open(bq.QUEUE_TSV).read() == QUEUE.replace("bloom-a\tBLOOM", "bloom-z\tBLOOM")
+      and not glob.glob(os.path.join(home, "queue*.tsv.bak-*")))
+
+print("FAIL: " + ", ".join(fails) if fails else "all probes passed"); sys.exit(1 if fails else 0)
