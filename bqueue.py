@@ -741,11 +741,6 @@ def provider_of(runner): return "opencode" if runner and runner.get("runner") ==
 def p4_rereview(id):
     """A settings.fable_only row (rev-fable-*): the P4 extra review of a money PR. fable_rereview_done counts it whatever model ran it."""
     return any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("fable_only", []))
-def review_same_model():
-    """Owner 9 Dec 22:28 (Charlie): Claude work is reviewed by the same Claude model that implemented it (Opus-built -> Opus,
-    Fable-built -> Fable, with the Opus stand-in while Fable is out); OpenCode work keeps Gemini Argon (+ Opus on money paths).
-    Fable is kept for hard money code and very hard engineering only. settings.review_same_model = true turns it on."""
-    return bool(SETTINGS.get("review_same_model"))
 def fable_only(id):
     """Items that must run on Fable itself (owner 9 Dec P4: the extra Fable review of money/wallet/on-chain/authority items).
     With review_same_model on, only while the row is still routed to Fable (model column): a rev-fable row the owner moved to
@@ -754,11 +749,6 @@ def fable_only(id):
     if not review_same_model(): return True
     m = next((x["model"] for x in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV) if x["id"] == id), "fable")
     return "fable" in str((resolve_model(m) or {}).get("model", m))
-def fable_standin():
-    """Owner 9 Dec 21:45: while the Fable allowance is out, Opus 5.5 (high) does everything meant for Fable, P4 re-reviews and
-    money reviews included, and that Opus run counts as the Fable review. settings.opus_for_fable_while_out = true turns it on
-    (re-read every loop, no restart). Ends by itself when the Fable pause ends (Fable runs again after the reset)."""
-    return bool(SETTINGS.get("opus_for_fable_while_out")) and time.time() < pause_until("fable")
 def fable_wait(id):
     """A fable_only item has to wait for Fable: Fable is out and no Opus stand-in is allowed."""
     return fable_only(id) and time.time() < pause_until("fable") and not fable_standin()
