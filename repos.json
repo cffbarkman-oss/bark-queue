@@ -10,8 +10,8 @@
     "path": "/home/bark/code/BLOOM",
     "slug": "cffbarkman-oss/BLOOM",
     "trunk": "main",
-    "setup": null,
-    "check": "the checks named in BLOOM's CLAUDE.md/AGENTS.md (Bark workflow contract and handoff, Bark accepted runtime contracts, Static artifact integrity)"
+    "setup": "hooks/setup-bark-recon.sh",
+    "check": "npm run check (plus the targeted tests named in the prompt); BLOOM required checks: Bark workflow contract and handoff, Bark accepted runtime contracts, Static artifact integrity"
   },
   "bark-queue": {
     "path": "/home/bark/code/bark-queue",

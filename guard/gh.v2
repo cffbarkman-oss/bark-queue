@@ -1,0 +1,40 @@
+#!/usr/bin/python3
+# Bark queue gh guard v2 (9 Dec 2026). Read-only allowlist: queue agents may LOOK at GitHub, never change it.
+# Replaces the v1 deny-list (7 Dec), which let `gh api -XPUT .../merge`, `--method=PUT` and `gh pr review --approve` through.
+# Everything not on the allowlist exits 126. The real binary is called only after every argument has been checked.
+import os, sys, re
+REAL = "/usr/local/libexec/bark-gh-real"   # copy of /usr/bin/gh; in the sandbox /usr/bin/gh is this guard (bind mount)
+ALLOW = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"), ("pr", "status"),
+         ("run", "list"), ("run", "view"), ("run", "watch"), ("issue", "view"), ("issue", "list"), ("issue", "status"),
+         ("repo", "view"), ("workflow", "list"), ("workflow", "view"), ("release", "list"), ("release", "view"),
+         ("search", "prs"), ("search", "issues"), ("search", "commits"), ("search", "repos"), ("search", "code")}
+VALUE_FLAGS = {"-R", "--repo", "--hostname"}   # global flags that take a value and may precede the subcommand
+def deny(why):
+    sys.stderr.write(f"bqueue guard: 'gh {' '.join(sys.argv[1:])[:120]}' is not allowed in queue sessions ({why}); queue agents have read-only GitHub access.\n"); sys.exit(126)
+def main():
+    a = sys.argv[1:]
+    if a in (["--version"], ["version"], ["--help"], ["help"]): return
+    # The guard must find the same subcommand as gh. cobra treats an unknown flag without "=" as taking the next argument while it looks
+    # for the subcommand, so `gh pr -F view merge 3` is `pr merge` to gh (live-reconcile-b review round 0). Before the second command
+    # word only -R/--repo/--hostname with a value (or --repo=..., --hostname=..., -R...) are accepted; any other dash argument there is
+    # refused. After the second word flags are free: every allowed pair is a leaf command, so no later word can change the subcommand.
+    words = []; i = 0
+    while i < len(a):
+        t = a[i]
+        if len(words) >= 2:
+            if not t.startswith("-"): words.append(t)
+            i += 1; continue
+        if t in VALUE_FLAGS:
+            if i + 1 >= len(a): deny(f"{t} needs a value")
+            i += 2; continue
+        if t.startswith(("--repo=", "--hostname=")) or (t.startswith("-R") and not t.startswith("-R=") and len(t) > 2): i += 1; continue
+        if t.startswith("-"): deny(f"flag {t!r} before the subcommand (only -R/--repo/--hostname may come first)")
+        words.append(t); i += 1
+    if not words: deny("no subcommand")
+    # t234d / t227 (T3, 11 Dec 2026): `gh api` and `gh auth` are closed for every role, reads included. `gh api` could carry a method or a
+    # body in forms a flag check misses (`-iXPUT` is -i -X PUT), and `gh auth status -t` prints the token. Nothing legitimate needs either:
+    # CI is read with `gh run list|view` and a PR with `gh pr view|diff`.
+    if words[0] in ("api", "auth"): deny(f"gh {words[0]} is closed for every role (t227, t234d)")
+    if len(words) < 2 or (words[0], words[1]) not in ALLOW: deny("not on the read-only allowlist")
+main()
+os.execv(REAL, [REAL] + sys.argv[1:])

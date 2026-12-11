@@ -717,6 +717,21 @@ check("q23 non-owner: an undated waive-gates line waives nothing",
       _q("q23-plain", _ci("gate", "perf-budgets"), "T3 2026-12-10: Charlie said ok\nwaive-gates: perf-budgets", _QA, reviewed=_QA, st="done") == "needs-attention")
 (bq.pr_info, bq.sh, bq.verify_later_gates, bq.parse_tsv, bq.pr_changed_files, bq.DRY) = _saved_q[:6]
 bq.SETTINGS.clear(); bq.SETTINGS.update(_S0)
+# live-reconcile round 0 (both reviewers): fable_rereview_done counts a clean P4 re-review whatever model ran it. With
+# review_same_model on, a rev-fable row the owner moved to Opus (9 Dec 23:26 R7) must still lift needs-fable-review.
+_lr = (bq.parse_tsv, bq.resolve_model, dict(bq.SETTINGS))
+bq.SETTINGS["fable_only"] = ["rev-fable-*"]; bq.SETTINGS["review_same_model"] = True
+bq.resolve_model = lambda m: {"runner": "claude", "model": m, "key": m}
+_LRU = "https://github.com/o/r/pull/801"
+bq.parse_tsv = lambda f: [dict(it("lr-impl", "packages/quote/src/"), model="opus", title="t"), dict(it("rev-fable-lr", "packages/quote/src/"), model="opus", title="t")]
+bq.sset("rev-fable-lr", "pr", _LRU); bq.setstatus("rev-fable-lr", "done")
+check("live-reconcile: rev-fable row routed to Opus is not fable_only under review_same_model", not bq.fable_only("rev-fable-lr"))
+check("live-reconcile: its clean P4 re-review still clears the hold (review_same_model on)", bq.fable_rereview_done("lr-impl", _LRU))
+bq.SETTINGS.pop("review_same_model")
+check("live-reconcile: and with review_same_model off", bq.fable_rereview_done("lr-impl", _LRU))
+bq.setstatus("rev-fable-lr", "reviewing")
+check("live-reconcile: an unfinished P4 re-review does not clear it", not bq.fable_rereview_done("lr-impl", _LRU))
+bq.parse_tsv, bq.resolve_model = _lr[0], _lr[1]; bq.SETTINGS.clear(); bq.SETTINGS.update(_lr[2])
 # CI runs only this file, so the other probe files in tests/ run from here (review round 0 of queue-bloom-subjects-after-import:
 # tests/test_bloom_subjects.py never ran in CI). Each runs as its own python3 -I process with no BQ_* variables from this run.
 _tdir = os.path.dirname(os.path.abspath(__file__))

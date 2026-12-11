@@ -85,6 +85,10 @@ def fable_mode(u, now):
     left = max((u["fable_reset"] - now).total_seconds() / 3600, 0)
     line = max(0.0, min(100.0, (168 - left) / 168 * 100))
     f = u["fable"]
+    try:   # owner 10 Dec t191u/t192u: no Fable pacing while the boost runs (use Fable as much as possible until 23:00); restore: hooks/pace.py.bak-20261210-1240-t191
+        _bu = datetime.datetime.fromisoformat((json.load(open(SETTINGS)).get("boost") or {}).get("until", "")).timestamp()
+        if _bu > now.timestamp(): return "all", f"fable {f}% (boost active: Fable not paced) -> all"
+    except Exception: pass
     if f >= 100: mode = "all"                                    # at the limit the runner's Fable pause and P4 hold take over
     elif left > 24 and f >= 100 - FABLE_RESERVE: mode = "priority"
     elif f > line + FABLE_AHEAD: mode = "priority"
@@ -108,6 +112,13 @@ def main():
         json.dump(st, open(STATE, "w"))
 
     hours_left = max((u["reset"] - now).total_seconds() / 3600, 0.25)
+    # owner 10 Dec t179u/t189u (Charlie): while a boost is active the goal is to use the allowance by the boost end (23:00), not
+    # by the weekly reset; measuring against the reset made the pacer cut the lanes from 10 to 3 (burn looked "too fast").
+    try:
+        _b = (json.load(open(SETTINGS)).get("boost") or {}).get("until", "")
+        _bu = datetime.datetime.fromisoformat(_b).timestamp()
+        if _bu > now.timestamp(): hours_left = max(min(hours_left, (_bu - now.timestamp()) / 3600), 0.25)
+    except Exception: pass
     need = max(100 - u["week"], 0) / hours_left
     # burn since the last lane change only (so a cut is judged on the new lane count), over at least 60 minutes
     last = st.get("last_change", 0)
@@ -130,9 +141,11 @@ def main():
     slots = int(key_holder.get("claude_slots", s.get("claude_slots", 5)))
     new = slots
     why = f"week {u['week']}%, 5h {u['session']}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)")
+    # owner t220 (Charlie 11 Dec 13:50): lane floor set by the owner; the pacer never cuts below settings.pace_min_slots
+    floor = max(MIN_SLOTS, int(s.get("pace_min_slots", MIN_SLOTS)))
     if too_fast or too_slow:
         target = round(slots * need / max(rate, 0.25))          # proportional: lanes x needed / actual burn
-        target = max(MIN_SLOTS, target, slots - 3) if target < slots else min(MAX_SLOTS, slots + 3, target)   # at most 3 lanes per step
+        target = max(floor, target, slots - 3) if target < slots else min(MAX_SLOTS, slots + 3, target)   # at most 3 lanes per step
         if target > slots and (u["session"] or 0) >= 90: target = slots   # the 5-hour window is nearly used: adding lanes would only queue
         new = target
     changed = new != slots
