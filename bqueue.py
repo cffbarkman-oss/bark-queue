@@ -1522,8 +1522,9 @@ def _pr_head(url):
     try: return str((pr_info(url) or {}).get("headRefOid") or "")
     except subprocess.TimeoutExpired: return ""
 def fable_rereview_done(id, url):
-    """A fable_only item on the same PR finished clean (the P4 extra Fable review)."""
-    return any(fable_only(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
+    """A P4 re-review row (settings.fable_only, rev-fable-*) on the same PR finished clean, whatever model ran it: with
+    review_same_model on, a rev-fable row the owner moved to Opus (9 Dec 23:26 R7) is not fable_only but still counts."""
+    return any(p4_rereview(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
 def review_same_model():
     """Owner 9 Dec 22:28 R2 (and 23:26 R7): settings.review_same_model = true turns M10's automatic extra Fable review off.
     Only that switch is read here; the rest of the R2 routing lives on its own branch. False (the default) = the M10 Fable seat
