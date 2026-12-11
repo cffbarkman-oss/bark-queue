@@ -24,12 +24,18 @@ def load_json(name, default):
         return json.load(open(P(name)))
     except Exception:
         return default
-SETTINGS = {"max_parallel": 3, "brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds": 120,
+DEFAULT_SETTINGS = {"max_parallel": 3, "brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds": 120,
             "wait_for_processes": ["review-fixes/run.sh"], "overlap_ignore_prs": [], "overlap_ignore_by_item": {}, "max_fix_rounds": 2,
             "rate_limit_max_retries": 8, "agent_timeout_min": 300,
             "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0, "opencode_usage_pause_pct": 90,
             "bloom_imported": False}   # true once bark-recon is imported into BLOOM main: BLOOM rows then need gate-11 subjects (import-04 F2)
-DEFAULT_SETTINGS = dict(SETTINGS)   # t221: defaults before settings.json (name used by bark-queue main / PR #6 tests)
+def env_settings():
+    """Overrides from the environment (tests and one-off runs); they win over settings.json on every reload."""
+    o = {}
+    if os.environ.get("BQ_MAX_PARALLEL"): o["max_parallel"] = int(os.environ["BQ_MAX_PARALLEL"])
+    if os.environ.get("BQ_POLL"): o["poll_seconds"] = o["gh_poll_seconds"] = int(os.environ["BQ_POLL"])
+    return o
+SETTINGS = dict(DEFAULT_SETTINGS)
 SETTINGS.update(load_json("settings.json", {}))
 BOOST_KEYS = ("claude_slots", "haiku_slots", "claude_max_load_per_cpu", "agent_cpus")
 EFFORT_BOOST_FILE = "/srv/bark-queue/effort-boost-until"
@@ -46,8 +52,17 @@ def boost_effort(model):
     e = (SETTINGS.get("boost") or {}).get("effort")
     return e if e and boost_until() and "haiku" not in str(model) else None
 def reload_settings():
-    """Re-read settings.json every loop so edits apply without a runner restart (glitch 2026-12-07: #10 ignore not picked up)."""
-    SETTINGS.update(load_json("settings.json", {}))
+    """Re-read settings.json every loop so edits apply without a runner restart (glitch 2026-12-07: #10 ignore not picked up).
+    rev-bq-07 bq7-006: the running settings are rebuilt from the defaults plus the file, so a key deleted from settings.json
+    (a boost the pacer ended, fable_pace, a hand edit) is gone after the next reload. An unreadable file keeps the last good copy.
+    Stale keys are dropped only after the new values are in, so other threads never see a default key missing."""
+    new = load_json("settings.json", None)
+    if not isinstance(new, dict):
+        log("settings.json unreadable or not an object; keeping the last good settings")
+    else:
+        fresh = dict(DEFAULT_SETTINGS); fresh.update(new); fresh.update(env_settings())
+        SETTINGS.update(fresh)
+        for k in [k for k in SETTINGS if k not in fresh]: SETTINGS.pop(k, None)
     u = boost_until()
     if u: SETTINGS.update({k: v for k, v in SETTINGS["boost"].items() if k in BOOST_KEYS})
     if DRY or HOME != "/home/bark/code/bark-queue": return
@@ -57,8 +72,7 @@ def reload_settings():
                 open(EFFORT_BOOST_FILE, "w").write(str(int(u)))
         elif os.path.exists(EFFORT_BOOST_FILE): os.remove(EFFORT_BOOST_FILE)
     except Exception as e: log(f"effort boost file: {str(e)[:120]}")
-if os.environ.get("BQ_MAX_PARALLEL"): SETTINGS["max_parallel"] = int(os.environ["BQ_MAX_PARALLEL"])
-if os.environ.get("BQ_POLL"): SETTINGS["poll_seconds"] = int(os.environ["BQ_POLL"]); SETTINGS["gh_poll_seconds"] = int(os.environ["BQ_POLL"])
+SETTINGS.update(env_settings())
 REPOS = load_json("repos.json", {})
 MODELS = load_json("models.json", {})
 
@@ -1145,8 +1159,8 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             log(f"{id}: API overloaded during {tag} (transient, not a usage limit); retrying in {wait_s} s ({overload_n})")
             time.sleep(wait_s); continue   # the session id stays: the retry resumes it
         overload_n = 0
-        if role == "review" and eff.get("fallback") == "fable" and not fable_standin() and not sget(id, "needs-fable-review") and \
-           (p4_money_areas(next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")) or p4_money_areas(",".join(pr_changed_files(id)))):
+        if role == "review" and eff.get("fallback") == "fable" and not fable_standin() and not sget(id, "needs-fable-review") and money_item(id):
+            # money_item fails closed: unknown changed files count as money (rev-bq-07 bq7-002)
             sset(id, "needs-fable-review", now_s())   # rev-bq-03 bq3-005: P4 hold until a Fable re-review is clean
             log(f"{id}: money-path review ran on opus while Fable is out; the PR stays in-progress until a Fable re-review (P4)")
         if is_limit_error(d, text, err_text, rc):
@@ -1427,45 +1441,124 @@ def parse_review(text):
     return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2] or 0)) if m else None
 
 MONEY_RE = re.compile(r"bqueue\.py|guard/|templates/|settings\.json|models\.json|wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
-P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity|txbuilder|signer|jupiter|\bswap|packages/solana/|frontier-solana|verify-chain|recovery|devnet|simulat|packages/quote/|packages/pnl/|money-", re.I)  # rev-bq-04 bq4-004 (+ quote/pnl and money review tests: bq5-001, owner 9 Dec M10): + txbuilder/signer, Jupiter swap, Solana ws/rpc, chain evidence, recovery, devnet
+P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity|txbuilder|signer|jupiter|\bswap|packages/solana/|frontier-solana|verify-chain|recovery|devnet|simulat|packages/quote/|packages/pnl/|money-"
+                   r"|orderentry|packages/bags/|packages/embedded/|packages/venues/|packages/frontier-|review-tests/decoders/|config/programs\.json|program-drift"
+                   r"|packages/cli/|packages/labels/|packages/market-intel/|packages/telemetry/", re.I)
+# rev-bq-04 bq4-004 (+ quote/pnl and money review tests: bq5-001, owner 9 Dec M10): + txbuilder/signer, Jupiter swap, Solana ws/rpc, chain evidence, recovery, devnet.
+# rev-bq-07 bq7-003: + the bark-recon trunk's order entry (signing guards), bags (swap programs), embedded wallets, venue adapters, every
+# frontier-* package, the decoder review tests, the program IDs they trust and the program drift check; and every trunk package whose
+# package.json description names orders, wallets, keys, fees, a curve, a ledger or settlement (cli, labels, market-intel, telemetry).
+# tests/test_bqueue.py checks the trunk packages against this list, so a new money package fails the probes until it is classified.
 def p4_money_areas(areas):
     """Owner 9 Dec P4: money, wallet, on-chain program or authority code (docs, gates and runner files excluded)."""
     return any(P4_RE.search(a) for a in str(areas or "").split(",") if a.strip() and not a.strip().startswith("docs/") and not a.strip().endswith(".md"))
 OWNER_OK_RE = re.compile(r"^owner 20\d\d-\d\d-\d\d\b")
-def money_item(id, areas=None):
+def money_item(id, areas=None, head=None):
     """Owner 9 Dec M10: the item changes money, wallet, on-chain or authority code, or the tests and review tests for them,
-    by its declared areas or by the files its PR really changes (a broad area can hide money paths)."""
+    by its declared areas or by the files its PR really changes (a broad area can hide money paths).
+    rev-bq-07 bq7-002 / bq6-003 / rf7-001: fails closed. When the PR's files cannot be read (gh error, timeout, list too long),
+    the item counts as money, so it gets the Fable seat or the P4 hold, never less."""
     if areas is None: areas = next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")
-    return p4_money_areas(areas) or p4_money_areas(",".join(pr_changed_files(id)))
+    if p4_money_areas(areas): return True
+    files = pr_changed_files(id, head)
+    if files is None:
+        log(f"{id}: P4: changed files unknown; treated as money (fail closed)"); return True
+    return p4_money_areas(",".join(files))
 def fable_pace_mode():
     """Owner 9 Dec M11: hooks/pace.py writes settings.fable_pace.mode. 'priority' = Fable is ahead of its line to the reset
     or inside the ~15% reserve: only P4 re-reviews (fable_only) and money/wallet/on-chain/authority items use Fable."""
     return str((SETTINGS.get("fable_pace") or {}).get("mode") or "all")
 def owner_ok(id):
-    """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule)."""
+    """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule).
+    queue-23 (owner t183u, 10 Dec 2026): it lifts the review-binding check and the P4/M10 Fable hold at label time, never CI."""
     return bool(OWNER_OK_RE.match((sget(id, "owner-approved") or "").strip()))
-def pr_changed_files(id):
-    """rev-bq-05 bq5-001: the files the item's PR really changes (a broad declared area can hide money paths). [] if unknown."""
+WAIVE_GATES_RE = re.compile(r"^[ \t]*waive-gates:[ \t]*(.*)$", re.M)
+def owner_waived_gates(id):
+    """queue-23 (owner t183u, 10 Dec 2026): the CI gates the owner waived for this item, from lines `waive-gates: <gate>[, <gate>]`
+    in state/<id>/owner-approved. Only under a dated owner decision (owner_ok); exact gate names, as check-all names them in the log."""
+    if not owner_ok(id): return set()
+    return {g.strip() for line in WAIVE_GATES_RE.findall(sget(id, "owner-approved") or "") for g in line.split(",") if g.strip()}
+def waiver_tag(waived):
+    """State-key suffix for a CI result worked out under owner waivers, so adding or removing a waiver never reuses an old result."""
+    return f"-w{zlib.crc32(','.join(sorted(waived)).encode()):08x}" if waived else ""
+PR_FILES_API_MAX = 3000   # GitHub lists at most 3,000 files of a PR; a list that long may be cut, so it counts as unknown
+_pr_files_cache = {}       # (pr url, head) -> (time, files); definite answers only
+def _pr_files_uncached(url):
+    """The PR's changed files, or None when unknown. `gh pr diff` refuses PRs over 300 files (HTTP 406); those are read from
+    the paginated files API instead (rev-bq-07 bq7-002)."""
+    try: r = sh(["gh", "pr", "diff", url, "--name-only"], timeout=120)
+    except subprocess.TimeoutExpired: log(f"P4: gh pr diff timed out for {url}; changed files unknown"); return None
+    if r.returncode == 0: return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
+    err = (r.stderr or "") + (r.stdout or "")
+    if not re.search(r"HTTP 406|too_large|maximum number of files|diff exceeded", err, re.I):
+        log(f"P4: gh pr diff failed for {url}: {err.strip()[:160]}; changed files unknown"); return None
+    m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)", url)
+    if not m: return None
+    try: a = sh(["gh", "api", "--paginate", f"repos/{m.group(1)}/pulls/{m.group(2)}/files?per_page=100", "--jq", ".[].filename"], timeout=300)
+    except subprocess.TimeoutExpired: log(f"P4: files API timed out for {url}; changed files unknown"); return None
+    if a.returncode != 0: log(f"P4: files API failed for {url}: {(a.stderr or '').strip()[:160]}; changed files unknown"); return None
+    files = [x.strip() for x in (a.stdout or "").splitlines() if x.strip()]
+    if not files or len(files) >= PR_FILES_API_MAX:
+        log(f"P4: files API gave {len(files)} files for {url}; changed files unknown"); return None
+    return files
+def pr_changed_files(id, head=None):
+    """rev-bq-05 bq5-001: the files the item's PR really changes (a broad declared area can hide money paths).
+    [] when the item has no PR yet; None when unknown (gh error, timeout, list too long, GitHub not at `head`). Every caller treats None as money
+    (rev-bq-07 bq7-002, bq6-003, rf7-001: fail closed). A definite answer is cached for the run, per PR head: `head` (the
+    label step passes the PR head), else the runner's last push, so a fix push makes the next call read the files again (rf7-003)."""
     url = sget(id, "pr")
     if not url or DRY: return []
-    r = sh(["gh", "pr", "diff", url, "--name-only"], timeout=120)
-    return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()] if r.returncode == 0 else []
+    head = head or sget(id, "pushed-sha") or ""
+    c = _pr_files_cache.get((url, head))
+    if c and (head or time.time() - c[0] < SETTINGS["gh_poll_seconds"]): return list(c[1])
+    if not head:
+        files = _pr_files_uncached(url)
+        if files is not None: _pr_files_cache[(url, head)] = (time.time(), files)
+        return files
+    # queue-22 review: `gh pr diff` lists the files at whatever head GitHub has for the PR right now, which can still be the old
+    # head just after a push. The list counts (and is cached under `head`) only when GitHub reports `head` before and after the read.
+    for n in range(PR_HEAD_TRIES):
+        if n: time.sleep(PR_HEAD_WAIT)
+        if _pr_head(url) != head: continue
+        files = _pr_files_uncached(url)
+        if files is None: return None
+        if _pr_head(url) == head:
+            _pr_files_cache[(url, head)] = (time.time(), files); return list(files)
+    log(f"P4: {url} is not at head {head[:12]} on GitHub yet; changed files unknown"); return None
+PR_HEAD_TRIES, PR_HEAD_WAIT = 3, 5   # GitHub usually shows a push within seconds
+def _pr_head(url):
+    """The PR's head commit as GitHub reports it, or "" when unknown."""
+    try: return str((pr_info(url) or {}).get("headRefOid") or "")
+    except subprocess.TimeoutExpired: return ""
 def fable_rereview_done(id, url):
     """A fable_only item on the same PR finished clean (the P4 extra Fable review)."""
-    return any(p4_rereview(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
+    return any(fable_only(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
+def review_same_model():
+    """Owner 9 Dec 22:28 R2 (and 23:26 R7): settings.review_same_model = true turns M10's automatic extra Fable review off.
+    Only that switch is read here; the rest of the R2 routing lives on its own branch. False (the default) = the M10 Fable seat
+    is on and fails closed."""
+    return bool(SETTINGS.get("review_same_model"))
+def fable_standin():
+    """Owner 9 Dec 21:45 / 23:26 R7: while the Fable allowance is out, an Opus 5.5 high run of a Fable seat counts as the
+    Fable review. settings.opus_for_fable_while_out = true turns it on; it ends by itself when the Fable pause ends."""
+    return bool(SETTINGS.get("opus_for_fable_while_out")) and time.time() < pause_until("fable")
+def m10_seat_on():
+    """The M10 Fable seat applies (owner 9 Dec M10), unless the owner turned it off (R2 review_same_model)."""
+    return not review_same_model()
 def reviewers_for(it, runner):
     """Fresh reviewers, in order. Claude items: the same Claude model. OpenCode items: Gemini Argon (go-review); if the item
-    touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus)."""
+    touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus).
+    second_review and the M10 Fable seat apply to every runner, OpenCode included (rev-bq-07 bq7-001)."""
     if runner["runner"] == "opencode":
         revs = [resolve_model(runner.get("review", "go-review")) or resolve_model("opus")]
-        if it["model"] == "fable" or MONEY_RE.search(it["areas"] + " " + it["title"]):
+        if it["model"] == "fable" or MONEY_RE.search(it["areas"] + " " + it["title"]) or money_item(it["id"], it["areas"]):
             op = resolve_model("opus")
             if op and op.get("model") != revs[0].get("model"): revs.append(op)
-        return revs
-    revs = [resolve_model(runner.get("review", "opus")) or resolve_model("opus")]
-    if runner.get("pool") == "haiku" and MONEY_RE.search(it["areas"] + " " + it["title"]):
-        revs.append(resolve_model("opus"))   # Haiku items on money/wallet/on-chain/auth/runner paths: extra Opus review (same rule as OpenCode, 8 Dec 19:10)
-    # CRITICAL Claude items get a second, different-model reviewer (owner 6 Dec #17 B, 8 Dec G10/N5/R6): settings.second_review = {id glob: model key}
+    else:
+        revs = [resolve_model(runner.get("review", "opus")) or resolve_model("opus")]
+        if runner.get("pool") == "haiku" and MONEY_RE.search(it["areas"] + " " + it["title"]):
+            revs.append(resolve_model("opus"))   # Haiku items on money/wallet/on-chain/auth/runner paths: extra Opus review (same rule as OpenCode, 8 Dec 19:10)
+    # CRITICAL items get a second, different-model reviewer (owner 6 Dec #17 B, 8 Dec G10/N5/R6): settings.second_review = {id glob: model key}
     for pat, key in SETTINGS.get("second_review", {}).items():
         if fnmatch.fnmatch(it["id"], pat):
             if review_same_model():
@@ -1475,15 +1568,24 @@ def reviewers_for(it, runner):
             if x and x.get("model") == revs[0].get("model"): x = resolve_model("fable" if "opus" in str(x.get("model")) else "opus")
             if x: revs.append(x)
             break
-    if review_same_model():
-        return revs   # owner 9 Dec 22:28 replaces M10's extra Fable review: Fable-built items already get Fable; others keep their own model
-    if not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
-        if time.time() < pause_until("fable") and not fable_standin():   # Fable is out: an Opus stand-in would not count, so hold for a rev-fable row instead
+    if m10_seat_on() and not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
+        if time.time() < pause_until("fable") and not fable_standin():   # Fable is out and no stand-in counts: hold for a rev-fable row instead
             if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
         else:
             fx = resolve_model("fable")
             if fx: revs.append(fx)   # owner 9 Dec M10: every money/wallet/on-chain/authority PR gets one Fable review, whatever its routing
     return revs
+def fable_seat_counts(eff):
+    """The review an agent call really ran fills the M10 Fable seat: it ran on Fable, or on the Opus stand-in while the owner's
+    stand-in rule is on (R7). A run moved to Opus by M11 pacing ('fable-pace') does not count."""
+    if "fable" in str(eff.get("model")) and not eff.get("fallback"): return True
+    return eff.get("fallback") == "fable" and fable_standin()
+def fable_seat_reviewed(id, url, head):
+    """rev-bq-07 bq7-005: a clean review that filled the Fable seat saw exactly this PR head (this item, or another item on the
+    same PR such as its rev-fable row). state/<id>/fable-reviewed-sha is written by the review loop."""
+    if not head: return False
+    if sget(id, "fable-reviewed-sha") == head: return True
+    return any(x["id"] != id and sget(x["id"], "pr") == url and sget(x["id"], "fable-reviewed-sha") == head for x in parse_tsv(QUEUE_TSV))
 def reviewer_for(it, runner): return reviewers_for(it, runner)[0]
 
 def run_research(it, base, wt, runner, item_prompt, research_t, resume):
@@ -1570,7 +1672,9 @@ def _run_item(it):
     try: sync_merge_label(id)
     except Exception as e: log(f"{id}: merge-label sync failed: {str(e)[:200]}")
     # review + up to N fix rounds (fresh sessions; reviewer on claude per runner['review'])
-    rev_runners = reviewers_for(it, runner)
+    # rev-bq-07 rf7-003: the reviewer set (and the M10 money decision) is recomputed at every review round, so a fix push that adds
+    # money files gets the Fable seat or the P4 hold on its re-review
+    rev_runners = []
     rounds = SETTINGS["max_fix_rounds"]; verdict = None; last_review = ""
     # a restart continues at the round it was in instead of starting again at round 0 with fresh fix rounds (rev-bq-01 bq1-012)
     start_rnd = 0; pend = None
@@ -1587,8 +1691,10 @@ def _run_item(it):
             text = pend.get("text", ""); verdict = tuple(pend.get("verdict", (1, 0, 0))); before = pend.get("before"); last_review = text
             blocking, high, owner_dec = verdict
         else:
-            texts = []; verdicts = []
-            sset(id, "reviewed-sha", ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip())   # rev-bq-04 bq1-002 (c)
+            texts = []; verdicts = []; seat_ok = False
+            rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
+            sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
+            rev_runners = reviewers_for(it, runner)
             for ri, rev_runner in enumerate(rev_runners):
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
                 v = None; text = ""; rtags = []
@@ -1599,6 +1705,7 @@ def _run_item(it):
                     ok, text = run_agent(id, "review", rev_runner, wt, prompt, rtags[-1], resume_note)
                     v = parse_review(text) if ok else None
                     if v: break
+                if v and fable_seat_counts(LAST_EFF.get(id) or {}): seat_ok = True   # bq7-005: this review filled the M10 Fable seat
                 os.makedirs(REVIEWS, exist_ok=True)
                 rf = P("reviews", f"{id}.round{rnd}" + ("" if ri == 0 else f".r{ri+1}") + ".md")
                 hdr = (f"**Fresh-session review, round {rnd}" + ("" if len(rev_runners) == 1 else f", reviewer {ri+1} of {len(rev_runners)}") +
@@ -1616,6 +1723,7 @@ def _run_item(it):
             verdict = tuple(sum(v[k] for v in verdicts) for k in range(3))  # combined: every reviewer must be clean
             blocking, high, owner_dec = verdict
             if blocking == 0 and high == 0 and owner_dec == 0:
+                if seat_ok and re.fullmatch(r"[0-9a-f]{40}", rsha): sset(id, "fable-reviewed-sha", rsha)   # read by the label step (bq7-005)
                 setstatus(id, "done", f"clean after review round {rnd}"); return
             if blocking == 0 and owner_dec > 0:  # only Charlie can clear these; a fix round cannot (glitch 2026-12-08: rf-venue-quotes burned 2 rounds)
                 setstatus(id, "done-blocked", f"needs Charlie's decision on {owner_dec} item(s) (scope/gate/waiver; see the round-{rnd} review comment); no fix round run"
@@ -1677,16 +1785,21 @@ def unknown_red_lines(gate, text):
     if not lines: return [f"{gate}: no error lines found in the log to compare with the trunk"]
     return [f"{gate}: new red line not on the trunk: {l[:160]}" for l in lines if l not in known]
 def ci_unexpected_failures(id, url, head):
-    """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates).
-    [] = CI fine; None = no conclusive result yet (no checks, one pending, a gh error, or the later gates still being verified).
-    Cached per head commit only when conclusive. 9 Dec 2026: #57 was labeled ready-to-merge while gate 11 failed on its commits.
+    """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates) and the gates the
+    owner waived for this item (owner_waived_gates).
+    [] = CI fine; None = no conclusive result yet (no checks, one pending, a gh error, no head, or the later gates still being verified).
+    Cached per head commit (and waiver set) only when conclusive. 9 Dec 2026: #57 was labeled ready-to-merge while gate 11 failed on its commits.
     rev-bq-03 bq3-002: pending/empty/gh-error never count as green; a cancelled check needs attention (not cached).
     rev-bq-03 bq3-001: check-all stops at the first red gate, so a known red gate hides every later one; the later gates are
-    then run locally at the same head (verify_later_gates) and must pass."""
-    if not head: return []
-    cached = sget(id, f"ci-{head[:12]}")
+    then run locally at the same head (verify_later_gates) and must pass.
+    queue-23 (owner t183u, 10 Dec 2026): a waived gate is masked the same way (so the later gates must still pass), but only on a
+    plain job failure (state FAILURE) that names it; a job with no gate name, a cancel, a timeout or a runner error is never waived."""
+    if not head: return None   # queue-23: no head to read CI on is inconclusive, never green
+    waived = owner_waived_gates(id)
+    key = f"ci-{head[:12]}" + waiver_tag(waived)
+    cached = sget(id, key)
     if cached is not None: return [x for x in cached.split("|") if x]
-    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link"], timeout=60)
+    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link,state"], timeout=60)
     if r.returncode not in (0, 8): return None   # 8 = some checks failed or pending; anything else is a gh error
     try: checks = json.loads(r.stdout)
     except Exception: return None
@@ -1708,7 +1821,7 @@ def ci_unexpected_failures(id, url, head):
             log(f"{id}: CI check '{c.get('name')}' failed in run {rid} but passed in another run; re-ran the failed jobs once ({'ok' if rr and rr.returncode == 0 else 'rerun failed'})")
     if reran: return None
     known = set(SETTINGS.get("known_trunk_red_gates", []))
-    bad, masked, transient = [], [], False
+    bad, masked, transient, jobs = [], [], False, []
     for c in checks:
         if c.get("bucket") == "cancel":
             bad.append(f"{c['name']}: cancelled (re-run it)"); transient = True; continue
@@ -1720,17 +1833,19 @@ def ci_unexpected_failures(id, url, head):
             lg = sh(["gh", "api", "--allow-escape-sequences", f"repos/{m.group(1)}/actions/jobs/{m.group(2)}/logs"], timeout=120)
             if lg.returncode != 0: return None   # log not readable now: inconclusive, try again later
             names = [n.strip() for x in GATE_FAILED_RE.findall(lg.stdout or "") for n in x.split(",") if n.strip()]
-        unknown = [n for n in names if n not in known]
-        newlines = [x for n in names if n in known for x in unknown_red_lines(n, lg.stdout)] if m else []
+        wv = waived if c.get("state") == "FAILURE" else set()   # queue-23: a timed-out, errored or startup-failed job is never waived
+        unknown = [n for n in names if n not in known and n not in wv]
+        newlines = [x for n in names if n in known and n not in wv for x in unknown_red_lines(n, lg.stdout)] if m else []
         if newlines: bad += [f"{c['name']}: {x}" for x in newlines] + [f"{c['name']}: {n}" for n in unknown]; continue
-        if names and not unknown: masked += names
+        if names and not unknown: masked += names; jobs.append(sorted(set(names)))
         bad += [f"{c['name']}: {n}" for n in unknown] if names else [c["name"]]
     bad = sorted(set(bad))
     if not bad and masked:
-        later = verify_later_gates(id, head, sorted(set(masked)))
+        # queue-23: with waivers, failed jobs can stop at different masked gates; then each job's own stop counts (later_gates_from)
+        later = verify_later_gates(id, head, sorted(set(masked)), jobs if len({tuple(j) for j in jobs}) > 1 else None)
         if later is None: return None
         bad = later
-    if not transient: sset(id, f"ci-{head[:12]}", "|".join(bad))
+    if not transient: sset(id, key, "|".join(bad))
     return bad
 _verify = {}
 NODE24 = "/usr/local/lib/bark-node24/bin/node"   # copy of CI's Node 24 tool (bark-recon CI runs Node 22 and 24); /srv is hidden in the sandbox
@@ -1754,9 +1869,24 @@ def later_gates_failures(o, rc, nxt):
         f = re.match(r"^failed: (.+)$", ln.strip())
         if f: out.append(f"local check-all --from {nxt} ({leg}): {f.group(1)}")
     return "|".join(out) or f"local check-all --from {nxt} ({leg}): setup or run failed rc={rc}"
-def verify_later_gates(id, head, stopped_at):
-    """CI stopped at a known red gate: run `check-all.mjs --from <next gate>` in the item worktree at the same head, one at a time,
-    in the background. Returns None while running or not possible yet, else the list of failures ([] = all later gates pass)."""
+def later_gates_from(order, stopped_at, jobs=None):
+    """The gate the local later-gates run starts at: "" when no gate follows, None when the stop cannot be placed in `order`.
+    check-all stops at its first red gate, so on a failed job every gate after its stop is unverified. One failed job, or jobs that
+    all stopped at the same gates: after the last masked gate (bq3-001). queue-23: owner waivers can make failed jobs stop at
+    different masked gates (`jobs`, one name list per job); then the run starts after the earliest job's stop, so no job's
+    unverified gates are skipped, even if that re-runs a masked gate (a failure there blocks: fail closed)."""
+    idx = [order.index(g) for g in stopped_at if g in order]
+    if not idx: return None
+    stop = max(idx)
+    for j in jobs or []:
+        ji = [order.index(g) for g in j if g in order]
+        if not ji: return None
+        stop = min(stop, max(ji))
+    return order[stop + 1] if stop + 1 < len(order) else ""
+def verify_later_gates(id, head, stopped_at, jobs=None):
+    """CI stopped at a known red (or owner-waived) gate: run `check-all.mjs --from <next gate>` in the item worktree at the same head,
+    one at a time, in the background. `jobs`: the masked names per failed job when they differ (later_gates_from).
+    Returns None while running or not possible yet, else the list of failures ([] = all later gates pass)."""
     key = f"later-gates-{head[:12]}"
     res = sget(id, key)
     if res is not None: return [x for x in res.split("|") if x]
@@ -1768,15 +1898,21 @@ def verify_later_gates(id, head, stopped_at):
     if untracked: return [f"later gates not verified: untracked files in the item worktree ({untracked.splitlines()[0][3:80]}); CI would not see them (bq4-003)"]
     try: order = re.findall(r'^\s*\["([^"]+)",\s*\[', open(os.path.join(wt, "scripts", "check-all.mjs"), encoding="utf-8").read(), re.M)
     except Exception: return ["later gates not verified: scripts/check-all.mjs not readable"]
-    idx = [order.index(g) for g in stopped_at if g in order]
-    if not idx: return [f"later gates not verified: {', '.join(stopped_at)} not in check-all.mjs"]
-    if max(idx) + 1 >= len(order): sset(id, key, ""); return []
-    nxt = order[max(idx) + 1]
+    nxt = later_gates_from(order, stopped_at, jobs)
+    if nxt is None: return [f"later gates not verified: {', '.join(stopped_at)} not in check-all.mjs"]
+    if not nxt: sset(id, key, ""); return []
     if not os.access(NODE24, os.X_OK): return [f"later gates not verified: Node 24 not found at {NODE24} (bq4-003)"]
     url = sget(id, "pr") or ""
     br = sh(["gh", "pr", "view", url, "--json", "baseRefOid", "-q", ".baseRefOid"], timeout=60) if url else None
     base = (br.stdout.strip() if br and br.returncode == 0 else "")
     if not re.fullmatch(r"[0-9a-f]{40}", base): return None   # PR base unknown right now: inconclusive, try again later
+    # rev-bq-06 bq4-003 guard (ii) / bq6-002: CI tests GitHub's merge of the head into its base, this run tests the head. They are the
+    # same tree only when the head already contains its base; otherwise no local pass. Conclusive: the CI step keeps it for this
+    # head, so the PR stays needs-attention until the branch is updated (a new head).
+    if git(wt, "cat-file", "-e", base + "^{commit}").returncode != 0: git(wt, "fetch", "-q", "origin")
+    anc = git(wt, "merge-base", "--is-ancestor", base, head).returncode
+    if anc == 1: return [f"later gates not verified: head {head[:8]} does not contain its PR base {base[:8]}; update the branch (bq4-003)"]
+    if anc != 0: return None   # base commit not readable here yet: inconclusive, try again later
     def work():
         log(f"{id}: CI stopped at the known red gate ({', '.join(stopped_at)}); running the later gates locally from '{nxt}' at {head[:8]} on Node 22 and 24 with PR base {base[:8]} (bq3-001, bq4-003)")
         tmp = f"/tmp/bq-{id}"; os.makedirs(tmp, exist_ok=True)
@@ -1800,6 +1936,13 @@ def verify_later_gates(id, head, stopped_at):
                 except Exception: pass
                 if secret_sweep(id, [lg]): secret_block_if_hit(id)   # queue-08: this log is written after the item ended
         except Exception as e: out = f"local check-all --from {nxt}: {e}"
+        # rev-bq-06 bq4-003 guard (i): the worktree must still be exactly `head`, clean, with no untracked files, after the run;
+        # otherwise the result is about some other tree and is discarded (the next label sync checks again)
+        now_head = git(wt, "rev-parse", "HEAD").stdout.strip()
+        changed = now_head != head or is_dirty(wt) or bool(git(wt, "status", "--porcelain", "--untracked-files=normal").stdout.strip())
+        if changed:
+            log(f"{id}: later gates at {head[:8]}: the worktree changed during the run (HEAD now {now_head[:8]}, or files changed); result discarded (bq4-003)")
+            return
         sset(id, key, out)
         log(f"{id}: later gates from '{nxt}' at {head[:8]}: {'all pass' if not out else out[:200]}")
     th = threading.Thread(target=work, daemon=True); _verify[id] = th; th.start()
@@ -1813,7 +1956,8 @@ def sync_merge_label(id, want=None):
     st = status(id) or "queued"
     note = sget(id, "note") or ""
     if not want and st in ("done", "done-blocked"):
-        # owner-approved lifts anything. cleared (T3's note) never lifts an item that waits on Charlie's decision (rev-bq-01 bq1-001).
+        # owner-approved lifts any blocked status (CI on the head is still read below, queue-23). cleared (T3's note) never lifts an item
+        # that waits on Charlie's decision (rev-bq-01 bq1-001).
         if owner_ok(id) or (sget(id, "cleared") and not OWNER_NOTE_RE.search(note)): want = "ready-to-merge"
     want = want or merge_signal_for(st, note)
     secret_hit = os.path.lexists(P("state", id, "secret-hit"))
@@ -1841,7 +1985,8 @@ def sync_merge_label(id, want=None):
             if r.returncode == 0: log(f"{id}: on-hold: PR returned to draft {url}")
         return "on-hold"
     head = info.get("headRefOid") or ""
-    if want == "ready-to-merge" and head and not owner_ok(id):
+    owner = owner_ok(id)   # queue-23 (owner t183u, 10 Dec 2026): an approval lifts the review-binding check and the P4/M10 Fable hold below, never CI
+    if want == "ready-to-merge" and head and not owner:
         # rev-bq-04 bq1-002 (c): the green label needs the PR head to be the commit the last clean review saw, checked before CI
         # (CI can turn green an hour after the review). Fallback before the label is bound: the runner's own last push.
         rs = sget(id, "reviewed-sha") or ("" if sget(id, "ready-sha") else sget(id, "pushed-sha")) or ""
@@ -1852,28 +1997,48 @@ def sync_merge_label(id, want=None):
                 sset(id, "attention-reason", f"reviewed-{head}"); sset(id, "note", f"{why}: needs a fresh review before merge (T3 deletes state/{id}/reviewed-sha after re-checking)")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    if want == "ready-to-merge" and sget(id, "needs-fable-review") and not owner_ok(id) and not fable_rereview_done(id, url):
+    if want == "ready-to-merge" and sget(id, "needs-fable-review") and not owner and not fable_rereview_done(id, url):
         want = "in-progress"   # owner 9 Dec P4 / rev-bq-03 bq3-005: queue rev-fable-<id> (fable_only, adopts this PR) after the Fable reset
         if not str(note).startswith("P4:"): sset(id, "note", "P4: review clean on opus during the Fable fallback; waits for the extra Fable review after the reset (queue rev-fable-" + id[:38] + ")")
-    if want == "ready-to-merge" and head and not owner_ok(id):
+    if want == "ready-to-merge" and head and not owner and m10_seat_on() and money_item(id, head=head) and not fable_seat_reviewed(id, url, head):
+        # rev-bq-07 bq7-005: M10 again at label time, by the files at this head (unknown files count as money): a money PR goes green
+        # only after a clean review that filled the Fable seat saw this exact head. Re-checked on every label sync, so a fix push
+        # that adds money files needs that review again (rf7-003).
+        want = "in-progress"
+        if not str(sget(id, "note") or "").startswith("P4/M10:"):
+            sset(id, "note", f"P4/M10: money PR with no clean Fable-seat review at head {head[:8]}; waits for one (queue rev-fable-{id[:38]}, or a dated owner decision)")
+    seen = sget(id, "ready-sha")
+    if want == "ready-to-merge" and head and owner and not seen:
+        # queue-23 review: an owner approval skips the reviewed-sha check, so it is bound to the PR head at the first label sync after it,
+        # before CI is read (where the label used to be given at once). Otherwise a push made while CI at the approved head is pending or
+        # red would go green unreviewed once its own CI passed. Non-owner items get ready-sha with the label, as before.
+        sset(id, "ready-sha", head); seen = head
+    if want == "ready-to-merge" and head and seen and seen != head:
+        # the green label is bound to the commit it was given for; later pushes need a fresh look (bq1-002). T3 deletes state/<id>/ready-sha after re-checking.
+        # queue-23: checked before CI is read and for owner-approved items too, so a push after the label or the approval needs a fresh look at once;
+        # after T3's re-check, CI on the new head decides.
+        want = "needs-attention"
+        if sget(id, "attention-reason") != head:
+            sset(id, "attention-reason", head); sset(id, "note", f"new commits since the review or approval (was {seen[:8]}, now {head[:8]}): needs a fresh review before merge")
+            try: os.remove(os.path.join(sdir(id), "attention-commented"))
+            except Exception: pass
+    if want == "ready-to-merge":
+        # queue-23 (owner t183u, 10 Dec 2026; bark-recon #67 was merged on this label while its gates jobs had failed at its head): CI on the
+        # current head is read for every item, owner-approved or not. An approval waives review findings or the gates it names, never CI.
         bad = ci_unexpected_failures(id, url, head)
         if bad is None: want = "in-progress"
         elif bad:
             want = "needs-attention"
-            if sget(id, "attention-reason") != f"ci-{head}":
-                sset(id, "attention-reason", f"ci-{head}"); sset(id, "note", f"review clean but CI fails beyond the known trunk line: {'; '.join(bad)[:200]}")
+            waived = owner_waived_gates(id)
+            if sget(id, "attention-reason") != f"ci-{head}" + waiver_tag(waived):
+                sset(id, "attention-reason", f"ci-{head}" + waiver_tag(waived))
+                why = "review clean but CI fails beyond the known trunk line"
+                if owner: why = (f"owner-approved, but CI on {head[:8]} fails beyond the known trunk line"
+                                 + (f" and the waived gates ({', '.join(sorted(waived))})" if waived else "") + " (an approval never stands in for CI)")
+                sset(id, "note", f"{why}: {'; '.join(bad)[:200]}")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    if want == "ready-to-merge" and head:
-        # the green label is bound to the commit it was given for; later pushes need a fresh look (bq1-002). T3 deletes state/<id>/ready-sha after re-checking.
-        seen = sget(id, "ready-sha")
-        if not seen: sset(id, "ready-sha", head)
-        elif seen != head:
-            want = "needs-attention"
-            if sget(id, "attention-reason") != head:
-                sset(id, "attention-reason", head); sset(id, "note", f"new commits since the review or approval (was {seen[:8]}, now {head[:8]}): needs a fresh review before merge")
-                try: os.remove(os.path.join(sdir(id), "attention-commented"))
-                except Exception: pass
+    if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # non-owner items: bound only when the green label is really given
     cmd = ["gh", "pr", "edit", url]
     if want not in have: cmd += ["--add-label", want]
     for other in MERGE_LABELS:
