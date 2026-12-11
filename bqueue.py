@@ -208,13 +208,18 @@ def ss_scan(text):
                     if kind == "base58" and SS_HEX64.fullmatch(c): continue
                     if kind == "api-prefix" and c[:3].lower() == "bk_" and SS_BARK_FIXTURE.fullmatch(c[3:]): continue
                     hits.append((pos + m.start(), pos + m.end(), kind))
+            bt_pos = bt_n = 0   # backticks in body[:bt_pos], counted on demand so the line is walked once (not once per match)
             for m in SS_ASSIGN.finditer(body):
                 # `x = load_key(...)` or `x = secrets[name]`: an unquoted value that runs into an opener is a call or an index
                 if m.group(5) is not None and body[m.end():m.end() + 1] in ("(", "[", "{"): continue
                 g = 4 if m.group(4) is not None else 5
                 # Markdown prose about credentials (`PASSWORD=` and then text up to the next code span): after an odd number of
                 # backticks on the line, the backtick behind `=` closes a code span; it does not open a quoted value
-                if g == 4 and m.group(3) == "`" and body.count("`", 0, m.start(3)) % 2 == 1: continue
+                if g == 4 and m.group(3) == "`":
+                    q = m.start(3)
+                    if q < bt_pos: bt_pos = bt_n = 0   # never expected (finditer matches only move forward); stay exact anyway
+                    bt_n += body.count("`", bt_pos, q); bt_pos = q
+                    if bt_n % 2 == 1: continue
                 name, value, span = m.group(2), m.group(g) or "", (pos + m.start(g), pos + m.end(g))
                 if SS_B58_NAME.search(name) and not SS_PUB_NAME.fullmatch(name) and SS_B58_SHORT.fullmatch(value): hits.append(span + ("base58-key",))
                 if SS_CRED_NAME.search(_ss_camel(name)) and _ss_literal(value, g == 4): hits.append(span + ("credential-assignment",))
