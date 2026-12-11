@@ -732,6 +732,190 @@ check("live-reconcile: and with review_same_model off", bq.fable_rereview_done("
 bq.setstatus("rev-fable-lr", "reviewing")
 check("live-reconcile: an unfinished P4 re-review does not clear it", not bq.fable_rereview_done("lr-impl", _LRU))
 bq.parse_tsv, bq.resolve_model = _lr[0], _lr[1]; bq.SETTINGS.clear(); bq.SETTINGS.update(_lr[2])
+# --- queue-10: trunk baseline, computed once per trunk SHA and published read-only (no network: local git, local commands) ---
+_tbs = (bq.sh, bq.tb_repo_path, bq.tb_worktree, bq.tb_run_step, bq._tb_write, bq.DRY, bq._IS_RUNNER[0], dict(bq.SETTINGS), dict(bq.REPOS))
+bq.sh = _real_sh
+_tbr = tempfile.mkdtemp(prefix="bqtb-"); _tbroot = os.path.join(_tbr, "baseline")
+bq.SETTINGS["trunk_baseline"] = {"root": _tbroot}
+_c = bq.tb_cfg()
+check("queue-10 defaults: on, BLOOM (t226 single trunk), keep 20, setup is npm ci + build", _c["enabled"] and _c["repos"] == ["BLOOM"] and _c["keep"] == 20
+      and _c["setup"] == "npm ci --no-audit --no-fund && npm run build")
+check("queue-10 default root is /srv/bark-queue/baseline", bq.TB_ROOT == "/srv/bark-queue/baseline")
+for _off in (False, "false", "off", 0):
+    bq.SETTINGS["trunk_baseline"] = {"root": _tbroot, "enabled": _off}
+    check(f"queue-10 trunk_baseline.enabled={_off!r} switches it off", not bq.tb_cfg()["enabled"])
+bq.SETTINGS["trunk_baseline"] = {"root": _tbroot, "enabled": False}; bq._IS_RUNNER[0] = True; bq.DRY = False; bq._tb["last"] = 0
+check("queue-10 switched off: the runner loop starts no baseline", bq.trunk_baseline_tick() is False and bq._tb["thread"] is None)
+bq.SETTINGS["trunk_baseline"] = {"root": _tbroot}; bq.DRY = True
+check("queue-10 dry runs start no baseline", bq.trunk_baseline_tick() is False)
+bq.DRY = False
+_S1 = "1" * 40
+check("queue-10 path layout <root>/<repo>/<sha>", bq.tb_dir("bark-recon", _S1) == os.path.join(_tbroot, "bark-recon", _S1))
+for _bad in (("bark-recon", "abc"), ("../x", _S1), ("bark-recon", "A" * 40), ("", _S1), (".git", _S1)):
+    try: bq.tb_dir(*_bad); _ok = False
+    except ValueError: _ok = True
+    check(f"queue-10 tb_dir refuses {_bad!r}", _ok)
+# done is written last: when any other file is written `done` is absent, and when `done` is written every other file is there
+_order = []
+def _rec_write(d, name, text):
+    _order.append((name, os.path.exists(os.path.join(d, "done")), sorted(f for f in os.listdir(d) if not f.startswith("."))))
+    _tbs[4](d, name, text)
+bq._tb_write = _rec_write
+os.makedirs(os.path.join(_tbroot, "bark-recon", _S1)); open(os.path.join(_tbroot, "bark-recon", _S1, "stale.txt"), "w").write("old")
+_d = bq.tb_publish("bark-recon", _S1, {"protected.txt": "P\n", "check-from-audit-status.txt": "C\n"}, {"setup": 0, "protected": 1, "check-from-audit-status": 0})
+bq._tb_write = _tbs[4]
+check("queue-10 publish writes the files, exit-codes.json, then done", [n for n, _, _ in _order] == ["protected.txt", "check-from-audit-status.txt", "exit-codes.json", "done"])
+check("queue-10 done is absent while the other files are written", not any(had for n, had, _ in _order if n != "done"))
+check("queue-10 done is written after every other file is complete",
+      _order[-1][2] == ["check-from-audit-status.txt", "exit-codes.json", "protected.txt"])
+check("queue-10 an interrupted run's leftover is removed before publishing", not os.path.exists(os.path.join(_d, "stale.txt")))
+check("queue-10 published files are read-only for others (0644, folder 0755)", all(stat.S_IMODE(os.stat(os.path.join(_d, f)).st_mode) == 0o644 for f in os.listdir(_d))
+      and stat.S_IMODE(os.stat(_d).st_mode) == 0o755 and not any(f.startswith(".") for f in os.listdir(_d)))
+check("queue-10 exit-codes.json keeps the exit codes", json.load(open(os.path.join(_d, "exit-codes.json"))) == {"setup": 0, "protected": 1, "check-from-audit-status": 0})
+check("queue-10 tb_ready only with done", bq.tb_ready("bark-recon", _S1) and not bq.tb_ready("bark-recon", "2" * 40))
+# prune: the newest 20 SHAs stay (by the time of `done`), older ones go; other names are never touched
+_pr = os.path.join(_tbroot, "bark-recon"); shutil.rmtree(_pr)
+_shas = [f"{i:040x}" for i in range(23)]
+for _i, _s in enumerate(_shas):
+    os.makedirs(os.path.join(_pr, _s)); open(os.path.join(_pr, _s, "done"), "w").write(_s)
+    os.utime(os.path.join(_pr, _s, "done"), (1_000_000 + _i * 10, 1_000_000 + _i * 10))
+os.makedirs(os.path.join(_pr, "not-a-sha")); os.makedirs(os.path.join(_pr, "f" * 40))   # no done: its folder time (now) counts, so it is newest
+_gone = bq.tb_prune("bark-recon")
+check("queue-10 prune keeps the newest 20 SHAs", sorted(s for s in os.listdir(_pr) if bq.TB_SHA_RE.fullmatch(s)) == sorted(_shas[4:] + ["f" * 40]))
+check("queue-10 prune removes the oldest ones", sorted(_gone) == sorted(_shas[:4]))
+check("queue-10 prune never removes a non-SHA name", os.path.isdir(os.path.join(_pr, "not-a-sha")))
+check("queue-10 keep is a setting", bq.tb_prune("bark-recon", keep=5) and len([s for s in os.listdir(_pr) if bq.TB_SHA_RE.fullmatch(s)]) == 5)
+shutil.rmtree(_pr)
+# end to end with a local origin: a new trunk SHA is computed once, at that SHA, and published; a new commit gets its own baseline
+_org = os.path.join(_tbr, "origin"); _agent = os.path.join(_tbr, "agent"); _bwt = os.path.join(_tbr, "wt", "bqbase-tbr")
+def gt(d, *a): return _sp.run(["git", "-C", d] + list(a), capture_output=True, text=True, check=True).stdout.strip()
+os.makedirs(_org); gt(_org, "init", "-q", "-b", "trunk"); gt(_org, "config", "user.email", "q@x"); gt(_org, "config", "user.name", "q")
+open(os.path.join(_org, "f"), "w").write("one\n"); gt(_org, "add", "f"); gt(_org, "commit", "-q", "-m", "one"); _t1 = gt(_org, "rev-parse", "HEAD")
+_sp.run(["git", "clone", "-q", _org, _agent], check=True, capture_output=True)
+bq.REPOS["tbr"] = {"trunk": "trunk", "slug": "x/tbr", "path": _org}
+bq.SETTINGS["trunk_baseline"] = {"root": _tbroot, "repos": ["tbr"]}
+bq.tb_repo_path = lambda repo: _agent; bq.tb_worktree = lambda repo: _bwt
+_steps = []; _pins = []
+_mode = {"setup": 0, "secret": False}
+# queue-10b: the shared clone's refs/remotes/origin/main is stale (it points at a commit that is not the trunk SHA) and another lane
+# moves it during every step. check-protected.mjs and base-ref.mjs compare against BARK_COMMIT_SCOPE_BASE, then BARK_BASE_REF, then
+# origin/main; each step must resolve both to the worktree's own SHA, as the reviewer's fresh fallback clone (origin/main = SHA) does.
+_et = gt(_agent, "hash-object", "-t", "tree", "-w", "--stdin")
+_stale = [gt(_agent, "commit-tree", _et, "-m", f"stale{_n}") for _n in range(2)]
+gt(_agent, "update-ref", "refs/remotes/origin/main", _stale[0])
+_ENVQ = {k: v for k, v in os.environ.items() if k not in ("BARK_BASE_REF", "BARK_COMMIT_SCOPE_BASE")}
+def _resolved_bases(wt, prefix):
+    o = _sp.run(["bash", "-c", prefix + 'printf "%s %s" "${BARK_COMMIT_SCOPE_BASE:-${BARK_BASE_REF:-origin/main}}" "${BARK_BASE_REF:-origin/main}"'],
+                cwd=wt, env=_ENVQ, capture_output=True, text=True, check=True).stdout.split()
+    return tuple(gt(wt, "rev-parse", x) for x in o)
+def _fake_step(repo, wt, cmd, timeout):
+    raw = next((r for r in [bq.tb_cfg()["setup"]] + [c for _, _, c in bq.TB_CHECKS] if cmd.endswith(r)), cmd)
+    head = gt(wt, "rev-parse", "HEAD")
+    cur = gt(_agent, "rev-parse", "refs/remotes/origin/main")   # another lane moves the shared origin/main during the run
+    gt(_agent, "update-ref", "refs/remotes/origin/main", _stale[1] if cur == _stale[0] else _stale[0])
+    _pins.append((raw, head, _resolved_bases(wt, cmd[:len(cmd) - len(raw)])))
+    _steps.append((raw, head))
+    if raw == bq.tb_cfg()["setup"]: return _mode["setup"], "installed\n", ""
+    if "check-protected" in cmd: return 1, "protected regions check failed: whole:packages/execution/: protected digest changed (expected aa, got bb)\n", "warn\n"
+    return 0, ("ok\nAPI_KEY=" + "Zq9" * 8 + "x!\n" if _mode["secret"] else "ok: audit-status\n"), ""
+bq.tb_run_step = _fake_step
+bq._tb["last"] = 0; bq._tb["tries"].clear()
+check("queue-10 the runner loop starts a pass when a poll is due", bq.trunk_baseline_tick())
+bq._tb["thread"].join(60)
+_d1 = bq.tb_dir("tbr", _t1)
+check("queue-10 the trunk SHA seen by the fetch gets its baseline", bq.tb_ready("tbr", _t1))
+check("queue-10 setup and both checks ran in a worktree at exactly that SHA", [c for c, _ in _steps] == [bq.TB_SETUP, "node scripts/check-protected.mjs", "node scripts/check-all.mjs --from audit-status"]
+      and all(h == _t1 for _, h in _steps))
+check("queue-10 protected.txt keeps stdout, stderr and the exit code", all(x in open(os.path.join(_d1, "protected.txt")).read() for x in ("got bb)", "warn", "# exit code: 1")))
+_ec = json.load(open(os.path.join(_d1, "exit-codes.json")))
+check("queue-10 exit-codes.json: setup 0, protected 1, check-all 0, the SHA", _ec["setup"] == 0 and _ec["protected"] == 1 and _ec["check-from-audit-status"] == 0 and _ec["sha"] == _t1)
+check("queue-10b the shared origin/main was stale and moved during every step (the test is not vacuous)",
+      len(_pins) == 3 and gt(_agent, "rev-parse", "refs/remotes/origin/main") in _stale and _t1 not in _stale)
+check("queue-10b every baseline step (setup and both checks) compares against the trunk SHA, not the stale or moving origin/main",
+      [p[0] for p in _pins] == [bq.TB_SETUP, "node scripts/check-protected.mjs", "node scripts/check-all.mjs --from audit-status"]
+      and all(p[2] == (_t1, _t1) for p in _pins))
+check("queue-10b exit-codes.json and the output headers record the pinned base",
+      _ec["base"] == {"BARK_BASE_REF": _t1, "BARK_COMMIT_SCOPE_BASE": _t1}
+      and f"# base: BARK_BASE_REF={_t1} BARK_COMMIT_SCOPE_BASE={_t1}" in open(os.path.join(_d1, "protected.txt")).read())
+check("queue-10b tb_pinned exports both variables before the command", bq.tb_pinned("true", _S1) == f"export BARK_BASE_REF={_S1} BARK_COMMIT_SCOPE_BASE={_S1}; true")
+for _bad in ("abc", "origin/main", "1" * 39 + ";", "$(id)"):
+    try: bq.tb_pinned("true", _bad); _ok = False
+    except ValueError: _ok = True
+    check(f"queue-10b tb_pinned refuses a base that is not a full SHA {_bad!r}", _ok)
+check("queue-10 a second tick inside poll_seconds starts nothing", bq.trunk_baseline_tick() is False)
+_steps.clear(); bq._tb["last"] = 0; bq.trunk_baseline_tick(); bq._tb["thread"].join(60)
+check("queue-10 the same SHA is never computed twice", _steps == [])
+open(os.path.join(_org, "f"), "w").write("two\n"); gt(_org, "commit", "-q", "-am", "two"); _t2 = gt(_org, "rev-parse", "HEAD")
+bq._tb["last"] = 0; bq.trunk_baseline_tick(); bq._tb["thread"].join(60)
+check("queue-10 a new trunk SHA gets its own baseline at the next poll", bq.tb_ready("tbr", _t2) and _steps and all(h == _t2 for _, h in _steps) and bq.tb_ready("tbr", _t1))
+check("queue-10b the new SHA's steps are pinned to the new SHA", _pins[-3:] and all(p[1] == _t2 and p[2] == (_t2, _t2) for p in _pins[-3:]))
+# review round 1: the baseline fetch writes only refs/bark-baseline/<trunk>, never origin/<trunk> (items' prepare_wt fetches that
+# ref in the same clone; two writers raced on its lock and failed the item) and never FETCH_HEAD
+check("queue-10 the baseline fetch leaves refs/remotes/origin/<trunk> and FETCH_HEAD alone",
+      gt(_agent, "rev-parse", "refs/remotes/origin/trunk") == _t1 and gt(_agent, "rev-parse", "refs/bark-baseline/trunk") == _t2
+      and not os.path.exists(os.path.join(_agent, ".git", "FETCH_HEAD")) and bq.tb_ref("main") == "refs/bark-baseline/main")
+_race = []
+for _n in range(6):   # the item-start fetch and the baseline fetch at the same moment, the trunk moved each round: both succeed
+    open(os.path.join(_org, "f"), "w").write(f"race{_n}\n"); gt(_org, "commit", "-q", "-am", f"race{_n}")
+    _th = bq.threading.Thread(target=lambda: _race.append(bq.tb_trunk_sha("tbr"))); _th.start()
+    _race.append(_sp.run(["git", "-C", _agent, "fetch", "-q", "origin", "trunk"], capture_output=True, text=True).returncode); _th.join(60)
+check("queue-10 an item-start fetch running with the baseline fetch never fails (no shared ref lock)",
+      len(_race) == 12 and _race.count(0) == 6 and all(isinstance(x, str) and bq.TB_SHA_RE.fullmatch(x) for x in _race if x != 0))
+gt(_org, "reset", "-q", "--hard", _t2); gt(_agent, "fetch", "-q", "origin", "+trunk:refs/bark-baseline/trunk")
+# a failed setup publishes nothing (reviewers fall back) and is tried at most max_attempts times per SHA
+open(os.path.join(_org, "f"), "w").write("three\n"); gt(_org, "commit", "-q", "-am", "three"); _t3 = gt(_org, "rev-parse", "HEAD")
+_mode["setup"] = 1; _steps.clear()
+for _ in range(3): bq._tb["last"] = 0; bq.trunk_baseline_tick(); bq._tb["thread"].join(60)
+check("queue-10 failed setup: no done, no check run", not bq.tb_ready("tbr", _t3) and not os.path.exists(bq.tb_dir("tbr", _t3)) and all(c == bq.TB_SETUP for c, _ in _steps))
+check("queue-10 failed setup is retried at most max_attempts (2) times", len(_steps) == 2)
+# secret-shaped output: nothing is published for that SHA, and it is not retried
+_mode.update(setup=0, secret=True); _steps.clear()
+open(os.path.join(_org, "f"), "w").write("four\n"); gt(_org, "commit", "-q", "-am", "four"); _t4 = gt(_org, "rev-parse", "HEAD")
+for _ in range(2): bq._tb["last"] = 0; bq.trunk_baseline_tick(); bq._tb["thread"].join(60)
+check("queue-10 secret-shaped output is withheld (no folder, no done)", not os.path.exists(bq.tb_dir("tbr", _t4)))
+check("queue-10 a withheld SHA is not run again", len(_steps) == 3)
+# review round 0: a tree that changed during the run (tracked edit, or a new untracked file that is not ignored) publishes nothing
+_mode.update(secret=False)
+for _n, _how in ((5, "tracked"), (6, "untracked")):
+    open(os.path.join(_org, "f"), "w").write(f"{_n}\n"); gt(_org, "commit", "-q", "-am", str(_n)); _tn = gt(_org, "rev-parse", "HEAD")
+    def _tamper(repo, wt, cmd, timeout, _how=_how):
+        r = _fake_step(repo, wt, cmd, timeout)
+        if "check-all" in cmd: open(os.path.join(wt, "f" if _how == "tracked" else "planted.txt"), "w").write("changed\n")
+        return r
+    bq.tb_run_step = _tamper; _steps.clear()
+    for _ in range(2): bq._tb["last"] = 0; bq.trunk_baseline_tick(); bq._tb["thread"].join(60)
+    check(f"queue-10 a {_how} change during the run: nothing published (no folder, no done)", len(_steps) == 6 and not os.path.exists(bq.tb_dir("tbr", _tn)))
+bq.tb_run_step = _fake_step
+# the baseline worktree lives in the unit's own private tmp (bound as /tmp only into bqv-baseline-<repo>), not in the shared wt/
+check("queue-10 baseline worktree is in the unit's private tmp, not the shared wt/",
+      _tbs[2]("BLOOM") == bq.agent_tmpdir("baseline-BLOOM") + "/wt" and not _tbs[2]("BLOOM").startswith(bq.AGENT_ROOT + "/wt/"))
+check("queue-10 the sandbox sees that worktree as /tmp/wt", bq.tb_sandbox_path("BLOOM", _tbs[2]("BLOOM")) == "/tmp/wt"
+      and bq.tb_sandbox_path("BLOOM", "/elsewhere/wt") == "/elsewhere/wt")
+_rs = (bq.sandbox_cmd, bq.agent_cpus, bq.subprocess.Popen); _seen = {}
+def _fake_sandbox(id, wt, cmd, prefix="bqa", etherscan=False): _seen.update(id=id, wt=wt, prefix=prefix); return ["systemd-run", "--", *cmd]
+class _FakePopen:
+    def __init__(self, cmd, **kw): _seen["cmd"] = cmd; self.returncode = 0
+    def communicate(self, timeout=None): return "out\n", ""
+bq.sandbox_cmd, bq.agent_cpus, bq.subprocess.Popen = _fake_sandbox, (lambda id: "3,4"), _FakePopen
+try: _r = _tbs[3]("BLOOM", _tbs[2]("BLOOM"), "true", 10)
+finally: bq.sandbox_cmd, bq.agent_cpus, bq.subprocess.Popen = _rs
+check("queue-10 tb_run_step: unit bqv-baseline-<repo>, working directory /tmp/wt, CPU affinity before --",
+      _r == (0, "out\n", "") and _seen.get("id") == "baseline-BLOOM" and _seen.get("prefix") == "bqv" and _seen.get("wt") == "/tmp/wt"
+      and _seen["cmd"][:4] == ["systemd-run", "-p", "CPUAffinity=3 4", "--"])
+# the review prompt: point 4 uses the baseline when done exists and falls back otherwise; P12 is unchanged
+_rv = bq.build_prompts(dict(it("tb-rev", "scripts/"), repo="r", commit_subject="x", title="t"), "t", "/wt", "b", {"key": "opus"})[2]
+check("queue-10 review prompt names <root>/<repo>/<sha>/done", f"`{_tbroot}/r/<sha>/done` exists" in _rv and "git rev-parse origin/t" in _rv)
+check("queue-10 review prompt names the three files", all(f"`{f}`" in _rv for f in ("protected.txt", "check-from-audit-status.txt", "exit-codes.json")))
+check("queue-10 review prompt keeps the fallback (throwaway clone of origin/<base>)", "Otherwise (no folder, no `done`" in _rv and "fall back: run the trunk checks yourself on `origin/t` in a throwaway clone under `$TMPDIR`" in _rv)
+check("queue-10 review prompt: the branch checks still run every time", "Either way, run every check on this branch yourself" in _rv)
+check("queue-10 review prompt: P12 comparison rule unchanged",
+      "any protected-regions line on this branch that the trunk does not show is **blocking** (owner 9 Dec P12), even if the trunk is already red on another line." in _rv
+      and "a gate that passes on `origin/t` but fails on this branch (for example gate 11 `commit scope`) is never \"known\" or \"the trunk's\"; it is **blocking**" in _rv)
+check("queue-10 review prompt has no unfilled placeholder", "{baseline}" not in _rv and "{repo}" not in _rv and "{base}" not in _rv)
+check("queue-10 the runner loop calls the baseline tick", "trunk_baseline_tick()" in open(os.path.join(_here, "..", "bqueue.py"), encoding="utf-8").read().split("def _loop_once", 1)[1].split("\ndef ", 1)[0])
+bq.sh, bq.tb_repo_path, bq.tb_worktree, bq.tb_run_step, bq._tb_write, bq.DRY, bq._IS_RUNNER[0] = _tbs[:7]
+bq.SETTINGS.clear(); bq.SETTINGS.update(_tbs[7]); bq.REPOS.clear(); bq.REPOS.update(_tbs[8]); bq._tb.update(thread=None, last=0.0)
+shutil.rmtree(_tbr, ignore_errors=True)
 # CI runs only this file, so the other probe files in tests/ run from here (review round 0 of queue-bloom-subjects-after-import:
 # tests/test_bloom_subjects.py never ran in CI). Each runs as its own python3 -I process with no BQ_* variables from this run.
 _tdir = os.path.dirname(os.path.abspath(__file__))
