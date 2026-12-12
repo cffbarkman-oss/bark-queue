@@ -3,7 +3,7 @@
 review, max 2 fix rounds, one DRAFT PR per item. Never merges, never pushes to trunk/main, never
 generates new prompts. See HOWTO.md."""
 import zlib, os, sys, json, re, time, subprocess, threading, fnmatch, shutil, datetime, fcntl, argparse, urllib.request, uuid, signal, glob
-import unicodedata, stat
+import unicodedata, stat, getpass
 from zoneinfo import ZoneInfo
 
 HOME = os.environ.get("BQ_HOME", "/home/bark/code/bark-queue")
@@ -27,16 +27,19 @@ def load_json(name, default):
         return json.load(open(P(name)))
     except Exception:
         return default
-DEFAULT_SETTINGS = {"max_parallel": 3, "brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds": 120,
+# queue-09 (research-12 F10): max_parallel / BQ_MAX_PARALLEL and opencode_usage_pause_pct were never read (the pools use
+# claude_slots / opencode_slots / haiku_slots); they are gone, so nobody throttles with a knob that does nothing.
+DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds": 120,
             "wait_for_processes": ["review-fixes/run.sh"], "overlap_ignore_prs": [], "overlap_ignore_by_item": {}, "max_fix_rounds": 2,
             "rate_limit_max_retries": 8, "agent_timeout_min": 300,
-            "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0, "opencode_usage_pause_pct": 90,
+            "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0,
             "fan_in_alert": 5, "fan_in_alert_minutes": 60, "fan_in_show": 5, "max_chain": 4,   # queue-26 (owner t193u, 10 Dec 2026)
+            "log_rotate_mb": 20, "log_keep": 5,   # queue-09: logs/runner.log rotates at 20 MB, 5 old files kept
+            "worktree_keep": [],   # queue-09: item-id globs whose worktrees prune_worktrees never removes ("*" = none removed)
             "bloom_imported": False}   # true once bark-recon is imported into BLOOM main: BLOOM rows then need gate-11 subjects (import-04 F2)
 def env_settings():
     """Overrides from the environment (tests and one-off runs); they win over settings.json on every reload."""
     o = {}
-    if os.environ.get("BQ_MAX_PARALLEL"): o["max_parallel"] = int(os.environ["BQ_MAX_PARALLEL"])
     if os.environ.get("BQ_POLL"): o["poll_seconds"] = o["gh_poll_seconds"] = int(os.environ["BQ_POLL"])
     return o
 SETTINGS = dict(DEFAULT_SETTINGS)
@@ -86,7 +89,33 @@ def log(msg):
     line = f"{datetime.datetime.now().astimezone().strftime('%F %T %Z')} {scrub(msg)}"
     print(line, flush=True)
     os.makedirs(LOGS, exist_ok=True)
-    with open(P("logs", "runner.log"), "a") as f: f.write(line + "\n")
+    path = P("logs", "runner.log")
+    try: rotate_log(path)
+    except Exception as e: print(f"log rotation failed: {type(e).__name__}: {str(e)[:120]}", flush=True)   # never lose the line itself
+    with open(path, "a") as f: f.write(line + "\n")
+_LOG_ROT = threading.Lock()
+def rotate_log(path, max_mb=None, keep=None):
+    """queue-09 (research-12 F12-F17 follow-up): at log_rotate_mb (default 20 MB) runner.log becomes runner.log.1, .1 becomes .2
+    and so on; the oldest past log_keep (default 5) is dropped. The runner, `bqueue` commands and the cron watchdog all append, so
+    the move happens under a file lock and the size is read again inside it (one process rotates, the others append to the new
+    file: every log() call opens the file by name). True when this call rotated."""
+    max_mb = SETTINGS.get("log_rotate_mb", 20) if max_mb is None else max_mb
+    keep = SETTINGS.get("log_keep", 5) if keep is None else keep
+    try: limit, keep = float(max_mb) * 1024 * 1024, max(1, int(keep))
+    except (TypeError, ValueError): limit, keep = 20 * 1024 * 1024, 5
+    if limit <= 0: return False
+    try:
+        if os.path.getsize(path) < limit: return False
+    except OSError: return False
+    with _LOG_ROT, open(path + ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            if os.path.getsize(path) < limit: return False   # another process rotated it meanwhile
+        except OSError: return False
+        for n in range(keep - 1, 0, -1):
+            if os.path.exists(f"{path}.{n}"): os.replace(f"{path}.{n}", f"{path}.{n + 1}")
+        os.replace(path, path + ".1")
+        return True
 
 # ---------- items and state ----------
 def parse_tsv(path):
@@ -3085,40 +3114,65 @@ def run_loop():
             log(f"runner loop error (continuing): {type(e).__name__}: {str(e)[:200]}")
         time.sleep(SETTINGS["poll_seconds"])
 _last_prune = 0
-def prune_worktrees(items):
+WT_ENDED = ("done", "done-blocked", "no-changes", "failed")
+def worktree_kept(id):
+    """queue-09: settings worktree_keep = item-id globs (fnmatch) whose worktrees are never pruned; ["*"] turns pruning off."""
+    g = SETTINGS.get("worktree_keep") or []
+    return any(fnmatch.fnmatch(id, x) for x in ([g] if isinstance(g, str) else g))
+def prune_worktrees(items, apply=True, force=False, now=None):
     """Owner pick B2 (9 Dec 2026): remove a runner-made worktree (/home/bark/code/wt/bq-<id>) 7 days (settings worktree_keep_days)
     after its PR merged or closed, or after a research item ended. Work is never lost: the PR's commits stay on GitHub
     (refs/pull/N/head), the local branch is kept, and a worktree with uncommitted or untracked (not ignored) files is skipped.
-    Runs at most once an hour."""
+    Runs at most once an hour from the loop (force=True for `bqueue worktrees`).
+    queue-09 (owner Q2 8 Dec 2026, research-12 F12): items in settings worktree_keep are never touched; a worktree whose
+    `git status` fails counts as dirty (kept); returns the plan as [{id, wt, action, why}] with action remove / removed /
+    keep / wait / failed. apply=False (or BQ_DRY=1) removes nothing and writes no state but the pr-closed-at cache (the dry run of `bqueue worktrees`);
+    BQ_DRY=1 also asks GitHub nothing, so an item without a recorded pr-closed-at waits."""
     global _last_prune
-    if DRY or time.time() - _last_prune < 3600: return
-    _last_prune = time.time()
-    keep = SETTINGS.get("worktree_keep_days", 7) * 86400
-    live = {it["adopt"].split("|", 1)[0] for it in items if it["adopt"] not in ("-", "") and status(it["id"]) not in ("done", "done-blocked", "no-changes", "failed")}
+    if not force:
+        if DRY or time.time() - _last_prune < 3600: return []
+        _last_prune = time.time()
+    now = time.time() if now is None else now
+    remove = apply and not DRY
+    days = SETTINGS.get("worktree_keep_days", 7); keep = days * 86400
+    live = {it["adopt"].split("|", 1)[0] for it in items if it["adopt"] not in ("-", "") and status(it["id"]) not in WT_ENDED}
+    plan = []
     for it in items:
         id = it["id"]; wt = sget(id, "wt-started") or ""
-        if not (wt.startswith("/home/bark/code/wt/bq-") or wt.startswith(AGENT_ROOT + "/wt/bq-")) or not os.path.isdir(wt) or wt in live: continue
-        if status(id) not in ("done", "done-blocked", "no-changes", "failed") or it["repo"] not in REPOS: continue
-        if any(sget(o["id"], "wt-started") == wt and status(o["id"]) not in ("done", "done-blocked", "no-changes", "failed") for o in items if o["id"] != id): continue
+        if not (wt.startswith("/home/bark/code/wt/bq-") or wt.startswith(AGENT_ROOT + "/wt/bq-")) or not os.path.isdir(wt): continue
+        add = lambda action, why: plan.append({"id": id, "wt": wt, "action": action, "why": why})
+        if status(id) not in WT_ENDED: add("keep", f"item is {status(id) or 'queued'}"); continue
+        if wt in live: add("keep", "a queued item adopts this worktree"); continue
+        if it["repo"] not in REPOS: add("keep", f"repo {it['repo']} not in repos.json"); continue
+        if any(sget(o["id"], "wt-started") == wt and status(o["id"]) not in WT_ENDED for o in items if o["id"] != id):
+            add("keep", "another unfinished item works in it"); continue
+        if worktree_kept(id): add("keep", "settings worktree_keep"); continue
         if kind_of(it) == "research" or not sget(id, "pr"):
             ended = os.path.getmtime(os.path.join(sdir(id), "end")) if os.path.exists(os.path.join(sdir(id), "end")) else None
+            if not ended: add("wait", "no end time recorded"); continue
         else:
             closed = sget(id, "pr-closed-at")
             if not closed:
+                if DRY: add("wait", "PR state not read in a dry run (no pr-closed-at recorded)"); continue
                 r = sh(["gh", "pr", "view", sget(id, "pr"), "--json", "state,closedAt"], timeout=60)
                 try: info = json.loads(r.stdout)
-                except Exception: continue
-                if info.get("state") not in ("MERGED", "CLOSED") or not info.get("closedAt"): continue
-                closed = info["closedAt"]; sset(id, "pr-closed-at", closed)
+                except Exception: add("wait", "PR state unknown (gh failed)"); continue
+                if info.get("state") not in ("MERGED", "CLOSED") or not info.get("closedAt"): add("wait", f"PR is {str(info.get('state') or '?').lower()}"); continue
+                closed = info["closedAt"]; sset(id, "pr-closed-at", closed)   # a cache of a final GitHub fact, also in a dry run
             ended = datetime.datetime.fromisoformat(closed.replace("Z", "+00:00")).timestamp()
-        if not ended or time.time() - ended < keep: continue
-        dirty = git(wt, "status", "--porcelain").stdout.strip()
-        if dirty:
-            if not sget(id, "wt-prune-skipped"): sset(id, "wt-prune-skipped", now_s()); log(f"{id}: worktree {wt} kept: uncommitted or untracked files")
+        if now - ended < keep: add("wait", f"ended {(now - ended) / 86400:.1f} of {days} days ago"); continue
+        st = git(wt, "status", "--porcelain")
+        if st.returncode != 0 or st.stdout.strip():
+            why = "uncommitted or untracked files" if st.returncode == 0 else "git status failed"
+            add("keep", why)
+            if remove and not sget(id, "wt-prune-skipped"): sset(id, "wt-prune-skipped", now_s()); log(f"{id}: worktree {wt} kept: {why}")
             continue
+        if not remove: add("remove", f"clean, ended more than {days} days ago"); continue
         r = git(agent_repo_path(it["repo"]) if in_agent_root(wt) else REPOS[it["repo"]]["path"], "worktree", "remove", "--force", wt)   # --force only drops ignored files (node_modules, dist): the tree is clean
-        if r.returncode == 0: sset(id, "wt-removed", now_s()); log(f"{id}: worktree {wt} removed ({SETTINGS.get('worktree_keep_days', 7)} days after the item ended; owner B2)")
-        else: log(f"{id}: worktree remove failed: {r.stderr.strip()[:150]}")
+        if r.returncode == 0:
+            sset(id, "wt-removed", now_s()); log(f"{id}: worktree {wt} removed ({days} days after the item ended; owner B2)"); add("removed", f"ended more than {days} days ago")
+        else: log(f"{id}: worktree remove failed: {r.stderr.strip()[:150]}"); add("failed", r.stderr.strip()[:150])
+    return plan
 def _loop_once(workers, running):
     if True:
         reload_settings()
@@ -3412,6 +3466,54 @@ def cmd_release(a):
     write_rows(QUEUE_TSV, old.rstrip("\n") + "\n" + "\n".join(move) + "\n"); write_rows(HELD_TSV, "\n".join(keep) + "\n"); sync_md()
     print(f"released {len(move)} item(s) to the queue")
     if not DRY: cmd_start(a)
+RETRYABLE = ("failed", "no-changes")
+RETRY_ARCHIVE = ("note", "end", "status")   # status last: the item reads as queued only once its old note is put away
+def retry_item(id, who, why=""):
+    """Owner Q3 (8 Dec 2026, research-12 F13): `bqueue retry <id>` for a transient failure (push failed, PR creation failed, an
+    agent that died); there are no automatic retries. Only a `failed` or `no-changes` item: its status, note and end time move
+    to state/<id>/history/<stamp>.<file>, a line goes to state/<id>/history/retries.log and to runner.log (who, when, the old
+    outcome), and the item is queued again. Everything else stays (branch, pr, wt-started, pushed-sha, fix-rounds), so the
+    next run resumes: an item with a PR and commits skips implement and goes on at review round `fix-rounds` (the per-item cap
+    of owner 7 Dec 20:18 stays; deleting state/<id>/fix-rounds is still T3's written decision). Returns (ok, message)."""
+    if not any(it["id"] == id for it in parse_tsv(QUEUE_TSV)):
+        return False, f"{id}: not in queue.tsv (held or unknown id); nothing changed"
+    st = status(id)
+    if st not in RETRYABLE:
+        return False, f"{id}: status is '{st or 'queued'}'; retry is only for {' or '.join(RETRYABLE)} (owner Q3, 8 Dec 2026); nothing changed"
+    if os.path.lexists(P("state", id, "secret-hit")):
+        return False, f"{id}: blocked by a possible secret in its files; T3 reads them and runs `bqueue secret-clear {id}` first (HOWTO); nothing changed"
+    d = sdir(id); sf, ef = os.path.join(d, "status"), os.path.join(d, "end")
+    if time.time() - os.path.getmtime(sf) < 120 and (not os.path.exists(ef) or os.path.getmtime(ef) < os.path.getmtime(sf)):
+        return False, f"{id}: ended moments ago and its worker may still be cleaning up; try again in two minutes; nothing changed"
+    hd = os.path.join(d, "history"); os.makedirs(hd, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S"); stamp, n = ts, 2
+    while any(os.path.lexists(os.path.join(hd, f"{stamp}.{k}")) for k in RETRY_ARCHIVE): stamp, n = f"{ts}-{n}", n + 1
+    note = sget(id, "note") or ""
+    why = scrub(" ".join(str(why or "").split()))[:300]
+    with LOCK:
+        for k in RETRY_ARCHIVE:
+            if os.path.lexists(os.path.join(d, k)): os.replace(os.path.join(d, k), os.path.join(hd, f"{stamp}.{k}"))
+        with open(os.path.join(hd, "retries.log"), "a", encoding="utf-8") as f:
+            f.write("\t".join([now_s(), scrub(who), st, stamp, why or "-", scrub(note)[:300] or "-"]) + "\n")
+    sset(id, "waiting", "")
+    log(f"{id}: retry by {scrub(who)} at {now_s()}: '{st}' ({note[:120] or 'no note'}) archived to state/{id}/history/{stamp}.*; "
+        f"queued again, branch/PR/worktree kept" + (f"; why: {why}" if why else ""))
+    sync_md()
+    return True, (f"{id}: '{st}' archived to state/{id}/history/{stamp}.*; queued again (branch, PR, worktree and "
+                  f"{fix_rounds_used(id)} used fix round(s) kept, so it resumes)")
+def cmd_retry(a):
+    who = a.by or os.environ.get("SUDO_USER") or getpass.getuser()
+    ok, msg = retry_item(a.id, who, a.note)
+    print(msg)
+    if not ok: sys.exit(2)
+    if not DRY: cmd_start(a)   # like add/release: the runner exits when its list is empty
+def cmd_worktrees(a):
+    """queue-09: the worktree prune plan (prune_worktrees), read live. Without --apply nothing is removed or written."""
+    plan = prune_worktrees(parse_tsv(QUEUE_TSV), apply=a.apply, force=True)
+    if not a.all: plan = [p for p in plan if p["action"] != "keep" or p["why"] in ("settings worktree_keep", "uncommitted or untracked files", "git status failed")]
+    for p in plan: print(f"{p['action']}\t{p['id']}\t{p['wt']}\t{p['why']}")
+    n = sum(p["action"] in ("remove", "removed") for p in plan)
+    print(f"{n} worktree(s) {'removed' if a.apply and not DRY else 'would be removed (dry run; --apply removes them)'}")
 def cmd_start(a):
     if subprocess.run(TMUX + ["has-session", "-t", "bqueue"], capture_output=True).returncode == 0: print("runner already running (tmux -L bqueue session bqueue)"); return
     if os.path.exists(P("state", "runner.lock")):
@@ -3503,7 +3605,17 @@ def cmd_pause(a):
     h, m = a.hhmm.split(":"); n = datetime.datetime.now().astimezone()
     t = n.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
     if t <= n: t += datetime.timedelta(days=1)
-    os.makedirs(STATE, exist_ok=True); open(PAUSEFILE, "w").write(f"{t.timestamp()}\n"); print("no new starts until", t.strftime("%F %H:%M %Z"))
+    # queue-09 (research-12 F16): this is the Claude pool's pause file (Haiku shares it), the same one a Claude usage limit
+    # sets. It holds new Claude starts and every Claude agent call of running items (also a Claude reviewer of an OpenCode
+    # item) until then; OpenCode starts and calls go on. `bqueue stop` (the STOP file) is the switch that holds every pool.
+    # A later pause already set (a usage-limit reset) is kept, so this never shortens it.
+    os.makedirs(STATE, exist_ok=True)
+    cur = pause_until("claude")
+    if cur > t.timestamp():
+        print("Claude pool already paused until", datetime.datetime.fromtimestamp(cur).astimezone().strftime("%F %H:%M %Z"), "(later; kept)"); return
+    open(PAUSEFILE, "w").write(f"{t.timestamp()}\n")
+    print("Claude pool paused (no new Claude starts, running Claude items wait before their next agent call) until", t.strftime("%F %H:%M %Z"),
+          "| OpenCode keeps running; `bqueue stop` holds every pool")
 def cmd_watchdog(a):
     """Cron, every 5 minutes and at boot: start the runner if it is not running while unfinished items wait (audit 2026-12-08:
     a crash or a reboot left the queue idle until someone noticed). Never starts while STOP exists; never adds prompts."""
@@ -3582,7 +3694,13 @@ def main():
     s.add_argument("--apply", action="store_true"); s.set_defaults(f=cmd_bloom_subjects)
     sp.add_parser("stop").set_defaults(f=lambda a: (open(STOPFILE, "w").write(now_s() + "\n"), print("STOP set: no new starts; running items finish")))
     sp.add_parser("resume").set_defaults(f=lambda a: (os.path.exists(STOPFILE) and os.remove(STOPFILE), print("STOP removed")))
-    s = sp.add_parser("pause"); s.add_argument("hhmm"); s.set_defaults(f=cmd_pause)
+    s = sp.add_parser("pause", help="Claude pool only (Haiku included); OpenCode keeps running; `stop` holds everything"); s.add_argument("hhmm"); s.set_defaults(f=cmd_pause)
+    s = sp.add_parser("retry", help="queue a failed or no-changes item again (owner Q3 8 Dec 2026); branch and PR are kept")
+    s.add_argument("id"); s.add_argument("--by", default="", help="who asked (default: the login)"); s.add_argument("--note", default="", help="why")
+    s.set_defaults(f=cmd_retry)
+    s = sp.add_parser("worktrees", help="worktree prune plan; --apply removes the clean ones that are due")
+    s.add_argument("--apply", action="store_true"); s.add_argument("--all", action="store_true", help="also list worktrees kept for a plain reason")
+    s.set_defaults(f=cmd_worktrees)
     s = sp.add_parser("secret-clear"); s.add_argument("id"); s.add_argument("--note", default=""); s.set_defaults(f=cmd_secret_clear)
     s = sp.add_parser("agent-flags"); s.add_argument("role", choices=["implement", "review", "fix", "research"])
     s.add_argument("--id", default="probe"); s.add_argument("--wt", default="/home/bark/code/wt/bq-probe"); s.set_defaults(f=cmd_agent_flags)

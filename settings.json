@@ -1,5 +1,4 @@
 {
-  "max_parallel": 3,
   "brake_open_prs": 25,
   "poll_seconds": 30,
   "gh_poll_seconds": 120,
