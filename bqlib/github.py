@@ -519,11 +519,55 @@ def ci_full_run_state(id, url, head, names=None):
             else: bad.append(n)
         return bad or ("pending" if pending else "pass")
     return "pending"
+def ci_yml_runs_on_label(t):
+    """t266: whether a ci.yml starts a run when a label is added to a pull request: its pull_request trigger has a types list with
+    "labeled" (plan A, #144). A PR branch cut before #144 carries the old ci.yml (pull_request, no types): the label starts nothing.
+    Comments are stripped; the block is the lines indented deeper than the pull_request key."""
+    t = "\n".join(re.sub(r"(^|\s)#.*$", "", ln) for ln in ((t or "").replace("\r", "") + "\n").split("\n"))
+    m = re.search(r"^([ ]+)pull_request:([^\n]*)\n((?:\1[ ]+[^\n]*\n|[ ]*\n)*)", t, re.M)
+    if not m: return False
+    for tm in re.finditer(r"\btypes:[ ]*(\[[^\]]*\]|(?:\n?[ ]*-[ ]*[\w-]+[ ]*)+)", m.group(2) + "\n" + m.group(3)):
+        if re.search(r"\blabeled\b", tm.group(1)): return True
+    return False
+def ci_head_label_trigger(repo, url, head):
+    """t266: does the ci.yml AT THE PR HEAD run on a label? GitHub reads a pull_request workflow's triggers from the PR's own files,
+    not from main, so a head that predates plan A never starts the full run the label asks for (12 Dec 16:41: #141, #125, #120 held
+    in-progress with no run). True when unknown (no fetch, no object, no file): the old behaviour, with one log line. Read-only git:
+    the fetch writes objects only (no FETCH_HEAD, no ref), so it cannot race ci_main_yml's fetch."""
+    m = re.match(r"https://github\.com/[^/\s]+/[^/\s]+/pull/(\d+)", url or ""); path = (REPOS.get(repo) or {}).get("path")
+    if not m or not head or not path or not os.path.isdir(path): return True
+    why = ""
+    try:
+        f = sh(["git", "-C", path, "fetch", "-q", "--no-write-fetch-head", "origin", f"pull/{m.group(1)}/head"], timeout=120)
+        if f.returncode != 0: why = "fetch failed"
+        elif sh(["git", "-C", path, "cat-file", "-e", f"{head}^{{commit}}"], timeout=30).returncode != 0: why = "head not fetched"
+        else:
+            y = sh(["git", "-C", path, "show", f"{head}:.github/workflows/ci.yml"], timeout=60)
+            if y.returncode != 0: why = "no ci.yml at the head"
+            else: return ci_yml_runs_on_label(y.stdout)
+    except subprocess.TimeoutExpired: why = "git timed out"
+    log(f"{repo}: ci.yml at {head[:8]}: label-trigger check unknown ({why}); treating the full-ci label as effective (t266)")
+    return True
+def ci_run_since(url, head, at):
+    """t266: a CI run on the head created at or after the request time (a dispatch, or a label-started run), any status."""
+    m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/\d+", url or ""); since = _ci_ts(at) if at not in (None, "", "any") else None
+    if not m or since is None: return False
+    r = sh(["gh", "run", "list", "-R", m.group(1), "--commit", head, "--limit", "20", "--json", "createdAt,workflowName,conclusion"], timeout=60)
+    if r.returncode != 0: return False
+    try: runs = json.loads(r.stdout or "[]")
+    except Exception: return False
+    return any(x.get("workflowName") == SETTINGS.get("ci_workflow_name", "CI") and x.get("conclusion") != "skipped" and (_ci_ts(x.get("createdAt")) or 0) >= since for x in runs)
+def ci_dispatch_note(head, branch, started=False):
+    if started: return f"full CI requested at {head[:8]}: the dispatched run is queued or running; ready-to-merge follows its 8/8 (t266)"
+    return (f"full CI requested at {head[:8]}, but this head's own ci.yml predates plan A, so the full-ci label starts no run; "
+            f"T3: dispatch ci.yml ONCE on the PR branch ({branch or 'see the PR'}) after the label time, unless a CI run on the head newer than that exists; ready-to-merge follows 8/8 of that run (t266)")
 def ci_full_gate(id, url, head, why):
     """ready-to-merge only at 8/8 of the requested full run (ci_full_run_state); in-progress while it is pending."""
     st = ci_full_run_state(id, url, head)
     if st == "pass": return "ready-to-merge", None
     if isinstance(st, list): return "needs-attention", f"full CI on {head[:8]} is not 8/8: {', '.join(st)} failed or cancelled ({why})"
+    if st == "pending" and sget(id, "ci-full-dispatch-needed") == head:
+        return "in-progress", ci_dispatch_note(head, sget(id, "ci-full-dispatch-branch"), ci_run_since(url, head, sget(id, "ci-full-at")))
     return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started ({why}, t252 M1)"
 def main_red(): return os.path.exists(MAIN_RED_FILE)
 _MAIN_RED = {"logged": 0.0}

@@ -225,3 +225,18 @@ With `--write` it also writes `reports/<date>/ci-load.md`. Queued runs are not v
 - **Superseded cancels.** A cancelled check that a newer run of the same workflow replaced on the same head (a check of the same name and workflow with a higher run id and a pass or fail result; never an older run, a skipped or pending check, or another workflow: rev-bq-pr17 B1) is not a failure, in `ci_unexpected_failures` and in `ci_jobs_state`. A cancel with no such twin, or with no run id, is still a cancel; a pending twin keeps the read inconclusive.
 - **Cache key.** The cached ci-<head> answer is keyed by whether the PR carries full-ci, so adding or removing the label drops it.
 - **hooks/main-watch.sh** (cron, every 3 minutes, t248) is now tracked here; it was live-only.
+
+## queue-30d (T3 t266, 12 Dec 2026): a head whose own ci.yml predates plan A
+
+GitHub reads a pull_request workflow's triggers from the PR's own files. A queue PR cut before #144 carries the old ci.yml
+(pull_request with no types), so adding the full-ci label starts no run (12 Dec 16:41: #141, #125, #120 held in-progress with
+no run to read). When the runner adds the label it now reads ci.yml at the PR head (git fetch of pull/<n>/head without
+FETCH_HEAD, git cat-file, git show; read-only). When that file has no "labeled" trigger it still adds the label, writes
+state/<id>/ci-full-dispatch-needed (the head) and ci-full-dispatch-branch, and says in the note and one log line that T3 must
+dispatch ci.yml ONCE on the PR branch (gh workflow run ci.yml --ref <branch>) after the label time, unless a CI run on the head
+newer than that exists (the runner never dispatches). Once such a run exists the note says it is queued or running. A
+dispatched run is a full run of that head; the same 8/8 read (ci_full_run_state takes any event) then moves the PR to
+ready-to-merge (a red job: needs-attention). An unknown answer (no fetch, no object, no file) keeps the old behaviour and logs
+one line. The check runs when the label is added: a PR labelled before this change (or whose first check was unknown) is not
+re-checked; T3 dispatches by hand for it. The label itself has no effect on a head with the old ci.yml; it matters only for a
+head that later gets plan A's ci.yml. Probes: tests/test_ci_policy.py, "t266".

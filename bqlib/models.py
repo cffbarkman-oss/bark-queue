@@ -7,7 +7,7 @@ from bqlib.settings import (FABLE_AHEAD, FABLE_RESERVE, MODELS, REPOS, SECRET_NO
     pace_boost_until, pace_cfg, pace_state, scrub)
 from bqlib.state import pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
 from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
-from bqlib.github import (CI_FULL_PATHS, CI_LIGHT_JOBS, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
+from bqlib.github import (ci_dispatch_note, ci_head_label_trigger, CI_FULL_PATHS, CI_LIGHT_JOBS, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
     cancel_superseded, ci_full_gate, ci_full_tag, ci_jobs_state, ci_mode, ci_policy_repo, ci_request_block_note, ci_request_ok,
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
     later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, pr_info,
@@ -679,6 +679,13 @@ def ci_policy_gate(id, it, url, head, have):
         if r.returncode != 0: log(f"{id}: full-ci label failed on {url}: {r.stderr.strip()[:200]}"); return "in-progress", None
         sset(id, "ci-full-sha", head); sset(id, "ci-full-at", at); sdel(id, "ci-full-needed")
         log(f"{id}: full-ci label added on {url} at head {head[:8]} (money, protected or gate PR, reviews clean on this head); ready-to-merge waits for 8/8 (t247)")
+        if not ci_head_label_trigger(it["repo"], url, head):   # t266: the label cannot start a run on this head: T3 dispatches ci.yml once
+            sset(id, "ci-full-dispatch-needed", head); sset(id, "ci-full-dispatch-branch", "")
+            b = sh(["gh", "pr", "view", url, "--json", "headRefName", "-q", ".headRefName"], timeout=60)
+            br = (b.stdout or "").strip() if b.returncode == 0 else ""
+            sset(id, "ci-full-dispatch-branch", br)
+            log(f"{id}: the ci.yml at {head[:8]} predates plan A: the full-ci label starts no run; T3 dispatches ci.yml on {br or 'the PR branch'} (t266)")
+            return "in-progress", ci_dispatch_note(head, br)
         return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started (t247, t252 M1)"
     if not done:
         # the label came from an earlier head: the push of this head already ran the full layout; nothing to request. Any CI run on
