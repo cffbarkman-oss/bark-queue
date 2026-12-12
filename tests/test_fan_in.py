@@ -262,7 +262,12 @@ new = [row("new-b", "packages/a/x.ts"), row("c4", "packages/c4/", depends="c3"),
 for r in new: r["prompt_file"] = "n.md"
 write_queue(new, os.path.join(src, "rows.tsv"))
 out = io.StringIO()
-with contextlib.redirect_stdout(out): bq.cmd_add(argparse.Namespace(tsv=os.path.join(src, "rows.tsv"), hold=False))
+_gate = bq.SETTINGS.get("plan_gate_add"); bq.SETTINGS["plan_gate_add"] = "warn"   # queue-29b: this probe tests the fan-in warnings, not the plan gate
+try:
+    with contextlib.redirect_stdout(out): bq.cmd_add(argparse.Namespace(tsv=os.path.join(src, "rows.tsv"), hold=False))
+finally:
+    if _gate is None: bq.SETTINGS.pop("plan_gate_add", None)
+    else: bq.SETTINGS["plan_gate_add"] = _gate
 o = out.getvalue()
 check("4 add prints the fan-in overlap warning", "warn (fan-in): new-b: areas overlap open PR #12" in o)
 check("4 add prints the chain warning", "warn (fan-in): dependency chain of 5 items" in o)

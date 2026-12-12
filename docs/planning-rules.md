@@ -3,7 +3,7 @@
 Why: on 12 Dec lanes stood idle because one PR held many others (a hub) and items overlapped. 36 BLOOM items declared
 `docs/audit/protected-changes.md`, six bark-queue items all declared `HOWTO.md` and `tests/`, and 49 areas were whole
 directories. The runner already counted fan-in (queue-26: `fan_in`, `overlap_blocks`, `blocker_first`). These rules turn
-that count into a planning gate. The scheduling rules themselves are unchanged: the gate only reports, refuses an add, or
+that count into a planning gate. The scheduling rules themselves are unchanged: the gate only reports, refuses an add or release, or
 reorders work. It never loosens an overlap, dependency or brake rule, and it never changes an item's model.
 
 ## The rules
@@ -34,7 +34,8 @@ reorders work. It never loosens an overlap, dependency or brake rule, and it nev
 
 ## `bqueue plan-check [--n N] [--json] [--offline]`
 
-Read-only. It lists every violation and exits 1 if there are any. It exits 2 if it found none but an open-PR list was unknown
+Read-only for the queue and the state: it changes no queue file and nothing under `state/`. It may write one line to
+`logs/runner.log` when a `gh` call fails (the open-PR list is then unknown). It lists every violation and exits 1 if there are any. It exits 2 if it found none but an open-PR list was unknown
 (the check is incomplete), and 0 if the plan is clean.
 
 - **a.** blockers that hold more than N queued items: blocker, count, held ids. This covers open PRs and items (queued or
@@ -52,22 +53,27 @@ How rule 5 is detected (a heuristic, so read its hits). Take the text after a de
 title, up to the next item id named on that line. That text must name a shared file (protected-changes, HOWTO.md, howto.d,
 ledger, package-index, an index file, append-only, "append to", "shared file"). It must say "only because", "only for",
 "exists only", "one at a time" or the like. And it must give no code reason (owns, imports, exports, builds on, extends,
-calls, API, schema). Some lines name no item id but say "this dependency" or "the second dependency". Such a line counts for
+calls, API, schema; matched case-insensitively, so "Owns" counts, except `API`, which must be upper case: a lower-case
+`api` is usually a path word such as `docs/api-changelog.md`). Some lines name no item id but say "this dependency" or "the second dependency". Such a line counts for
 the last dependency named in the same paragraph. Only dependencies that still hold are checked.
 
-## `bqueue add`
+## `bqueue add` and `bqueue release`
 
 The same checks run on the incoming rows against the live queue. A violation counts only if an incoming row takes part in
 it: the row is held by a hub over N, is itself a hub, is half of an overlapping runnable pair, has an unexplained directory
 area, or has a shared-file-only `depends`. Behaviour follows `settings.plan_gate_add`:
 
-- `"refuse"`: the add is refused (exit 2, nothing added) unless `--plan-override "<reason>"` is given. The override, the
-  rows and the violation counts go to `logs/runner.log`. A check that cannot finish (an unknown open-PR list, an error)
-  refuses too (fail closed), and the override works the same way.
-- `"warn"` (the current default): the violations are printed as `warn (plan-check): ...` and the rows are added.
-  The default is `warn` only because `tests/test_fan_in.py` (queue-26, outside this item's areas) still asserts that
-  `bqueue add` never refuses. Switching the default to `refuse` needs that probe updated. Until then T3 sets
-  `"plan_gate_add": "refuse"` in settings.json.
+- `"refuse"` (the default since queue-29b, T3 t250; a missing key or any value other than `"warn"` also refuses): the add
+  is refused (exit 2, nothing added) unless `--plan-override "<reason>"` is given. The override, the rows and the violation
+  counts go to `logs/runner.log`. A check that cannot finish (an unknown open-PR list, an error) refuses too (fail closed),
+  and the override works the same way. So every `bqueue add` now needs a working `gh` (to read the open PRs) or an override.
+- `"warn"`: the violations are printed as `warn (plan-check): ...` and the rows are added.
+
+`bqueue release` runs the same gate, with the same setting, on the rows it moves from the held list into the queue, and
+accepts `--plan-override "<reason>"` too (logged as `plan-check override on release of ...`). The rows are still only in
+the held list, so they are counted once, as incoming rows, against the live queue. The gate runs before anything is
+written: a refusal leaves `queue.tsv` and `queue-held.tsv` unchanged. It is all or nothing: one violating row refuses the
+whole release (also with `--all`). Release the other rows by id, or give an override.
 
 ## Runner
 
@@ -89,4 +95,4 @@ area, or has a shared-file-only `depends`. Behaviour follows `settings.plan_gate
 | `dir_area_reasons` | `{}` | `{item id glob: {directory area: reason}}` |
 | `merge_first_min` | 2 | queued items a PR must hold before its review/fix work takes the fast lane |
 | `plan_check_minutes` | 60 | how often the loop writes the plan-check counts |
-| `plan_gate_add` | `"warn"` | `"refuse"` makes `bqueue add` refuse rows that create a violation |
+| `plan_gate_add` | `"refuse"` | `bqueue add` and `bqueue release` refuse rows that create a violation; `"warn"` only prints them |

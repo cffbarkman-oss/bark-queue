@@ -36,8 +36,9 @@ DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds":
             "fan_in_alert": 5, "fan_in_alert_minutes": 60, "fan_in_show": 5, "max_chain": 4,   # queue-26 (owner t193u, 10 Dec 2026)
             # queue-29 (T3 t242/t246, Charlie 12 Dec 03:09/03:40): planning gate. plan_max_fan_in = N of `bqueue plan-check`;
             # dir_area_reasons = {item id glob: {directory area: reason}}; merge_first_min = queued items a PR must hold before
-            # its review/fix work goes ahead of new implementation; plan_gate_add = "warn" or "refuse" (see cmd_add).
-            "plan_max_fan_in": 3, "dir_area_reasons": {}, "merge_first_min": 2, "plan_check_minutes": 60, "plan_gate_add": "warn",
+            # its review/fix work goes ahead of new implementation; plan_gate_add = "refuse" (default, queue-29b, T3 t250) or "warn"
+            # (see plan_gate: used by `bqueue add` and `bqueue release`).
+            "plan_max_fan_in": 3, "dir_area_reasons": {}, "merge_first_min": 2, "plan_check_minutes": 60, "plan_gate_add": "refuse",
             "log_rotate_mb": 20, "log_keep": 5,   # queue-09: logs/runner.log rotates at 20 MB, 5 old files kept
             "worktree_keep": [],   # queue-09: item-id globs whose worktrees prune_worktrees never removes ("*" = none removed)
             "bloom_imported": False}   # true once bark-recon is imported into BLOOM main: BLOOM rows then need gate-11 subjects (import-04 F2)
@@ -3018,7 +3019,9 @@ def chain_warnings(rows):
 PLAN_SHARED_RE = re.compile(r"protected-changes|HOWTO\.md|howto\.d|\bledgers?\b|package-index|\bindex(?:\.md| file| page| table)\b|"
                             r"append[- ]only|\bappends? (?:\w+ )?to\b|\bshared (?:\w+ )?(?:file|log|register|ledger|index|document)s?\b", re.I)
 PLAN_ONLY_RE = re.compile(r"\bonly (?:because|for|to|so)\b|\bexists? only\b|\bsolely\b|\bpurely\b|\bjust because\b|\bone[\s-]at[\s-]a[\s-]time\b", re.I)
-PLAN_CODE_RE = re.compile(r"\b(?:owns?|owned|imports?|exports?|builds? on|extends|calls|API|schema)\b")
+# queue-29b: case-insensitive ("Owns", "Imports"), except API: a lower-case "api" is a path word (docs/api-changelog.md), and
+# counting it as a code reason would hide a shared-file-only edge (fail open).
+PLAN_CODE_RE = re.compile(r"\b(?:owns?|owned|imports?|exports?|builds? on|extends|calls|(?-i:API)|schema)\b", re.I)
 PLAN_THIS_DEP_RE = re.compile(r"\b(?:this|that|the (?:first|second|third|last|other)) (?:dependency|depends|edge)\b", re.I)
 def plan_max_fan_in(): return int(SETTINGS.get("plan_max_fan_in", 3))
 def live_running(items):
@@ -3626,14 +3629,14 @@ def write_rows(path, rows_text):
     with open(path + ".tmp", "w") as f: f.write(rows_text)
     os.replace(path + ".tmp", path)
 HEADER = "#" + "\t".join(COLS) + "\n"
-def plan_gate(rows, src_dir, override=None):
+def plan_gate(rows, src_dir, override=None, verb="add"):
     """queue-29 item 2: the plan-check rules on the incoming rows against the live queue. Every violation the rows take part in
-    is printed. settings plan_gate_add "refuse": the add is refused (exit 2, nothing added) unless --plan-override "<reason>" is
-    given; the override and its reason go to logs/runner.log. A check that cannot finish (an unknown PR list, an error) refuses
-    too (fail closed). "warn" (the default while tests/test_fan_in.py still asserts that `bqueue add` never refuses): the
+    is printed. settings plan_gate_add "refuse" (the default since queue-29b, T3 t250; a missing key refuses too): the add or
+    release is refused (exit 2, nothing written) unless --plan-override "<reason>" is given; the override and its reason go to
+    logs/runner.log. A check that cannot finish (an unknown PR list, an error) refuses too (fail closed). "warn": the
     violations are printed as warnings and the rows are added."""
     override = " ".join(str(override or "").split())
-    refuse = str(SETTINGS.get("plan_gate_add", "warn")).lower() == "refuse"
+    refuse = str(SETTINGS.get("plan_gate_add", "refuse")).lower() != "warn"
     try: r, incomplete = plan_add_check(rows, src_dir)
     except Exception as e: r, incomplete = None, f"plan-check failed ({type(e).__name__}: {str(e)[:120]})"
     lines = []
@@ -3648,10 +3651,10 @@ def plan_gate(rows, src_dir, override=None):
     if not override:
         print(f"refused by the planning gate (queue-29): {what}" + (f"; {incomplete}" if incomplete and r is not None else "") +
               ". Narrow the areas, split the rows, add a dir_area_reasons entry, or give --plan-override \"<reason>\" (logged). "
-              "Rules: docs/planning-rules.md. Nothing added")
+              "Rules: docs/planning-rules.md. " + ("Nothing added" if verb == "add" else "Nothing released"))
         sys.exit(2)
     who = os.environ.get("SUDO_USER") or getpass.getuser()
-    log(f"plan-check override on add of {', '.join(x['id'] for x in rows)} by {who}: {override[:300]} (violations: {what}"
+    log(f"plan-check override on {verb} of {', '.join(x['id'] for x in rows)} by {who}: {override[:300]} (violations: {what}"
         + (f"; {incomplete}" if incomplete and r is not None else "") + ")")
     print(f"plan-check: override accepted and logged: {override[:300]}")
 def cmd_add(a):
@@ -3689,6 +3692,11 @@ def cmd_release(a):
         id = l.split("\t")[0]
         (move if a.all or id in a.ids or any(id.startswith(g) for g in (a.group or [])) else keep).append(l)
     if not move: print("nothing matched"); return
+    # queue-29b (T3 t250): the planning gate runs on the rows moved into the queue, before anything is written. They are still
+    # only in the held file, so plan_add_check counts them once (as incoming) against the live queue. All or nothing: one
+    # violating row refuses the whole release (also with --all); release the others by id, or give --plan-override.
+    ids = {l.split("\t")[0] for l in move}
+    plan_gate([r for r in parse_tsv(HELD_TSV) if r["id"] in ids], PROMPTS, getattr(a, "plan_override", None), verb="release")
     shutil.copy(HELD_TSV, HELD_TSV + f".bak-{int(time.time())}")
     old = open(QUEUE_TSV).read() if os.path.exists(QUEUE_TSV) else HEADER
     write_rows(QUEUE_TSV, old.rstrip("\n") + "\n" + "\n".join(move) + "\n"); write_rows(HELD_TSV, "\n".join(keep) + "\n"); sync_md()
@@ -3916,7 +3924,9 @@ def main():
     s.add_argument("--n", type=int, default=None, help="max queued items one blocker may hold (default settings plan_max_fan_in, 3)")
     s.add_argument("--json", action="store_true"); s.add_argument("--offline", action="store_true", help="read no PR list and ask GitHub nothing")
     s.set_defaults(f=cmd_plan_check)
-    s = sp.add_parser("release"); s.add_argument("ids", nargs="*"); s.add_argument("--all", action="store_true"); s.add_argument("--group", action="append"); s.set_defaults(f=cmd_release)
+    s = sp.add_parser("release"); s.add_argument("ids", nargs="*"); s.add_argument("--all", action="store_true"); s.add_argument("--group", action="append")
+    s.add_argument("--plan-override", default=None, metavar="REASON", help="release rows the planning gate refuses; the reason is logged (queue-29b)")
+    s.set_defaults(f=cmd_release)
     sp.add_parser("start").set_defaults(f=cmd_start); sp.add_parser("run").set_defaults(f=lambda a: run_loop())
     sp.add_parser("status").set_defaults(f=cmd_status)
     s = sp.add_parser("costs", help="per-item and per-pool totals of costs/all.tsv"); s.add_argument("--item"); s.add_argument("--since", help="YYYY-MM-DD")

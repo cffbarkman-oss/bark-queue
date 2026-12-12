@@ -7,8 +7,11 @@ network, no gh):
  (c) a whole-directory area with no reason in settings dir_area_reasons;
  (d) t246: a depends edge the prompt or title justifies only by a shared append-only file, reported with the prompt line;
  (e) `bqueue plan-check`: table, --json, exit codes, read-only;
- (f) `bqueue add`: plan_gate_add "refuse" refuses rows that create a violation unless --plan-override "<reason>" (logged);
-     "warn" (default) prints and adds; an incomplete check refuses (fail closed);
+ (f) `bqueue add`: plan_gate_add "refuse" (default since queue-29b, T3 t250) refuses rows that create a violation unless
+     --plan-override "<reason>" (logged); "warn" prints and adds; an incomplete check refuses (fail closed); with the key
+     missing from settings the built-in default refuses and writes nothing;
+ (f2) queue-29b: `bqueue release` runs the same gate on the rows it moves (all or nothing, files untouched on refusal,
+     --plan-override accepted and logged); a capitalised code reason ("Owns", "Imports") counts, a lower-case "api" path does not;
  (g) merge-first fast lane: review/fix work on a PR that holds >= 2 queued items starts before new implementation, blocker-first
      still orders within each group;
  (h) the loop writes the plan-check counts to STATUS.md and logs one line, once an hour."""
@@ -192,7 +195,78 @@ bq.open_prs = _op
 settings(plan_gate_add="warn")
 code, o = add_rows([row("dirrow2", "packages/new2/")], plan_override=None)
 check("f warn (default): the violation is printed as a warning and the row is added", code == 0 and "warn (plan-check): dirrow2\tpackages/new2/" in o and "dirrow2" in ids())
-check("f the default is warn", bq.DEFAULT_SETTINGS["plan_gate_add"] == "warn")
+check("f the default is refuse (queue-29b, T3 t250)", bq.DEFAULT_SETTINGS["plan_gate_add"] == "refuse")
+
+# ---- (f2) queue-29b: the built-in default refuses; release is gated; case-insensitive code reasons ----
+def drop_gate_setting():   # test the code default, not a value the probe set
+    cur = json.load(open(os.path.join(home, "settings.json"))); cur.pop("plan_gate_add", None)
+    json.dump(cur, open(os.path.join(home, "settings.json"), "w")); bq.SETTINGS.pop("plan_gate_add", None)
+def snap():
+    return tuple(open(f).read() if os.path.exists(f) else None for f in (bq.QUEUE_TSV, bq.HELD_TSV))
+reset_state(); state("hub", status="done-blocked", note="x", pr=U(12), branch="queue/hub-2026-12-12")
+write_queue(hub[:4])
+drop_gate_setting()
+before = snap()
+code, o = add_rows([row("dflt1", "packages/dflt/")], plan_override=None)
+check("f2 default: a violating add is refused (exit 2) with no plan_gate_add in settings", code == 2 and "refused by the planning gate" in o and "Nothing added" in o)
+check("f2 default: queue.tsv and the held file are unchanged", snap() == before)
+def held_add(rows, **kw):
+    for x in rows: x["prompt_file"] = "n.md"
+    write_queue(rows, os.path.join(src, "rows.tsv"))
+    out = io.StringIO(); code = 0
+    with contextlib.redirect_stdout(out):
+        try: bq.cmd_add(argparse.Namespace(tsv=os.path.join(src, "rows.tsv"), hold=True, **kw))
+        except SystemExit as e: code = e.code
+    return code, out.getvalue()
+before = snap()
+code, o = held_add([row("dflt2", "packages/dflt2/")], plan_override=None)
+check("f2 default: a violating add --hold is refused too, nothing written", code == 2 and snap() == before)
+# release: put rows into the held file directly (as a T3 hand edit would), then release them
+open(os.path.join(home, "prompts", "n.md"), "w").write("x\n")
+write_queue([row("h-bad", "packages/a/h.ts", depends="hub", prompt="n.md"), row("h-ok", "packages/hok.ts", prompt="n.md"),
+             row("h-dir", "packages/hdir/", prompt="n.md")], bq.HELD_TSV)
+def release(**kw):
+    ns = dict(ids=[], all=False, group=None, plan_override=None); ns.update(kw)
+    out = io.StringIO(); code = 0
+    with contextlib.redirect_stdout(out):
+        try: bq.cmd_release(argparse.Namespace(**ns))
+        except SystemExit as e: code = e.code
+    return code, out.getvalue()
+heldids = lambda: [x["id"] for x in bq.parse_tsv(bq.HELD_TSV)]
+before = snap()
+code, o = release(ids=["h-bad"])
+check("f2 release: a row that makes #12 hold 4 is refused (exit 2)", code == 2 and "plan-check: r#12\t4\ta1, a2, a3, h-bad" in o and "Nothing released" in o)
+check("f2 release: refused leaves queue.tsv and the held file byte-identical", snap() == before)
+check("f2 release: no .bak copy is made on refusal", not [f for f in os.listdir(home) if f.startswith(os.path.basename(bq.HELD_TSV) + ".bak-")])
+code, o = release(all=True)
+check("f2 release --all: one violating row refuses the whole batch (all or nothing)", code == 2 and snap() == before and "h-ok" not in ids())
+code, o = release(ids=["h-ok"])
+check("f2 release: a clean row is released, counted once (no self-overlap with its held copy)", code == 0 and "h-ok" in ids() and "h-ok" not in heldids() and "plan-check" not in o)
+code, o = release(ids=["h-bad"], plan_override="   ")
+check("f2 release: a blank override does not count", code == 2 and "h-bad" in heldids())
+code, o = release(ids=["h-bad"], plan_override="T3 t250 release exception")
+check("f2 release override: the row is released", code == 0 and "h-bad" in ids() and "h-bad" not in heldids() and "override accepted" in o)
+lg = open(os.path.join(home, "logs", "runner.log")).read()
+check("f2 release override: logged with the verb, rows and violations", "plan-check override on release of h-bad by " in lg and ": T3 t250 release exception (violations: 1 blocker(s)" in lg)
+settings(plan_gate_add="warn")
+code, o = release(ids=["h-dir"])
+check("f2 release warn: the violation is printed and the row released", code == 0 and "warn (plan-check): h-dir\tpackages/hdir/" in o and "h-dir" in ids())
+drop_gate_setting()
+# case-insensitive code reasons (round-0 low): capitals count; a lower-case "api" path word does not
+prompt("ci1.md", "# ci1\n\nDepends on: `dep-a` (Owns `packages/x/`; only because both append to protected-changes.md otherwise).\n")
+prompt("ci2.md", "# ci2\n\nDepends on: `dep-a` (Imports its parser; protected follow-ups append to protected-changes.md one at a time).\n")
+prompt("ci3.md", "# ci3\n\nDepends on: `dep-a` (only because both append to the shared file docs/api-changelog.md).\n")
+prompt("ci4.md", "# ci4\n\nDepends on: `dep-a` (uses its API; only because both append to protected-changes.md otherwise).\n")
+reset_state()
+rows_ci = [row("dep-a", "packages/da.ts"), row("ci1", "packages/ci1.ts", depends="dep-a", prompt="ci1.md"),
+           row("ci2", "packages/ci2.ts", depends="dep-a", prompt="ci2.md"), row("ci3", "packages/ci3.ts", depends="dep-a", prompt="ci3.md"),
+           row("ci4", "packages/ci4.ts", depends="dep-a", prompt="ci4.md")]
+flagged = {i for i, d, *_ in run(rows_ci)["chains"]}
+check("f2 a capitalised 'Owns' is a code reason", "ci1" not in flagged)
+check("f2 a capitalised 'Imports' is a code reason", "ci2" not in flagged)
+check("f2 a lower-case 'api' in a path is not a code reason (shared-file-only edge still flagged)", "ci3" in flagged)
+check("f2 upper-case API is still a code reason", "ci4" not in flagged)
+settings(plan_gate_add="warn")
 
 # ---- (g) merge-first fast lane through the real loop ----
 started = []
