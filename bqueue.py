@@ -4,12 +4,8 @@ review, max 2 fix rounds, one DRAFT PR per item. Never merges, never pushes to t
 generates new prompts. See HOWTO.md.
 
 queue-33: this file is the entry point only. The code lives in the package bqlib/, one module per concern
-(docs/bqueue-modules.md). A new runner item declares the bqlib/ module files it touches, not this file.
-
-Pointers for the source checks in tests/ that still read this file (written before the split; tests/test_modules.py runs the same
-checks on bqlib/*.py, where the code is):
-- tests/test_bqueue.py: the runner loop, bqlib/status.py def _loop_once, calls trunk_baseline_tick() on every pass;
-- tests/test_usage_pacing.py: bqlib/agents.py gives a Claude agent its nonce on stdin (run_cmd(..., stdin_text=nonce ...)), never in argv.
+(docs/bqueue-modules.md). A new runner item declares the bqlib/ module files it touches, not this file. The source checks in
+tests/ read bqlib/*.py, where the code is (queue-33b).
 
 Every name of bqlib reads and writes through this module as it did when the runner was one file: `bqueue.sh = fake` (as the
 tests do) rebinds sh in every bqlib module that uses it, and `bqueue.sh` reads the current binding."""

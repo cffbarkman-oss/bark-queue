@@ -4,7 +4,9 @@ scratch BQ_HOME, never the live queue). Probes: (1) every bqlib module imports a
 there is no cycle; (3) each top-level function and class is defined exactly once; (4) the entry points still run (bqueue.py
 and the bqueue wrapper: --help, status --help, plan-check --help, status and plan-check --offline in a scratch home);
 (5) bqueue.<name> reads and writes reach bqlib as in the one-file runner (every name the tests patch); (6) the source checks of
-the older tests that read bqueue.py, run on bqlib/*.py where the code is now; (7) the queue home deny rule covers bqlib/."""
+the older tests that read bqueue.py, run on bqlib/*.py where the code is now; (7) the queue home deny rule covers bqlib/;
+(8) queue-33b (T3 t268): an item whose areas are only bqlib/<x>.py is a money/runner item exactly as one declaring bqueue.py
+(MONEY_RE: Argon plus Opus for OpenCode, the extra Opus for Haiku)."""
 import os, sys, ast, glob, re, json, subprocess, tempfile, shutil, importlib.util, types
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ORDER = ["common", "settings", "state", "tsv", "github", "overlap", "models", "agents", "scheduler", "status", "cli"]
@@ -113,6 +115,24 @@ bq.resolve_model = lambda m: {"runner": "claude", "model": "opus", "key": "opus"
 wt = os.path.join(tempfile.gettempdir(), "bqmod-wt-probe")
 allow, deny, dirs = bq.claude_perms("implement", "probe", wt, os.path.join(home, "reports", "x.md"))
 check("7 the queue home deny rule covers bqlib/", f"Edit({bq.rule_path(bq.HOME)}/**)" in deny)
+
+# ---- (8) queue-33b: bqlib/ is money-routed like bqueue.py (runner code gets the owner's Argon plus Opus review) ----
+_M = {"go": {"runner": "opencode", "model": "opencode-go/kimi-k3.1-pro", "review": "go-review"},
+      "go-review": {"runner": "opencode", "model": "opencode-go/gemini-4-argon"},
+      "opus": {"runner": "claude", "model": "opus", "review": "opus"},
+      "haiku": {"runner": "claude", "model": "claude-haiku-5-5", "review": "haiku", "pool": "haiku"}}
+bq.resolve_model = lambda m: dict(_M[m], key=m) if m in _M else None
+bq.pr_changed_files = lambda id, head=None: []   # no gh: the item's PR changes only its declared areas
+def revs(areas, model):
+    x = {"id": "mod-money", "areas": areas, "model": model, "title": "t", "review_model": "-"}
+    return [r["model"] for r in bq.reviewers_for(x, bq.resolve_model(model))]
+ARGON = _M["go-review"]["model"]
+for a in ("bqlib/models.py", "bqlib/agents.py,bqlib/scheduler.py", "bqlib/"):
+    check(f"8 {a} is a money/runner area like bqueue.py", bq.money_areas({"areas": a}) and bq.money_areas({"areas": a}) == bq.money_areas({"areas": "bqueue.py"}))
+    check(f"8 OpenCode item on {a}: Argon plus Opus, as on bqueue.py", revs(a, "go") == revs("bqueue.py", "go") == [ARGON, "opus"])
+    check(f"8 Haiku item on {a}: the extra Opus review, as on bqueue.py", revs(a, "haiku") == revs("bqueue.py", "haiku") == [_M["haiku"]["model"], "opus"])
+check("8 a non-runner, non-money area stays Argon only (the probe can fail)", not bq.money_areas({"areas": "scripts/x.mjs"}) and revs("scripts/x.mjs", "go") == [ARGON])
+check("8 bqlib/ is not a P4 money path (runner files stay out of P4, as bqueue.py)", not bq.p4_money_areas("bqlib/models.py") and not bq.p4_money_areas("bqueue.py"))
 
 shutil.rmtree(home, ignore_errors=True)
 if fails: print("FAIL:", *fails, sep="\n  "); sys.exit(1)

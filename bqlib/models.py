@@ -179,7 +179,7 @@ def open_pr(it, wt, branch, base, model_key):
         log(f"{id}: pr create failed: {r.stderr.strip()[:300]}"); return None
     return r.stdout.strip().splitlines()[-1]
 
-MONEY_RE = re.compile(r"bqueue\.py|guard/|templates/|settings\.json|models\.json|wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
+MONEY_RE = re.compile(r"bqueue\.py|bqlib/|guard/|templates/|settings\.json|models\.json|wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
 def money_areas(it):
     """queue-03 (research-12 F2): the extra-review routing reads the item's declared areas only. The title is free text: finding
     ids in it (`money-curve-011`, `execution-017`) matched the keywords and sent OpenCode docs items to a Claude reviewer."""
