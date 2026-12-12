@@ -6,7 +6,7 @@ from bqlib.common import DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, REVIEWS, TE
 from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, boost_effort, log, plain_under_home, relhome, scrub, ss_redact
 from bqlib.state import (LOCK, fix_rounds_used, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
     set_pause, sget, sset, status)
-from bqlib.tsv import GATE11_SUBJECT_RE, bloom_imported, declared_areas, item_fragments, kind_of, scope_areas, sync_md
+from bqlib.tsv import GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, kind_of, scope_areas, sync_md
 from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
     is_dirty, kill_group, merge_main_hold, post_agent_text, sandbox_cmd, sh, stop_unit)
 from bqlib.overlap import base_of
@@ -708,8 +708,10 @@ def build_prompts(it, base, wt, branch, runner):
     if frags: review += "\n\n" + "\n".join(fragment_review_notes(base, frags))
     return item_prompt, tpl("implement.md", **kw), review, tpl("fix.md", **kw), tpl("research.md", **kw)
 def fragment_line(it, shared, frag, m):
-    how = (m.get("how") or "").replace("{id}", it["id"]).strip()
-    return (f"Runner note (queue-31): {m.get('what') or 'Rows'} for {shared} go into {frag} only" + (f" ({how})" if how else "")
+    fid = fragment_id(it) or it["id"]
+    how = (m.get("how") or "").replace("{id}", fid).strip()
+    own = "" if fid == it["id"] else f" (the fragment of the branch this row continues, not one named {it['id']})"
+    return (f"Runner note (queue-31): {m.get('what') or 'Rows'} for {shared} go into {frag}{own} only" + (f" ({how})" if how else "")
             + f"; never edit {shared}.")
 def fragment_prompt_notes(it, prompt_text, frags):
     """queue-31: one line per active fragment mapping whose shared file the item's declared areas name, or (on that repo) whose

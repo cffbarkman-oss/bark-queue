@@ -53,6 +53,14 @@ For every item of that repo (an item id that is a plain file name):
 The money and full-CI checks are unchanged: the fragment `docs/audit/protected-changes.d/<id>.md` is matched by
 `docs/audit/protected-changes*` (CI_FULL_PATHS) and by the `protected-changes` word of the money rule.
 
+**Adopted branches.** A row that adopts a runner branch `queue/<id>-YYYY-MM-DD` (a fix or re-review row such as
+`rev-fable-prot-01` on `queue/prot-01-...-2026-12-09`) writes the fragment of that branch's item, not one named after the row:
+the PR's rows already sit there, and `register-self-row.mjs` picks the same id from the branch name. Its areas, gate-11 row,
+prompt line (`--id <branch item>`) and review line all name that fragment (`fragment_id` in `bqlib/tsv.py`). Otherwise a fix
+that updates a region's sha256 would register the region a second time in a new file, and `check-protected.mjs` fails on the
+duplicate. This is the one case where a row's scope holds a fragment named after another id: it is the fragment of the PR the
+row continues. An adopted branch that is not a queue branch keeps the row's own id.
+
 ## Items already queued or open
 
 - A queued row that lists `docs/audit/protected-changes.md` keeps working: it is mapped when it runs, and its prompt says to

@@ -81,12 +81,25 @@ def fragment_maps(repo):
         out.append({"shared": _norm_area(shared.strip()), "fragment": frag.strip(), "how": m.get("how") if isinstance(m.get("how"), str) else "",
                     "what": m.get("what") if isinstance(m.get("what"), str) and m.get("what").strip() else "Rows"})
     return out
+ADOPT_QUEUE_BRANCH_RE = re.compile(r"^queue/(.+)-\d{4}-\d{2}-\d{2}$")
+def _plain_id(x): return bool(x) and bool(FRAG_ID_RE.match(x)) and ".." not in x
+def fragment_id(it):
+    """The id whose fragment the item writes: its own id, or, for a row that adopts a runner branch queue/<id>-YYYY-MM-DD (a fix or
+    re-review row such as rev-fable-prot-01 on queue/prot-01-...), the id that branch is named after. That PR's rows already sit in
+    that fragment, and BLOOM's register-self-row.mjs picks the same id from the branch name, so a fix updates the PR's own
+    fragment instead of registering the region a second time in a new file (review round 1). "" when no plain file name fits."""
+    adopt = str(it.get("adopt") or "")
+    if adopt not in ("", "-") and "|" in adopt:
+        m = ADOPT_QUEUE_BRANCH_RE.match(adopt.split("|", 1)[1].strip())
+        if m and _plain_id(m.group(1)): return m.group(1)
+    id = str(it.get("id") or "")
+    return id if _plain_id(id) else ""
 def item_fragments(it):
     """[(shared path, this item's fragment path, mapping)] for every active mapping of the item's repo; [] when there is none,
-    or the row has no repo or an id that is not a plain file name."""
-    id = str(it.get("id") or "")
-    if not it.get("repo") or not FRAG_ID_RE.match(id) or ".." in id: return []
-    return [(m["shared"], m["fragment"].replace("{id}", id), m) for m in fragment_maps(it["repo"])]
+    or the row has no repo or no fragment id (fragment_id: an id that is not a plain file name)."""
+    fid = fragment_id(it)
+    if not it.get("repo") or not fid: return []
+    return [(m["shared"], m["fragment"].replace("{id}", fid), m) for m in fragment_maps(it["repo"])]
 def areas_of(it):
     """The item's areas for overlap, fan-in, the planning gate and never_parallel_files: the declared areas, with each shared
     path of an active fragment mapping replaced by the item's own fragment path (queue-31). Unchanged for a repo with no active
@@ -123,7 +136,8 @@ def write_areas_file():
         waivers = SETTINGS.get("area_waivers", {})   # owner 9 Dec P3: each dated waiver's exact paths join that item's row
         def areas_row(it):
             extra = [w for w in waivers.get(it["id"], {}).get("paths", []) if w not in it["areas"].split(",")]
-            # queue-31: while a fragment mapping is active, the item's own fragment is in scope too (never another item's)
+            # queue-31: while a fragment mapping is active, the item's own fragment is in scope too (never another item's; for a row
+            # that adopts a queue/<id>-<date> branch, the fragment of that branch's PR, which is the PR the row continues)
             extra += [f for _s, f, _m in item_fragments(it) if f not in it["areas"].split(",") and f not in extra]
             return ",".join([a for a in it["areas"].split(",") if a and a != "-"] + extra) or it["areas"]
         rows = ["#id\tareas"] + [f"{it['id']}\t{areas_row(it)}" for it in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)]

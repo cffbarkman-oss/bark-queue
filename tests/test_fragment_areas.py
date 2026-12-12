@@ -203,6 +203,27 @@ bq.SETTINGS["bloom_imported"] = False
 res = row("res", "BLOOM", "-", "prot.md", kind="research")
 check("5 a research item gets no fragment line", prompts(res)[0] == P_ROW)
 
+# ---- (5b) a row that adopts another item's queue branch writes that branch's fragment (review round 1) ----
+ad = dict(row("rev-fable-prot-01", "BLOOM", f"packages/x/,{PROT}", "prot.md"),
+          adopt="/srv/bark-work/wt/bq-prot-01|queue/prot-01-protected-index-2026-12-09")
+FR01 = "docs/audit/protected-changes.d/prot-01-protected-index.md"
+check("5b the fragment id comes from the adopted queue branch", bq.fragment_id(ad) == "prot-01-protected-index")
+check("5b areas carry the branch PR's fragment, not one named after the row", bq.areas_of(ad) == ["packages/x/", FR01])
+ip, impl, rev, fix, _res = prompts(ad)
+check("5b the prompt line names the branch fragment and --id of the branch item",
+      ip.splitlines()[0] == f"Runner note (queue-31): Rows for {PROT} go into {FR01} (the fragment of the branch this row continues, "
+      f"not one named rev-fable-prot-01) only (BLOOM: node scripts/register-self-row.mjs --id prot-01-protected-index <region> "
+      f"<sha256> \"<reason>\"); never edit {PROT}.")
+check("5b implement, fix and review scope name the branch fragment", all(FR01 in t and "rev-fable-prot-01.md" not in t for t in (impl, fix, rev)))
+check("5b an adopted branch that is not a queue branch keeps the row's own id",
+      bq.fragment_id(dict(ad, adopt="/wt/x|feature/foo")) == "rev-fable-prot-01")
+check("5b an adopted queue branch whose id is not a plain file name keeps the row's own id",
+      bq.fragment_id(dict(ad, adopt="/wt/x|queue/a/../b-2026-12-09")) == "rev-fable-prot-01")
+write_queue([a, ad])
+bq.write_areas_file()
+rows = dict(l.split("\t", 1) for l in open(os.path.join(home, "state", "commit-scope-areas.tsv")).read().splitlines()[1:])
+check("5b gate-11 row of the adopting row has the branch fragment, never a second one", rows.get("rev-fable-prot-01") == f"packages/x/,{PROT},{FR01}")
+
 # ---- (6) a real git checkout: git cat-file -e on origin/main ----
 spec2 = importlib.util.spec_from_file_location("bq2", BQ_PY)
 bq2 = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(bq2)   # fresh modules: the real _git_has
