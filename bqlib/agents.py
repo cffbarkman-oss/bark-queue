@@ -1,0 +1,1202 @@
+"""bqlib/agents.py: building and running implement, review, fix and research agent calls: prompts, worktrees, permissions, costs, the trunk baseline.
+
+Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
+import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob
+from bqlib.common import DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, REVIEWS, TERMINAL, _IS_RUNNER, now_s
+from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, boost_effort, log, plain_under_home, relhome, scrub, ss_redact
+from bqlib.state import (LOCK, fix_rounds_used, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
+    set_pause, sget, sset, status)
+from bqlib.tsv import GATE11_SUBJECT_RE, bloom_imported, kind_of, sync_md
+from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
+    is_dirty, kill_group, merge_main_hold, post_agent_text, sandbox_cmd, sh, stop_unit)
+from bqlib.overlap import base_of
+from bqlib.models import (fable_only, fable_pace_mode, fable_seat_counts, fable_standin, is_limit_error, is_overload, money_item,
+    oc_model_arg, open_pr, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label, wait_pause)
+
+def agent_mode_for(it):
+    """New items only: never an adopted worktree, only Claude-runner items, only those the rollout settings name."""
+    cfg = SETTINGS.get("agent_user", {})
+    if DRY or not cfg.get("enabled") or it.get("adopt") not in ("-", "", None): return False
+    if (resolve_model(it["model"]) or {}).get("runner") != "claude": return False
+    if any(fnmatch.fnmatch(it["id"], g) for g in cfg.get("exclude", [])): return False
+    if cfg.get("exclude_areas_re") and not cfg.get("programs_enabled") and re.search(cfg["exclude_areas_re"], it.get("areas", "")): return False
+    return kind_of(it) in cfg.get("kinds", []) or any(fnmatch.fnmatch(it["id"], g) for g in cfg.get("items", []))
+
+# ---------- agent invocation ----------
+CLAUDE = os.path.expanduser("~/.local/bin/claude")
+OPENCODE = os.path.expanduser("~/.opencode/bin/opencode")
+TMUX = ["tmux", "-L", "bqueue"]   # own tmux server, so systemd-run --scope really holds it (rev-bq-03 bq3-007)
+DENY_COMMON = ["Bash(gh pr merge:*)", "Bash(gh pr create:*)", "Bash(gh pr comment:*)", "Bash(gh pr edit:*)", "Bash(gh pr ready:*)", "Bash(gh pr close:*)",
+               "Bash(gh pr review:*)", "Bash(gh pr reopen:*)", "Bash(gh api -X:*)", "Bash(gh api --method:*)", "Bash(gh repo:*)", "Bash(gh release:*)", "Bash(gh workflow run:*)", "Bash(gh run rerun:*)", "Bash(gh secret:*)",
+               "Bash(git push:*)", "Bash(git reset --hard:*)", "WebFetch", "WebSearch"]
+# ---------- agent guardrails (queue-08, owner Q2 8 Dec 2026; research-12 F11) ----------
+# Denied for every role, on top of DENY_COMMON: gh api, gh auth, dumps of the environment, and reads of the credential folders
+# and of *.env files, through the file tools (Read covers Read, Grep and Glob) and through the usual shell readers.
+# These rules stop an agent that reaches for a secret by habit; they are not a sandbox (the bark-agent sandbox, B1, is).
+CONTEXT_PACK = "/home/bark/bark-context"
+SECRET_DIRS = (".config/bark", ".config/" + AGENT_USER, ".ssh", ".config/gh")   # bark's env files, the agent's own token files (B1), ssh keys, gh's token store
+SECRET_HOMES = ("~", "//home/bark", "//home/" + AGENT_USER)
+ENV_FILE_READERS = ("cat", "head", "tail", "less", "more", "nl", "tac", "strings", "xxd", "od", "hexdump", "base64", "source", ".", "cp")
+DENY_SECRETS = (["Bash(gh api:*)", "Bash(gh auth:*)", "Bash(env)", "Bash(env:*)", "Bash(printenv)", "Bash(printenv:*)",
+                 "Bash(export -p:*)", "Bash(declare -x:*)", "Bash(declare -p:*)", "Bash(set)", "Bash(*/proc/*/environ*)"]
+                + [f"Read({h}/{d}/**)" for d in SECRET_DIRS for h in SECRET_HOMES] + ["Read(**/*.env)", "Read(//**/*.env)"]
+                + ["Bash(*.config/bark*)", "Bash(*.config/gh*)", "Bash(*/.ssh*)", "Bash(* .ssh*)"]
+                + [f"Bash({c} *.env)" for c in ENV_FILE_READERS] + [f"Bash({c} *.env *)" for c in ENV_FILE_READERS])
+# The same commands in the forms that get past a rule on the first word (research-12 F11 named `/usr/bin/gh` and `command -p`;
+# review round 1): with a path in front, behind `command`, `exec` or `eval`, or handed to a shell (`bash -c`, `/bin/sh -lc`:
+# any word ending in `sh` before it). `env` only as the command itself (the word is in too many honest commands to match it
+# anywhere): path-qualified at the start, behind `command` or `exec`, or first in a shell's -c text. Text patterns, not a
+# sandbox: a script, another wrapper or an interpreter still gets past. opencode-permissions.json holds the same forms.
+WRAPPED_CMDS = [r[5:-3] for r in DENY_COMMON if r.startswith("Bash(")] + ["gh api", "gh auth"]
+def wrapped_forms(c): return [f"*/{c}*", f"command *{c}*", f"exec *{c}*", f"eval *{c}*", f"*sh *{c}*"]
+ENV_WRAPPERS, ENV_SHELL_FLAGS = ("command", "command -p", "exec"), ("-c", "-lc")
+DENY_WRAPPED = ([f"Bash({f})" for c in WRAPPED_CMDS for f in wrapped_forms(c)]
+                + ["Bash(/*/env)", "Bash(/*/env *)"]
+                + [f"Bash({w} {t}{tail})" for w in ENV_WRAPPERS for t in ("env", "/*/env") for tail in ("", " *")]
+                + [f"Bash(*sh {fl} {q}{t}*)" for fl in ENV_SHELL_FLAGS for q in ("", "'", '"') for t in ("env", "/*/env")]
+                + ["Bash(*printenv*)", "Bash(export)"])
+def rule_path(p):
+    """An absolute path in the form Claude permission rules use (`//abs`). Only plain path characters are accepted, so a path
+    can never widen a rule or end it early; anything else stops the agent call (fail closed)."""
+    p = os.path.abspath(str(p))
+    if not re.fullmatch(r"/[A-Za-z0-9._/+@=-]*", p): raise RuntimeError("path not usable in a permission rule: " + p[:80])
+    return "/" + p
+def claude_perms(role, id, wt, report=None):
+    """(allowedTools, disallowedTools, --add-dir folders) for one Claude agent call (queue-08, requirements 1 and 2).
+    - Added folders: code roles get the context pack only; research gets only the folder of its report. Never the queue home.
+    - Claude Code has no read-only --add-dir, and acceptEdits accepts edits in every added folder, so `Edit(<pack>/**)` is
+      denied for every role (an Edit rule covers Edit, Write and NotebookEdit). Code roles are also denied edits in the queue home.
+    - Edit and Write are no longer allowed by name. A bare allow lets the Write tool create files anywhere the user may write
+      (checked 10 Dec 2026: a file outside the worktree and every added folder was written). Edits are allowed by scoped
+      rules instead: the item's temp folder, the worktree for implement and fix, the report folder for research (acceptEdits
+      accepts edits in the worktree and the added folders as well). Every other path needs a prompt, which a `-p` run refuses.
+    - settings claude_guardrails = false gives the flags from before queue-08 (rollback switch, HOWTO)."""
+    if not SETTINGS.get("claude_guardrails", True):
+        return (["Read", "Grep", "Glob", "Bash"] + ([] if role == "review" else ["Edit", "Write"]),
+                list(DENY_COMMON) + (["Edit", "Write"] if role == "review" else []), [HOME, CONTEXT_PACK])
+    allow = ["Read", "Grep", "Glob", "Bash"]
+    deny = list(DENY_COMMON) + list(DENY_SECRETS) + list(DENY_WRAPPED) + [f"Edit({rule_path(CONTEXT_PACK)}/**)"]
+    if role == "review": deny += ["Edit", "Write", "NotebookEdit"]
+    else: allow.append(f"Edit({rule_path('/tmp' if in_agent_root(wt) else item_tmpdir(id))}/**)")   # sandboxed agents have a private /tmp
+    if role == "research":
+        rdir = os.path.dirname(report) if report else report_dir()
+        return allow + [f"Edit({rule_path(rdir)}/**)"], deny, [rdir]
+    if role != "review":
+        try: allow.append(f"Edit({rule_path(wt)}/**)")
+        except RuntimeError: pass   # a worktree path no rule can name gets no allow rule (the safe side); acceptEdits still covers it
+    if not path_inside(wt, HOME): deny.append(f"Edit({rule_path(HOME)}/**)")   # a dry-run worktree lives inside the scratch home
+    return allow, deny, [CONTEXT_PACK]
+def agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report=None):
+    """(argv, extra environment) of one agent call. Real runs start it; dry runs record it in state/<id>/dry-cmd-<tag>.json."""
+    if runner["runner"] == "claude":
+        allow, deny, dirs = claude_perms(role, id, wt, report)
+        cmd = [CLAUDE, "-p", RESUME_PROMPT if resuming else p, "--model", eff["model"], "--effort", eff.get("effort", "high"),
+               "--permission-mode", "acceptEdits", "--allowedTools"] + allow + ["--disallowedTools"] + deny
+        for d in dirs: cmd += ["--add-dir", d]
+        return cmd + ["--output-format", "json"] + (["--resume", sid] if resuming else ["--session-id", sid]), None
+    # opencode volume runner. The rules are in the configuration install_opencode_config writes; the PATH shim (guard/) stays as
+    # a second layer. OpenCode's shared background service does not get the caller's environment, so the shim only reaches the
+    # tools of a private server: --standalone (settings opencode_standalone = false turns it off).
+    cmd = [OPENCODE, "run"] + (["--standalone"] if SETTINGS.get("opencode_standalone", True) else []) + \
+          ["--model", oc_model_arg(runner), "--auto", "--format", "json", "--archived", "--title", f"{id}", p]
+    return cmd, {"PATH": P("guard") + ":" + os.environ["PATH"], "BQ_GUARD": "1"}
+def gh_guard_missing():
+    """guard/gh is a symlink to the root-owned installed v2 allowlist (/usr/local/libexec/bark-guard/gh). If the target is missing,
+    PATH lookup skips the dangling link and runs the real gh, so OpenCode's second layer would be gone without a word: "" when it
+    resolves to an executable file, else the reason (no OpenCode start then; live-reconcile review round 0)."""
+    g = P("guard", "gh")
+    if os.path.isfile(g) and os.access(g, os.X_OK): return ""
+    return f"{g} does not resolve to an executable file (T3 installs /usr/local/libexec/bark-guard/gh from guard/gh.v2)"
+OPENCODE_RULES, OPENCODE_CONFIG = "opencode-permissions.json", "opencode.jsonc"
+OPENCODE_MARK = "// Bark queue guardrails (queue-08)"
+def opencode_config_text():
+    """The OpenCode configuration the runner installs: opencode-permissions.json without its notes, with {BQ_HOME} and
+    {BQ_CONTEXT} filled in. Raises when the file is missing, not JSON, or not two non-empty rule lists."""
+    raw = open(P(OPENCODE_RULES), encoding="utf-8").read()
+    for k, v in (("{BQ_HOME}", HOME), ("{BQ_CONTEXT}", CONTEXT_PACK)): raw = raw.replace(k, rule_path(v)[1:])
+    cfg = {k: v for k, v in json.loads(raw).items() if not k.startswith("//")}
+    for sec in ("permissions", "policies"):
+        rows = cfg.get(sec)
+        if not (isinstance(rows, list) and rows and all(isinstance(r, dict) and set(r) == {"action", "resource", "effect"}
+                                                         and all(isinstance(x, str) and x for x in r.values()) for r in rows)):
+            raise RuntimeError(f"{OPENCODE_RULES}: '{sec}' must be a non-empty list of action/resource/effect rules")
+    return (f"{OPENCODE_MARK}: written by bqueue from {OPENCODE_RULES} before every OpenCode run. Edit that file, not this one.\n"
+            + json.dumps(cfg, indent=2) + "\n")
+def opencode_config_roots():
+    """The folders that may hold the runner's OpenCode configuration: the runner's own worktree folders, so the denies never
+    land on a folder with someone's working checkouts. settings opencode_config_dirs adds more (an adopted worktree elsewhere)."""
+    return [os.path.abspath(d) for d in ["/home/bark/code/wt", P("dry-wt")] + list(SETTINGS.get("opencode_config_dirs") or [])]
+def install_opencode_config(wt):
+    """Requirement 3. OpenCode reads opencode.json(c) from the session folder up to the filesystem root, and a policy in an
+    outer folder cannot be lifted by a file further in (docs read 10 Dec 2026). So the rules are written one level above the
+    item worktree: outside every repository, where no commit, PR or `git clean` reaches them.
+    Returns "" when the file is in place, else the reason; the caller then does not start OpenCode (fail closed)."""
+    if not SETTINGS.get("opencode_permissions", True): return ""   # rollback switch: the PATH shim alone, as before queue-08
+    d = os.path.dirname(os.path.abspath(str(wt)).rstrip("/"))
+    if d not in opencode_config_roots(): return f"{d} is not a runner worktree folder (settings opencode_config_dirs)"
+    try:
+        text = opencode_config_text()
+        for other in ("opencode.json", os.path.join(".opencode", "opencode.json"), os.path.join(".opencode", "opencode.jsonc")):
+            if os.path.lexists(os.path.join(d, other)): return f"{os.path.join(d, other)} exists and is not the runner's; merge it by hand"
+        dest = os.path.join(d, OPENCODE_CONFIG)
+        if os.path.lexists(dest):
+            if os.path.islink(dest) or not os.path.isfile(dest): return f"{dest} is not a regular file"
+            cur = open(dest, encoding="utf-8", errors="replace").read()
+            if cur == text: return ""
+            if not cur.startswith(OPENCODE_MARK): return f"{dest} was not written by the runner; merge it by hand"
+        tmp = f"{dest}.tmp-{os.getpid()}-{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as f: f.write(text)
+        os.chmod(tmp, 0o644); os.replace(tmp, dest)
+        return ""
+    except Exception as e: return f"{type(e).__name__}: {str(e)[:160]}"
+def kill_leftover_agents():
+    """On runner start: an agent the previous runner left behind (runner killed, crash) must not keep working next to the
+    agent that resumes its item. Each agent runs in its own process group and records its pid in state/<id>/agent.pid."""
+    if not DRY:
+        r = subprocess.run(["systemctl", "list-units", "--plain", "--no-legend", "--all", "bqa-*", "bqv-*", "bqs-*"], capture_output=True, text=True, cwd="/")
+        for line in r.stdout.splitlines():
+            unit = line.split()[0] if line.split() else ""
+            if unit.endswith(".service"):
+                log(f"stopping the sandboxed agent left by the previous runner ({unit}); its item resumes"); stop_unit(unit)
+    for f in glob.glob(P("state", "*", "agent.pid")):
+        try:
+            pid = int(open(f).read().strip())
+            cmdline = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "replace")
+            if ("claude" in cmdline or "opencode" in cmdline) and os.getpgid(pid) == pid:
+                log(f"{os.path.basename(os.path.dirname(f))}: stopping the agent left by the previous runner (pid {pid}); its session is resumed")
+                kill_group(pid)
+        except Exception: pass
+        try: os.remove(f)
+        except Exception: pass
+def item_tmpdir(id): return f"/tmp/bq-{id}"
+ETHERSCAN_NOTE = ("\n\nEtherscan (owner pick B3, 9 Dec): `ETHERSCAN_API_KEY` is set in your environment. Use it only read-only with the Etherscan "
+                  "API v2 (`https://api.etherscan.io/v2/api?chainid=<id>&...&apikey=$ETHERSCAN_API_KEY`). On the free plan BNB Chain (56) and Base "
+                  "(8453) answer only the contract source-code/ABI calls; other calls there return 'Free API access is not supported for this chain': "
+                  "use free RPC or explorer sources instead, never a paid plan. Stay under 3 calls per second. Never print, log, commit or "
+                  "quote the key or a URL that contains it (write `apikey=<redacted>` in reports).")
+def etherscan_item(id):
+    return bool(id) and os.path.exists(ETHERSCAN_ENV) and any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("etherscan_items", []))
+def agent_cpus(id):
+    """CPU list for one agent lane (settings agent_cpus = how many CPUs, 0 = no limit). node --test and other tools size their
+    worker pools from the affinity, so one lane's test burst no longer starts a process per CPU (audit 9 Dec: 15 per lane)."""
+    k = int(SETTINGS.get("agent_cpus", 0) or 0); n = os.cpu_count() or 1
+    if not id or k <= 0 or k >= n: return None
+    start = zlib.crc32(id.encode()) % n   # any of the n CPUs: lanes spread over the whole machine (was 4 windows)
+    return ",".join(str((start + i) % n) for i in range(k))
+_swept = [0.0]
+def sweep_tmp(items, now=None):
+    """Owner pick D6 (9 Dec): /tmp is RAM-backed. Once an hour, remove an item's leftover temp folders (its /tmp/bq-<id> and the
+    agent's Claude scratch /tmp/claude-<uid>/-home-bark-code-wt-bq-<id>) once the item finished and nothing in them changed for
+    24 h. Running or unfinished items are never touched. Returns the removed paths."""
+    now = now or time.time()
+    if now - _swept[0] < 3600: return []
+    _swept[0] = now
+    known = {it["id"] for it in items}; gone = []
+    cands = [(d, os.path.basename(d.rstrip("/"))[3:]) for d in glob.glob("/tmp/bq-*/")]
+    cands += [(d, d.rstrip("/").split("-home-bark-code-wt-bq-", 1)[1]) for d in glob.glob(f"/tmp/claude-{os.getuid()}/-home-bark-code-wt-bq-*/")]
+    for d, id in cands:
+        if id not in known or status(id) not in TERMINAL: continue
+        try:
+            newest = max([os.path.getmtime(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs] + [os.path.getmtime(d)])
+        except Exception: continue
+        if now - newest < 86400: continue
+        shutil.rmtree(d, ignore_errors=True); gone.append(d)
+    if gone: log(f"tmp sweep: removed {len(gone)} leftover temp folder(s) of finished items: {', '.join(os.path.basename(g.rstrip('/')) for g in gone)[:300]}")
+    return gone
+def feed_stdin(p, text):
+    """Write `text` to the child's stdin and close it (a short line fits the pipe buffer, so this never blocks on the child)."""
+    if not text or not p.stdin: return
+    try: p.stdin.write(text.encode()); p.stdin.close()
+    except Exception: pass
+def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None):
+    """stdin_text (queue-21): one line written to the agent's stdin, then closed (the effort-grant nonce the claude wrapper reads)."""
+    cpus = agent_cpus(id)
+    if id and in_agent_root(wt):   # B1: the agent runs as bark-agent in its sandbox; tokens come from its own files
+        cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id))
+        if cpus: cmd = cmd[:cmd.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + cmd[cmd.index("--"):]
+        pf = P("state", id, "agent.pid")
+        with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
+            p = subprocess.Popen(cmd, cwd="/", stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            feed_stdin(p, stdin_text)
+            open(pf, "w").write(f"{p.pid}\n")
+            try: return p.wait(timeout=SETTINGS["agent_timeout_min"] * 60)
+            except subprocess.TimeoutExpired:
+                stop_unit(f"bqa-{id}")
+                try: p.wait(timeout=60)
+                except Exception: pass
+                return 124
+            finally:
+                try: os.remove(pf)
+                except Exception: pass
+    env = dict(os.environ); env.update(env_extra or {})
+    if id and P("guard") not in env.get("PATH", "").split(":"):   # read-only gh for every agent (9 Dec); OpenCode has guard/ (gh + git) instead
+        if os.path.isfile(P("guard", "ro", "gh")): env["PATH"] = P("guard", "ro") + ":" + env.get("PATH", "")
+        else: log(f"{id}: warning: {P('guard', 'ro', 'gh')} does not resolve (the installed v2 gh guard is missing); this agent has no PATH gh guard")
+    if etherscan_item(id):
+        try:
+            for line in open(ETHERSCAN_ENV, encoding="utf-8"):
+                if line.startswith("ETHERSCAN_API_KEY="): env["ETHERSCAN_API_KEY"] = line.split("=", 1)[1].strip()
+        except Exception: pass
+    if id:   # audit 2026-12-09: tests left ~40k temp folders a day in RAM-backed /tmp; each item gets its own, removed when it ends
+        tdir = item_tmpdir(id); os.makedirs(tdir, exist_ok=True); env["TMPDIR"] = tdir
+    if use_token:
+        cmd = ["bash", "-c", 'set -a; [ -f "$HOME/.config/bark/claude.env" ] && . "$HOME/.config/bark/claude.env"; set +a; exec "$@"', "_"] + cmd
+    if cpus: cmd = ["taskset", "-c", cpus] + cmd
+    nv = int(SETTINGS.get("agent_nice", 0) or 0)
+    if id and nv > 0 and shutil.which("nice"): cmd = ["nice", "-n", str(nv)] + (["ionice", "-c2", "-n", "6"] if shutil.which("ionice") else []) + cmd   # agents yield to CI and interactive work
+    pf = P("state", id, "agent.pid") if id else None
+    with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
+        p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+        feed_stdin(p, stdin_text)
+        if pf: open(pf, "w").write(f"{p.pid}\n")
+        try: return p.wait(timeout=SETTINGS["agent_timeout_min"] * 60)
+        except subprocess.TimeoutExpired:
+            kill_group(p.pid); return 124
+        finally:
+            if pf:
+                try: os.remove(pf)
+                except Exception: pass
+def read_result(json_out):
+    try: raw = open(json_out, encoding="utf-8", errors="replace").read()
+    except Exception: return {}
+    try: d = json.loads(raw)
+    except Exception:
+        d = {}
+        for line in raw.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try: d = json.loads(line)
+                except Exception: pass
+        if not d: return {"result": raw[-4000:]}
+    return d if isinstance(d, dict) else {"result": raw[-4000:]}
+def read_opencode(json_out):
+    """opencode --format json emits one JSON event per line; fold it into {result,is_error,usage}."""
+    text, err, tok, retry = [], None, {}, None
+    try: lines = open(json_out, encoding="utf-8", errors="replace").read().splitlines()
+    except Exception: lines = []
+    for l in lines:
+        try: e = json.loads(l)
+        except Exception: continue
+        t = e.get("type"); part = e.get("part") or {}
+        if t == "text": text.append(part.get("text", ""))
+        elif t == "error":
+            eo = e.get("error") or e
+            err = json.dumps(eo)[:400]
+            if isinstance(eo, dict) and eo.get("retryAfterMs"): retry = float(eo["retryAfterMs"]) / 1000.0
+            m = re.search(r"resets in [^.)\\\"]{1,40}", json.dumps(eo))
+            if m: err = err + " " + m.group(0)
+        elif t == "step_finish":
+            k = part.get("tokens") or {}
+            tok["input_tokens"] = tok.get("input_tokens", 0) + k.get("input", 0); tok["output_tokens"] = tok.get("output_tokens", 0) + k.get("output", 0)
+    d = {"result": "".join(text) or (err or ""), "usage": tok}
+    if err: d["is_error"] = True
+    if retry: d["__retry_after_s"] = retry   # audit 2026-12-08: the pool slept 30 minutes at a time although the error named the reset
+    return d
+# queue-03 (research-12 F7/F8): costs/all.tsv names the model and effort that really ran (the Fable->Opus fallback, the M11 pacing
+# switch, an effort boost and the claude wrapper's xhigh->high clamp included) and the pool, and gets no row for a usage-limit
+# error. effort and pool were added after cost_usd, so rows written before them still line up; the header is upgraded in place.
+COST_COLS = ["time", "item", "phase", "model", "input", "output", "cache_read", "cost_usd", "effort", "pool"]
+def effective_effort(eff):
+    """The effort an agent call really runs at. OpenCode: the reasoning variant passed with the model (owner 9 Dec 21:04), or "-".
+    Claude: the claude wrapper (hooks/claude-wrapper.sh) runs xhigh/max as high, and as xhigh only for a run the runner granted
+    xhigh (queue-21: eff["effort_grant"], set by _run_agent from run_effort; a T3 xhigh boost grants every non-Haiku run)."""
+    if not eff: return "-"
+    if eff.get("runner") == "opencode":
+        m = oc_model_arg(eff)
+        return m.split("#", 1)[1] if "#" in m else "-"
+    e = str(eff.get("effort") or "high")
+    if e in ("xhigh", "max"):
+        e = "xhigh" if eff.get("effort_grant") == "xhigh" or (boost_effort(eff.get("model")) in ("xhigh", "max") and "effort_grant" not in eff) else "high"
+    return e
+def eff_pool(eff): return (eff or {}).get("pool") or provider_of(eff)   # claude / opencode / haiku (Haiku's own lane pool)
+def log_cost(id, phase, who, d, effort="", pool=""):
+    u = d.get("usage") or {}
+    os.makedirs(P("costs"), exist_ok=True)
+    f = P("costs", "all.tsv"); head = "\t".join(COST_COLS) + "\n"
+    with LOCK:
+        if os.path.exists(f):
+            with open(f) as fh: first = fh.readline()
+            if first.startswith("time\t") and first != head:   # a ledger from before queue-03: upgrade the header line only
+                rest = open(f).read()[len(first):]
+                with open(f + ".tmp", "w") as fh: fh.write(head + rest)
+                os.replace(f + ".tmp", f)
+        new = not os.path.exists(f)
+        with open(f, "a") as fh:
+            if new: fh.write(head)
+            fh.write("\t".join(str(x) for x in [now_s(), id, phase, who, u.get("input_tokens", ""), u.get("output_tokens", ""),
+                     u.get("cache_read_input_tokens", ""), d.get("total_cost_usd", ""), effort, pool]) + "\n")
+def dry_agent(id, role, json_out, attempt):
+    time.sleep(float(os.environ.get("BQ_STUB_SECONDS", "2")))
+    d = {"is_error": False, "total_cost_usd": 0, "usage": {}}
+    # queue-08 tests: an id with the words `leak` and the role (leak-review-x) makes that role's stub output carry the text in
+    # BQ_DRY_LEAK (a fake key shape the test builds at run time; no key-shaped text is kept in the repository)
+    leak = os.environ.get("BQ_DRY_LEAK", "") if {"leak", role} <= set(id.split("-")) else ""
+    if "rl" in id.split("-") and role == "implement" and attempt == 0:
+        d.update(is_error=True, api_error="usage_limit_reached", result="You've hit your 5-hour limit · resets 9:10pm (Europe/Stockholm)",
+                 __fake_reset_epoch=time.time() + float(os.environ.get("BQ_FAKE_RESET_SECONDS", "6")))
+    elif role == "research":
+        open(report_path(id), "w").write("# dry-run research report for " + id + "\n" + "x" * 300 + ("\n" + leak if leak else ""))
+        d["result"] = f"REPORT {id}"
+    elif role == "review":
+        n = int(sget(id, "dry-reviews", "0")); sset(id, "dry-reviews", n + 1)
+        blk = 1 if ("fix" in id.split("-") and n == 0) else 0
+        d["result"] = f"# review (dry run)\n{leak + chr(10) if leak else ''}REVIEW {id} blocking={blk} residual-high=0 note=dry"
+    else:
+        d["result"] = (leak + "\n" if leak else "") + f"DONE {id}"
+    json.dump(d, open(json_out, "w"))
+    return 0
+def phase_label(tag):
+    """implement / fix round N / review round N, reviewer M (a `b` suffix is the retry for a missing verdict line)."""
+    m = re.fullmatch(r"review(\d+)(?:-r(\d+))?(b?)", tag or "")
+    if m: return f"review round {m.group(1)}, reviewer {m.group(2) or 1}" + (" (verdict retry)" if m.group(3) else "")
+    m = re.fullmatch(r"fix(\d+)", tag or "")
+    return f"fix round {m.group(1)}" if m else str(tag)
+def phase_text(tag, eff):
+    return f"{phase_label(tag)} on {eff.get('model')} ({effective_effort(eff)}, {eff_pool(eff)} pool)" + \
+           ({"fable": ", Fable-limit fallback", "fable-pace": ", Fable paced (M11)"}.get(eff.get("fallback"), ""))
+LAST_EFF = {}  # item id -> the runner entry its last agent call actually used (differs from the item's model during the Fable fallback)
+RESUME_PROMPT = ("You were interrupted before you finished (a usage limit or a runner restart). Your instructions have not changed. "
+                 "Run `git status` and `git diff` to see what is already in the worktree, then continue the task from where you stopped "
+                 "and finish it. End with the same final line the original instructions ask for.")
+def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
+    """Returns (ok, result_text). Handles usage-limit pauses by waiting and retrying (not counted as a fix round).
+    Claude phases keep their session: state/<id>/session-<tag> holds the session id while the phase is unfinished, so a retry
+    after a usage limit, or after a runner restart, resumes the same conversation with its memory (audit 2026-12-08). If the
+    session cannot be resumed, the phase starts fresh with the resume note; the worktree keeps the work either way.
+    queue-08: the command comes from agent_cmd (least privilege per role; `report` is a research item's report file), and the
+    transcript is scanned for secret shapes, and redacted in place, before anything is read from it."""
+    sdir(id); os.makedirs(LOGS, exist_ok=True)
+    try: return _run_agent(id, role, runner, wt, prompt, tag, resume_note, report)
+    finally: sdel(id, "phase")   # queue-03: state/<id>/phase names only an agent call that is running or waiting
+def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
+    json_out = P("logs", id, f"{tag}.json"); os.makedirs(P("logs", id), exist_ok=True)
+    provider = provider_of(runner); skey = f"session-{tag}"; prev_st = None; unknown_n = 0; overload_n = 0
+    for attempt in range(SETTINGS["rate_limit_max_retries"]):
+        sset(id, "phase", phase_text(tag, runner))
+        wait_pause(id, provider, phase_label(tag))
+        if prev_st:  # back from a usage-limit pause: show the real phase again, not "rate-limited"
+            setstatus(id, prev_st, "resumed after the usage-limit pause"); prev_st = None
+        p = prompt if attempt == 0 else prompt + "\n\n" + resume_note
+        if etherscan_item(id): p += ETHERSCAN_NOTE
+        sid = sget(id, skey) if runner.get("runner") == "claude" else None
+        resuming = bool(sid)
+        if runner.get("runner") == "claude" and not sid:
+            sid = str(uuid.uuid4()); sset(id, skey, sid)
+        if resuming: log(f"{id}: resuming the interrupted {tag} session {sid[:8]} (it keeps its memory)")
+        eff = runner
+        if fable_only(id) and not fable_standin(): wait_pause(id, "fable", phase_label(tag))   # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on)
+        if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and (not fable_only(id) or fable_standin()):
+            eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
+            log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
+        elif runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and fable_pace_mode() == "priority" and \
+             not fable_only(id) and not money_item(id):
+            eff = dict(runner, model="opus", effort="high", fallback="fable-pace")   # owner 9 Dec M11: Fable kept for P4 re-reviews and money work
+            log(f"{id}: Fable paced (M11 priority mode); running {tag} on opus (high) instead")
+        grant = nonce = None
+        if runner.get("runner") == "claude":
+            # queue-21: the runner decides the effort of this run (high, or xhigh for CRITICAL work and boosts) and grants xhigh to
+            # this session only; the claude wrapper honours nothing else. Header and cost rows name the effort that really ran.
+            want, ewhy = run_effort(id, eff)
+            if want == "xhigh":
+                grant, nonce = write_effort_grant(sid, id)
+                eff = dict(eff, effort="xhigh", effort_grant="xhigh", effort_why=ewhy) if grant else dict(eff, effort_grant=None)
+                if grant and not resuming: log(f"{id}: {tag} runs at xhigh ({ewhy})")
+            else:
+                eff = dict(eff, effort_grant=None)
+        sset(id, "phase", phase_text(tag, eff))
+        cmd, env_extra = agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report)
+        if runner["runner"] == "claude" and not SETTINGS.get("claude_guardrails", True):
+            log(f"{id}: {tag}: settings claude_guardrails is false: this agent runs with the flags from before queue-08 (queue home added, no secret denies)")
+        if runner["runner"] == "opencode":
+            why = install_opencode_config(wt)
+            if why:   # no OpenCode run without its deny rules in place
+                log(f"{id}: OpenCode not started for {tag}: its permission configuration is not in place ({why})")
+                return False, f"OpenCode permission configuration not in place: {why}"
+            why = gh_guard_missing()
+            if why:   # no OpenCode run without the PATH gh guard (the second layer)
+                log(f"{id}: OpenCode not started for {tag}: the gh guard is missing ({why})")
+                return False, f"OpenCode gh guard missing: {why}"
+        try:
+            if DRY:
+                with open(P("state", id, f"dry-cmd-{tag}.json"), "w") as f:
+                    json.dump({"cmd": cmd, "env": env_extra, "cwd": wt, "effort_grant": " ".join(open(grant).read().split()[:3]) if grant else None}, f)
+                rc = dry_agent(id, role, json_out, attempt)
+            elif runner["runner"] == "claude":
+                rc = run_cmd(cmd, wt, json_out, use_token=True, id=id, stdin_text=nonce + "\n" if nonce else None)
+            else:
+                rc = run_cmd(cmd, wt, json_out, env_extra=env_extra, id=id)
+        finally: drop_effort_grant(grant)   # the grant lives exactly as long as this agent call
+        # queue-08: scan and redact the transcript before the result, the error text or anything made from them is read, logged,
+        # stored or posted. A hit is recorded in state/<id>/secret-hit; the item then ends blocked (secret_gate).
+        secret_sweep(id, [json_out, json_out[:-5] + ".err"])
+        d = read_opencode(json_out) if runner["runner"] == "opencode" and not DRY else read_result(json_out)
+        denied = d.get("permission_denials") if isinstance(d, dict) else None
+        if isinstance(denied, list) and denied:   # shows T3 that the deny rules fire, and what a legitimate task ran into
+            names = sorted({str(x.get("tool_name") or "?") for x in denied if isinstance(x, dict)})
+            log(f"{id}: {tag}: {len(denied)} tool call(s) refused by the permission rules ({', '.join(names)[:120]}); details in {relhome(json_out)}")
+        LAST_EFF[id] = eff
+        text = str(d.get("result", ""))
+        try: err_text = open(json_out[:-5] + ".err", encoding="utf-8", errors="replace").read()[-3000:]
+        except Exception: err_text = ""
+        limited = is_limit_error(d, text, err_text, rc)
+        if limited:   # queue-03 (research-12 F8): a usage-limit error is not booked as spend (0 tokens; the CLI still reports a cost)
+            log(f"{id}: {tag}: usage-limit error; no cost row (the CLI reported cost_usd={d.get('total_cost_usd', '')!s:.12})")
+        else:
+            log_cost(id, tag, eff["model"] + ({"fable": " (fable fallback)", "fable-pace": " (fable paced, M11)"}.get(eff.get("fallback"), "")), d,
+                     effective_effort(eff), eff_pool(eff))
+        if not DRY and is_overload(d, err_text, rc):
+            overload_n += 1
+            if overload_n > SETTINGS.get("max_overload_retries", 8):
+                sdel(id, skey); return False, f"API overloaded {overload_n} times in a row during {tag}; giving up"
+            wait_s = min(60 * overload_n, 300)
+            log(f"{id}: API overloaded during {tag} (transient, not a usage limit); retrying in {wait_s} s ({overload_n})")
+            time.sleep(wait_s); continue   # the session id stays: the retry resumes it
+        overload_n = 0
+        if role == "review" and eff.get("fallback") == "fable" and not fable_standin() and not sget(id, "needs-fable-review") and money_item(id):
+            # money_item fails closed: unknown changed files count as money (rev-bq-07 bq7-002)
+            sset(id, "needs-fable-review", now_s())   # rev-bq-03 bq3-005: P4 hold until a Fable re-review is clean
+            log(f"{id}: money-path review ran on opus while Fable is out; the PR stays in-progress until a Fable re-review (P4)")
+        if limited:
+            ep = d.get("__fake_reset_epoch") or (time.time() + d["__retry_after_s"] if d.get("__retry_after_s") else None) or parse_reset(text + " " + err_text)
+            known = bool(ep)
+            unknown_n = 0 if known else unknown_n + 1
+            if unknown_n > SETTINGS.get("max_unknown_limit_retries", 6):
+                sdel(id, skey); return False, f"usage-limit message without a reset time {unknown_n} times in a row; giving up: {(text or err_text)[:120]}"
+            ep = (ep + 120) if ep and not d.get("__fake_reset_epoch") else (ep or time.time() + 1800)
+            until = datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z') + ("" if known else " (reset time not given; trying again in 30 minutes)")
+            if provider == "claude" and "fable" in str(eff.get("model")):
+                set_pause(ep, "fable")
+                if fable_only(id) and not fable_standin(): log(f"{id}: Fable limit hit during {tag}; this item waits for Fable until {until}"); continue
+                log(f"{id}: Fable limit hit during {tag}; switching Fable work to opus (high) until {until}")
+                continue
+            set_pause(ep, provider)
+            log(f"{id}: {provider} usage limit hit during {tag}; pausing the {provider} pool until {until} ({(text or err_text)[:90]})")
+            st0 = status(id)
+            if st0 and st0 != "rate-limited": prev_st = st0
+            setstatus(id, "rate-limited", f"{provider} usage limit until {until}; resumes automatically from where it stopped")
+            continue   # the session id stays in state/<id>/session-<tag>: the next attempt resumes it
+        if resuming and (rc != 0 or d.get("is_error")) and re.search(r"No conversation found|session .{0,40}not found|invalid session", err_text + " " + text, re.I):
+            # the old session could not be resumed (missing or damaged transcript): start this phase fresh; the worktree keeps the work
+            log(f"{id}: could not resume the {tag} session {sid[:8]} ({(err_text or text)[-120:].strip()}); starting the phase fresh from the worktree")
+            sdel(id, skey); continue
+        sdel(id, skey)   # phase over (finished or really failed)
+        if rc != 0 or d.get("is_error"):
+            return False, text or f"rc={rc}"
+        return True, text if text else ""
+    return False, "gave up after repeated usage limits"
+def worktree_of_branch(repo_path, branch):
+    r = git(repo_path, "worktree", "list", "--porcelain")
+    cur = None
+    for line in r.stdout.splitlines():
+        if line.startswith("worktree "): cur = line[9:]
+        elif line == f"branch refs/heads/{branch}" and cur and os.path.isdir(cur): return cur
+    return None
+def adopt_migratable(it, wt, branch):
+    """An adopted bark-owned worktree can continue as bark-agent only when nothing would be lost: Claude runner, not a programs item
+    (unless programs_enabled), setting agent_user.adopted on, the tree clean (no uncommitted or untracked files) and its HEAD equal to
+    origin/<branch> on GitHub. Otherwise it keeps running as bark exactly as before."""
+    cfg = SETTINGS.get("agent_user", {})
+    try:
+        if DRY or not cfg.get("enabled") or not cfg.get("adopted"): return False
+        if (resolve_model(it["model"]) or {}).get("runner") != "claude": return False
+        if cfg.get("exclude_areas_re") and not cfg.get("programs_enabled") and re.search(cfg["exclude_areas_re"], it.get("areas", "")): return False
+        if not os.path.isdir(wt): return False
+        if sget(it["id"], "wt-started") and in_agent_root(sget(it["id"], "wt-started")): return False
+        if git(wt, "status", "--porcelain").stdout.strip(): return False
+        head = git(wt, "rev-parse", "HEAD").stdout.strip()
+        rem = git(wt, "ls-remote", "origin", f"refs/heads/{branch}").stdout.split()
+        return bool(head) and bool(rem) and rem[0] == head
+    except Exception: return False
+class StartAborted(RuntimeError):
+    """prepare_wt refused to start an item in a reused worktree (queue-09); nothing in that worktree was changed."""
+def sync_reused_wt(id, wt, branch, own=False):
+    """queue-09 (T3 t232, 11 Dec 2026): a reused worktree starts from origin/<branch>, never from a stale tree. A continuation
+    started in another item's worktree still at 31c443d while origin had T3's merge 1632c71, and push() re-committed the stale
+    tree on top of origin, undoing the merge in the tree. Fails closed (StartAborted, nothing changed) when:
+    - `git fetch origin <branch>` fails (the tree may be stale), or the worktree does not have <branch> checked out;
+    - not own (another item's worktree, an adopted one, a worktree made from a local branch): there is any local commit not on
+      origin/<branch>, any uncommitted tracked change or any untracked file that is not ignored, or <branch> is not on origin;
+    - own (the item's own worktree of an interrupted earlier run, whose unpushed commits and edits are what the resume continues
+      and are kept): the worktree and origin diverged, or it is behind with edits a fast-forward would overwrite.
+    Otherwise a worktree behind origin is synced: `git reset --hard origin/<branch>` (nothing local to lose; a fast-forward
+    merge for an own worktree with edits), and the old and new SHA are logged."""
+    def abort(why):
+        log(f"{id}: start aborted in {wt}: {why}; nothing in the worktree was changed (queue-09)"); raise StartAborted(why)
+    def lines(r): return [x for x in r.stdout.splitlines() if x.strip()]
+    def few(xs): return ", ".join(xs[:8]) + (f" (+{len(xs) - 8} more)" if len(xs) > 8 else "")
+    cur = git(wt, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    if cur != branch: abort(f"the worktree has {cur or 'a detached HEAD'} checked out, not {branch}")
+    f = git(wt, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+    if f.returncode != 0:
+        if git(wt, "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}").returncode != 2:   # 2: reachable, no such branch
+            abort(f"git fetch origin {branch} failed ({' '.join(f.stderr.split())[:200] or 'rc ' + str(f.returncode)}); the tree may be stale")
+        if not own: abort(f"{branch} is not on origin, so the worktree cannot be shown to be current")
+        log(f"{id}: {branch} is not on origin yet; the item's own worktree is kept as it is"); return
+    remote = git(wt, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}^{{commit}}").stdout.strip()
+    head = git(wt, "rev-parse", "--verify", "-q", "HEAD^{commit}").stdout.strip()
+    lc, bc = git(wt, "log", "--format=%h %s", f"{remote}..HEAD"), git(wt, "rev-list", "--count", f"HEAD..{remote}")
+    st = git(wt, "status", "--porcelain")   # tracked changes, and untracked files that are not ignored ('??')
+    if not remote or not head or lc.returncode or bc.returncode or st.returncode:
+        abort(f"could not compare the worktree with origin/{branch} ({(lc.stderr or bc.stderr or st.stderr).strip()[:200]})")
+    local, behind = lines(lc), int(bc.stdout.strip() or 0)
+    tracked = [x[3:] for x in lines(st) if not x.startswith("??")]; untracked = [x[3:] for x in lines(st) if x.startswith("??")]
+    if own:
+        if not behind:
+            if local: log(f"{id}: own worktree keeps {len(local)} unpushed commit(s) of its earlier run on top of origin/{branch} ({remote[:8]})")
+            return
+        if local: abort(f"{len(local)} local commit(s) not on origin/{branch} ({few(local)}) and origin has {behind} commit(s) "
+                        f"the worktree lacks (diverged, {head[:8]} vs {remote[:8]}); needs a hand merge")
+    else:
+        if local: abort(f"{len(local)} local commit(s) not on origin/{branch} ({remote[:8]}): {few(local)}")
+        if tracked: abort(f"uncommitted tracked changes: {few(tracked)}")
+        if untracked: abort(f"untracked files that are not ignored: {few(untracked)}")
+        if not behind: return
+    if tracked or untracked:   # own worktree only: git refuses (and changes nothing) if an edit would be overwritten
+        r = git(wt, "merge", "-q", "--ff-only", remote)
+        if r.returncode != 0: abort(f"behind origin/{branch} by {behind} commit(s) with uncommitted edits a fast-forward would touch ({r.stderr.strip()[:200]})")
+    else:
+        r = git(wt, "reset", "-q", "--hard", remote)
+        if r.returncode != 0: why = f"git reset --hard {remote[:8]} failed: {r.stderr.strip()[:200]}"; log(f"{id}: start aborted in {wt}: {why}"); raise StartAborted(why)
+    new = git(wt, "rev-parse", "HEAD").stdout.strip()
+    if new != remote: why = f"the worktree is at {new[:8]} after the sync, not origin/{branch} ({remote[:8]})"; log(f"{id}: start aborted in {wt}: {why}"); raise StartAborted(why)
+    log(f"{id}: worktree {wt} synced to origin/{branch}: {head[:8]} -> {new[:8]} ({behind} commit(s) behind; nothing local was lost)")
+def prepare_wt(it, base, resume):
+    id, repo = it["id"], REPOS[it["repo"]]
+    date = datetime.date.today().isoformat()
+    if it["adopt"] not in ("-", ""):
+        wt, branch = it["adopt"].split("|", 1)
+        if not in_agent_root(wt) and adopt_migratable(it, wt, branch):
+            log(f"{id}: adopted worktree {wt} is clean and fully pushed; continuing on {branch} as bark-agent in {AGENT_ROOT}/wt/bq-{id} (9 Dec: no agent as bark)")
+            wt = f"{AGENT_ROOT}/wt/bq-{id}"
+    elif sget(id, "branch"):  # adopted PR branch, or the branch an earlier run created (possibly on another day)
+        branch = sget(id, "branch"); wt = sget(id, "wt-started") or f"/home/bark/code/wt/bq-{id}"
+    else:
+        wt, branch = (f"{AGENT_ROOT}/wt/bq-{id}" if agent_mode_for(it) else f"/home/bark/code/wt/bq-{id}"), f"queue/{id}-{date}"
+    if DRY:
+        os.makedirs(wt if wt.startswith(HOME) else P("dry-wt", id), exist_ok=True); return (wt if wt.startswith(HOME) else P("dry-wt", id)), branch
+    rpath = repo["path"]
+    if in_agent_root(wt):
+        rpath = agent_repo_path(it["repo"])
+        if not os.path.isdir(os.path.join(rpath, ".git")):
+            r = sh(agent_git_cmd(["clone", "-q", f"https://github.com/{repo['slug']}.git", rpath]), cwd="/")
+            if r.returncode != 0: raise RuntimeError("agent clone failed: " + r.stderr.strip()[-300:])
+    git(rpath, "fetch", "-q", "origin", base, check=True)
+    # queue-09 (T3 t232): every worktree or local branch that already existed is synced to origin/<branch> before the agent
+    # starts (sync_reused_wt); only one made fresh from origin here needs nothing. own: the item's own worktree of an earlier run.
+    own = lambda: bool(resume and sget(id, "wt-started")) and os.path.realpath(sget(id, "wt-started")) == os.path.realpath(wt)
+    if os.path.isdir(wt):  # resume, or an adopted worktree: trust the branch that is really checked out there
+        cur = git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        if cur and cur != "HEAD": branch = cur
+        sync_reused_wt(id, wt, branch, own())
+    else:
+        other = worktree_of_branch(rpath, branch)
+        if other:   # another item's worktree (a continuation): the incident of 11 Dec 2026 started here on a stale tree
+            wt = other; sync_reused_wt(id, wt, branch, own())
+        elif git(rpath, "rev-parse", "--verify", "-q", f"refs/heads/{branch}").returncode == 0:
+            git(rpath, "worktree", "add", "-q", wt, branch, check=True)   # a local branch can be as stale as a worktree
+            sync_reused_wt(id, wt, branch, own())
+        elif git(rpath, "fetch", "-q", "origin", f"{branch}:refs/remotes/origin/{branch}").returncode == 0:
+            git(rpath, "worktree", "add", "-q", "-b", branch, wt, f"origin/{branch}", check=True)
+        else:
+            git(rpath, "worktree", "add", "-q", "-b", branch, wt, f"origin/{base}", check=True)
+    # queue-09: the commit this run starts from; push() re-commits a tree only for a rewrite made after it (see push)
+    sset(id, "run-base", git(wt, "rev-parse", "HEAD", check=True).stdout.strip())
+    sset(id, "branch", branch)
+    if repo.get("setup") and in_agent_root(wt):   # B1: no hard links into bark's files; install as bark-agent in the sandbox
+        if not os.path.isdir(os.path.join(wt, "node_modules")):
+            r = subprocess.run(sandbox_cmd(id, wt, ["bash", "-c", "npm ci --no-audit --no-fund && mkdir -p dist"], "bqs"), cwd="/", capture_output=True, text=True, timeout=1800)
+            if r.returncode != 0: raise RuntimeError("sandbox setup (npm ci) failed: " + (r.stderr or r.stdout)[-300:])
+    elif repo.get("setup"):
+        r = sh(["bash", P(repo["setup"]), wt]);
+        if r.returncode != 0: raise RuntimeError("worktree setup failed: " + (r.stderr or r.stdout)[-300:])
+    return wt, branch
+def commits_ahead(wt, base):
+    if DRY: return 1
+    r = git(wt, "rev-list", "--count", f"origin/{base}..HEAD")
+    return int(r.stdout.strip() or 0) if r.returncode == 0 else 0
+def _amended_only(wt, remote):
+    """True when every commit only on the remote has an amended counterpart in HEAD (same author email and author date):
+    the agent rewrote the runner's own pushed commits, nobody else pushed (rev-bq-03 bq3-004)."""
+    fmt = ["--format=%ae %ad", "--date=raw"]
+    theirs = git(wt, "log", *fmt, f"HEAD..{remote}"); mine = git(wt, "log", *fmt, f"{remote}..HEAD")
+    if theirs.returncode or mine.returncode: return False
+    t = [x for x in theirs.stdout.splitlines() if x.strip()]; m = set(x for x in mine.stdout.splitlines() if x.strip())
+    return bool(t) and all(x in m for x in t)
+def push(it, wt, branch):
+    if DRY: return True
+    id = it["id"]
+    # audit 2026-12-09: a fix agent amended an already-pushed commit, so the push was refused (never force-push).
+    # Keep the agent's final commit TREE as one new commit on top of what GitHub has; nothing on the remote is rewritten.
+    # rev-bq-03 bq3-004: only when the remote tip is the runner's own last push (or holds only commits the agent amended),
+    # built with commit-tree (no index, no hooks, staged files never leak in), and never report success on a failed step.
+    if sh(["git", "-C", wt, "fetch", "-q", "origin", branch]).returncode == 0 and \
+       sh(["git", "-C", wt, "merge-base", "--is-ancestor", f"origin/{branch}", "HEAD"]).returncode != 0:
+        remote = git(wt, "rev-parse", f"origin/{branch}").stdout.strip()
+        mine = sget(id, "pushed-sha")
+        if not ((mine and remote == mine) or (not mine and _amended_only(wt, f"origin/{branch}"))):
+            log(f"{id}: push refused: origin/{branch} ({remote[:8]}) has commits the runner did not push and the worktree is not based on them; "
+                "needs a hand merge (nothing was rewritten)")
+            return False
+        # queue-09 (T3 t232): the re-commit is only for an agent that rewrote its own commits in THIS run, i.e. this run started
+        # (or last pushed) from a commit that holds the remote tip. A worktree that started on a tree older than origin (the
+        # 11 Dec incident: 31c443d under T3's merge 1632c71) is stale, not rewritten: re-committing it would undo origin's work.
+        start = sget(id, "run-base") or ""; head = git(wt, "rev-parse", "HEAD").stdout.strip()
+        if not (re.fullmatch(r"[0-9a-f]{40}", start) and git(wt, "merge-base", "--is-ancestor", remote, start).returncode == 0):
+            log(f"{id}: push refused: the worktree HEAD ({head[:8]}) is not a descendant of origin/{branch} ({remote[:8]}) and this run "
+                f"did not start from it (run base {start[:8] or 'not recorded'}): a stale tree, not the agent's own rewrite; nothing "
+                "was re-committed or pushed (queue-09)")
+            return False
+        tree = git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
+        msg = git(wt, "log", "-1", "--format=%B", "HEAD").stdout
+        a = git(wt, "log", "-1", "--format=%an%x00%ae%x00%ad", "--date=raw", "HEAD").stdout.strip().split("\x00")
+        env = dict(os.environ, GIT_AUTHOR_NAME=a[0], GIT_AUTHOR_EMAIL=a[1], GIT_AUTHOR_DATE=a[2]) if len(a) == 3 else None
+        ctc = ["git", "-C", wt, "commit-tree", tree, "-p", remote, "-F", "-"]
+        if in_agent_root(wt): ct = subprocess.run(agent_git_cmd(ctc[1:], env={k: v for k, v in (env or {}).items() if k.startswith("GIT_")}), cwd="/", input=msg, text=True, capture_output=True)
+        else: ct = subprocess.run(ctc, input=msg, text=True, capture_output=True, env=env)
+        new = ct.stdout.strip()
+        if ct.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", new):
+            log(f"{id}: push repair failed (commit-tree rc={ct.returncode}: {ct.stderr.strip()[:200]}); nothing pushed"); return False
+        old = git(wt, "rev-parse", "HEAD").stdout.strip()
+        if git(wt, "reset", "-q", "--soft", new).returncode != 0:
+            git(wt, "reset", "-q", "--soft", old); log(f"{id}: push repair could not move HEAD; restored {old[:8]}; nothing pushed"); return False
+        log(f"{id}: the agent rewrote its own commits in this run (it started from {start[:8]}, which holds origin/{branch} {remote[:8]}); "
+            f"its final tree was re-committed as {new[:8]} on top of origin/{branch} (no force-push; was {old[:8]})")
+    # queue-30 (BLOOM CI load): a push that only merges the trunk waits while a full run is in progress on the PR head (task 4),
+    # and a PR that carries a full-CI request has it withdrawn before a new head goes out (one full run per reviewed head)
+    sdel(id, "merge-main-held")
+    try:
+        held = merge_main_hold(it, wt, branch, base_of(it)) if it.get("repo") in REPOS else None
+        if held: log(f"{id}: {held}"); sset(id, "merge-main-held", held); return False
+        if git(wt, "rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() not in ("", "0"): ci_withdraw_before_push(id, it)
+    except Exception as e: log(f"{id}: CI-load check before the push failed (pushing anyway): {type(e).__name__}: {str(e)[:150]}")
+    r = sh(["git", "-C", wt, "push", "-u", "origin", branch])
+    if r.returncode != 0: log(f"{id}: push failed: {r.stderr.strip()[:300]}"); return False
+    sset(id, "pushed-sha", git(wt, "rev-parse", "HEAD").stdout.strip())
+    sset(id, "run-base", sget(id, "pushed-sha"))   # queue-09: the next session of this run continues from this push
+    return True
+
+# ---------- prompts ----------
+def tpl(name, **kw):
+    s = open(P("templates", name), encoding="utf-8").read()
+    for k, v in kw.items(): s = s.replace("{" + k + "}", str(v))
+    return s
+def build_prompts(it, base, wt, branch, runner):
+    item_prompt = open(os.path.join(PROMPTS, it["prompt_file"]), encoding="utf-8").read()
+    if bloom_imported() and it["repo"] == "BLOOM" and SETTINGS.get("recon_closed"):   # t226: items written for bark-recon now run in BLOOM
+        item_prompt = ("Runner note (t226): BLOOM main is the single trunk; bark-recon was imported into it (99f9e652) and takes no new work. "
+                       "Where the task text below says bark-recon or frontier/round3b-2026-12, read BLOOM and main: same tree, same gates (npm run check).\n\n" + item_prompt)
+    if bloom_imported() and it["repo"] == "BLOOM" and kind_of(it) != "research":
+        # import-04 F2 review: most BLOOM prompt files still name docs(<id>) in their own text; gate 11 rejects it on BLOOM main
+        # and a fix round may not rewrite a commit, so the runner's subject is stated first and wins over the task text.
+        subj = it['commit_subject'].replace('<id>', it['id'])
+        if GATE11_SUBJECT_RE.match(it["commit_subject"]):
+            item_prompt = (f"Runner note: commit subject `{subj}` (replace <summary>) overrides "
+                           "any commit subject the task text below names, such as docs(...): BLOOM main runs bark-recon's gate 11 since "
+                           "the import, and it rejects every other subject.\n\n" + item_prompt)
+        else:   # the row's own subject would fail gate 11 too: never tell the implementer to use it as if it were right
+            item_prompt = (f"Runner note: this row's commit subject `{subj}` fails gate 11, which BLOOM main runs since the import. "
+                           "It needs T3 to set a fix(review-<id>), review(<id>) or ci(<id>) subject on the queue row; "
+                           "report this in your final answer.\n\n" + item_prompt)
+    kw = dict(id=it["id"], repo=it["repo"], base=base, areas=it["areas"], subject=it["commit_subject"].replace("<id>", it["id"]),
+              wt=wt, branch=branch, title=it["title"], model=runner["key"], check=REPOS[it["repo"]].get("check", "see CLAUDE.md / AGENTS.md"))
+    kw["reportdir"] = report_dir()
+    kw["baseline"] = tb_cfg()["root"]   # queue-10: review.md point 4 reads <baseline>/<repo>/<sha>/ when its `done` exists
+    return item_prompt, tpl("implement.md", **kw), tpl("review.md", **kw), tpl("fix.md", **kw), tpl("research.md", **kw)
+
+REVIEW_RE = re.compile(r"REVIEW\s+\S+\s+blocking=(\d+)\s+residual-high=(\d+)(?:\s+owner-decision=(\d+))?")
+def parse_review(text):
+    m = REVIEW_RE.findall(text or "")
+    return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2] or 0)) if m else None
+
+# ---------- per-run effort (queue-21; owner 8 Dec 10:30 high by default, 9 Dec late Q5 A xhigh for CRITICAL and the last day) ----------
+# The claude wrapper (~/.local/bin/claude, copy hooks/claude-wrapper.sh) runs --effort xhigh/max as high unless the runner granted
+# xhigh to that very agent run. A grant is two halves:
+#  - a file named after the run's Claude session id in EFFORT_GRANT_DIR: `xhigh <until epoch> <item> <sha256 of a nonce>`, owned by
+#    the runner's user, in a folder only that user can write (0711, so nobody else can list it);
+#  - the nonce itself, a fresh random value per agent call, written once to the agent's stdin. The wrapper reads that one line
+#    before it starts Claude, so neither Claude nor anything the agent starts sees it, and it is in no argv, environment or file.
+# An agent cannot write a grant (it runs as bark-agent, or under deny rules), the wrapper reads no environment variable for it, and
+# a session id read from `ps` or `systemctl show` is not enough without the nonce: an agent can raise neither its own effort nor
+# use another run's grant. The grant is removed when the call ends and expires by itself after the agent timeout.
+EFFORT_GRANT_DIR_LIVE = "/srv/bark-queue/effort-grants"
+SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+def effort_grant_dir():
+    return EFFORT_GRANT_DIR_LIVE if os.path.realpath(HOME) == "/home/bark/code/bark-queue" else P("state", "effort-grants")
+def write_effort_grant(sid, id, effort="xhigh"):
+    """Grant `effort` to the Claude session `sid` (one agent call). Returns (grant path, nonce for the agent's stdin), or
+    (None, None) when the session id is not a uuid or the folder is not usable (the run then stays at high)."""
+    import hashlib, secrets
+    if not sid or not SID_RE.match(str(sid)): return None, None
+    d = effort_grant_dir()
+    try:
+        os.makedirs(d, mode=0o711, exist_ok=True)
+        if os.path.islink(d) or os.lstat(d).st_uid != os.getuid(): raise RuntimeError(f"{d} is not a folder owned by the runner")
+        os.chmod(d, 0o711)
+        until = int(time.time() + SETTINGS["agent_timeout_min"] * 60 + 600)
+        nonce = secrets.token_hex(16)
+        path = os.path.join(d, sid); tmp = path + ".tmp"
+        with open(tmp, "w") as f: f.write(f"{effort} {until} {id} {hashlib.sha256(nonce.encode()).hexdigest()}\n")
+        os.chmod(tmp, 0o644); os.replace(tmp, path)
+        return path, nonce
+    except Exception as e:
+        log(f"{id}: effort grant not written ({str(e)[:120]}); this run stays at high"); return None, None
+def drop_effort_grant(path):
+    if path:
+        try: os.remove(path)
+        except FileNotFoundError: pass
+        except Exception as e: log(f"effort grant {os.path.basename(path)[:8]} not removed: {str(e)[:100]}")
+def sweep_effort_grants(now=None):
+    """Remove expired grants (a runner killed mid-run leaves its grant behind until it expires). Returns how many were removed."""
+    d = effort_grant_dir(); now = now or time.time(); n = 0
+    try: names = os.listdir(d)
+    except Exception: return 0
+    for name in names:
+        p = os.path.join(d, name)
+        try: until = int(open(p).read().split()[1])
+        except Exception: until = 0
+        if until <= now:
+            try: os.remove(p); n += 1
+            except Exception: pass
+    return n
+
+def run_research(it, base, wt, runner, item_prompt, research_t, resume):
+    """Research/audit item: the model writes a Markdown report under reports/<date>/; nothing is committed, pushed or opened as a PR."""
+    id = it["id"]; rp = report_path(id)
+    setstatus(id, "researching"); log(f"{id}: research with {runner['key']} -> {rp}")
+    prompt = research_t.replace("{report}", rp) + "\n\n---\n\n# ITEM PROMPT\n\n" + item_prompt
+    # queue-08: the reports folder is writable by agents, and the folder of the report is the one folder a research agent is
+    # given. A folder link planted there must never send an agent, or the runner, somewhere else: checked before and after the run.
+    ok, text = run_agent(id, "research", runner, wt, prompt, "research", "", report=rp) if plain_under_home(rp) else (False, "")
+    if not plain_under_home(rp):
+        log(f"{id}: the folder of {relhome(rp)} is a symlink; nothing is read or written through it")
+        setstatus(id, "failed", f"report folder {relhome(os.path.dirname(rp))} is a symlink, not a folder; remove the link and queue the item again"); return
+    if os.path.islink(rp) or (os.path.lexists(rp) and not os.path.isfile(rp)):
+        # queue-08: the reports folder is writable by agents. A link there must never make the runner read or write its target.
+        log(f"{id}: {relhome(rp)} is not a regular file; removed (a report must be a plain file)")
+        try: os.unlink(rp)
+        except OSError: pass
+    if os.path.exists(rp) and os.path.getsize(rp) > 200:
+        setstatus(id, "done", f"report: {rp}"); log(f"{id}: report written {rp}")
+    elif ok and len(text) > 400:  # fallback: the model put the report in its final answer
+        open(rp, "w").write(text); setstatus(id, "done", f"report (from final answer): {rp}")
+    else:
+        setstatus(id, "failed", "no report produced" + ("" if ok else f": {text[:120]}"))
+
+# ---------- the worker ----------
+# ---------- review rounds kept across restarts (queue-02, research-12 F1, owner Q2 8 Dec) ----------
+# A restart used to re-run the review from round 0: paid reviews were redone, reviews/<id>.round0.md was overwritten and posted
+# again, and an item could get more than max_fix_rounds fix rounds (owner 7 Dec 20:18: at most 2). state/<id>/ now keeps
+#   review-round          the round the item is in (rev-bq-01 bq1-012)
+#   fix-rounds            how many fix rounds were started; never lowered, kept after the item ends; the loop never goes below it
+#   review-verdicts.json  each reviewer's verdict, text and review file per round, with the head it reviewed
+#   fix-pending.json      the review an interrupted fix round was working from
+# On resume a reviewer whose verdict is recorded for this round and this head is not run again; a review file is never overwritten.
+VERDICTS_FILE = "review-verdicts.json"
+def load_verdicts(id):
+    try: d = json.load(open(P("state", id, VERDICTS_FILE)))
+    except Exception: return {}
+    return d if isinstance(d, dict) else {}
+def save_verdict(id, rnd, sha, ri, entry):
+    """Record reviewer ri's result for round rnd at head sha (written whole and renamed, so a kill leaves the old file or the new)."""
+    with LOCK:
+        d = load_verdicts(id)
+        r = d.get(str(rnd))
+        if not isinstance(r, dict) or r.get("sha") != sha: r = {"sha": sha, "reviewers": {}}
+        r.setdefault("reviewers", {})[str(ri)] = entry; d[str(rnd)] = r
+        tmp = os.path.join(sdir(id), VERDICTS_FILE + ".tmp")
+        with open(tmp, "w") as f: json.dump(d, f)
+        os.replace(tmp, P("state", id, VERDICTS_FILE))
+def saved_review(id, rnd, sha, ri, key):
+    """Reviewer ri's recorded result for round rnd, if it reviewed this exact commit with the same reviewer; else None. A dirty
+    or unknown head never matches, so such a review runs again."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""): return None
+    r = load_verdicts(id).get(str(rnd))
+    if not isinstance(r, dict) or r.get("sha") != sha: return None
+    e = (r.get("reviewers") or {}).get(str(ri))
+    if not isinstance(e, dict) or e.get("key") != key: return None
+    v = e.get("verdict")
+    if not (isinstance(v, list) and len(v) == 3 and all(type(x) is int and x >= 0 for x in v)): return None
+    return e
+def new_review_file(id, rnd, ri):
+    """The first free name among reviews/<id>.roundN[.rK].md, then .run2.md, .run3.md, ...: an existing review is never overwritten."""
+    base = f"{id}.round{rnd}" + ("" if ri == 0 else f".r{ri+1}")
+    p = P("reviews", base + ".md"); n = 2
+    while os.path.lexists(p): p = P("reviews", f"{base}.run{n}.md"); n += 1
+    return p
+FIX_BATCH_NOTE = ("Batched fix round (queue-30, BLOOM CI load): this one round addresses every blocking and high finding of every reviewer "
+                  "of this review round below, all in one push; there is no separate round per reviewer, and every push costs a CI run. Do not "
+                  "merge the trunk into the branch unless the PR is conflicting.")
+def run_item(it):
+    id = it["id"]
+    try: _run_item(it)
+    except Exception as e:
+        log(f"{id}: worker crashed: {e}")
+        setstatus(id, "failed", f"worker error: {str(e)[:200]}")
+    finally:
+        if status(id) in TERMINAL:   # progress markers only matter for an unfinished run
+            shutil.rmtree(item_tmpdir(id), ignore_errors=True)
+            if not DRY and os.path.isdir(agent_tmpdir(id)) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", id):
+                subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", agent_tmpdir(id)], cwd="/", capture_output=True)
+            sdel(id, "review-round"); sdel(id, "fix-pending.json"); sdel(id, VERDICTS_FILE)   # fix-rounds stays: the cap is per item (queue-02)
+            for f in glob.glob(P("state", id, "session-*")):
+                try: os.remove(f)
+                except Exception: pass
+        sset(id, "end", now_s()); sync_md()
+def _run_item(it):
+    id = it["id"]; repo = REPOS[it["repo"]]
+    base = repo["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
+    runner = resolve_model(it["model"])
+    resume = os.path.exists(P("state", id, "wt-started"))
+    sdel(id, "phase"); sset(id, "waiting", "")   # queue-03: no phase or wait reason left from a run the runner lost (restart)
+    setstatus(id, "preparing"); sset(id, "start", now_s())
+    try: wt, branch = prepare_wt(it, base, resume)
+    except StartAborted as e:   # queue-09: a reused worktree that is stale in a way the runner must not fix by itself
+        setstatus(id, "failed", f"start aborted (reused worktree, nothing changed): {str(e)[:300]}"); return
+    sset(id, "wt-started", wt)
+    item_prompt, impl_t, rev_t, fix_t, research_t = build_prompts(it, base, wt, branch, runner)
+    if kind_of(it) == "research":
+        return run_research(it, base, wt, runner, item_prompt, research_t, resume)
+    resume_note = ("NOTE: an earlier run of this item was interrupted (usage limit or restart). The worktree may already contain partial work: "
+                   "run `git status` and `git diff` first and continue from it instead of starting over.")
+    if resume: impl_t_full = impl_t + "\n\n" + resume_note + "\n\n" + item_prompt
+    else: impl_t_full = impl_t + "\n\n---\n\n# ITEM PROMPT\n\n" + item_prompt
+    # implement (skip if a previous run already left commits and a PR exists)
+    pr = sget(id, "pr")
+    if not (pr and commits_ahead(wt, base)):
+        setstatus(id, "implementing"); log(f"{id}: implement with {runner['key']}")
+        ok, text = run_agent(id, "implement", runner, wt, impl_t_full, "implement", resume_note)
+        if ok and text.strip(): open(P("state", id, "implement-summary.md"), "w").write(text)
+        if not ok and commits_ahead(wt, base) == 0:
+            setstatus(id, "failed", f"implement failed: {text[:160]}"); return
+    n = commits_ahead(wt, base)
+    if n == 0:
+        setstatus(id, "no-changes" if not is_dirty(wt) else "failed", "no commits made" + ("; uncommitted changes left in " + wt if is_dirty(wt) else "")); return
+    if is_dirty(wt): sset(id, "warn", "worktree had uncommitted tracked changes after implement; only commits are pushed")
+    if not push(it, wt, branch):
+        setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed"); return
+    pr = sget(id, "pr") or open_pr(it, wt, branch, base, runner["key"])
+    if not pr: setstatus(id, "failed", "draft PR creation failed"); return
+    sset(id, "pr", pr); sync_md(); log(f"{id}: draft PR {pr}")
+    smf = P("state", id, "implement-summary.md")
+    if os.path.exists(smf) and not sget(id, "summary-posted"):   # reviewers of fold-11b: the PR text was only the runner stub
+        cf = P("state", id, "implement-summary-comment.md")
+        open(cf, "w").write(f"**Implementer's summary** (item `{id}`, `{(LAST_EFF.get(id) or runner)['model']}`):\n\n" + open(smf).read()[-60000:])
+        # queue-08: scanned first; not posted when it or the implement transcript had a secret-shaped hit. Marked either way, so a
+        # resumed run does not try again (T3 posts it by hand after `bqueue secret-clear` if it was a false alarm).
+        posted = post_agent_text(id, pr, cf, [smf, P("logs", id, "implement.json"), P("logs", id, "implement.err")])
+        sset(id, "summary-posted", now_s() + ("" if posted else " (withheld: " + SECRET_NOTE + ")"))
+    try: sync_merge_label(id)
+    except Exception as e: log(f"{id}: merge-label sync failed: {str(e)[:200]}")
+    # review + up to N fix rounds (fresh sessions; reviewer on claude per runner['review'])
+    # rev-bq-07 rf7-003: the reviewer set (and the M10 money decision) is recomputed at every review round, so a fix push that adds
+    # money files gets the Fable seat or the P4 hold on its re-review
+    rev_runners = []
+    rounds = SETTINGS["max_fix_rounds"]; verdict = None; last_review = ""
+    # a restart continues at the round it was in instead of starting again at round 0 with fresh fix rounds (rev-bq-01 bq1-012).
+    # queue-02: the recorded fix-round count is a floor for the round, also when review-round is gone (an item run again after it
+    # ended, or a lost write), so the fix rounds of one item never add up to more than max_fix_rounds (owner 7 Dec 20:18).
+    used = fix_rounds_used(id); rec_rnd = 0; pend = None
+    if resume:
+        try: rec_rnd = max(0, int(sget(id, "review-round") or 0))
+        except ValueError: rec_rnd = 0
+        try: pend = json.load(open(P("state", id, "fix-pending.json")))
+        except Exception: pend = None
+        if not isinstance(pend, dict): pend = None
+    floor = used - 1 if pend and pend.get("round") == used else used   # fix round `used` was started and never pushed: finish it
+    start_rnd = min(max(rec_rnd, floor), rounds)
+    if pend and pend.get("round") != start_rnd + 1: pend = None   # a stale record (its fix was pushed before the restart)
+    if start_rnd or pend: log(f"{id}: continuing at review round {start_rnd} ({used} of {rounds} fix round(s) used)" + (f"; fix round {pend.get('round')} was in progress" if pend else ""))
+    for rnd in range(start_rnd, rounds + 1):
+        sset(id, "review-round", rnd)
+        before = None
+        if pend and pend.get("round") == rnd + 1 and rnd < rounds:   # the review of this round was finished; its fix was interrupted
+            text = pend.get("text", ""); verdict = tuple(pend.get("verdict", (1, 0, 0))); before = pend.get("before"); last_review = text
+            blocking, high, owner_dec = verdict
+        else:
+            texts = []; verdicts = []; seat_ok = False
+            rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
+            sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
+            rev_runners = reviewers_for(it, runner)
+            done_ri = []
+            for ri in review_order(rev_runners):   # queue-03 F2: reviewers whose pool is not paused go first; a paused one waits last
+                rev_runner = rev_runners[ri]; done_ri.append(ri)
+                tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
+                saved = saved_review(id, rnd, rsha, ri, rev_runner["key"])
+                if saved:   # queue-02: this reviewer already reviewed this head in this round before the restart: not paid twice
+                    v = tuple(saved["verdict"]); text = str(saved.get("text", ""))
+                    log(f"{id}: review round {rnd} reviewer {ri+1} ({rev_runner['key']}) kept from before the restart: {saved.get('file')}")
+                    if saved.get("seat"): seat_ok = True
+                    if not saved.get("posted"):   # the restart came between writing the file and posting it
+                        rf = P(saved["file"]) if saved.get("file") else ""
+                        if rf and os.path.isfile(rf):
+                            posted = post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in saved.get("tags", []) for x in (".json", ".err")])
+                            save_verdict(id, rnd, rsha, ri, dict(saved, posted=True if posted else "withheld"))
+                    texts.append(f"## Reviewer {ri+1}: {saved.get('model') or rev_runner['model']}\n\n{text}"); verdicts.append(v)
+                    continue
+                v = None; text = ""; rtags = []
+                for attempt in range(2):  # one retry if the verdict line is missing
+                    setstatus(id, ("reviewing" if rnd == 0 else f"re-review-{rnd}") + ("" if ri == 0 else f" ({rev_runner['key']})"))
+                    prompt = rev_t + f"\n\nReview round: {rnd}.\n\n---\n\n# ITEM PROMPT (what was asked)\n\n" + item_prompt
+                    rtags.append(tag0 + ("" if attempt == 0 else "b"))
+                    ok, text = run_agent(id, "review", rev_runner, wt, prompt, rtags[-1], resume_note)
+                    v = parse_review(text) if ok else None
+                    if v: break
+                seat = bool(v and fable_seat_counts(LAST_EFF.get(id) or {}))
+                if seat: seat_ok = True   # bq7-005: this review filled the M10 Fable seat
+                os.makedirs(REVIEWS, exist_ok=True)
+                rf = new_review_file(id, rnd, ri)   # queue-02: never overwrites an earlier reviews/<id>.roundN*.md
+                hdr = (f"**Fresh-session review, round {rnd}" + ("" if len(rev_runners) == 1 else f", reviewer {ri+1} of {len(rev_runners)}") +
+                       f"** by `{(LAST_EFF.get(id) or rev_runner)['model']}` ({effective_effort(LAST_EFF.get(id) or rev_runner)})" +   # queue-03 F7: the effort that ran
+                       ({"fable": " **running as the Fable-limit fallback (owner 8 Dec 11:51)**", "fable-pace": " **running on Opus because Fable is paced (owner 9 Dec M11)**"}.get((LAST_EFF.get(id) or {}).get("fallback"), "")) +
+                       f" of an item implemented by `{runner['key']}`. "
+                       "Same-model or cross-model AI review is not an independent or human audit.\n\n")
+                with open(rf, "x") as f: f.write(hdr + (text if v else (text or "(no review output)") + "\n\nREVIEW OUTPUT UNPARSABLE"))
+                entry = {"key": rev_runner["key"], "model": rev_runner["model"], "verdict": list(v) if v else None, "text": text,
+                         "file": relhome(rf), "tags": rtags, "seat": seat, "posted": False, "at": now_s()}
+                if v: save_verdict(id, rnd, rsha, ri, entry)   # recorded before posting, so a restart neither re-runs nor re-writes it
+                # queue-08: a review whose file or transcript had a secret-shaped hit is never posted to GitHub
+                posted = post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in rtags for x in (".json", ".err")])
+                if v: save_verdict(id, rnd, rsha, ri, dict(entry, posted=True if posted else "withheld"))
+                texts.append(f"## Reviewer {ri+1}: {rev_runner['model']}\n\n{text}"); verdicts.append(v)
+            texts = [t for _, t in sorted(zip(done_ri, texts))]   # back in reviewer order for the fix prompt
+            text = "\n\n".join(texts) if len(texts) > 1 else (texts[0].split("\n\n", 1)[1] if texts else ""); last_review = text
+            if any(v is None for v in verdicts):
+                setstatus(id, "done-blocked", "review output unparsable; PR left draft for a human"); return
+            verdict = tuple(sum(v[k] for v in verdicts) for k in range(3))  # combined: every reviewer must be clean
+            blocking, high, owner_dec = verdict
+            if blocking == 0 and high == 0 and owner_dec == 0:
+                if seat_ok and re.fullmatch(r"[0-9a-f]{40}", rsha): sset(id, "fable-reviewed-sha", rsha)   # read by the label step (bq7-005)
+                setstatus(id, "done", f"clean after review round {rnd}"); return
+            if blocking == 0 and owner_dec > 0:  # only Charlie can clear these; a fix round cannot (glitch 2026-12-08: rf-venue-quotes burned 2 rounds)
+                setstatus(id, "done-blocked", f"needs Charlie's decision on {owner_dec} item(s) (scope/gate/waiver; see the round-{rnd} review comment); no fix round run"
+                          + (f"; residual-high={high}" if high else "")); return
+            if rnd == rounds: break
+        pend = None
+        if rnd + 1 > rounds or fix_rounds_used(id) > rnd + 1:   # queue-02: never past the per-item cap (cannot happen after the floor above; fail closed)
+            setstatus(id, "done-blocked", f"fix-round cap reached ({fix_rounds_used(id)} of {rounds} used); review still blocking (blocking={blocking} high={high} owner-decision={owner_dec}); PR left draft"); return
+        setstatus(id, f"fix-{rnd+1}"); log(f"{id}: fix round {rnd+1} of {rounds} (blocking={blocking} high={high})")
+        fprompt = fix_t + f"\n\nFix round {rnd+1} of {rounds}.\n\n{FIX_BATCH_NOTE}\n\n# REVIEW FINDINGS TO FIX\n\n{text}\n\n---\n\n# ITEM PROMPT\n\n{item_prompt}"
+        if before is None: before = commits_ahead(wt, base)
+        # fix-pending first, then the count: a restart in between finds the record and finishes this same fix round
+        tmp = P("state", id, "fix-pending.json.tmp")
+        with open(tmp, "w") as f: json.dump({"round": rnd + 1, "verdict": list(verdict), "before": before, "text": text}, f)
+        os.replace(tmp, P("state", id, "fix-pending.json"))
+        if fix_rounds_used(id) < rnd + 1: sset(id, "fix-rounds", rnd + 1)
+        ok, ftext = run_agent(id, "fix", runner, wt, fprompt, f"fix{rnd+1}", resume_note)
+        if not ok and commits_ahead(wt, base) == before:
+            setstatus(id, "done-blocked", f"fix round {rnd+1} failed: {ftext[:120]}"); return
+        if not push(it, wt, branch):
+            setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed after fix"); return
+        sset(id, "review-round", rnd + 1); sdel(id, "fix-pending.json")   # round first: a restart in between re-reviews, it does not re-fix
+    setstatus(id, "done-blocked", f"review still blocking after {rounds} fix rounds (blocking={verdict[0]} high={verdict[1]} owner-decision={verdict[2]}); PR left draft")
+
+# ---------- trunk baseline (queue-10, T3 server audit 9 Dec 2026 15:15: CPU is the queue's limit) ----------
+# Every bark-recon reviewer used to run the protected-regions check and `check-all --from audit-status` on origin/<base> in a
+# throwaway clone, and every one got the same result for the same trunk commit. The runner now runs them once per trunk SHA,
+# in the bark-agent sandbox (unit bqv-baseline-<repo>, one at a time), and publishes the output read-only for agents under
+# <root>/<repo>/<sha>/: protected.txt, check-from-audit-status.txt, exit-codes.json, and `done` written last. A folder without
+# `done` is never complete. templates/review.md point 4 reads it when `done` exists and otherwise falls back to the old way.
+# Off switch: settings trunk_baseline.enabled = false (HOWTO "Trunk baseline").
+# Default repo: BLOOM (t226, 11 Dec 2026: BLOOM main is the single trunk; bark-recon is read-only and takes no new items).
+TB_ROOT = "/srv/bark-queue/baseline"
+TB_SETUP = "npm ci --no-audit --no-fund && npm run build"
+TB_CHECKS = (("protected", "protected.txt", "node scripts/check-protected.mjs"),
+             ("check-from-audit-status", "check-from-audit-status.txt", "node scripts/check-all.mjs --from audit-status"))
+TB_SHA_RE = re.compile(r"[0-9a-f]{40}")
+def tb_pinned(cmd, sha):
+    """queue-10b (review finding round 2 r2 of queue-10): every baseline step runs with BARK_BASE_REF and BARK_COMMIT_SCOPE_BASE
+    pinned to the trunk SHA itself. Without them check-protected.mjs and base-ref.mjs fall back to origin/main, a ref in the shared
+    agent clone that the baseline no longer fetches (tb_ref) and that every agent sandbox can move. The reviewer's fallback clones
+    origin/<base> fresh, so there origin/main is exactly that SHA: pinning to the SHA computes the cached result the same way."""
+    if not TB_SHA_RE.fullmatch(str(sha)): raise ValueError(f"bad trunk baseline SHA {sha!r}")
+    return f"export BARK_BASE_REF={sha} BARK_COMMIT_SCOPE_BASE={sha}; {cmd}"
+TB_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+def tb_cfg():
+    """settings.trunk_baseline with its defaults. Only false (or 0, "false", "off", "no") switches it off."""
+    c = SETTINGS.get("trunk_baseline")
+    c = c if isinstance(c, dict) else {}
+    def num(k, d):
+        try: return max(1, int(c.get(k, d)))
+        except Exception: return d
+    return {"enabled": c.get("enabled", True) not in (False, 0, "false", "off", "no"),
+            "repos": [r for r in (c.get("repos") if isinstance(c.get("repos"), list) else ["BLOOM"]) if isinstance(r, str)],
+            "root": str(c.get("root") or TB_ROOT), "keep": num("keep", 20), "poll_seconds": num("poll_seconds", SETTINGS.get("gh_poll_seconds", 120)),
+            "timeout_s": num("timeout_s", SETTINGS.get("later_gates_timeout_s", 5400)), "max_attempts": num("max_attempts", 2),
+            "setup": str(c.get("setup") or TB_SETUP)}
+def tb_dir(repo, sha, root=None):
+    """<root>/<repo>/<sha>. Refuses anything that is not a plain repo name and a full 40-hex SHA, so no path can leave the root."""
+    if not TB_REPO_RE.fullmatch(str(repo)) or not TB_SHA_RE.fullmatch(str(sha)): raise ValueError(f"bad trunk baseline key {repo!r} {sha!r}")
+    return os.path.join(root or tb_cfg()["root"], repo, sha)
+def tb_ready(repo, sha, root=None):
+    try: return os.path.isfile(os.path.join(tb_dir(repo, sha, root), "done"))
+    except ValueError: return False
+def tb_repo_path(repo):
+    """The bark-agent clone the baseline worktree is made from (the same one items use); cloned like prepare_wt when missing."""
+    rpath = agent_repo_path(repo)
+    if not os.path.isdir(os.path.join(rpath, ".git")):
+        r = sh(agent_git_cmd(["clone", "-q", f"https://github.com/{REPOS[repo]['slug']}.git", rpath]), cwd="/")
+        if r.returncode != 0: raise RuntimeError("agent clone failed: " + r.stderr.strip()[-300:])
+    return rpath
+def tb_worktree(repo):
+    """Inside the baseline unit's own private tmp (bark-agent, mode 700; bound as /tmp only into bqv-baseline-<repo>), never under
+    the shared wt/ that every agent sandbox mounts read-write, so no other lane can change the trunk tree during the run. The refs
+    live in the shared clone; the base the checks compare against is pinned to the SHA by environment variable (tb_pinned)."""
+    return f"{agent_tmpdir('baseline-' + repo)}/wt"
+def tb_sandbox_path(repo, wt):
+    """The path the sandbox sees for a host path inside the unit's tmp (its tmp is mounted at /tmp)."""
+    tdir = agent_tmpdir(f"baseline-{repo}")
+    return "/tmp" + wt[len(tdir):] if wt == tdir or wt.startswith(tdir + "/") else wt
+def tb_ref(trunk):
+    """The ref only the baseline fetches into. Review finding (round 1): fetching into refs/remotes/origin/<trunk> raced the
+    `git fetch origin <base>` every item start runs in the same clone (prepare_wt; "cannot lock ref" failed the item) and moved
+    origin/<trunk> under live reviewers; nothing else in the runner writes refs/bark-baseline/."""
+    return f"refs/bark-baseline/{trunk}"
+def tb_trunk_sha(repo):
+    """Fetch the repo's trunk into the agent clone's private baseline ref (tb_ref; refs/remotes/ and FETCH_HEAD are left alone)
+    and return its SHA ("" when it cannot be read; raises when the fetch fails). `--refmap=` is needed as well: without it git also
+    updates refs/remotes/origin/<trunk> through the configured fetch refspec (the "opportunistic" update), and the race stays."""
+    trunk = REPOS[repo]["trunk"]; rpath = tb_repo_path(repo)
+    f = git(rpath, "fetch", "-q", "--no-write-fetch-head", "--refmap=", "origin", f"+refs/heads/{trunk}:{tb_ref(trunk)}")
+    if f.returncode != 0: raise RuntimeError(f"git fetch origin {trunk} failed: {' '.join(f.stderr.split())[:200] or 'rc ' + str(f.returncode)}")
+    sha = git(rpath, "rev-parse", "--verify", "-q", f"{tb_ref(trunk)}^{{commit}}").stdout.strip()
+    return sha if TB_SHA_RE.fullmatch(sha) else ""
+def _tb_write(d, name, text):
+    """One published file: written beside, then renamed in, mode 0644 (agents read it; only the runner can write it)."""
+    tmp = os.path.join(d, f".{name}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f: f.write(text)
+    os.chmod(tmp, 0o644); os.replace(tmp, os.path.join(d, name))
+def tb_publish(repo, sha, outputs, codes, root=None):
+    """Publish one baseline: any leftover folder for this SHA (an interrupted run; it has no `done`) is removed first, then the
+    output files and exit-codes.json are written, and `done` last, so a reader that sees `done` sees every other file complete."""
+    d = tb_dir(repo, sha, root); parent = os.path.dirname(d)
+    os.makedirs(parent, exist_ok=True); os.chmod(parent, 0o755)
+    if os.path.islink(d): os.unlink(d)
+    elif os.path.lexists(d): shutil.rmtree(d)
+    os.makedirs(d); os.chmod(d, 0o755)
+    for name, text in outputs.items(): _tb_write(d, name, text)
+    _tb_write(d, "exit-codes.json", json.dumps(codes, indent=2, sort_keys=True) + "\n")
+    _tb_write(d, "done", f"{sha}\n{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}\n")
+    return d
+def tb_prune(repo, root=None, keep=None):
+    """Keep the newest `keep` (settings trunk_baseline.keep, 20) SHA folders of the repo, newest by the time of `done` (the folder's
+    own time when it has none); remove the rest. Only 40-hex folder names are ever removed. Returns the removed SHAs."""
+    base = os.path.join(root or tb_cfg()["root"], repo)
+    keep = keep or tb_cfg()["keep"]
+    if not TB_REPO_RE.fullmatch(str(repo)) or not os.path.isdir(base) or os.path.islink(base): return []
+    def when(s):
+        try: return os.path.getmtime(os.path.join(base, s, "done"))
+        except OSError:
+            try: return os.lstat(os.path.join(base, s)).st_mtime
+            except OSError: return 0
+    shas = sorted((s for s in os.listdir(base) if TB_SHA_RE.fullmatch(s)), key=lambda s: (when(s), s), reverse=True)
+    gone = []
+    for s in shas[keep:]:
+        p = os.path.join(base, s)
+        try:
+            if os.path.islink(p) or not os.path.isdir(p): os.unlink(p)
+            else: shutil.rmtree(p)
+            gone.append(s)
+        except OSError as e: log(f"trunk baseline {repo}: could not remove {s[:12]}: {str(e)[:120]}")
+    return gone
+def tb_run_step(repo, wt, cmd, timeout):
+    """One command in the baseline worktree as bark-agent in the sandbox (like verify_later_gates' bqv unit). (rc, stdout, stderr);
+    rc 124 on a timeout."""
+    id = f"baseline-{repo}"
+    full = sandbox_cmd(id, tb_sandbox_path(repo, wt), ["bash", "-c", cmd], "bqv")
+    cpus = agent_cpus(id)
+    if cpus: full = full[:full.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + full[full.index("--"):]
+    p = subprocess.Popen(full, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    try: o, e = p.communicate(timeout=timeout); return p.returncode, o or "", e or ""
+    except subprocess.TimeoutExpired:
+        stop_unit(f"bqv-{id}")
+        try: o, e = p.communicate(timeout=60)
+        except Exception: o, e = "", ""
+        return 124, o or "", (e or "") + f"\n(timed out after {timeout} s)\n"
+def tb_output(repo, sha, cmd, rc, out, err):
+    return (f"# bark-queue trunk baseline (queue-10): {repo} at {sha}\n# command: {cmd}\n# base: BARK_BASE_REF={sha} BARK_COMMIT_SCOPE_BASE={sha}\n# exit code: {rc}\n"
+            f"# --- stdout ---\n{out}{'' if not out or out.endswith(chr(10)) else chr(10)}# --- stderr ---\n{err}")
+def tb_compute(repo, sha):
+    """Make a fresh worktree at `sha`, run the setup and the two trunk checks in it, and publish. Returns "published",
+    "setup-failed", "timeout", "moved" (HEAD changed during the run) or "withheld" (a secret-shaped span in the output: nothing is
+    published, the reviewers fall back to running the trunk checks themselves), or "changed" (a tracked or untracked, not ignored,
+    file differs from the commit after the run: nothing is published, like verify_later_gates' bq4-003 guard (i))."""
+    c = tb_cfg(); rpath = tb_repo_path(repo); wt = tb_worktree(repo); tdir = agent_tmpdir(f"baseline-{repo}")
+    private = wt.startswith(tdir + "/")
+    if private:   # the unit's own tmp (bark-agent, 700): the runner (bark) cannot look inside, so everything there runs as bark-agent
+        subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", AGENT_USER, "-g", AGENT_USER, tdir], cwd="/", capture_output=True)
+    git(rpath, "worktree", "remove", "--force", wt)   # the previous SHA's worktree (rc ignored when there is none)
+    if private: subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", wt], cwd="/", capture_output=True)   # a leftover git does not know
+    elif os.path.lexists(wt): raise RuntimeError(f"could not remove the old baseline worktree {wt}")
+    git(rpath, "worktree", "prune")
+    git(rpath, "worktree", "add", "-q", "--detach", wt, sha, check=True)   # refuses a folder that is still there and not empty
+    if git(wt, "rev-parse", "HEAD").stdout.strip() != sha: raise RuntimeError(f"baseline worktree {wt} is not at {sha[:12]}")
+    started = time.time()
+    log(f"trunk baseline {repo}: running the trunk checks once at {sha[:12]} (setup, check-protected, check-all --from audit-status; queue-10)")
+    codes = {"repo": repo, "sha": sha, "started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+             "commands": {"setup": c["setup"], **{k: cmd for k, _, cmd in TB_CHECKS}},
+             "base": {"BARK_BASE_REF": sha, "BARK_COMMIT_SCOPE_BASE": sha}}
+    rc, o, e = tb_run_step(repo, wt, tb_pinned(c["setup"], sha), c["timeout_s"])
+    codes["setup"] = rc
+    if rc != 0:
+        log(f"trunk baseline {repo} at {sha[:12]}: setup failed rc={rc}: {scrub(' '.join((e or o).split())[-300:])}; reviewers fall back to running the trunk checks")
+        return "timeout" if rc == 124 else "setup-failed"
+    outputs = {}
+    for key, fname, cmd in TB_CHECKS:
+        rc, o, e = tb_run_step(repo, wt, tb_pinned(cmd, sha), c["timeout_s"])
+        if rc == 124:
+            log(f"trunk baseline {repo} at {sha[:12]}: {cmd} timed out; nothing published"); return "timeout"
+        codes[key] = rc; outputs[fname] = tb_output(repo, sha, cmd, rc, o, e)
+    if git(wt, "rev-parse", "HEAD").stdout.strip() != sha:
+        log(f"trunk baseline {repo}: the worktree left {sha[:12]} during the run; result discarded"); return "moved"
+    st = git(wt, "status", "--porcelain", "--untracked-files=normal")
+    changed = [x[3:] for x in st.stdout.splitlines() if x.strip()]
+    if st.returncode != 0 or changed:   # review finding (round 0): a result from a tree that is not the trunk commit is never published
+        why = f"git status rc={st.returncode}" if st.returncode != 0 else f"{len(changed)} changed or untracked file(s), first {changed[0][:80]}"
+        log(f"trunk baseline {repo} at {sha[:12]}: the tree changed during the run ({scrub(why)}); nothing published, reviewers fall back"); return "changed"
+    codes["finished"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    codes["seconds"] = int(time.time() - started)
+    # queue-08: agents read these files; a secret-shaped span (a false hit included) means nothing is published for this SHA
+    kinds = sorted({k for t in outputs.values() for k in ss_redact(t)[1]})
+    if kinds:
+        log(f"trunk baseline {repo} at {sha[:12]}: secret-shaped output ({', '.join(kinds)}; the value is not logged); not published, reviewers fall back"); return "withheld"
+    tb_publish(repo, sha, outputs, codes)
+    log(f"trunk baseline {repo} at {sha[:12]}: published (protected rc={codes['protected']}, check-all --from audit-status rc={codes['check-from-audit-status']}, {codes['seconds']} s)")
+    return "published"
+_tb = {"thread": None, "last": 0.0, "tries": {}, "err": {}}
+def trunk_baseline_pass():
+    """One pass over the configured repos: fetch the trunk, compute the baseline for a SHA not done yet (at most max_attempts runs
+    per SHA per runner process), prune old SHAs. Runs in the single baseline thread, never in parallel with itself."""
+    c = tb_cfg()
+    for repo in c["repos"]:
+        if repo not in REPOS or not TB_REPO_RE.fullmatch(repo): continue
+        try:
+            sha = tb_trunk_sha(repo)
+            _tb["err"].pop(repo, None)
+            if sha and not tb_ready(repo, sha) and _tb["tries"].get((repo, sha), 0) < c["max_attempts"]:
+                _tb["tries"][(repo, sha)] = _tb["tries"].get((repo, sha), 0) + 1
+                if tb_compute(repo, sha) == "withheld": _tb["tries"][(repo, sha)] = c["max_attempts"]
+            tb_prune(repo)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {str(e)[:200]}"
+            if _tb["err"].get(repo) != msg: log(f"trunk baseline {repo}: {msg} (tries again in {c['poll_seconds']} s)")
+            _tb["err"][repo] = msg
+def trunk_baseline_tick(now=None):
+    """Called every runner loop: start a baseline pass when none is running and poll_seconds passed since the last start, so a
+    new trunk SHA is picked up within one poll and is usually ready before the first review on it. True when a pass started."""
+    c = tb_cfg(); now = now or time.time()
+    if DRY or not c["enabled"] or not _IS_RUNNER[0]: return False
+    if (_tb["thread"] and _tb["thread"].is_alive()) or now - _tb["last"] < c["poll_seconds"]: return False
+    _tb["last"] = now
+    th = threading.Thread(target=trunk_baseline_pass, daemon=True, name="trunk-baseline"); _tb["thread"] = th; th.start()
+    return True
+
+def adopt_own_pr(it, prs):
+    """If an open PR's head is this item's own queue branch (queue/<id>-...), e.g. a manual session did the item,
+    adopt it: the runner reviews and labels that PR instead of waiting on it forever."""
+    id = it["id"]
+    if sget(id, "pr") or not prs: return
+    for pr in prs:
+        if re.fullmatch(rf"queue/{re.escape(id)}-\d{{4}}-\d{{2}}-\d{{2}}", pr.get("head") or ""):
+            sset(id, "pr", pr["url"]); sset(id, "branch", pr["head"])
+            log(f"{id}: adopted existing PR {pr['url']} on its own branch {pr['head']}; it will be reviewed, not re-implemented")
+            return

@@ -1,0 +1,643 @@
+"""bqlib/github.py: gh and git wrappers, the bark-agent process wrappers, PR, label and CI reads, reruns, CI policy state and MAIN-RED.
+
+Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
+import zlib, os, json, re, time, subprocess, datetime, signal, glob
+from bqlib.common import DRY, ETHERSCAN_ENV, HOME, P, QUEUE_TSV, now_s
+from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, log, relhome, scrub
+from bqlib.state import report_dir, sdel, sdir, secret_hit_files, secret_sweep, sget, sset, status
+from bqlib.tsv import parse_tsv
+
+def post_agent_text(id, url, path, sources=()):
+    """The one way agent-written text (a review, the implementer's summary) reaches GitHub. The file is scanned first; it is
+    not posted when it, or a transcript it was made from (`sources`), had a secret-shaped hit (queue-08). True when posted."""
+    if SETTINGS.get("secret_scan", True):
+        secret_sweep(id, [path])
+        hit = secret_hit_files(id); bad = [relhome(p) for p in [path] + list(sources) if relhome(p) in hit]
+        if bad:
+            with open(os.path.join(sdir(id), "secret-unposted"), "a", encoding="utf-8") as f: f.write(f"{now_s()}\t{relhome(path)}\n")
+            log(f"{id}: {relhome(path)} is not posted to GitHub: {SECRET_NOTE} ({', '.join(bad)})")
+            return False
+    if DRY and url:   # dry runs post nothing; tests read what would have been posted
+        with open(os.path.join(sdir(id), "dry-posted"), "a", encoding="utf-8") as f: f.write(relhome(path) + "\n")
+    pr_comment(url, path); return True
+
+# ---------- GitHub (cached) ----------
+_prcache = {}
+# ---------- bark-agent sandbox (owner pick B1, 9 Dec 2026) ----------
+# Items in agent mode live under AGENT_ROOT, owned by the no-sudo user bark-agent. Every git command on them runs as
+# bark-agent (its own fine-grained token), and every agent, setup or later-gate run is a transient systemd service as
+# bark-agent: /home and /srv hidden except a read-only list of paths, the reports folder writable, no sudo
+# (NoNewPrivileges), other processes invisible, private /tmp on disk. Rollback: settings agent_user.enabled = false.
+AGENT_ROOT = "/srv/bark-work"
+AGENT_USER = "bark-agent"
+AGENT_GIT = "/usr/local/bin/bark-agent-git"
+def in_agent_root(path): return bool(path) and str(path).startswith(AGENT_ROOT + "/")
+def agent_repo_path(repo_name): return f"{AGENT_ROOT}/repos/{repo_name}"
+def agent_git_cmd(args, env=None):
+    return ["sudo", "-n", "-u", AGENT_USER, "-H"] + (["env"] + [f"{k}={v}" for k, v in (env or {}).items()] if env else []) + [AGENT_GIT] + list(args)
+def agent_tmpdir(id): return f"{AGENT_ROOT}/tmp/{id}"
+def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False):
+    """cmd wrapped as a transient system service running as bark-agent (see above). Unit: <prefix>-<id>.service."""
+    cfg = SETTINGS.get("agent_user", {})
+    tdir = agent_tmpdir(id)
+    subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", AGENT_USER, "-g", AGENT_USER, tdir], cwd="/", capture_output=True)
+    ro = cfg.get("ro_paths", ["/home/bark/bark-context", "/home/bark/code/bark-queue", "/home/bark/code/BLOOM", "/home/bark/code/bark-recon",
+                              "-/home/bark/code/claude-review", "/home/bark/.npm-global", "/home/bark/.local/bin/claude", "-/srv/bark-queue"])
+    props = ["User=" + AGENT_USER, "Group=" + AGENT_USER, "WorkingDirectory=" + wt, "NoNewPrivileges=yes", "PrivateDevices=yes",
+             "ProtectSystem=strict", "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes", "ProtectProc=invisible",
+             "TemporaryFileSystem=/home /srv",
+             f"BindPaths=/home/{AGENT_USER} {AGENT_ROOT}/repos {AGENT_ROOT}/wt {tdir}:/tmp {HOME}/reports",
+             "BindReadOnlyPaths=" + " ".join(ro),
+             f"TemporaryFileSystem={HOME}/state {HOME}/logs",
+             f"Environment=HOME=/home/{AGENT_USER} USER={AGENT_USER} PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}",
+             f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/claude.env", f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/github.env",
+             "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120)] + cfg.get("extra_properties", [])
+    if etherscan and os.path.exists(ETHERSCAN_ENV): props.append("EnvironmentFile=" + ETHERSCAN_ENV)
+    it_ = next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
+    if cfg.get("programs_enabled") and it_ and cfg.get("exclude_areas_re") and re.search(cfg["exclude_areas_re"], it_.get("areas", "")):
+        pt = cfg.get("programs_toolchain", {})   # Rust/Solana/Anchor read-only from bark's install; CARGO_HOME is per item (/tmp is the item's own folder)
+        props += ["BindReadOnlyPaths=" + " ".join(pt.get("ro", ["/home/bark/.cargo", "/home/bark/.rustup", "/home/bark/.avm", "/home/bark/.local/share/solana", "/home/bark/.cache/solana"])),
+                  "Environment=" + " ".join(pt.get("env", ["RUSTUP_HOME=/home/bark/.rustup", "CARGO_HOME=/tmp/cargo-home", "PATH=/home/bark/.cargo/bin:/home/bark/.local/share/solana/install/active_release/bin:/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin"]))]
+    out = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec", f"--unit={prefix}-{id}"]
+    for pr in props: out += ["-p", pr]
+    return out + ["--"] + list(cmd)
+def stop_unit(unit):
+    subprocess.run(["sudo", "-n", "systemctl", "stop", unit if unit.endswith(".service") else unit + ".service"], cwd="/", capture_output=True, timeout=120)
+GH_GLOBAL_ARG = ("-R", "--repo", "--hostname")
+def gh_refused(cmd):
+    """queue-30 (T3 t239/t240): the runner never cancels a workflow run and never dispatches one. True for `gh run cancel`,
+    `gh workflow run` (also behind -R/--repo) and a `gh api` call on a run's cancel/force-cancel or a workflow's dispatches path."""
+    if not cmd or os.path.basename(str(cmd[0])) != "gh": return False
+    words, skip = [], False
+    for w in map(str, cmd[1:]):
+        if skip: skip = False; continue
+        if w in GH_GLOBAL_ARG: skip = True; continue
+        if w.startswith("-"): continue
+        words.append(w)
+    if words[:2] in (["run", "cancel"], ["workflow", "run"]): return True
+    return words[:1] == ["api"] and any(re.search(r"/actions/(?:runs/\d+/(?:force-)?cancel|workflows/[^/\s]+/dispatches)\b", w) for w in words)
+def sh(cmd, cwd=None, env=None, timeout=300, input=None):
+    if gh_refused(cmd):
+        log(f"refused: {' '.join(map(str, cmd))[:160]} (queue-30: the runner never cancels or dispatches a workflow run)")
+        return subprocess.CompletedProcess(cmd, 1, "", "refused by the queue-30 CI policy: the runner never cancels or dispatches a workflow run")
+    if len(cmd) > 2 and cmd[0] == "git" and cmd[1] == "-C" and in_agent_root(cmd[2]):
+        cmd = agent_git_cmd(cmd[1:]); cwd = "/"; env = None   # git on an agent worktree runs as bark-agent (B1)
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
+def fixture():
+    p = os.environ.get("BQ_FIXTURE_PRS")
+    return json.load(open(p)) if p else None
+# queue-02 (research-12 F5/F6, owner Q2 8 Dec): the scheduler thread's gh calls are bounded. Each poll may make at most
+# settings gh_calls_per_poll of them (open_prs and pr_merged), each with a gh_timeout_seconds timeout instead of sh()'s 300 s,
+# so one hung call cannot stall every lane for minutes. A call the budget refuses, or one that fails or times out, is an
+# unknown answer, and unknown never lets anything start: an unknown PR list starts nothing in its repo, an unknown merge
+# state keeps the dependency waiting.
+_gh_budget = {"left": None, "refused": 0}
+_gh_note_at = {}
+def gh_budget_reset():
+    """Called at the start of every scheduler poll."""
+    _gh_budget["left"] = int(SETTINGS.get("gh_calls_per_poll", 20)); _gh_budget["refused"] = 0
+def gh_note(key, msg, every=60):
+    """Log msg at most once per `every` seconds per key (the unknown-PR-list reason is logged once a minute)."""
+    if time.time() - _gh_note_at.get(key, 0) >= every:
+        _gh_note_at[key] = time.time(); log(msg)
+def gh_sched(cmd):
+    """A gh call made by the scheduler: counted against the poll's budget and given the short timeout. Returns the
+    CompletedProcess (a timeout comes back as returncode 124), or None when the poll's budget is used up and gh was not
+    called. Callers treat both None and a failure as unknown."""
+    if _gh_budget["left"] is not None:
+        if _gh_budget["left"] <= 0:
+            _gh_budget["refused"] += 1; return None
+        _gh_budget["left"] -= 1
+    t = int(SETTINGS.get("gh_timeout_seconds", 60))
+    try: return sh(cmd, timeout=t)
+    except subprocess.TimeoutExpired:
+        log(f"gh call timed out after {t} s: {' '.join(cmd[:3])} (counted as unknown)")
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {t} s")
+def last_open_prs(repo):
+    """The last PR list of repo that was read in full (any age), or None if none was. The brake counts with it while the
+    repo's list is unknown; scheduling never does."""
+    c = _prcache.get(repo)
+    return c[1] if c else None
+def open_prs(repo):
+    """[{number,url,files}] for open PRs of repo. Cached SETTINGS['gh_poll_seconds']. None = unknown (gh failed, timed out,
+    or the poll's gh budget ran out): callers start nothing in the repo. A stale list is not returned in its place (queue-02)."""
+    fx = fixture()
+    if fx is not None: return fx.get("prs", {}).get(repo, [])
+    c = _prcache.get(repo)
+    if c and time.time() - c[0] < SETTINGS["gh_poll_seconds"]: return c[1]
+    slug = REPOS[repo]["slug"]
+    r = gh_sched(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName,labels"])
+    if r is None or r.returncode != 0:
+        if r is not None: log(f"gh pr list failed for {repo}: {r.stderr.strip()[:200]}")
+        return None  # None = unknown; callers must not start anything on unknown
+    try: listed = json.loads(r.stdout)
+    except ValueError:
+        log(f"gh pr list for {repo} returned unreadable output (counted as unknown)"); return None
+    out = []
+    for pr in listed:
+        key = (repo, pr["number"], pr["headRefOid"])
+        if key not in _prcache:   # a failed files read is not cached, so the next poll tries again (it used to stay unknown for good)
+            f = gh_sched(["gh", "api", f"repos/{slug}/pulls/{pr['number']}/files", "--paginate", "--jq", ".[].filename"])
+            if f is None or f.returncode != 0: return None
+            _prcache[key] = (0, f.stdout.split())
+        files = _prcache[key][1]
+        out.append({"number": pr["number"], "url": pr["url"], "base": pr["baseRefName"], "head": pr["headRefName"], "files": files,
+                    "labels": [l.get("name") for l in (pr.get("labels") or [])]})
+    _prcache[repo] = (time.time(), out)
+    return out
+def pr_merged(url):
+    """True only when GitHub said MERGED. A merged PR stays merged, so True is kept; any other answer (open, closed, gh
+    failure, timeout, budget used up) is kept for settings pr_merged_ttl_seconds (120 s) and counts as not merged, so the
+    dependency keeps waiting (fail closed). audit 2026-12-08 / research-12 F6: one gh call per dependency per loop."""
+    fx = fixture()
+    if fx is not None: return fx.get("states", {}).get(url) == "MERGED"
+    c = _merged.get(url)
+    if c is True or (c and time.time() - c < int(SETTINGS.get("pr_merged_ttl_seconds", 120))): return c is True
+    r = gh_sched(["gh", "pr", "view", url, "--json", "state", "--jq", ".state"])
+    if r is None: return False   # budget used up, gh not asked: not merged for now, and nothing cached, so the next poll asks
+    ok = r.returncode == 0 and r.stdout.strip() == "MERGED"
+    _merged[url] = True if ok else time.time()
+    return ok
+_merged = {}
+def kill_group(pid):
+    """Stop an agent and everything it started (test runs, builds): TERM, then KILL after 10 seconds."""
+    try: os.killpg(pid, signal.SIGTERM)
+    except Exception: return
+    for _ in range(20):
+        time.sleep(0.5)
+        try: os.killpg(pid, 0)
+        except Exception: return
+    try: os.killpg(pid, signal.SIGKILL)
+    except Exception: pass
+
+# ---------- git helpers ----------
+def git(wt, *a, check=False): 
+    r = sh(["git", "-C", wt] + list(a))
+    if check and r.returncode != 0: raise RuntimeError(f"git {' '.join(a)}: {r.stderr.strip()[:300]}")
+    return r
+def is_dirty(wt):
+    if DRY: return False
+    return bool(git(wt, "status", "--porcelain", "--untracked-files=no").stdout.strip())
+_prn = [900]
+def pr_comment(url, text_file):
+    if DRY or not url: return
+    r = sh(["gh", "pr", "comment", url, "--body-file", text_file])
+    if r.returncode != 0: log(f"pr comment failed on {url}: {r.stderr.strip()[:200]}")
+OWNER_OK_RE = re.compile(r"^owner 20\d\d-\d\d-\d\d\b")
+def owner_ok(id):
+    """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule).
+    queue-23 (owner t183u, 10 Dec 2026): it lifts the review-binding check and the P4/M10 Fable hold at label time, never CI."""
+    return bool(OWNER_OK_RE.match((sget(id, "owner-approved") or "").strip()))
+WAIVE_GATES_RE = re.compile(r"^[ \t]*waive-gates:[ \t]*(.*)$", re.M)
+def owner_waived_gates(id):
+    """queue-23 (owner t183u, 10 Dec 2026): the CI gates the owner waived for this item, from lines `waive-gates: <gate>[, <gate>]`
+    in state/<id>/owner-approved. Only under a dated owner decision (owner_ok); exact gate names, as check-all names them in the log."""
+    if not owner_ok(id): return set()
+    return {g.strip() for line in WAIVE_GATES_RE.findall(sget(id, "owner-approved") or "") for g in line.split(",") if g.strip()}
+def waiver_tag(waived):
+    """State-key suffix for a CI result worked out under owner waivers, so adding or removing a waiver never reuses an old result."""
+    return f"-w{zlib.crc32(','.join(sorted(waived)).encode()):08x}" if waived else ""
+PR_FILES_API_MAX = 3000   # GitHub lists at most 3,000 files of a PR; a list that long may be cut, so it counts as unknown
+_pr_files_cache = {}       # (pr url, head) -> (time, files); definite answers only
+def _pr_files_uncached(url):
+    """The PR's changed files, or None when unknown. `gh pr diff` refuses PRs over 300 files (HTTP 406); those are read from
+    the paginated files API instead (rev-bq-07 bq7-002)."""
+    try: r = sh(["gh", "pr", "diff", url, "--name-only"], timeout=120)
+    except subprocess.TimeoutExpired: log(f"P4: gh pr diff timed out for {url}; changed files unknown"); return None
+    if r.returncode == 0: return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
+    err = (r.stderr or "") + (r.stdout or "")
+    if not re.search(r"HTTP 406|too_large|maximum number of files|diff exceeded", err, re.I):
+        log(f"P4: gh pr diff failed for {url}: {err.strip()[:160]}; changed files unknown"); return None
+    m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)", url)
+    if not m: return None
+    try: a = sh(["gh", "api", "--paginate", f"repos/{m.group(1)}/pulls/{m.group(2)}/files?per_page=100", "--jq", ".[].filename"], timeout=300)
+    except subprocess.TimeoutExpired: log(f"P4: files API timed out for {url}; changed files unknown"); return None
+    if a.returncode != 0: log(f"P4: files API failed for {url}: {(a.stderr or '').strip()[:160]}; changed files unknown"); return None
+    files = [x.strip() for x in (a.stdout or "").splitlines() if x.strip()]
+    if not files or len(files) >= PR_FILES_API_MAX:
+        log(f"P4: files API gave {len(files)} files for {url}; changed files unknown"); return None
+    return files
+def pr_changed_files(id, head=None):
+    """rev-bq-05 bq5-001: the files the item's PR really changes (a broad declared area can hide money paths).
+    [] when the item has no PR yet; None when unknown (gh error, timeout, list too long, GitHub not at `head`). Every caller treats None as money
+    (rev-bq-07 bq7-002, bq6-003, rf7-001: fail closed). A definite answer is cached for the run, per PR head: `head` (the
+    label step passes the PR head), else the runner's last push, so a fix push makes the next call read the files again (rf7-003)."""
+    url = sget(id, "pr")
+    if not url or DRY: return []
+    head = head or sget(id, "pushed-sha") or ""
+    c = _pr_files_cache.get((url, head))
+    if c and (head or time.time() - c[0] < SETTINGS["gh_poll_seconds"]): return list(c[1])
+    if not head:
+        files = _pr_files_uncached(url)
+        if files is not None: _pr_files_cache[(url, head)] = (time.time(), files)
+        return files
+    # queue-22 review: `gh pr diff` lists the files at whatever head GitHub has for the PR right now, which can still be the old
+    # head just after a push. The list counts (and is cached under `head`) only when GitHub reports `head` before and after the read.
+    for n in range(PR_HEAD_TRIES):
+        if n: time.sleep(PR_HEAD_WAIT)
+        if _pr_head(url) != head: continue
+        files = _pr_files_uncached(url)
+        if files is None: return None
+        if _pr_head(url) == head:
+            _pr_files_cache[(url, head)] = (time.time(), files); return list(files)
+    log(f"P4: {url} is not at head {head[:12]} on GitHub yet; changed files unknown"); return None
+PR_HEAD_TRIES, PR_HEAD_WAIT = 3, 5   # GitHub usually shows a push within seconds
+def _pr_head(url):
+    """The PR's head commit as GitHub reports it, or "" when unknown."""
+    try: return str((pr_info(url) or {}).get("headRefOid") or "")
+    except subprocess.TimeoutExpired: return ""
+
+# ---------- merge signals (labels + ready) for Charlie (owner 2026-12-08 10:35) ----------
+# ready-to-merge (green): item status done (clean review) -> PR marked ready + label
+# needs-attention (red): done-blocked / failed with a PR -> label + one short PR comment
+# in-progress (grey): item has a PR and is still working (or queued again after an interruption)
+MERGE_LABELS = {
+    "ready-to-merge": ("0E8A16", "Charlie: merge this (clean review, or approved by an owner decision)"),
+    "needs-owner-decision": ("B60205", "Charlie: answer the question in the queue comment. Do not merge yet"),
+    "in-progress": ("FBCA04", "Agents are working on it. Nothing for Charlie to do"),
+    "needs-attention": ("D93F0B", "Blocked or failed: T3 or an agent must fix it. Nothing for Charlie to do; do not merge"),
+    "on-hold": ("6E7781", "Parked on purpose (waits on another PR, or kept for history). Do not merge"),
+}
+OWNER_NOTE_RE = re.compile(r"needs Charlie's decision|owner-decision=[1-9]")  # any open owner item, also after fix rounds (rev-bq-02 bq1-001)
+def merge_signal_for(st, note=""):
+    if st == "done": return "ready-to-merge"
+    if st == "done-blocked" and OWNER_NOTE_RE.search(note or ""): return "needs-owner-decision"
+    if st in ("done-blocked", "failed"): return "needs-attention"
+    return "in-progress"
+def pr_info(url):
+    r = sh(["gh", "pr", "view", url, "--json", "state,isDraft,labels,headRefOid"], timeout=60)
+    if r.returncode != 0: return None
+    try: return json.loads(r.stdout)
+    except Exception: return None
+GATE_FAILED_RE = re.compile(r"^\S+Z failed: (.+)$", re.M)
+PROT_FAIL_RE = re.compile(r"protected regions check failed: (.*)")
+def gate_error_lines(text):
+    """The protected-regions gate's error lines in a CI job log (one error per line, timestamps stripped)."""
+    out, on = [], False
+    for raw in (text or "").splitlines():
+        ln = re.sub(r"^\S+Z ", "", raw).rstrip()
+        m = PROT_FAIL_RE.search(ln)
+        if m: on = True; ln = m.group(1)
+        elif not on: continue
+        if not ln.strip() or ln.startswith("##["): on = False; continue
+        out.append(ln.strip())
+    return sorted(set(out))
+def unknown_red_lines(gate, text):
+    """Owner 9 Dec P12 / rev-bq-04 bq4-002: a PR whose protected-regions output shows a line the trunk does not is blocking.
+    settings.known_trunk_red_lines = {gate: [exact trunk lines]}. No list, or no readable line, fails closed."""
+    if gate != "protected-regions": return []
+    known = set(SETTINGS.get("known_trunk_red_lines", {}).get(gate, []))
+    lines = gate_error_lines(text)
+    if not lines: return [f"{gate}: no error lines found in the log to compare with the trunk"]
+    return [f"{gate}: new red line not on the trunk: {l[:160]}" for l in lines if l not in known]
+def check_run_id(c):
+    m = re.search(r"/actions/runs/(\d+)", c.get("link") or ""); return m.group(1) if m else ""
+def cancel_superseded(c, checks):
+    """t265: a cancelled check that a NEWER run of the same workflow replaced on the same head: another check of the same name
+    and workflow whose run id is higher (GitHub run ids grow with time) and whose result is pass or fail (a full-ci run replacing
+    the light run its label cancelled, or the run of a push that superseded a pending one). Not a twin: an older run, a skipped or
+    pending check, another workflow (rev-bq-pr17 B1: an older pass, or a light run's idle leg, must never hide a newer cancel or a
+    job that hit its time limit). A cancel with no such twin, or with no run id to tell the runs apart, is still a cancel. A
+    pending twin leaves the whole read inconclusive before this is asked (ci_unexpected_failures)."""
+    rid = check_run_id(c)
+    if c.get("bucket") != "cancel" or not rid: return False
+    for o in checks:
+        oid = check_run_id(o)
+        if (o is not c and o.get("name") == c.get("name") and o.get("workflow") == c.get("workflow") and o.get("bucket") in ("pass", "fail")
+                and oid and int(oid) > int(rid)): return True
+    return False
+def rerun_failed_once(id, rid, slug, head, name=""):
+    """queue-30 task 3: `gh run rerun --failed` only for a run on the current PR head (its headSha read with `gh run view`, never
+    gh api), at most once per run id (state/<id>/ci-rerun-<run id>), never for a superseded head. True when a re-run was started,
+    False when the run is not re-run (already re-run once, or a superseded head), None when the run's head is unknown right now
+    (inconclusive: the CI read waits and asks again at the next label sync)."""
+    if sget(id, f"ci-rerun-{rid}"): return False
+    v = sh(["gh", "run", "view", rid, "-R", slug, "--json", "headSha,status"], timeout=60)
+    try: run_head = json.loads(v.stdout or "{}").get("headSha") or "" if v.returncode == 0 else ""
+    except Exception: run_head = ""
+    if not run_head: return None   # unknown head: not re-run now, not counted as red either
+    if run_head != head:
+        sset(id, f"ci-rerun-{rid}", f"not re-run: run is on {run_head[:8]}, the PR head is {head[:8]} (superseded head) {now_s()}")
+        log(f"{id}: CI run {rid} failed on the superseded head {run_head[:8]} (PR head {head[:8]}); not re-run (queue-30)"); return False
+    rr = sh(["gh", "run", "rerun", rid, "--failed", "-R", slug], timeout=60)
+    sset(id, f"ci-rerun-{rid}", now_s())
+    log(f"{id}: CI check '{name}' failed in run {rid} but passed in another run; re-ran the failed jobs once on head {head[:8]} ({'ok' if rr.returncode == 0 else 'rerun failed'})")
+    return True
+_verify = {}
+NODE24 = "/usr/local/lib/bark-node24/bin/node"   # copy of CI's Node 24 tool (bark-recon CI runs Node 22 and 24); /srv is hidden in the sandbox
+def later_gates_cmd(nxt, base, node24_dir):
+    """rev-bq-05 / bq4-003 (b)(c): the later gates as CI would run them: the PR base as BARK_COMMIT_SCOPE_BASE and a pull_request
+    event file (openapi.mjs compares the whole PR range), on Node 22 and then Node 24. Each leg prints a marker line first."""
+    q = json.dumps(nxt)
+    return (f'ev="${{TMPDIR:-/tmp}}/bq-later-event.json"; printf \'{{"pull_request":{{"base":{{"sha":"%s"}}}}}}\' {base} > "$ev" && '
+            f'export GITHUB_EVENT_PATH="$ev" BARK_COMMIT_SCOPE_BASE={base} CI=true && '
+            f'(git cat-file -e {base}^{{commit}} 2>/dev/null || git fetch -q origin) && '
+            f'node scripts/lockfile-check.mjs && npm ci --no-audit --no-fund && npm run build && '
+            f'echo "=== later gates on node 22 ===" && node scripts/check-all.mjs --from {q} && '
+            f'echo "=== later gates on node 24 ===" && PATH={node24_dir}:$PATH node scripts/check-all.mjs --from {q}')
+def later_gates_failures(o, rc, nxt):
+    """Failures per Node leg from the later-gates output (marker lines split the legs)."""
+    if rc == 0: return ""
+    leg, out = "setup", []
+    for ln in (o or "").splitlines():
+        m = re.match(r"^=== later gates on node (\d+) ===$", ln.strip())
+        if m: leg = f"node {m.group(1)}"; continue
+        f = re.match(r"^failed: (.+)$", ln.strip())
+        if f: out.append(f"local check-all --from {nxt} ({leg}): {f.group(1)}")
+    return "|".join(out) or f"local check-all --from {nxt} ({leg}): setup or run failed rc={rc}"
+def later_gates_from(order, stopped_at, jobs=None):
+    """The gate the local later-gates run starts at: "" when no gate follows, None when the stop cannot be placed in `order`.
+    check-all stops at its first red gate, so on a failed job every gate after its stop is unverified. One failed job, or jobs that
+    all stopped at the same gates: after the last masked gate (bq3-001). queue-23: owner waivers can make failed jobs stop at
+    different masked gates (`jobs`, one name list per job); then the run starts after the earliest job's stop, so no job's
+    unverified gates are skipped, even if that re-runs a masked gate (a failure there blocks: fail closed)."""
+    idx = [order.index(g) for g in stopped_at if g in order]
+    if not idx: return None
+    stop = max(idx)
+    for j in jobs or []:
+        ji = [order.index(g) for g in j if g in order]
+        if not ji: return None
+        stop = min(stop, max(ji))
+    return order[stop + 1] if stop + 1 < len(order) else ""
+def ensure_merge_labels():
+    """Create or update the five status labels in every repo (owner 2026-12-08 22:18: every open PR carries one)."""
+    for repo, r in REPOS.items():
+        slug = r["slug"]
+        for name, (color, desc) in list(MERGE_LABELS.items()) + list(CI_LABELS.items()):   # queue-30 t247: + full-ci
+            c = sh(["gh", "label", "create", name, "-R", slug, "--color", color, "--description", desc, "--force"], timeout=60)
+            if c.returncode != 0: log(f"label {name} on {slug}: create failed: {c.stderr.strip()[:150]}")
+def unlabeled_prs():
+    """Open PRs in any repo that carry none of the status labels (T3 labels these by hand)."""
+    out = []
+    for repo, r in REPOS.items():
+        q = sh(["gh", "pr", "list", "-R", r["slug"], "--state", "open", "--limit", "200", "--json", "url,labels,title"], timeout=60)
+        try: prs = json.loads(q.stdout or "[]")
+        except Exception: prs = []
+        for p in prs:
+            if not ({l["name"] for l in p.get("labels", [])} & set(MERGE_LABELS)): out.append((p["url"], p.get("title", "")[:70]))
+    return out
+
+# ---------- CI load policy (queue-30; T3 t239, t240, t247, t248, 12 Dec 2026) ----------
+# BLOOM has 2 self-hosted runners and each extra full CI run is 8 jobs of 40-70 minutes. For a PR in settings.ci_policy_repos
+# (default BLOOM) the runner:
+# - asks for full CI only from the label step, only when every review is clean on the exact PR head (reviewed-sha == head) and
+#   no fix round is pending, and at most once per head (state/<id>/ci-full-sha);
+# - picks the way to ask by origin/<trunk>'s .github/workflows/ci.yml (ci_mode): "plan-a" (it contains full-ci, t247): only a
+#   money, protected-region or gate PR gets the label full-ci and needs 8/8; every other PR needs build (22) and gates (22) green
+#   on the reviewed head. "trunk" (it contains the ready-to-merge trunk-mode rule, t240): the ready-to-merge label step is the
+#   request. "manual" (neither, or unreadable): state/<id>/ci-full-needed holds the head and one log line asks T3 to dispatch once;
+# - never dispatches (`gh workflow run`) and never cancels (`gh run cancel`) a workflow run: sh() refuses both (gh_refused);
+# - re-runs failed jobs only for a run on the current PR head, once per run (rerun_failed_once);
+# - holds a push that only merges the trunk while a full run is in progress on the current head, unless the PR is DIRTY;
+# - while MAIN-RED exists (hooks/main-watch.sh, t248) gives no PR ready-to-merge and asks for no full CI.
+CI_LABELS = {"full-ci": ("5319E7", "full CI before merge: money, protected or gate change")}
+CI_FULL_JOBS = ["build (22)", "build (24)", "unit (22)", "unit (24)", "system (22)", "system (24)", "gates (22)", "gates (24)"]
+CI_LIGHT_JOBS = ["build (22)", "gates (22)"]
+CI_FULL_PATHS = [".github/", "scripts/check-*", "docs/audit/protected-changes*"]   # gate and protected-changes files (plus settings.fable_paths)
+CI_RUNNING = ("queued", "in_progress", "waiting", "pending", "requested")
+MAIN_RED_FILE = P("MAIN-RED")
+MAIN_RED_NOTE = "main is red (MAIN-RED): no ready-to-merge until main is green again; the label comes back by itself (t248)"
+def item_row(id): return next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
+def ci_policy_repo(it): return bool(it) and it.get("repo") in (SETTINGS.get("ci_policy_repos") or ["BLOOM"])
+_CI_YML = {}
+_CI_MODE_LAST = {}
+def ci_main_yml(repo):
+    """origin/<trunk>:.github/workflows/ci.yml in the runner's checkout of `repo` (read-only git show), or None when unreadable.
+    Read at most every settings.ci_yml_refresh_s (600) seconds. The fetch is best effort: when it fails or times out, git show
+    of the local ref (the last fetched main) still runs (fix1). A failed read is not cached, so the next call tries again."""
+    c = _CI_YML.get(repo)
+    if c and time.time() - c[0] < SETTINGS.get("ci_yml_refresh_s", 600): return c[1]
+    r = REPOS.get(repo) or {}; path, trunk = r.get("path"), r.get("trunk") or "main"; text = None
+    if path and os.path.isdir(path):
+        try: sh(["git", "-C", path, "fetch", "-q", "origin", trunk], timeout=120)
+        except subprocess.TimeoutExpired: log(f"ci.yml of {repo}: git fetch timed out; reading the local origin/{trunk} (queue-30)")
+        try:
+            s = sh(["git", "-C", path, "show", f"origin/{trunk}:.github/workflows/ci.yml"], timeout=60)
+            if s.returncode == 0: text = s.stdout
+        except subprocess.TimeoutExpired: text = None
+    if text is not None: _CI_YML[repo] = (time.time(), text)
+    return text
+def _ci_mode_file(repo): return P("state", f"ci-mode-{re.sub(r'[^A-Za-z0-9_.-]', '_', str(repo))}")
+def ci_mode(repo):
+    """plan-a (t247 patch on main: ci.yml names full-ci), trunk (t240 patch: ci.yml names ready-to-merge), else manual.
+    fix1: a failed read never downgrades the mode. The last mode read from a readable ci.yml is kept (in memory and in
+    state/ci-mode-<repo>, so a runner restart keeps it); "unknown" only when no read ever worked. ci_policy_gate holds a PR
+    the runner already requested at "unknown" (in-progress), so a light run can never stand in for the full run."""
+    t = ci_main_yml(repo)
+    if t is None:
+        last = _CI_MODE_LAST.get(repo)
+        if not last:
+            try: last = open(_ci_mode_file(repo)).read().strip()
+            except OSError: last = ""
+            if last in ("plan-a", "trunk", "manual"): _CI_MODE_LAST[repo] = last
+            else: last = ""
+        return last or "unknown"
+    mode = "plan-a" if "full-ci" in t else "trunk" if "ready-to-merge" in t else "manual"
+    if _CI_MODE_LAST.get(repo) != mode:
+        _CI_MODE_LAST[repo] = mode
+        try:
+            with open(_ci_mode_file(repo), "w") as f: f.write(mode + "\n")
+        except OSError as e: log(f"ci mode of {repo}: cannot write {relhome(_ci_mode_file(repo))}: {e}")
+    return mode
+def ci_jobs_state(url, names):
+    """The named jobs of the CI workflow (settings.ci_workflow_name, default CI) on the PR head, from gh pr checks: "pass" when
+    each has a passing check, "pending" while one is queued or running or has not reported, a list of the names that failed or
+    were cancelled, or None on a gh error. Only for the light jobs (build (22), gates (22)), which really run in a light run:
+    gh pr checks cannot tell a light run's step-skipped "success" from a real one, so 8/8 is read with ci_full_run_state."""
+    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,state,link,workflow"], timeout=60)
+    if r.returncode not in (0, 8): return None
+    try: checks = json.loads(r.stdout or "[]")
+    except Exception: return None
+    wf = SETTINGS.get("ci_workflow_name", "CI"); bad, pending = [], False
+    for n in names:
+        cs = [c for c in checks if c.get("name") == n and c.get("workflow") in (None, "", wf)]
+        b = {c.get("bucket") for c in cs if not cancel_superseded(c, cs)}   # t265: a cancel replaced by a newer run of the same job is not a failure
+        if "pending" in b: pending = True
+        elif b & {"fail", "cancel"}: bad.append(n)
+        elif "pass" not in b: pending = True
+    return bad or ("pending" if pending else "pass")
+CI_SETUP_STEPS = ("Set up job", "Complete job")
+CI_REQUEST_SLACK_S = 60   # clock skew allowance: the light run of the head was created long before (it had finished)
+def ci_request_time():
+    """The time recorded with a full-CI request (state/<id>/ci-full-at, UTC), a little before the gh call that makes it."""
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=CI_REQUEST_SLACK_S)).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _ci_ts(s):
+    try: return datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except Exception: return None
+def ci_full_tag(id, head):
+    """t252 M1: the part of the CI cache key that ties a cached answer to the full-CI request of this head ("" before any request,
+    and in manual mode). An answer cached from the light run before the request is never read after it."""
+    at = sget(id, "ci-full-at") if sget(id, "ci-full-sha") == head else None
+    return "" if at is None else "-full-" + (re.sub(r"\D", "", at)[:14] or "any")
+def ci_job_really_ran(j):
+    """A light run's six idle legs skip every step and still report success under the real job names (BLOOM docs/ci.md; t252
+    M1). A job counts as run only when one of its own steps (not GitHub's "Set up job", "Complete job" or a "Post ..." step)
+    succeeded. Fails closed: a job with no step list does not count."""
+    return any(s.get("conclusion") == "success" and s.get("name") not in CI_SETUP_STEPS and not str(s.get("name", "")).startswith("Post ")
+               for s in j.get("steps") or [])
+def ci_full_run_state(id, url, head, names=None):
+    """t252 M1: the named jobs (default the 8 of CI_FULL_JOBS) of the full CI run the runner requested at `head`, read from the
+    run itself (gh run list --commit, then gh run view --json jobs), never from gh pr checks (one check per name, and a light
+    run's idle legs report success under the same names) and never from the light-run answer cached before the request.
+    The run: the newest CI run on `head` created at or after state/<id>/ci-full-at (the request time; "any" = every run on the
+    head, used when the head was out of draft already and so ran full) whose jobs carry the names; label-only runs (bare job
+    names, all skipped) do not count. "pass" when each job succeeded and really ran (ci_job_really_ran); "pending" while there
+    is no such run yet (the window right after the request), it or a job is still going, or a job is only a light run's idle
+    leg; a list of the names that failed, were cancelled or skipped, or are missing from the finished run; None on a gh error."""
+    names = names or CI_FULL_JOBS
+    m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/\d+", url or "")
+    if not m or not head: return None
+    slug, wf = m.group(1), SETTINGS.get("ci_workflow_name", "CI")
+    at = sget(id, "ci-full-at") or ""; since = None if at in ("", "any") else _ci_ts(at)
+    if at not in ("", "any") and since is None: return None
+    r = sh(["gh", "run", "list", "-R", slug, "--commit", head, "--limit", "50", "--json", "databaseId,createdAt,status,conclusion,workflowName,headSha,event"], timeout=60)
+    if r.returncode != 0: return None
+    try: runs = json.loads(r.stdout or "[]")
+    except Exception: return None
+    runs = [x for x in runs if x.get("workflowName") == wf and x.get("headSha", head) == head and x.get("conclusion") != "skipped"
+            and (since is None or (_ci_ts(x.get("createdAt")) or 0) >= since)]
+    runs.sort(key=lambda x: _ci_ts(x.get("createdAt")) or 0, reverse=True)
+    for k, x in enumerate(runs[:6]):
+        if k and x.get("conclusion") == "cancelled": continue   # t265 L1: the light run a later run replaced (full-ci label at creation) is not the run to read
+        v = sh(["gh", "run", "view", str(x.get("databaseId")), "-R", slug, "--json", "jobs,status,conclusion"], timeout=60)
+        if v.returncode != 0: return None
+        try: jobs = json.loads(v.stdout or "{}").get("jobs") or []
+        except Exception: return None
+        if not any(j.get("name") in names for j in jobs): continue   # a label-only run, or a queued run with no jobs yet
+        done = (x.get("status") or "") not in CI_RUNNING
+        bad, pending = [], False
+        for n in names:
+            js = [j for j in jobs if j.get("name") == n]
+            if not js:
+                if done: bad.append(f"{n} (not in run {x.get('databaseId')})")
+                else: pending = True
+                continue
+            j = js[-1]
+            if j.get("status") != "completed": pending = True
+            elif j.get("conclusion") == "success":
+                if not ci_job_really_ran(j): pending = True   # a light run's idle leg: the full run is still to come
+            else: bad.append(n)
+        return bad or ("pending" if pending else "pass")
+    return "pending"
+def ci_full_gate(id, url, head, why):
+    """ready-to-merge only at 8/8 of the requested full run (ci_full_run_state); in-progress while it is pending."""
+    st = ci_full_run_state(id, url, head)
+    if st == "pass": return "ready-to-merge", None
+    if isinstance(st, list): return "needs-attention", f"full CI on {head[:8]} is not 8/8: {', '.join(st)} failed or cancelled ({why})"
+    return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started ({why}, t252 M1)"
+def main_red(): return os.path.exists(MAIN_RED_FILE)
+_MAIN_RED = {"logged": 0.0}
+def main_red_note_sync(id):
+    """t248: the item's note says "main is red" while MAIN-RED holds its label; the earlier note comes back when the file is gone."""
+    if main_red() or sget(id, "note") != MAIN_RED_NOTE: return
+    sset(id, "note", sget(id, "note-before-main-red") or ""); sdel(id, "note-before-main-red")
+def ci_request_ok(id, head):
+    """Task 1: both (every) reviews clean on the exact PR head and no fix round pending."""
+    return bool(head) and sget(id, "reviewed-sha") == head and status(id) == "done" and not os.path.exists(P("state", id, "fix-pending.json"))
+def ci_request_block_note(id, head, mode):
+    """fix1: why full CI is not requested at `head`, with the real reason (an owner approval or T3's cleared note is not a clean
+    review; the reviews saw another commit; a fix round is pending) and, for an approved or cleared item, the T3 step of the mode."""
+    rs = sget(id, "reviewed-sha") or ""; st = status(id) or "queued"
+    if os.path.exists(P("state", id, "fix-pending.json")): why = "a fix round is pending"
+    elif rs != head: why = f"the last clean review saw {rs[:8] or 'no commit'}, not the PR head {head[:8]}"
+    elif st != "done": why = f"the item is {st}, not done (not every reviewer is clean)"
+    else: why = "the reviews are not clean on this head"
+    who = "owner-approved" if owner_ok(id) else "cleared by T3" if sget(id, "cleared") else ""
+    if not who: return f"full CI not requested: {why} (queue-30)"
+    step = (f"add the full-ci label by hand once the light run on {head[:8]} has finished; the label then waits for 8/8 of that run" if mode == "plan-a"
+            else f"write the full head SHA ({head[:8]}...) into state/{id}/ci-full-sha and the UTC time (or any, if the PR is already out of draft) into state/{id}/ci-full-at, then take the PR out of draft; the label then waits for 8/8 of that run")
+    return (f"{who} (kept), but the runner asks full CI only on a clean review of the exact head: {why}. "
+            f"An approval never stands in for CI (queue-23). T3: {step} (queue-30, docs/ci-policy.md)")
+def ci_runner_requested(id, head):
+    """A full-CI request the runner itself made at `head` (trunk or plan-a: ci-full-sha with ci-full-at). A manual-mode record
+    (ci-full-sha and ci-full-needed, no ci-full-at: the runner started nothing) is not one, so when the trunk-mode or plan-A
+    patch lands, a PR whose reviews were clean before the switch gets its request at the same head (fix round 2)."""
+    return bool(head) and sget(id, "ci-full-sha") == head and bool(sget(id, "ci-full-at"))
+def ci_withdraw_before_push(id, it):
+    """Before the runner pushes a new head to a PR that carries a full-CI request, the request is withdrawn first, so the push runs
+    the light layout and the new head gets its own request once its reviews are clean (one full run per reviewed head):
+    plan-a: the full-ci label is removed; trunk: ready-to-merge is removed and the PR goes back to draft. Neither is a CI trigger."""
+    url = sget(id, "pr")
+    if not url or not ci_policy_repo(it): return
+    mode = ci_mode(it["repo"])
+    if mode == "manual": return
+    if mode == "unknown" and not sget(id, "ci-full-at"): return   # fix1: no runner request was ever made: nothing to withdraw
+    info = pr_info(url)
+    if not info or info.get("state") != "OPEN": return
+    have = {l["name"] for l in info.get("labels", [])}
+    # fix1: mode unknown (main's ci.yml unreadable) with a runner request on record: withdraw both ways (neither is a CI trigger)
+    want_drop = ["full-ci"] if mode == "plan-a" else ["ready-to-merge"] if mode == "trunk" else ["full-ci", "ready-to-merge"]
+    drop = [l for l in want_drop if l in have]
+    if drop:
+        r = sh(["gh", "pr", "edit", url] + [x for l in drop for x in ("--remove-label", l)], timeout=60)
+        log(f"{id}: before the push: removed {', '.join(drop)} on {url} ({'ok' if r.returncode == 0 else 'failed: ' + r.stderr.strip()[:120]}; queue-30)")
+    if mode in ("trunk", "unknown") and not info.get("isDraft"):
+        r = sh(["gh", "pr", "ready", url, "--undo"], timeout=60)
+        log(f"{id}: before the push: {url} back to draft so the new head runs light CI ({'ok' if r.returncode == 0 else 'failed'}; queue-30)")
+def full_ci_in_progress(id, slug, head):
+    """A CI workflow run on `head` that is not finished and is a full run: dispatched, a push run, or on a head the runner asked
+    full CI for itself (ci_runner_requested: ci-full-sha with ci-full-at). The run id, "" when none, None when gh cannot tell."""
+    r = sh(["gh", "run", "list", "-R", slug, "--commit", head, "--limit", "50", "--json", "databaseId,status,workflowName,event,headSha"], timeout=60)
+    if r.returncode != 0: return None
+    try: runs = json.loads(r.stdout or "[]")
+    except Exception: return None
+    wf = SETTINGS.get("ci_workflow_name", "CI"); asked = ci_runner_requested(id, head)   # fix1: a manual-mode record started no run
+    for x in runs:
+        if x.get("workflowName") == wf and x.get("status") in CI_RUNNING and x.get("headSha", head) == head and (asked or x.get("event") in ("workflow_dispatch", "push")):
+            return str(x.get("databaseId") or "?")
+    return ""
+def merge_main_hold(it, wt, branch, base):
+    """Task 4: a push whose new commits only merge origin/<base> (no commit of its own) waits while a full CI run is in progress on
+    the PR's current head, unless the PR is conflicting (mergeStateStatus DIRTY). The reason, or None to push."""
+    id = it["id"]; url = sget(id, "pr")
+    if not url or not ci_policy_repo(it): return None
+    new = git(wt, "rev-list", f"origin/{branch}..HEAD")
+    if new.returncode != 0 or not new.stdout.strip(): return None
+    own = git(wt, "rev-list", "--no-merges", f"origin/{branch}..HEAD", f"^origin/{base}")
+    if own.returncode != 0 or own.stdout.strip(): return None   # the push carries real work (fixes): it goes out
+    v = sh(["gh", "pr", "view", url, "--json", "headRefOid,mergeStateStatus"], timeout=60)
+    try: pv = json.loads(v.stdout or "{}") if v.returncode == 0 else {}
+    except Exception: pv = {}
+    head = pv.get("headRefOid") or ""
+    if not head or pv.get("mergeStateStatus") == "DIRTY": return None
+    m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/\d+", url)
+    rid = full_ci_in_progress(id, m.group(1), head) if m else None
+    if not rid: return None
+    return f"merge-main update not pushed: full CI run {rid} is in progress on the PR head {head[:8]} and the PR is not conflicting (queue-30 task 4); the merge commit stays unpushed in the worktree and nothing pushes it by itself: T3 pushes it, or runs `bqueue retry {id}`, after run {rid} ends"
+MAIN_RED_LINE_RE = re.compile(r"^(.+?) ([0-9a-f]{7,40}) (\S+) (https://\S+)\s*$")
+def main_red_runs():
+    """The failing runs listed in MAIN-RED: (workflow, sha, conclusion, url)."""
+    try: text = open(MAIN_RED_FILE, encoding="utf-8", errors="replace").read()
+    except OSError: return []
+    return [m.groups() for m in (MAIN_RED_LINE_RE.match(l.strip()) for l in text.splitlines()) if m]
+def main_red_report(repo="BLOOM"):
+    """t248: reports/<date>/main-red-<sha>.md, written once per failing main commit: the failing run URLs and the files the merge
+    that broke main changed (first-parent diff; read-only git in the runner's checkout, one fetch if the commit is not there)."""
+    runs = main_red_runs()
+    if not runs: return None
+    sha = runs[0][1]
+    if glob.glob(P("reports", "*", f"main-red-{sha}.md")): return None
+    path = (REPOS.get(repo) or {}).get("path") or ""; files, subject = [], ""
+    if path and os.path.isdir(path):
+        if git(path, "cat-file", "-e", sha + "^{commit}").returncode != 0: git(path, "fetch", "-q", "origin", (REPOS.get(repo) or {}).get("trunk") or "main")
+        lg = git(path, "log", "-1", "--format=%H %s", sha)
+        if lg.returncode == 0: subject = lg.stdout.strip()
+        d = git(path, "diff", "--name-only", f"{sha}^1", sha)
+        if d.returncode == 0: files = [x for x in d.stdout.splitlines() if x.strip()]
+    out = os.path.join(report_dir(), f"main-red-{sha}.md")
+    L = [f"# P0: main red at {sha} ({repo})", "", f"- Seen: {now_s()} (MAIN-RED, hooks/main-watch.sh)",
+         "- Rule (t248): every push to main must be fully green; a red main is a P0 fix-forward. No PR gets ready-to-merge and no",
+         "  full CI is requested until MAIN-RED is gone. The runner does not queue the fix: T3 decides the areas and the model.", "",
+         "## Failing runs", ""] + [f"- {w} {s} {c}: {u}" for w, s, c, u in runs] + ["", "## The merge that broke it", "",
+         f"- Commit: {subject or sha + ' (not readable in the local checkout)'}", ""] + ([f"- {f}" for f in files] or ["- (changed files not readable)"])
+    open(out, "w").write(scrub("\n".join(L) + "\n"))
+    log(f"P0: main red at {sha}: wrote {relhome(out)} ({len(runs)} failing run(s), {len(files)} changed file(s))")
+    return out
+def main_red_tick(now=None):
+    """Every loop: one log line per hour while MAIN-RED exists, and its report once per failing commit."""
+    if not main_red(): _MAIN_RED["logged"] = 0.0; return None
+    now = now or time.time()
+    if now - _MAIN_RED["logged"] >= 3600:
+        _MAIN_RED["logged"] = now
+        log("MAIN-RED: main is red; no BLOOM PR gets ready-to-merge and no full CI is requested until it is gone (t248)")
+    return main_red_report()

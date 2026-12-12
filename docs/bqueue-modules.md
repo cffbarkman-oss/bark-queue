@@ -1,0 +1,51 @@
+# bqueue modules (queue-33)
+
+Source: T3 t245 (12 Dec 2026). `bqueue.py` was one file of about 4,800 lines that every runner item declared, so runner items
+ran one after another. It is now a thin entry point; the code is in the package `bqlib/`, one module per concern. The move
+changed no function body, output text, log line, state file or settings key.
+
+**Rule: a new runner item declares the module files it touches (for example `bqlib/agents.py,bqlib/models.py`), not
+`bqueue.py`.** Two items that touch different modules can then run in parallel. An item that changes how modules fit
+together (a new module, the layer order, `bqueue.py` itself) declares `bqueue.py,bqlib/`.
+
+| Module | Concern | Main functions |
+|---|---|---|
+| `common.py` | Paths under the queue home, queue columns, terminal states, flags every module shares | `P`, `HOME`, `DRY`, `COLS`, `TERMINAL`, `now_s`, `_IS_RUNNER` |
+| `settings.py` | `SETTINGS`, `REPOS`, `MODELS`, config loading, boost and pace readers; `log()` and the secret-shape scrub it applies | `load_json`, `reload_settings`, `boost_until`, `pace_cfg`, `pace_state`, `pace_lanes`, `log`, `rotate_log`, `scrub`, `ss_scan`, `ss_redact_doc`, `ss_scan_file` |
+| `state.py` | `state/<id>` reads and writes, the pause file, report paths, the runner lock, an item's secret markers | `sget`, `sset`, `sdel`, `status`, `pause_until`, `set_pause`, `parse_reset`, `report_path`, `acquire_runner_lock`, `secret_sweep`, `secret_gate`, `fix_rounds_used` |
+| `tsv.py` | `queue.tsv` and `queue-held.tsv` parsing, the QUEUE.md and areas mirrors, gate-11 subjects, row writing, retry | `parse_tsv`, `areas_of`, `deps_of`, `kind_of`, `sync_md`, `write_areas_file`, `bloom_subject_plan`, `rewrite_subjects`, `find_prompt`, `write_rows`, `retry_item` |
+| `github.py` | gh and git wrappers, the bark-agent process wrappers, PR, label and CI reads, reruns, CI policy state, MAIN-RED | `sh`, `git`, `is_dirty`, `sandbox_cmd`, `agent_git_cmd`, `open_prs`, `pr_info`, `pr_changed_files`, `pr_comment`, `post_agent_text`, `ensure_merge_labels`, `rerun_failed_once`, `cancel_superseded`, `later_gates_cmd`, `ci_mode`, `ci_full_gate`, `ci_withdraw_before_push`, `main_red_tick` |
+| `overlap.py` | Areas, overlap, fan-in, blocker-first and the planning gate (queue-29) | `area_overlap`, `any_overlap`, `overlap_blocks`, `dep_blocks`, `fan_in`, `blocker_first`, `admission_warnings`, `chain_warnings`, `plan_check`, `plan_table`, `plan_gate`, `merge_first` |
+| `models.py` | Model resolution, routing, money items, reviewers, fable pacing, effort; and the merge-signal cycle | `resolve_model`, `item_provider`, `wait_pause`, `money_item`, `p4_money_areas`, `reviewers_for`, `review_order`, `fable_pace_mode`, `run_effort`, `setstatus`, `sync_merge_label`, `ci_policy_gate`, `ci_unexpected_failures`, `verify_later_gates`, `wants_full_ci`, `open_pr`, `validate_rows` |
+| `agents.py` | Building and running implement, review, fix and research agent calls: prompts, worktrees, permissions, costs, the trunk baseline | `run_item`, `run_research`, `run_agent`, `run_cmd`, `agent_cmd`, `claude_perms`, `install_opencode_config`, `build_prompts`, `prepare_wt`, `push`, `log_cost`, `write_effort_grant`, `trunk_baseline_tick` |
+| `scheduler.py` | Lane accounting, the load guard, usage pacing, brake and wait reasons, the stall check, worktree pruning | `item_reason`, `global_reason`, `brake_counts`, `host_sample`, `host_hold_reason`, `load_per_cpu`, `pace_tick`, `pace_apply`, `read_usage`, `fan_in_track`, `check_stall`, `requeue_interrupted`, `prune_worktrees` |
+| `status.py` | STATUS.md, status notes, the cost and CI-load reports, and the run loop | `render_status`, `status_note`, `ready_items`, `host_line`, `fan_in_status_lines`, `ci_load_report`, `read_costs`, `run_loop`, `_loop_once` |
+| `cli.py` | argparse and the `cmd_*` functions | `main`, `cmd_add`, `cmd_release`, `cmd_status`, `cmd_plan_check`, `cmd_retry`, `cmd_labels`, `cmd_ci_load`, `cmd_pace`, `cmd_watchdog` |
+
+## Layers
+
+Imports point downward only, in this order: `common`, `settings`, `state`, `tsv`, `github`, `overlap`, `models`, `agents`,
+`scheduler`, `status`, `cli` (`bqlib/__init__.py` `ORDER`). A module imports names from the modules before it, never from a
+later one and never inside a function; `tests/test_modules.py` checks this. Where a function's concern sits below a function it
+calls, the function sits at the lowest layer that can hold it:
+
+- `log()` reads `SETTINGS` (log rotation) and scrubs every line, so `log`, `rotate_log` and the secret-shape scanner are in
+  `settings.py`. The markers and gates of an item's secret scan (`secret_mark`, `secret_gate`) are in `state.py`.
+- `setstatus`, `sync_merge_label`, `ci_policy_gate`, `ci_unexpected_failures`, `verify_later_gates` and
+  `secret_block_if_hit` call each other (one cycle), and the label decision needs `money_item` and the Fable seat. They are in
+  `models.py`, below every caller that sets a status.
+- `wants_full_ci`, `full_ci_item` and `open_pr` (full-ci at creation) need the money classification: `models.py`.
+  `validate_rows` (`bqueue add`) needs `resolve_model`: `models.py`.
+- The run loop (`run_loop`, `_loop_once`) ends each pass by rendering STATUS.md, so it is in `status.py`; everything it
+  decides with (lanes, load guard, pacing, wait reasons) is in `scheduler.py`.
+- `wait_pause` needs the item's provider: `models.py`; the pause file itself is in `state.py`.
+- The bark-agent process wrappers (`sandbox_cmd`, `stop_unit`, `kill_group`) are next to `sh` in `github.py`, because the
+  CI later-gates run uses them.
+- The trunk baseline (`tb_*`) is in `agents.py`: `build_prompts` reads its configuration.
+
+## The entry point
+
+`bqueue.py` imports `bqlib` and calls `bqlib.cli.main`; the `bqueue` wrapper is unchanged. Every name of `bqlib` still reads
+and writes through the `bqueue` module as it did in the one file: `bqueue.sh = fake` rebinds `sh` in every `bqlib` module that
+uses it, and `bqueue.sh` reads the current binding. Each load of `bqueue.py` gets fresh `bqlib` modules, as each load of the
+one file got fresh globals. The tests patch these names this way and run unchanged.

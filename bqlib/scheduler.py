@@ -1,0 +1,454 @@
+"""bqlib/scheduler.py: lane accounting, the load guard, usage pacing, brake and wait reasons, the stall check and worktree pruning.
+
+Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
+import os, json, re, time, subprocess, threading, fnmatch, datetime
+from zoneinfo import ZoneInfo
+from bqlib.common import DRY, P, PROMPTS, STATE, STOPFILE, TERMINAL, _IS_RUNNER, now_s
+from bqlib.settings import (PACE_FAST, PACE_LOCK, PACE_SESSION_GUARD, PACE_SLOW, PACE_STEP, REPOS, SETTINGS, boost_until, log, pace_cfg,
+    pace_log, pace_save, pace_seed_boost, pace_state)
+from bqlib.state import sdir, sget, sset, status
+from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
+from bqlib.github import AGENT_ROOT, agent_repo_path, git, in_agent_root, last_open_prs, sh
+from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
+    plan_counts, plan_total)
+from bqlib.models import fable_mode, fable_wait, opencode_ready, resolve_model
+from bqlib.agents import CLAUDE, sweep_effort_grants
+
+_USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
+def usage_reset(text, now=None):
+    """Epoch of 'resets Dec 15, 7am (...)' in a /usage line (the hooks/pace.py parser), None when absent."""
+    m = re.search(r"resets (\w{3}) (\d{1,2}), (\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?", text)
+    if not m or m.group(1) not in _USAGE_MONTHS: return None
+    try: z = ZoneInfo(m.group(6)) if m.group(6) else datetime.datetime.now().astimezone().tzinfo
+    except Exception: z = datetime.datetime.now().astimezone().tzinfo
+    n = datetime.datetime.fromtimestamp(now or time.time(), z)
+    h = int(m.group(3)) % 12 + (12 if m.group(5) == "pm" else 0)
+    year = n.year + (1 if _USAGE_MONTHS[m.group(1)] < n.month - 6 else 0)
+    try: return datetime.datetime(year, _USAGE_MONTHS[m.group(1)], int(m.group(2)), h, int(m.group(4) or 0), tzinfo=z).timestamp()
+    except ValueError: return None
+def parse_usage(out, now=None):
+    """{week, session, reset, fable, fable_reset} from `claude -p /usage` output, None when the weekly line is missing."""
+    week = re.search(r"Current week \(all models\):\s*(\d+)% used[^\n]*", out)
+    sess = re.search(r"Current session:\s*(\d+)% used", out)
+    fable = re.search(r"Current week \(Fable\):\s*(\d+)% used[^\n]*", out)
+    if not week: return None
+    return {"week": int(week.group(1)), "session": int(sess.group(1)) if sess else None, "reset": usage_reset(week.group(0), now),
+            "fable": int(fable.group(1)) if fable else None, "fable_reset": usage_reset(fable.group(0), now) if fable else None}
+def pace_cwd():
+    """bq6-001 (owner 9 Dec 22:28), kept from hooks/pace.py: never run Claude in the shared host /tmp. A runner-owned 0700 folder
+    with no project settings (.claude/, CLAUDE.md, .mcp.json) and its own TMPDIR; raises when that cannot be guaranteed."""
+    import stat as _stat
+    d = P("state", "pace-cwd")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    st = os.lstat(d)
+    if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid(): raise RuntimeError(f"{d} is not a folder owned by this user")
+    os.chmod(d, 0o700)
+    foreign = [n for n in (".claude", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json") if os.path.lexists(os.path.join(d, n))]
+    if foreign: raise RuntimeError(f"{d} holds project settings {foreign}; refusing to run claude there")
+    tmp = os.path.join(d, "tmp"); os.makedirs(tmp, mode=0o700, exist_ok=True)
+    return d, tmp
+def read_usage(now=None):
+    """Run `claude --setting-sources user -p /usage` (user settings only, never a project's hooks) in pace_cwd. None on failure."""
+    try: cwd, tmp = pace_cwd()
+    except Exception as e:
+        pace_log(f"pace: private working folder not usable ({e}); no claude run, no change"); return None
+    cmd = ["bash", "-c", 'set -a; [ -f "$HOME/.config/bark/claude.env" ] && . "$HOME/.config/bark/claude.env"; set +a; exec "$@"', "_",
+           CLAUDE, "--setting-sources", "user", "-p", "/usage"]   # the same token loading as an agent call (run_cmd use_token)
+    try: r = subprocess.run(cmd, cwd=cwd, env=dict(os.environ, TMPDIR=tmp), capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        pace_log(f"pace: /usage call failed ({type(e).__name__}); no change"); return None
+    return parse_usage(r.stdout + r.stderr, now)
+def pace_apply(u, now=None, dry=False):
+    """One pacing step on a /usage reading `u` (parse_usage). Updates state/usage-pace.json and returns it, with `why` and `changed`
+    (dry=True: decides and returns, writes and logs nothing; `bqueue pace --dry`).
+    The lane rule, the rounding error band and the last-day boost are those of hooks/pace.py (logs/pace.log keeps the line)."""
+    now = now or time.time(); c = pace_cfg()
+    with PACE_LOCK:
+        st = pace_state()
+        if not u or not u.get("reset"):
+            if not dry: pace_log("pace: /usage unreadable; no change")
+            return dict(st, why="unreadable", changed=False)
+        samples = [s for s in st.get("samples", []) if isinstance(s, list) and len(s) >= 2 and now - s[0] < 6 * 3600]
+        new_week = bool(samples and u["week"] < samples[-1][1] - 5) or \
+                   bool(st.get("reset") and abs(float(st["reset"]) - u["reset"]) > 3600 and now >= float(st["reset"]) - 300)
+        if new_week:   # a new week started: old samples measure the old week's burn, the last-day boost belongs to the old week
+            samples = []; st.pop("last_change", None); st.pop("boost_until", None)
+        samples.append([now, u["week"], u.get("session")])
+        st["samples"] = samples[-16:]; st["reset"] = u["reset"]
+        seeded = pace_seed_boost(st, now)   # a new T3 boost's claude_slots: the lanes start there, the burn is judged from now
+        hours_left = max((u["reset"] - now) / 3600, 0.25)
+        bu = boost_until()   # owner 10 Dec t179u/t189u: during T3's boost the target is the boost end, not the weekly reset
+        if bu: hours_left = max(min(hours_left, (bu - now) / 3600), 0.25)
+        need = max(100 - u["week"], 0) / hours_left
+        # burn since the last lane change only (a cut is judged on the new lane count), over at least 60 minutes
+        last = float(st.get("last_change") or 0)
+        old = [x for x in samples if x[0] >= last and now - x[0] >= 3600]
+        span_h = (now - old[0][0]) / 3600 if old else None
+        rate = (u["week"] - old[0][1]) / span_h if old else None
+        # /usage gives whole percents: each reading can be off by 1 point, so the burn is known to +-1/span_h %/h. Act only when it is
+        # out of band even after that error (9 Dec 20:00: a 1-point rounding made the lanes swing 9 -> 6 -> 5 -> 8 -> 5)
+        err = 1.0 / span_h if span_h else None
+        too_fast = rate is not None and rate - err > PACE_FAST * need
+        too_slow = rate is not None and rate + err < PACE_SLOW * need
+        slots = max(c["min_slots"], min(c["max_slots"], int(st.get("lanes") or SETTINGS.get("claude_slots", 3))))
+        new = slots
+        session = u.get("session") or 0
+        why = f"week {u['week']}%, 5h {u.get('session')}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + \
+              (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)") + (" (new week: samples cleared)" if new_week else "") + \
+              (f"; T3 boost claude_slots: lanes set to {slots}" if seeded else "")
+        if too_fast or too_slow:
+            target = round(slots * need / max(rate, 0.25))   # proportional: lanes x needed / actual burn
+            if target < slots: target = max(c["min_slots"], target, slots - PACE_STEP)
+            else: target = min(c["max_slots"], slots + PACE_STEP, target)
+            if target > slots and session >= PACE_SESSION_GUARD:
+                target = slots; why += f"; 5-hour window at {session}%: no increase"
+            new = target
+        changed = new != slots or st.get("lanes") != new or seeded
+        if new != slots: st["last_change"] = now
+        st["lanes"] = new
+        pb = float(st.get("boost_until") or 0) if float(st.get("boost_until") or 0) > now else 0
+        # last day, allowance left, lanes already at the top, burn still below the needed rate: xhigh for every Claude run
+        if too_slow and hours_left <= 24 and not pb and not bu and new >= c["max_slots"] and u["week"] < 95:
+            st["boost_until"] = u["reset"] - 300; changed = True; why += "; last-day xhigh boost on"
+        elif pb and rate is not None and rate - err > need * 1.3:
+            st.pop("boost_until", None); changed = True; why += "; last-day boost off (burning too fast)"
+        elif not pb: st.pop("boost_until", None)
+        fmode, fwhy = fable_mode(u, now)
+        why += "; " + fwhy
+        if fmode and st.get("fable_mode") != fmode:
+            st["fable_mode"] = fmode; st["fable_since"] = now_s(); changed = True
+        st["last_tick"] = now; st["last_why"] = why
+        line = f"pace: {why}; Claude lanes {slots} -> {new}" + ("" if changed else " (no change)")
+        if dry: return dict(st, why=line, changed=changed)
+        pace_save(st)
+    pace_log(line)
+    return dict(st, why=line, changed=changed)
+_pace = {"thread": None, "last": 0.0}
+def pace_tick(now=None):
+    """Called every runner loop: once per pace.minutes, read /usage and take one pacing step in the background (the /usage call can
+    take up to 2 minutes). Only the runner process, never a dry run. True when a step started."""
+    now = now or time.time(); c = pace_cfg()
+    if DRY or not c["enabled"] or not _IS_RUNNER[0]: return False
+    if (_pace["thread"] and _pace["thread"].is_alive()): return False
+    if not _pace["last"]:   # after a restart, keep the 30-minute rhythm from the last step in state
+        try: _pace["last"] = float(pace_state().get("last_tick") or 0)
+        except Exception: pass
+    if now - _pace["last"] < c["minutes"] * 60: return False
+    _pace["last"] = now
+    def run():
+        try: pace_apply(read_usage(), time.time())
+        except Exception as e: pace_log(f"pace: step failed ({type(e).__name__}: {str(e)[:120]}); no change")
+        try: sweep_effort_grants()
+        except Exception: pass
+    th = threading.Thread(target=run, daemon=True, name="usage-pace"); _pace["thread"] = th; th.start()
+    return True
+
+# ---------- scheduler ----------
+def gate_reason():
+    for pat in SETTINGS["wait_for_processes"]:
+        if not DRY and subprocess.run(["pgrep", "-f", pat], capture_output=True).returncode == 0:
+            return f"waiting for {pat} to finish"
+        if DRY and os.environ.get("BQ_GATE_BLOCK") == "1": return f"waiting for {pat} to finish (dry)"
+    return None
+def queue_pr_urls(items): return {sget(i["id"], "pr") for i in items if sget(i["id"], "pr")}
+def global_reason(items):
+    if os.path.exists(STOPFILE): return "STOP file present"
+    g = gate_reason()
+    if g: return g
+    return None
+def load_per_cpu():
+    try: return os.getloadavg()[0] / (os.cpu_count() or 1)
+    except Exception: return 0.0
+
+# ---------- host health and the start guard (load guard v2, 9 Dec 2026 audit) ----------
+# Why: the old guard held every Claude start while the 1-minute load average was over 1.5 per CPU. The load average counts runnable
+# AND uninterruptible (disk-wait) tasks and spikes with bursts of short test processes, so it said "very high" for hours while
+# CPUs were not the limit, it had no hysteresis, it ran before the real blocker check (so every waiting item was labelled
+# "server load" instead of "depends on X"), and its reason text carried the number (a new log line per item per poll: 25k lines).
+# v2 measures real utilisation (/proc/stat busy%) and real CPU pressure (PSI), holds only items that are otherwise ready, uses
+# hysteresis, always lets one start through every trickle_minutes (throttle, never block) and only blocks hard on low memory.
+HOST_DEFAULTS = {"enabled": True,
+                 "claude_psi_hold": 85.0, "claude_psi_release": 60.0, "claude_busy_hold": 97.0, "claude_busy_release": 90.0,
+                 "opencode_psi_hold": 65.0, "opencode_psi_release": 40.0, "opencode_busy_hold": 95.0, "opencode_busy_release": 85.0,
+                 "mem_hold_mb": 2500, "mem_release_mb": 4000, "mem_hard_mb": 1200, "io_full_hold": 30.0,
+                 "trickle_minutes": 4, "stall_alert_minutes": 30}
+def host_cfg():
+    d = dict(HOST_DEFAULTS); d.update(SETTINGS.get("host_guard") or {}); return d
+_HOST = {"cpu": None, "busy": None, "hold": {"claude": False, "opencode": False, "mem": False}, "since": {}, "trickle": {}, "snap": {}}
+def _read_psi(name):
+    out = {}
+    try:
+        for line in open(f"/proc/pressure/{name}"):
+            p = line.split()
+            out[p[0]] = {kv.split("=")[0]: float(kv.split("=")[1]) for kv in p[1:] if kv.split("=")[0].startswith("avg")}
+    except Exception: pass
+    return out
+def _cpu_times():
+    v = [int(x) for x in open("/proc/stat").readline().split()[1:9]]   # user nice system idle iowait irq softirq steal (guest is inside user)
+    return v[3] + v[4], sum(v)   # iowait is idle CPU, not work
+def _kv_file(path):
+    d = {}
+    for line in open(path):
+        k, _, rest = line.partition(":")
+        try: d[k.strip()] = int(rest.split()[0])
+        except Exception: pass
+    return d
+def host_sample(now=None):
+    """Sample once per loop. busy% is an exponential average (~2 min) of real CPU use; PSI is the kernel's own pressure figure."""
+    now = now or time.time(); h = {"t": now}
+    try: h["load1"], h["load5"], _ = os.getloadavg()
+    except Exception: pass
+    try:
+        idle, total = _cpu_times(); prev = _HOST["cpu"]; _HOST["cpu"] = (idle, total, now)
+        if prev and total > prev[1] and now - prev[2] >= 1:
+            inst = 100.0 * (1.0 - (idle - prev[0]) / float(total - prev[1])); dt = now - prev[2]
+            a = 1.0 - 2.718281828 ** (-dt / 120.0); b = _HOST["busy"]
+            _HOST["busy"] = inst if b is None else b + a * (inst - b)
+            h["busy_now"] = inst
+        h["busy"] = _HOST["busy"]
+    except Exception: pass
+    cpu, io, mem = _read_psi("cpu"), _read_psi("io"), _read_psi("memory")
+    h["psi_cpu10"] = cpu.get("some", {}).get("avg10"); h["psi_cpu60"] = cpu.get("some", {}).get("avg60")
+    h["psi_io_full60"] = io.get("full", {}).get("avg60"); h["psi_mem_full60"] = mem.get("full", {}).get("avg60")
+    try:
+        m = _kv_file("/proc/meminfo"); h["mem_avail_mb"] = m["MemAvailable"] // 1024
+        h["swap_used_mb"] = (m.get("SwapTotal", 0) - m.get("SwapFree", 0)) // 1024
+    except Exception: pass
+    try:
+        for line in open("/proc/stat"):
+            if line.startswith("procs_running"): h["runnable"] = int(line.split()[1]) - 1
+            elif line.startswith("procs_blocked"): h["d_state"] = int(line.split()[1])
+    except Exception: pass
+    _HOST["snap"] = h; return h
+def host_update(h=None, cfg=None):
+    """Apply hysteresis to the snapshot and flip the per-pool hold flags. Logs only when a flag flips."""
+    h = h or _HOST["snap"] or host_sample(); cfg = cfg or host_cfg(); now = h.get("t", time.time())
+    psi10, psi60, busy = h.get("psi_cpu10"), h.get("psi_cpu60"), h.get("busy")
+    def flip(key, on, why):
+        if _HOST["hold"][key] != on:
+            _HOST["hold"][key] = on; _HOST["since"][key] = now
+            log(f"host guard: {key} starts {'held' if on else 'released'} ({why})")
+    for pool in ("claude", "opencode"):
+        hold, rel = cfg[f"{pool}_psi_hold"], cfg[f"{pool}_psi_release"]; bh, br = cfg[f"{pool}_busy_hold"], cfg[f"{pool}_busy_release"]
+        cur = _HOST["hold"][pool]
+        if psi60 is None or busy is None: flip(pool, False, "no pressure data"); continue
+        if not cur and psi60 >= hold and busy >= bh: flip(pool, True, f"CPU saturated: pressure {psi60:.0f}%, busy {busy:.0f}%")
+        elif cur and (psi10 is not None and psi10 <= rel or busy <= br): flip(pool, False, f"CPU headroom back: pressure {psi10}%, busy {busy:.0f}%")
+    avail = h.get("mem_avail_mb")
+    if avail is not None:
+        cur = _HOST["hold"]["mem"]
+        if not cur and (avail < cfg["mem_hold_mb"] or (h.get("psi_io_full60") or 0) >= cfg["io_full_hold"]):
+            flip("mem", True, f"memory {avail} MB available, I/O stall {h.get('psi_io_full60')}%")
+        elif cur and avail >= cfg["mem_release_mb"] and (h.get("psi_io_full60") or 0) < cfg["io_full_hold"] / 2: flip("mem", False, f"memory {avail} MB available")
+def host_hold_reason(pool, now=None):
+    """None = a start is allowed now. Otherwise a short, stable reason (no numbers: the loop logs a changed reason once).
+    CPU or I/O holds are a throttle: one start per trickle_minutes still passes. Memory below mem_hard_mb is a hard stop."""
+    cfg = host_cfg()
+    if not cfg["enabled"]: return None
+    now = now or time.time(); hd = _HOST["hold"]; snap = _HOST["snap"]
+    p = "claude" if pool in ("claude", "haiku") else pool
+    if (snap.get("mem_avail_mb") or 10**9) < cfg["mem_hard_mb"]: return "host memory critically low: new starts stopped until memory frees up"
+    if not (hd.get(p) or hd["mem"]): return None
+    if now - _HOST["trickle"].get(p, 0) >= cfg["trickle_minutes"] * 60: return None
+    return "host busy (CPU, memory or disk pressure): starts throttled to one every few minutes until it eases"
+def host_note_start(pool, now=None):
+    p = "claude" if pool in ("claude", "haiku") else pool
+    _HOST["trickle"][p] = now or time.time()   # recorded for every start, so a hold that begins right after one still spaces the next
+
+# ---------- start watchdog: nothing started for 30 minutes while runnable items wait ----------
+_LAST_START = [0.0]
+LAST_START_FILE = P("state", "last-start")
+def note_start(now=None):
+    _LAST_START[0] = now or time.time()
+    try: open(LAST_START_FILE, "w").write(f"{int(_LAST_START[0])}\n")
+    except Exception: pass
+def last_start_ts():
+    if not _LAST_START[0]:
+        try: _LAST_START[0] = float(open(LAST_START_FILE).read().strip())
+        except Exception: _LAST_START[0] = time.time()
+    return _LAST_START[0]
+OWNER_WAIT_LABELS = ("ready-to-merge", "needs-owner-decision")
+def brake_count(items, openurls):
+    return len([u for u in queue_pr_urls(items) if u in openurls])
+def owner_wait_count(items, prs_by_repo):
+    """Queue PRs that wait on Charlie (merge or decision). Brake audit 9 Dec: Charlie's review load is the
+    real limit, so the main brake counts only these; agent-owned PRs (in-progress, needs-attention) count
+    only toward the higher safety cap `brake_total_prs`."""
+    q = queue_pr_urls(items)
+    return len([p for ps in prs_by_repo.values() if ps for p in ps
+                if p["url"] in q and any(l in OWNER_WAIT_LABELS for l in p.get("labels") or [])])
+def unknown_repo_reasons(prs_by_repo):
+    """queue-02 (research-12 F5): {repo: reason} for every repo whose open-PR list is unknown this poll. Nothing starts there."""
+    return {r: f"open-PR list for {r} unknown (gh failed, timed out or this poll's gh budget ran out); starting nothing in {r} until it is read (fail closed, queue-02)"
+            for r, v in prs_by_repo.items() if v is None}
+def brake_counts(items, prs_by_repo):
+    """(owner-wait count, open queue PR count, repos never read) for the brake. research-12 F5: an unknown list used to make
+    both counts 0, so new code could start past the brake. Now a repo whose list is unknown this poll is counted with the last
+    list read in full; a repo never read in full makes the count unknown, and the caller holds code starts (fail closed)."""
+    lists, never = {}, []
+    for r, v in prs_by_repo.items():
+        if v is None: v = last_open_prs(r)
+        if v is None: never.append(r)
+        else: lists[r] = v
+    openurls = {p["url"] for ps in lists.values() for p in ps}
+    return owner_wait_count(items, lists), brake_count(items, openurls), sorted(never)
+def item_reason(it, items, running, openprs_by_repo):
+    id = it["id"]
+    if not os.path.exists(os.path.join(PROMPTS, it["prompt_file"])): return "prompt file missing"
+    if it["repo"] not in REPOS: return f"unknown repo {it['repo']}"
+    rn = resolve_model(it["model"])
+    if not rn: return f"unknown model {it['model']}"
+    if rn["runner"] == "opencode" and not opencode_ready(): return "volume model not ready (opencode not logged in)"
+    if fable_wait(id):
+        return "waiting for Fable (owner 9 Dec P4: this review must run on Fable, no Opus fallback)"
+    prs = openprs_by_repo.get(it["repo"])
+    if prs is None: return "GitHub PR list unavailable"
+    for _d, _key, why in dep_blocks(it): return why
+    A = areas_of(it)
+    if not A and kind_of(it) != "research": return "no areas declared"
+    if it["repo"] == "BLOOM" and kind_of(it) != "research" and not bloom_imported():   # t224: the docs-only/area guard ends with the import (Q6 b)
+        bg = SETTINGS.get("bloom_guard") or {}
+        if bg.get("mode") == "area":   # owner 9 Dec 21:04: lots of BLOOM work now, but never in what bark-recon covers (its trees reach BLOOM through the Saturday import)
+            pre = tuple(bg.get("recon_covered_prefixes", []))
+            bad = [a for a in A if pre and a.startswith(pre)]
+            if bad: return f"held: BLOOM area {bad[0]} is covered by bark-recon until the import (owner 9 Dec 21:04); build it in bark-recon or pick an area it does not cover"
+        elif any(not a.startswith("docs/") for a in A): return "held: BLOOM code work is blocked until the recon import (owner 2026-12-08); build it in bark-recon"
+    if subject_needs_gate11(it): return f"commit_subject {it['commit_subject']} fails gate 11 on BLOOM main after the import; run `bqueue bloom-subjects --apply`"
+    if kind_of(it) == "research": return None  # read-only research never conflicts (owner 2026-12-08)
+    for _key, why in overlap_blocks(it, running, prs): return why
+    return None
+def fan_in_track(fan, items, running, prs_by_repo, complete=True, now=None, ctx=None):
+    """Keep state/fan-in.json: per blocker the count, the held ids and since when it has held >= fan_in_alert items. Returns the
+    blockers past fan_in_alert_minutes (default 60) as [(key, ids, minutes, reason)], biggest first, and logs each once when it
+    starts. With an incomplete PR list (a gh error) a running alert clock is kept, never restarted by the missing overlaps."""
+    now = now or time.time(); limit = fan_in_alert(); mins = float(SETTINGS.get("fan_in_alert_minutes", 60))
+    path = P("state", FAN_IN_FILE)
+    try: old = json.load(open(path)).get("blockers", {})
+    except Exception: old = {}
+    pr_meta = {p["url"]: p for ps in prs_by_repo.values() for p in (ps or [])}
+    ctx = ctx or fan_ctx(items, prs_by_repo)
+    out, alerts = {}, []
+    keys = set(fan) | ({k for k, o in old.items() if o.get("since")} if not complete else set())
+    for key in keys:
+        o = old.get(key) or {}
+        ids = fan.get(key, [])
+        if not complete and o.get("since") and len(ids) < limit: ids = o.get("items") or ids
+        since = (o.get("since") or now) if len(ids) >= limit else None
+        rec = {"count": len(ids), "items": ids, "since": since}
+        if key in pr_meta: rec.update(number=pr_meta[key]["number"], base=pr_meta[key].get("base"), head=pr_meta[key].get("head"))
+        elif o.get("number"): rec.update({k: o[k] for k in ("number", "base", "head") if k in o})
+        if since and now - since > mins * 60:
+            why = blocker_reason(key, items, running, prs_by_repo, ctx)
+            rec.update(alerted=True, reason=why)
+            alerts.append((key, ids, int((now - since) // 60), why))
+            if not o.get("alerted"):
+                log(f"fan-in alert: {blocker_label(key)} has held {len(ids)} queued items for over {int(mins)} minutes ({why}); listed under Waiting for Charlie / T3 in STATUS.md")
+        out[key] = rec
+    try:
+        os.makedirs(STATE, exist_ok=True); tmp = path + ".tmp"
+        json.dump({"updated": now, "alert": limit, "blockers": out}, open(tmp, "w"), indent=1, sort_keys=True); os.replace(tmp, path)
+    except Exception as e: log(f"fan-in state not written: {str(e)[:150]}")
+    alerts.sort(key=lambda a: (-len(a[1]), a[0]))
+    return alerts
+def plan_status_tick(items, running, prs_by_repo, fan, ctx, now=None):
+    """Every plan_check_minutes (60) the loop runs plan_check on its own fan-in count and logs one line; the counts line is kept
+    for STATUS.md in between. No extra gh call: the loop's PR lists and merge-state cache are used."""
+    now = now or time.time()
+    if _PLAN["line"] and now - _PLAN["at"] < float(SETTINGS.get("plan_check_minutes", 60)) * 60: return _PLAN["line"]
+    r = plan_check(items, running, prs_by_repo, fan=fan, ctx=ctx)
+    at = datetime.datetime.fromtimestamp(now).astimezone().strftime("%H:%M")
+    inc = f"; incomplete: PR list unknown for {', '.join(r['unknown'])}" if r["unknown"] else ""
+    _PLAN.update(at=now, line=f"- Plan check ({at}, hourly, N={r['n']}): {plan_counts(r)}{inc}. Details: `bqueue plan-check`")
+    log(f"plan-check: {plan_total(r)} violation(s): {plan_counts(r)}{inc}")
+    return _PLAN["line"]
+STALL_STATE = {"alert": "", "logged": 0.0}
+HEARTBEAT_FILE = P("state", "loop-heartbeat")
+def write_heartbeat():
+    open(HEARTBEAT_FILE, "w").write(f"{int(time.time())}\n")
+def check_stall(items, ready_free, held_by_host, global_reason_text):
+    """Start watchdog (owner 9 Dec: a stall must be visible, never silent). Alert when nothing has started for stall_alert_minutes
+    while runnable items wait for a free lane that exists, or the runner is held by a global reason (STOP, wait-for-process).
+    Shown at the top of STATUS.md / `bqueue status`, written to state/stall-alert and logged every 15 minutes."""
+    cfg = host_cfg(); idle_s = time.time() - last_start_ts(); msg = ""
+    if idle_s > cfg["stall_alert_minutes"] * 60:
+        if ready_free:
+            why = (f"{len(held_by_host)} held by the host guard" if held_by_host else "lanes free but not claimed (see the log)")
+            msg = f"STALL: nothing has started for {int(idle_s // 60)} min while {len(ready_free)} runnable item(s) wait ({why}): {', '.join(ready_free[:4])}"
+        elif global_reason_text:
+            msg = f"STALL: nothing has started for {int(idle_s // 60)} min; global hold: {global_reason_text}"
+    STALL_STATE["alert"] = msg
+    try:
+        if msg: open(P("state", "stall-alert"), "w").write(msg + "\n")
+        elif os.path.exists(P("state", "stall-alert")): os.remove(P("state", "stall-alert"))
+    except Exception: pass
+    if msg and time.time() - STALL_STATE["logged"] > 900: STALL_STATE["logged"] = time.time(); log(msg)
+
+def requeue_interrupted(items):
+    """Items left mid-run by a dead runner resume from their worktree: only the status goes; the round state in state/<id>/
+    (review-round, fix-rounds, review-verdicts.json, fix-pending.json) stays, so _run_item continues at the recorded round."""
+    for it in items:
+        st = status(it["id"])
+        if st and st not in TERMINAL:
+            rnd = sget(it["id"], "review-round"); fx = sget(it["id"], "fix-rounds")
+            log(f"{it['id']}: was '{st}' when the runner stopped; will resume" + (f" (review round {rnd}, {fx or 0} fix round(s) used)" if rnd or fx else ""))
+            os.remove(P("state", it["id"], "status"))
+_last_prune = 0
+WT_ENDED = ("done", "done-blocked", "no-changes", "failed")
+def worktree_kept(id):
+    """queue-09: settings worktree_keep = item-id globs (fnmatch) whose worktrees are never pruned; ["*"] turns pruning off."""
+    g = SETTINGS.get("worktree_keep") or []
+    return any(fnmatch.fnmatch(id, x) for x in ([g] if isinstance(g, str) else g))
+def prune_worktrees(items, apply=True, force=False, now=None):
+    """Owner pick B2 (9 Dec 2026): remove a runner-made worktree (/home/bark/code/wt/bq-<id>) 7 days (settings worktree_keep_days)
+    after its PR merged or closed, or after a research item ended. Work is never lost: the PR's commits stay on GitHub
+    (refs/pull/N/head), the local branch is kept, and a worktree with uncommitted or untracked (not ignored) files is skipped.
+    Runs at most once an hour from the loop (force=True for `bqueue worktrees`).
+    queue-09 (owner Q2 8 Dec 2026, research-12 F12): items in settings worktree_keep are never touched; a worktree whose
+    `git status` fails counts as dirty (kept); returns the plan as [{id, wt, action, why}] with action remove / removed /
+    keep / wait / failed. apply=False (or BQ_DRY=1) removes nothing and writes no state but the pr-closed-at cache (the dry run of `bqueue worktrees`);
+    BQ_DRY=1 also asks GitHub nothing, so an item without a recorded pr-closed-at waits."""
+    global _last_prune
+    if not force:
+        if DRY or time.time() - _last_prune < 3600: return []
+        _last_prune = time.time()
+    now = time.time() if now is None else now
+    remove = apply and not DRY
+    days = SETTINGS.get("worktree_keep_days", 7); keep = days * 86400
+    live = {it["adopt"].split("|", 1)[0] for it in items if it["adopt"] not in ("-", "") and status(it["id"]) not in WT_ENDED}
+    plan = []
+    for it in items:
+        id = it["id"]; wt = sget(id, "wt-started") or ""
+        if not (wt.startswith("/home/bark/code/wt/bq-") or wt.startswith(AGENT_ROOT + "/wt/bq-")) or not os.path.isdir(wt): continue
+        add = lambda action, why: plan.append({"id": id, "wt": wt, "action": action, "why": why})
+        if status(id) not in WT_ENDED: add("keep", f"item is {status(id) or 'queued'}"); continue
+        if wt in live: add("keep", "a queued item adopts this worktree"); continue
+        if it["repo"] not in REPOS: add("keep", f"repo {it['repo']} not in repos.json"); continue
+        if any(sget(o["id"], "wt-started") == wt and status(o["id"]) not in WT_ENDED for o in items if o["id"] != id):
+            add("keep", "another unfinished item works in it"); continue
+        if worktree_kept(id): add("keep", "settings worktree_keep"); continue
+        if kind_of(it) == "research" or not sget(id, "pr"):
+            ended = os.path.getmtime(os.path.join(sdir(id), "end")) if os.path.exists(os.path.join(sdir(id), "end")) else None
+            if not ended: add("wait", "no end time recorded"); continue
+        else:
+            closed = sget(id, "pr-closed-at")
+            if not closed:
+                if DRY: add("wait", "PR state not read in a dry run (no pr-closed-at recorded)"); continue
+                r = sh(["gh", "pr", "view", sget(id, "pr"), "--json", "state,closedAt"], timeout=60)
+                try: info = json.loads(r.stdout)
+                except Exception: add("wait", "PR state unknown (gh failed)"); continue
+                if info.get("state") not in ("MERGED", "CLOSED") or not info.get("closedAt"): add("wait", f"PR is {str(info.get('state') or '?').lower()}"); continue
+                closed = info["closedAt"]; sset(id, "pr-closed-at", closed)   # a cache of a final GitHub fact, also in a dry run
+            ended = datetime.datetime.fromisoformat(closed.replace("Z", "+00:00")).timestamp()
+        if now - ended < keep: add("wait", f"ended {(now - ended) / 86400:.1f} of {days} days ago"); continue
+        st = git(wt, "status", "--porcelain")
+        if st.returncode != 0 or st.stdout.strip():
+            why = "uncommitted or untracked files" if st.returncode == 0 else "git status failed"
+            add("keep", why)
+            if remove and not sget(id, "wt-prune-skipped"): sset(id, "wt-prune-skipped", now_s()); log(f"{id}: worktree {wt} kept: {why}")
+            continue
+        if not remove: add("remove", f"clean, ended more than {days} days ago"); continue
+        r = git(agent_repo_path(it["repo"]) if in_agent_root(wt) else REPOS[it["repo"]]["path"], "worktree", "remove", "--force", wt)   # --force only drops ignored files (node_modules, dist): the tree is clean
+        if r.returncode == 0:
+            sset(id, "wt-removed", now_s()); log(f"{id}: worktree {wt} removed ({days} days after the item ended; owner B2)"); add("removed", f"ended more than {days} days ago")
+        else: log(f"{id}: worktree remove failed: {r.stderr.strip()[:150]}"); add("failed", r.stderr.strip()[:150])
+    return plan
