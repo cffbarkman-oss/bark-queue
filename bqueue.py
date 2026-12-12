@@ -14,6 +14,9 @@ PROMPTS, STATE, LOGS, REVIEWS = P("prompts"), P("state"), P("logs"), P("reviews"
 STOPFILE, PAUSEFILE = P("STOP"), P("state", "pause-until")
 QUEUE_MD = os.environ.get("BQ_QUEUE_MD", "/home/bark/bark-context/QUEUE.md")
 COLS = ["id", "repo", "base", "model", "prompt_file", "areas", "depends", "commit_subject", "title", "adopt", "kind"]
+# queue-03 (research-12 F2): optional columns after `kind`. A row may stop after `kind`; a missing optional column reads as "-".
+# review_model = a models.json key (or claude:<m> / opencode:<m>) added as an extra, first reviewer; it never replaces one (reviewers_for; HOWTO step 3).
+OPT_COLS = ["review_model"]
 TERMINAL_OK = {"done", "done-blocked"}
 TERMINAL = TERMINAL_OK | {"failed", "no-changes"}
 MD_BEGIN, MD_END = "<!-- bqueue:begin -->", "<!-- bqueue:end -->"
@@ -95,6 +98,7 @@ def parse_tsv(path):
         f = line.split("\t")
         f += ["-"] * (len(COLS) - len(f))
         it = dict(zip(COLS, f[:len(COLS)])); it["_line"] = n
+        for k, c in enumerate(OPT_COLS): it[c] = (f[len(COLS) + k].strip() or "-") if len(f) > len(COLS) + k else "-"
         items.append(it)
     return items
 def areas_of(it): return [a.strip() for a in it["areas"].split(",") if a.strip() and a.strip() != "-"]
@@ -774,10 +778,29 @@ def set_pause(epoch, provider="claude"):
     with LOCK:
         os.makedirs(STATE, exist_ok=True)
         if epoch > pause_until(provider): open(pause_file(provider), "w").write(f"{epoch}\n")
-def wait_pause(id=None, provider="claude"):
+def wait_pause(id=None, provider="claude", what=None):
+    """Sleep while the provider's pool is paused. queue-03 (research-12 F2/F4): a running item that waits here shows why in
+    state/<id>/waiting (STATUS.md and `bqueue status` show it for every non-terminal status), including the case where the
+    reviewer's pool is paused while the item's implementer runs in the other pool; the reason is cleared when the wait ends."""
+    shown = False; extra = None
     while time.time() < pause_until(provider):
-        if id: sset(id, "waiting", f"{provider} usage limit until " + datetime.datetime.fromtimestamp(pause_until(provider)).astimezone().strftime("%H:%M %Z"))
+        if id:
+            if extra is None:
+                ip = impl_pool_of(id)
+                extra = (f" (the item's implementer is in the {ip} pool; only this {provider} step waits and resumes by itself at the reset)"
+                         if ip and ip != pool_of_provider(provider) else "")
+            msg = (f"{what}: " if what else "") + f"{provider} usage limit until " + \
+                  datetime.datetime.fromtimestamp(pause_until(provider)).astimezone().strftime("%H:%M %Z") + extra
+            if sget(id, "waiting") != msg: sset(id, "waiting", msg)
+            shown = True
         time.sleep(min(30, max(1, pause_until(provider) - time.time())))
+    if id and shown: sset(id, "waiting", "")
+def pool_of_provider(provider): return "claude" if provider in ("claude", "fable", "haiku") else provider
+def impl_pool_of(id):
+    """The pool of the item's own model (the implementer), or None when the item is not in the queue file."""
+    try: it = next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
+    except Exception: return None
+    return pool_of_provider(item_provider(it)) if it else None
 def provider_of(runner): return "opencode" if runner and runner.get("runner") == "opencode" else "claude"
 def p4_rereview(id):
     """A settings.fable_only row (rev-fable-*): the P4 extra review of a money PR. fable_rereview_done counts it whatever model ran it."""
@@ -1096,14 +1119,37 @@ def read_opencode(json_out):
     if err: d["is_error"] = True
     if retry: d["__retry_after_s"] = retry   # audit 2026-12-08: the pool slept 30 minutes at a time although the error named the reset
     return d
-def log_cost(id, phase, who, d):
+# queue-03 (research-12 F7/F8): costs/all.tsv names the model and effort that really ran (the Fable->Opus fallback, the M11 pacing
+# switch, an effort boost and the claude wrapper's xhigh->high clamp included) and the pool, and gets no row for a usage-limit
+# error. effort and pool were added after cost_usd, so rows written before them still line up; the header is upgraded in place.
+COST_COLS = ["time", "item", "phase", "model", "input", "output", "cache_read", "cost_usd", "effort", "pool"]
+def effective_effort(eff):
+    """The effort an agent call really runs at. OpenCode: the reasoning variant passed with the model (owner 9 Dec 21:04), or "-".
+    Claude: the claude wrapper (hooks/claude-wrapper.sh) runs xhigh/max as high, and as xhigh only while an xhigh boost is on."""
+    if not eff: return "-"
+    if eff.get("runner") == "opencode":
+        m = oc_model_arg(eff)
+        return m.split("#", 1)[1] if "#" in m else "-"
+    e = str(eff.get("effort") or "high")
+    if e in ("xhigh", "max"): e = "xhigh" if boost_until() and (SETTINGS.get("boost") or {}).get("effort") == "xhigh" else "high"
+    return e
+def eff_pool(eff): return (eff or {}).get("pool") or provider_of(eff)   # claude / opencode / haiku (Haiku's own lane pool)
+def log_cost(id, phase, who, d, effort="", pool=""):
     u = d.get("usage") or {}
     os.makedirs(P("costs"), exist_ok=True)
-    f = P("costs", "all.tsv"); new = not os.path.exists(f)
-    with open(f, "a") as fh:
-        if new: fh.write("time\titem\tphase\tmodel\tinput\toutput\tcache_read\tcost_usd\n")
-        fh.write("\t".join(str(x) for x in [now_s(), id, phase, who, u.get("input_tokens", ""), u.get("output_tokens", ""),
-                 u.get("cache_read_input_tokens", ""), d.get("total_cost_usd", "")]) + "\n")
+    f = P("costs", "all.tsv"); head = "\t".join(COST_COLS) + "\n"
+    with LOCK:
+        if os.path.exists(f):
+            with open(f) as fh: first = fh.readline()
+            if first.startswith("time\t") and first != head:   # a ledger from before queue-03: upgrade the header line only
+                rest = open(f).read()[len(first):]
+                with open(f + ".tmp", "w") as fh: fh.write(head + rest)
+                os.replace(f + ".tmp", f)
+        new = not os.path.exists(f)
+        with open(f, "a") as fh:
+            if new: fh.write(head)
+            fh.write("\t".join(str(x) for x in [now_s(), id, phase, who, u.get("input_tokens", ""), u.get("output_tokens", ""),
+                     u.get("cache_read_input_tokens", ""), d.get("total_cost_usd", ""), effort, pool]) + "\n")
 def dry_agent(id, role, json_out, attempt):
     time.sleep(float(os.environ.get("BQ_STUB_SECONDS", "2")))
     d = {"is_error": False, "total_cost_usd": 0, "usage": {}}
@@ -1124,6 +1170,15 @@ def dry_agent(id, role, json_out, attempt):
         d["result"] = (leak + "\n" if leak else "") + f"DONE {id}"
     json.dump(d, open(json_out, "w"))
     return 0
+def phase_label(tag):
+    """implement / fix round N / review round N, reviewer M (a `b` suffix is the retry for a missing verdict line)."""
+    m = re.fullmatch(r"review(\d+)(?:-r(\d+))?(b?)", tag or "")
+    if m: return f"review round {m.group(1)}, reviewer {m.group(2) or 1}" + (" (verdict retry)" if m.group(3) else "")
+    m = re.fullmatch(r"fix(\d+)", tag or "")
+    return f"fix round {m.group(1)}" if m else str(tag)
+def phase_text(tag, eff):
+    return f"{phase_label(tag)} on {eff.get('model')} ({effective_effort(eff)}, {eff_pool(eff)} pool)" + \
+           ({"fable": ", Fable-limit fallback", "fable-pace": ", Fable paced (M11)"}.get(eff.get("fallback"), ""))
 LAST_EFF = {}  # item id -> the runner entry its last agent call actually used (differs from the item's model during the Fable fallback)
 RESUME_PROMPT = ("You were interrupted before you finished (a usage limit or a runner restart). Your instructions have not changed. "
                  "Run `git status` and `git diff` to see what is already in the worktree, then continue the task from where you stopped "
@@ -1138,11 +1193,15 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
     session cannot be resumed, the phase starts fresh with the resume note; the worktree keeps the work either way.
     queue-08: the command comes from agent_cmd (least privilege per role; `report` is a research item's report file), and the
     transcript is scanned for secret shapes, and redacted in place, before anything is read from it."""
-    json_out = os.path.join(sdir(id), f"{tag}.json"); os.makedirs(LOGS, exist_ok=True)
-    os.makedirs(P("logs", id), exist_ok=True); json_out = P("logs", id, f"{tag}.json")
+    sdir(id); os.makedirs(LOGS, exist_ok=True)
+    try: return _run_agent(id, role, runner, wt, prompt, tag, resume_note, report)
+    finally: sdel(id, "phase")   # queue-03: state/<id>/phase names only an agent call that is running or waiting
+def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
+    json_out = P("logs", id, f"{tag}.json"); os.makedirs(P("logs", id), exist_ok=True)
     provider = provider_of(runner); skey = f"session-{tag}"; prev_st = None; unknown_n = 0; overload_n = 0
     for attempt in range(SETTINGS["rate_limit_max_retries"]):
-        wait_pause(id, provider)
+        sset(id, "phase", phase_text(tag, runner))
+        wait_pause(id, provider, phase_label(tag))
         if prev_st:  # back from a usage-limit pause: show the real phase again, not "rate-limited"
             setstatus(id, prev_st, "resumed after the usage-limit pause"); prev_st = None
         p = prompt if attempt == 0 else prompt + "\n\n" + resume_note
@@ -1153,7 +1212,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             sid = str(uuid.uuid4()); sset(id, skey, sid)
         if resuming: log(f"{id}: resuming the interrupted {tag} session {sid[:8]} (it keeps its memory)")
         eff = runner
-        if fable_only(id) and not fable_standin(): wait_pause(id, "fable")   # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on)
+        if fable_only(id) and not fable_standin(): wait_pause(id, "fable", phase_label(tag))   # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on)
         if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and (not fable_only(id) or fable_standin()):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
@@ -1163,6 +1222,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             log(f"{id}: Fable paced (M11 priority mode); running {tag} on opus (high) instead")
         if runner.get("runner") == "claude" and boost_effort(eff.get("model")):
             eff = dict(eff, effort=boost_effort(eff.get("model")))   # header and cost rows name the effort that really ran
+        sset(id, "phase", phase_text(tag, eff))
         cmd, env_extra = agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report)
         if runner["runner"] == "claude" and not SETTINGS.get("claude_guardrails", True):
             log(f"{id}: {tag}: settings claude_guardrails is false: this agent runs with the flags from before queue-08 (queue home added, no secret denies)")
@@ -1191,10 +1251,15 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             names = sorted({str(x.get("tool_name") or "?") for x in denied if isinstance(x, dict)})
             log(f"{id}: {tag}: {len(denied)} tool call(s) refused by the permission rules ({', '.join(names)[:120]}); details in {relhome(json_out)}")
         LAST_EFF[id] = eff
-        log_cost(id, tag, eff["model"] + ({"fable": " (fable fallback)", "fable-pace": " (fable paced, M11)"}.get(eff.get("fallback"), "")), d)
         text = str(d.get("result", ""))
         try: err_text = open(json_out[:-5] + ".err", encoding="utf-8", errors="replace").read()[-3000:]
         except Exception: err_text = ""
+        limited = is_limit_error(d, text, err_text, rc)
+        if limited:   # queue-03 (research-12 F8): a usage-limit error is not booked as spend (0 tokens; the CLI still reports a cost)
+            log(f"{id}: {tag}: usage-limit error; no cost row (the CLI reported cost_usd={d.get('total_cost_usd', '')!s:.12})")
+        else:
+            log_cost(id, tag, eff["model"] + ({"fable": " (fable fallback)", "fable-pace": " (fable paced, M11)"}.get(eff.get("fallback"), "")), d,
+                     effective_effort(eff), eff_pool(eff))
         if not DRY and is_overload(d, err_text, rc):
             overload_n += 1
             if overload_n > SETTINGS.get("max_overload_retries", 8):
@@ -1207,7 +1272,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             # money_item fails closed: unknown changed files count as money (rev-bq-07 bq7-002)
             sset(id, "needs-fable-review", now_s())   # rev-bq-03 bq3-005: P4 hold until a Fable re-review is clean
             log(f"{id}: money-path review ran on opus while Fable is out; the PR stays in-progress until a Fable re-review (P4)")
-        if is_limit_error(d, text, err_text, rc):
+        if limited:
             ep = d.get("__fake_reset_epoch") or (time.time() + d["__retry_after_s"] if d.get("__retry_after_s") else None) or parse_reset(text + " " + err_text)
             known = bool(ep)
             unknown_n = 0 if known else unknown_n + 1
@@ -1486,6 +1551,20 @@ def parse_review(text):
     return (int(m[-1][0]), int(m[-1][1]), int(m[-1][2] or 0)) if m else None
 
 MONEY_RE = re.compile(r"bqueue\.py|guard/|templates/|settings\.json|models\.json|wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
+def money_areas(it):
+    """queue-03 (research-12 F2): the extra-review routing reads the item's declared areas only. The title is free text: finding
+    ids in it (`money-curve-011`, `execution-017`) matched the keywords and sent OpenCode docs items to a Claude reviewer."""
+    return bool(MONEY_RE.search(str(it.get("areas") or "")))
+def review_override(it):
+    """The runner entry named in the item's optional review_model column, or None (column absent, "-", or unknown: logged once;
+    `bqueue add` refuses unknown keys, so an unknown one here was edited into the TSV by hand)."""
+    k = str(it.get("review_model") or "-").strip()
+    if k in ("", "-"): return None
+    r = resolve_model(k)
+    if not r and (it.get("id"), k) not in _RM_WARNED:
+        _RM_WARNED.add((it.get("id"), k)); log(f"{it.get('id')}: review_model {k} is not a known model; using the default reviewer")
+    return r
+_RM_WARNED = set()
 P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity|txbuilder|signer|jupiter|\bswap|packages/solana/|frontier-solana|verify-chain|recovery|devnet|simulat|packages/quote/|packages/pnl/|money-"
                    r"|orderentry|packages/bags/|packages/embedded/|packages/venues/|packages/frontier-|review-tests/decoders/|config/programs\.json|program-drift"
                    r"|packages/cli/|packages/labels/|packages/market-intel/|packages/telemetry/", re.I)
@@ -1594,15 +1673,22 @@ def m10_seat_on():
 def reviewers_for(it, runner):
     """Fresh reviewers, in order. Claude items: the same Claude model. OpenCode items: Gemini Argon (go-review); if the item
     touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus).
-    second_review and the M10 Fable seat apply to every runner, OpenCode included (rev-bq-07 bq7-001)."""
+    second_review and the M10 Fable seat apply to every runner, OpenCode included (rev-bq-07 bq7-001).
+    queue-03 (research-12 F2): MONEY_RE reads the declared areas only, never the title (finding ids such as `money-curve-011` in a
+    title sent docs items to the Claude pool). The optional review_model column only adds a reviewer: it runs first unless its
+    model already reviews the item, and never replaces or removes one (the default Argon / same-Claude-model reviewer, Argon plus
+    Opus for money OpenCode items, the Haiku extra Opus, second_review, the M10 seat). A weaker model there cannot downgrade a
+    review gate (queue-03 review round 0)."""
+    over = review_override(it)
     if runner["runner"] == "opencode":
-        revs = [resolve_model(runner.get("review", "go-review")) or resolve_model("opus")]
-        if it["model"] == "fable" or MONEY_RE.search(it["areas"] + " " + it["title"]) or money_item(it["id"], it["areas"]):
-            op = resolve_model("opus")
-            if op and op.get("model") != revs[0].get("model"): revs.append(op)
+        argon = resolve_model(runner.get("review", "go-review")) or resolve_model("opus")
+        revs = [argon]
+        if it["model"] == "fable" or money_areas(it) or money_item(it["id"], it["areas"]):
+            for need in (argon, resolve_model("opus")):   # owner 2026-12-08 19:10: Argon PLUS Opus, whatever review_model says
+                if need and not any(r.get("model") == need.get("model") for r in revs): revs.append(need)
     else:
         revs = [resolve_model(runner.get("review", "opus")) or resolve_model("opus")]
-        if runner.get("pool") == "haiku" and MONEY_RE.search(it["areas"] + " " + it["title"]):
+        if runner.get("pool") == "haiku" and money_areas(it) and not any(r.get("model") == "opus" for r in revs):
             revs.append(resolve_model("opus"))   # Haiku items on money/wallet/on-chain/auth/runner paths: extra Opus review (same rule as OpenCode, 8 Dec 19:10)
     # CRITICAL items get a second, different-model reviewer (owner 6 Dec #17 B, 8 Dec G10/N5/R6): settings.second_review = {id glob: model key}
     for pat, key in SETTINGS.get("second_review", {}).items():
@@ -1614,6 +1700,9 @@ def reviewers_for(it, runner):
             if x and x.get("model") == revs[0].get("model"): x = resolve_model("fable" if "opus" in str(x.get("model")) else "opus")
             if x: revs.append(x)
             break
+    # queue-03: the review_model override is added in front, after the owner rules above have read the default reviewer
+    # (revs[0]), so second_review's "fresh session of the implementing model" copy is never the override model.
+    if over and not any(r.get("model") == over.get("model") for r in revs): revs.insert(0, over)
     if m10_seat_on() and not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
         if time.time() < pause_until("fable") and not fable_standin():   # Fable is out and no stand-in counts: hold for a rev-fable row instead
             if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
@@ -1633,6 +1722,13 @@ def fable_seat_reviewed(id, url, head):
     if sget(id, "fable-reviewed-sha") == head: return True
     return any(x["id"] != id and sget(x["id"], "pr") == url and sget(x["id"], "fable-reviewed-sha") == head for x in parse_tsv(QUEUE_TSV))
 def reviewer_for(it, runner): return reviewers_for(it, runner)[0]
+def review_order(rev_runners):
+    """queue-03 (research-12 F2): the order the reviewers of one round run in. A reviewer whose pool is paused by a usage limit
+    goes after the ones that can run now, so a Claude pause does not hold an OpenCode item's Argon review (and the reverse).
+    Indexes stay the reviewer numbers (review files, saved verdicts and the PR comments keep them); the paused reviewer still
+    runs, after the pause (wait_pause shows why in the status)."""
+    # a Fable reviewer runs on Opus during a Fable pause (owner 8 Dec 11:51), so only the pool pause (claude / opencode) counts
+    return sorted(range(len(rev_runners)), key=lambda i: 1 if time.time() < pause_until(provider_of(rev_runners[i])) else 0)
 
 def run_research(it, base, wt, runner, item_prompt, research_t, resume):
     """Research/audit item: the model writes a Markdown report under reports/<date>/; nothing is committed, pushed or opened as a PR."""
@@ -1722,6 +1818,7 @@ def _run_item(it):
     base = repo["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
     runner = resolve_model(it["model"])
     resume = os.path.exists(P("state", id, "wt-started"))
+    sdel(id, "phase"); sset(id, "waiting", "")   # queue-03: no phase or wait reason left from a run the runner lost (restart)
     setstatus(id, "preparing"); sset(id, "start", now_s())
     try: wt, branch = prepare_wt(it, base, resume)
     except StartAborted as e:   # queue-09: a reused worktree that is stale in a way the runner must not fix by itself
@@ -1790,7 +1887,9 @@ def _run_item(it):
             rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
             sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
             rev_runners = reviewers_for(it, runner)
-            for ri, rev_runner in enumerate(rev_runners):
+            done_ri = []
+            for ri in review_order(rev_runners):   # queue-03 F2: reviewers whose pool is not paused go first; a paused one waits last
+                rev_runner = rev_runners[ri]; done_ri.append(ri)
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
                 saved = saved_review(id, rnd, rsha, ri, rev_runner["key"])
                 if saved:   # queue-02: this reviewer already reviewed this head in this round before the restart: not paid twice
@@ -1817,7 +1916,7 @@ def _run_item(it):
                 os.makedirs(REVIEWS, exist_ok=True)
                 rf = new_review_file(id, rnd, ri)   # queue-02: never overwrites an earlier reviews/<id>.roundN*.md
                 hdr = (f"**Fresh-session review, round {rnd}" + ("" if len(rev_runners) == 1 else f", reviewer {ri+1} of {len(rev_runners)}") +
-                       f"** by `{(LAST_EFF.get(id) or rev_runner)['model']}` ({rev_runner.get('effort','default')})" +
+                       f"** by `{(LAST_EFF.get(id) or rev_runner)['model']}` ({effective_effort(LAST_EFF.get(id) or rev_runner)})" +   # queue-03 F7: the effort that ran
                        ({"fable": " **running as the Fable-limit fallback (owner 8 Dec 11:51)**", "fable-pace": " **running on Opus because Fable is paced (owner 9 Dec M11)**"}.get((LAST_EFF.get(id) or {}).get("fallback"), "")) +
                        f" of an item implemented by `{runner['key']}`. "
                        "Same-model or cross-model AI review is not an independent or human audit.\n\n")
@@ -1829,6 +1928,7 @@ def _run_item(it):
                 posted = post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in rtags for x in (".json", ".err")])
                 if v: save_verdict(id, rnd, rsha, ri, dict(entry, posted=True if posted else "withheld"))
                 texts.append(f"## Reviewer {ri+1}: {rev_runner['model']}\n\n{text}"); verdicts.append(v)
+            texts = [t for _, t in sorted(zip(done_ri, texts))]   # back in reviewer order for the fix prompt
             text = "\n\n".join(texts) if len(texts) > 1 else (texts[0].split("\n\n", 1)[1] if texts else ""); last_review = text
             if any(v is None for v in verdicts):
                 setstatus(id, "done-blocked", "review output unparsable; PR left draft for a human"); return
@@ -2918,6 +3018,17 @@ def check_stall(items, ready_free, held_by_host, global_reason_text):
         elif os.path.exists(P("state", "stall-alert")): os.remove(P("state", "stall-alert"))
     except Exception: pass
     if msg and time.time() - STALL_STATE["logged"] > 900: STALL_STATE["logged"] = time.time(); log(msg)
+def status_note(id, st):
+    """The STATUS.md Note. queued: the waiting reason; terminal: the outcome note. queue-03 (research-12 F4): every other status
+    (claimed, preparing, implementing, reviewing, re-review-N, fix-N, rate-limited, researching ...) shows the current phase and
+    reviewer (state/<id>/phase, written by run_agent), the waiting reason (state/<id>/waiting, written by wait_pause) and the note."""
+    if st == "queued": return sget(id, "waiting") or ""
+    if st in TERMINAL: return sget(id, "note") or ""
+    w = sget(id, "waiting"); n = sget(id, "note")
+    parts = ["phase: " + (sget(id, "phase") or f"{st} (no agent running)")]
+    if w: parts.append("WAITING: " + w)
+    if n: parts.append(n)
+    return "; ".join(parts)
 def render_status(items, reason, workers, brake, fan_lines=None):
     """fan_lines (queue-26): (the "- Blockers:" header line, the "Waiting for Charlie / T3" fan-in alert section lines)."""
     L = ["# Bark queue status", "", f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
@@ -2945,10 +3056,10 @@ def render_status(items, reason, workers, brake, fan_lines=None):
     L += ["| ID | Status | Model | PR | Note |", "|---|---|---|---|---|"]
     for it in items:
         id = it["id"]; st = status(id) or "queued"
-        note = sget(id, "waiting") if st == "queued" else sget(id, "note")
+        note = status_note(id, st); lim = 120 if st in TERMINAL or st == "queued" else 320
         if sget(id, "owner-approved"): note = "owner-approved: " + (sget(id, "owner-approved") or "").splitlines()[0][:90]
         elif sget(id, "cleared") and st == "done-blocked": note = "blocker cleared: " + (sget(id, "cleared") or "").splitlines()[0][:90]
-        L.append(f"| {id} | {st} | {model_label(it)} | {sget(id,'pr') or '-'} | {(note or '')[:120]} |")
+        L.append(f"| {id} | {st} | {model_label(it)} | {sget(id,'pr') or '-'} | {(note or '').replace('|', '/')[:lim]} |")
     open(P("STATUS.md.tmp"), "w").write("\n".join(L) + "\n"); os.replace(P("STATUS.md.tmp"), P("STATUS.md"))
 
 def requeue_interrupted(items):
@@ -3231,6 +3342,11 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
         if not resolve_model(it["model"]): errs.append(f"{loc}: unknown model {it['model']} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m>)")
         if it["model"] == "sonnet" or it["model"].endswith(":sonnet"): errs.append(f"{loc}: sonnet is not used (owner decision 7 Dec 20:24)")
         if haiku_retired(it["model"]) or haiku_retired((MODELS.get(it["model"]) or {}).get("model", "")): errs.append(f"{loc}: Haiku is retired (owner 9 Dec 22:28); use opus")
+        rm = str(it.get("review_model") or "-").strip()   # queue-03: optional 12th column
+        if rm not in ("", "-"):
+            if not resolve_model(rm): errs.append(f"{loc}: unknown review_model {rm} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m>)")
+            if rm == "sonnet" or rm.endswith(":sonnet"): errs.append(f"{loc}: review_model sonnet is not used (owner decision 7 Dec 20:24)")
+            if haiku_retired(rm) or haiku_retired((MODELS.get(rm) or {}).get("model", "")): errs.append(f"{loc}: review_model Haiku is retired (owner 9 Dec 22:28)")
         if not areas_of(it) and kind_of(it) != "research": errs.append(f"{loc}: areas required")
         if not find_prompt(src_dir, it["prompt_file"]): errs.append(f"{loc}: prompt file {it['prompt_file']} not found")
         if it["commit_subject"] == "-" and kind_of(it) != "research": errs.append(f"{loc}: commit_subject required")
@@ -3325,7 +3441,58 @@ def cmd_status(a):
     except Exception as e:
         print(f"(merge-now list unavailable: {str(e)[:120]})")
     if os.path.exists(P("state", "stall-alert")): print("!! " + open(P("state", "stall-alert")).read().strip() + "\n")
+    live = [(it["id"], status(it["id"])) for it in items if status(it["id"]) and status(it["id"]) not in TERMINAL]
+    if live:   # queue-03: read from state/ now, so it is current even between two runner passes (or with no runner)
+        print("## In progress now (phase, reviewer, waiting reason)\n")
+        for id, st in live: print(f"- {id} [{st}]: {status_note(id, st)}")
+        print()
     print(open(P("STATUS.md")).read() if os.path.exists(P("STATUS.md")) else "(runner has not written STATUS.md yet)")
+def read_costs(path=None):
+    """Rows of costs/all.tsv as dicts (COST_COLS names; a row from before queue-03 has no effort/pool: the pool is read from the
+    model then)."""
+    f = path or P("costs", "all.tsv"); rows = []
+    if not os.path.exists(f): return rows
+    for line in open(f, encoding="utf-8", errors="replace").read().splitlines():
+        if not line.strip() or line.startswith("time\t"): continue
+        v = line.split("\t"); r = dict(zip(COST_COLS, v + [""] * (len(COST_COLS) - len(v))))
+        if not r["pool"]:
+            m = r["model"].lower()
+            r["pool"] = "opencode" if "opencode" in m or "/" in m else "haiku" if "haiku" in m else "claude"
+        rows.append(r)
+    return rows
+def cost_totals(rows, key):
+    """{key value: {sessions, priced, cost, input, output}}; a row with no cost_usd (OpenCode reports none) counts as unpriced."""
+    out = {}
+    for r in rows:
+        t = out.setdefault(r[key], {"sessions": 0, "priced": 0, "cost": 0.0, "input": 0, "output": 0})
+        t["sessions"] += 1
+        try: t["cost"] += float(r["cost_usd"]); t["priced"] += 1
+        except ValueError: pass
+        for k in ("input", "output"):
+            try: t[k] += int(float(r[k]))
+            except ValueError: pass
+    return out
+def cmd_costs(a):
+    """Per-item and per-pool totals of costs/all.tsv (queue-03, research-12 F8). Usage-limit errors have no rows; a session with
+    no reported cost (OpenCode) is counted as unpriced, never as $0."""
+    rows = read_costs()
+    if a.item: rows = [r for r in rows if r["item"] == a.item]
+    if a.since: rows = [r for r in rows if r["time"][:10] >= a.since]
+    if not rows: print("no cost rows" + (f" for {a.item}" if a.item else "") + (f" since {a.since}" if a.since else "")); return
+    def table(title, key, extra=None):
+        tot = cost_totals(rows, key)
+        print(f"## {title}\n")
+        print("\t".join([key, "sessions", "unpriced", "cost_usd", "input", "output"] + (["pools"] if extra else [])))
+        for k, t in sorted(tot.items(), key=lambda kv: (-kv[1]["cost"], kv[0])):
+            print("\t".join([k, str(t["sessions"]), str(t["sessions"] - t["priced"]), f"{t['cost']:.2f}", str(t["input"]), str(t["output"])]
+                            + ([extra(k)] if extra else [])))
+        print()
+    pools_of = lambda item: ",".join(sorted({r["pool"] for r in rows if r["item"] == item}))
+    table("Per item", "item", pools_of)
+    table("Per pool", "pool")
+    t = cost_totals(rows, "pool").values()
+    cost, n, u = sum(x["cost"] for x in t), sum(x["sessions"] for x in t), sum(x["sessions"] - x["priced"] for x in t)
+    print(f"total: {n} sessions, ${cost:.2f} reported" + (f"; {u} session(s) unpriced (no cost reported)" if u else ""))
 def cmd_health(a):
     """Host health and the start guard, read live (no runner needed)."""
     host_sample(); time.sleep(3); host_sample(); host_update()
@@ -3406,6 +3573,8 @@ def main():
     s = sp.add_parser("release"); s.add_argument("ids", nargs="*"); s.add_argument("--all", action="store_true"); s.add_argument("--group", action="append"); s.set_defaults(f=cmd_release)
     sp.add_parser("start").set_defaults(f=cmd_start); sp.add_parser("run").set_defaults(f=lambda a: run_loop())
     sp.add_parser("status").set_defaults(f=cmd_status)
+    s = sp.add_parser("costs", help="per-item and per-pool totals of costs/all.tsv"); s.add_argument("--item"); s.add_argument("--since", help="YYYY-MM-DD")
+    s.set_defaults(f=cmd_costs)
     sp.add_parser("labels").set_defaults(f=cmd_labels)
     sp.add_parser("health").set_defaults(f=cmd_health)
     sp.add_parser("watchdog").set_defaults(f=cmd_watchdog)
