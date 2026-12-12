@@ -225,3 +225,14 @@ With `--write` it also writes `reports/<date>/ci-load.md`. Queued runs are not v
 - **Superseded cancels.** A cancelled check that a newer run of the same workflow replaced on the same head (a check of the same name and workflow with a higher run id and a pass or fail result; never an older run, a skipped or pending check, or another workflow: rev-bq-pr17 B1) is not a failure, in `ci_unexpected_failures` and in `ci_jobs_state`. A cancel with no such twin, or with no run id, is still a cancel; a pending twin keeps the read inconclusive.
 - **Cache key.** The cached ci-<head> answer is keyed by whether the PR carries full-ci, so adding or removing the label drops it.
 - **hooks/main-watch.sh** (cron, every 3 minutes, t248) is now tracked here; it was live-only.
+
+## queue-30d (T3 t266, 12 Dec 2026): a head whose own ci.yml predates plan A
+
+GitHub reads a pull_request workflow's triggers from the PR's own files. A queue PR cut before #144 carries the old ci.yml
+(pull_request with no types), so adding the full-ci label starts no run (12 Dec 16:41: #141, #125, #120 held in-progress with
+no run to read). Before it holds a PR for "8/8 of the run the request started", the runner now reads ci.yml at the PR head
+(git fetch of pull/<n>/head, read-only). When that file has no "labeled" trigger it still adds the label (it counts for later
+pushes), writes state/<id>/ci-full-dispatch-needed (the head) and says in the note and one log line that T3 must dispatch
+ci.yml once on the PR branch (gh workflow run ci.yml --ref <branch>; the runner never does). The dispatched run is a full run
+on that head: the same 8/8 read (ci_full_run_state takes any event) then moves the PR to ready-to-merge. An unknown answer
+(no fetch, another head, no file) keeps the old behaviour. Probes: tests/test_ci_policy.py, "t266".

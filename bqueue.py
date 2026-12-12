@@ -3133,11 +3133,34 @@ def ci_full_run_state(id, url, head, names=None):
             else: bad.append(n)
         return bad or ("pending" if pending else "pass")
     return "pending"
+def ci_yml_runs_on_label(t):
+    """t266: whether a ci.yml starts a run when a label is added to a pull request, i.e. its pull_request trigger lists "labeled"
+    (plan A, #144). A PR branch cut before #144 carries the old ci.yml: pull_request without "labeled", so the label starts nothing."""
+    m = re.search(r"^[ \t]+pull_request:([^\n]*)\n((?:[ \t]{4,}[^\n]*\n|[ \t]*\n)*)", (t or "") + "\n", re.M)
+    return bool(m) and re.search(r"\blabeled\b", m.group(1) + m.group(2)) is not None
+def ci_head_label_trigger(repo, url, head):
+    """t266: does the ci.yml AT THE PR HEAD run on a label? GitHub reads a pull_request workflow's triggers from the PR's own
+    files, not from main, so a head that predates plan A never starts the full run the label asks for (12 Dec 16:41: #141, #125,
+    #120 held in-progress with no run). True when unknown (no fetch, no file, another head): the old behaviour. Read-only git."""
+    m = re.match(r"https://github\.com/[^/\s]+/[^/\s]+/pull/(\d+)", url or ""); path = (REPOS.get(repo) or {}).get("path")
+    if not m or not head or not path or not os.path.isdir(path): return True
+    try:
+        f = sh(["git", "-C", path, "fetch", "-q", "origin", f"pull/{m.group(1)}/head"], timeout=120)
+        if f.returncode != 0: return True
+        rp = sh(["git", "-C", path, "rev-parse", "FETCH_HEAD"], timeout=30)
+        if rp.returncode != 0 or rp.stdout.strip() != head: return True
+        y = sh(["git", "-C", path, "show", f"{head}:.github/workflows/ci.yml"], timeout=60)
+    except subprocess.TimeoutExpired: return True
+    return True if y.returncode != 0 else ci_yml_runs_on_label(y.stdout)
+def ci_dispatch_note(head, branch):
+    return (f"full CI requested at {head[:8]}, but this head's own ci.yml predates plan A, so the full-ci label starts no run; "
+            f"T3: dispatch ci.yml once on the PR branch ({branch or 'see the PR'}); ready-to-merge follows 8/8 of that run (t266)")
 def ci_full_gate(id, url, head, why):
     """ready-to-merge only at 8/8 of the requested full run (ci_full_run_state); in-progress while it is pending."""
     st = ci_full_run_state(id, url, head)
     if st == "pass": return "ready-to-merge", None
     if isinstance(st, list): return "needs-attention", f"full CI on {head[:8]} is not 8/8: {', '.join(st)} failed or cancelled ({why})"
+    if st == "pending" and sget(id, "ci-full-dispatch-needed") == head: return "in-progress", ci_dispatch_note(head, sget(id, "ci-full-dispatch-branch"))
     return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started ({why}, t252 M1)"
 def main_red(): return os.path.exists(MAIN_RED_FILE)
 _MAIN_RED = {"logged": 0.0}
@@ -3209,6 +3232,12 @@ def ci_policy_gate(id, it, url, head, have):
         if r.returncode != 0: log(f"{id}: full-ci label failed on {url}: {r.stderr.strip()[:200]}"); return "in-progress", None
         sset(id, "ci-full-sha", head); sset(id, "ci-full-at", at); sdel(id, "ci-full-needed")
         log(f"{id}: full-ci label added on {url} at head {head[:8]} (money, protected or gate PR, reviews clean on this head); ready-to-merge waits for 8/8 (t247)")
+        if not ci_head_label_trigger(it["repo"], url, head):   # t266: the label cannot start a run on this head: T3 dispatches ci.yml once
+            b = sh(["gh", "pr", "view", url, "--json", "headRefName", "-q", ".headRefName"], timeout=60)
+            br = (b.stdout or "").strip() if b.returncode == 0 else ""
+            sset(id, "ci-full-dispatch-needed", head); sset(id, "ci-full-dispatch-branch", br)
+            log(f"{id}: the ci.yml at {head[:8]} predates plan A: the full-ci label starts no run; T3 dispatches ci.yml on {br or 'the PR branch'} (t266)")
+            return "in-progress", ci_dispatch_note(head, br)
         return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started (t247, t252 M1)"
     if not done:
         # the label came from an earlier head: the push of this head already ran the full layout; nothing to request. Any CI run on
