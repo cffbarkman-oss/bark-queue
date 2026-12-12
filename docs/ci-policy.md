@@ -66,11 +66,13 @@ The runner never calls `gh workflow run` in any mode.
   - It waits until the light run on that head has finished. Adding the label starts a run in the same concurrency group,
     which would replace a light run that is still going (t239).
   - A red light run gets no full run; the usual CI read marks it `needs-attention`.
-  - It needs 8/8 green (`build`, `unit`, `system`, `gates` on 22 and 24) before `ready-to-merge`. 7/8 means
-    `in-progress`; a failed or cancelled job of the 8 means `needs-attention`.
+  - It needs 8/8 green (`build`, `unit`, `system`, `gates` on 22 and 24) before `ready-to-merge`, read from the run the
+    label started (see "Reading the full run" below). 7/8 means `in-progress`; a failed or cancelled job of the 8 means
+    `needs-attention`.
   - If `full-ci` was already added at this head and someone removed it, the runner does not add it again: `in-progress`,
     T3 looks.
   - A label kept from an earlier head (someone else pushed) needs no new request: the push itself ran the full layout.
+    Any CI run on the head may then count (`ci-full-at` is `any`), but only jobs that really ran.
 - `full-ci` (colour `5319E7`, "full CI before merge: money, protected or gate change") is in the runner's label table
   (`CI_LABELS`). It is created with the status labels (`bqueue labels`) but is not a status label: the label step never
   removes it as one.
@@ -79,13 +81,37 @@ The runner never calls `gh workflow run` in any mode.
 
 In Charlie's trunk-mode patch, two events start a full run on a PR: leaving draft (`ready_for_review`), and adding
 `ready-to-merge` to a draft. A label added to a PR that is out of draft is a label-only run and takes no runner. So the
-`ready-to-merge` step:
+`ready-to-merge` step, once the reviews are clean on the head and the light run is green:
 
-1. takes the PR out of draft first (this starts the one full run), then adds the label (a label-only run). In the other
-   order the second full run would replace the first;
-2. records `ci-full-sha`;
-3. never sends the PR back to draft while the head is still `ci-full-sha`. While that run is pending the label is
-   `in-progress`; a red run means `needs-attention`. Going back to draft and out again would be a second request.
+1. takes the PR out of draft (this starts the one full run). It never adds `ready-to-merge` while the PR is a draft
+   (t252 H1): that would start a second full run in the same group, which cancels the first (t239);
+2. records `ci-full-sha` and `ci-full-at` (the request time), and sets the label to `in-progress`, not `ready-to-merge`:
+   the CI read so far was the light run (t252 M1);
+3. on later label syncs, gives `ready-to-merge` only when that full run is 8/8 (see "Reading the full run"). While it is
+   pending the label is `in-progress`; a red run means `needs-attention`. The label is then added to a PR out of draft,
+   which is a label-only run;
+4. never sends the PR back to draft while the head is still `ci-full-sha`. Going back to draft and out again would be a
+   second request.
+
+A PR that is already out of draft (by hand) is not touched: a head out of draft always ran full, so any CI run on the head
+may count (`ci-full-at` is `any`).
+
+### Reading the full run (t252 M1)
+
+`ci_full_run_state` reads the 8 jobs from the run itself, never from `gh pr checks` and never from the CI answer cached
+before the request:
+
+- `gh run list --commit <head>` gives the CI runs on the head. Only runs created at or after `ci-full-at` count. The time
+  is taken 60 s before the request, against clock skew. The head's light run was created long before, since it had
+  finished. A label-only run (conclusion `skipped`, bare job names) never counts.
+- `gh run view <id> --json jobs` gives the jobs of the newest such run that carries the real job names.
+- A job counts as passed only if it succeeded and one of its own steps succeeded (not `Set up job`, `Complete job` or a
+  `Post ...` step). A light run's six idle legs skip every step and still report success under the real names; they count
+  as pending, never as passes.
+- No such run yet (the minutes after the request), a run or job still going: `in-progress`. A failed, cancelled or
+  skipped job, or one missing from a finished run: `needs-attention`.
+- The CI cache key (`ci-<head>`) gets a `-full-<request time>` suffix once the head has a runner request, so the usual
+  CI read after 8/8 is a fresh `gh pr checks` and not the light-run answer.
 
 ### Before the runner pushes a new head
 
@@ -152,6 +178,10 @@ With `--write` it also writes `reports/<date>/ci-load.md`. Queued runs are not v
 - The fake-gh probes check what the runner sends. They do not check how GitHub reacts: the trunk-mode event order
   (`ready_for_review` then a label-only run), the concurrency groups, and `gh pr checks` showing the `workflow` field
   come from the BLOOM patches and gh's documentation, not from a live run.
+- The shape `ci_full_run_state` relies on comes from the BLOOM patches and the #124 review, not from a live run read by
+  the runner: a light run's idle legs list their steps as `skipped`, and `gh run view --json jobs` shows the steps of a
+  queued or finished job. If a real full job showed no succeeded step of its own, the PR would wait at `in-progress`
+  (fails closed) until T3 looks.
 - Mode detection is by string (`full-ci` or `ready-to-merge` in main's `ci.yml`). A ci.yml that names either string for
   another reason would switch the mode.
 - `bqueue ci-load` decides "full run" from job names and counts, and only within the runs that `--limit` reads.

@@ -2072,7 +2072,7 @@ def ci_unexpected_failures(id, url, head):
     plain job failure (state FAILURE) that names it; a job with no gate name, a cancel, a timeout or a runner error is never waived."""
     if not head: return None   # queue-23: no head to read CI on is inconclusive, never green
     waived = owner_waived_gates(id)
-    key = f"ci-{head[:12]}" + waiver_tag(waived)
+    key = f"ci-{head[:12]}" + waiver_tag(waived) + ci_full_tag(id, head)   # queue-30 t252 M1: a light-run answer never stands for the full run
     cached = sget(id, key)
     if cached is not None: return [x for x in cached.split("|") if x]
     r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link,state"], timeout=60)
@@ -2515,9 +2515,7 @@ def sync_merge_label(id, want=None):
             sset(id, "attention-reason", head); sset(id, "note", f"new commits since the review or approval (was {seen[:8]}, now {head[:8]}): needs a fresh review before merge")
             try: os.remove(os.path.join(sdir(id), "attention-commented"))
             except Exception: pass
-    if want == "ready-to-merge" and head and policy:
-        # queue-30: MAIN-RED, the full-CI request (once per reviewed head) and the plan-A job rule, before the usual CI read
-        pwant, pnote = ci_policy_gate(id, row, url, head, have)
+    def _policy_note(pwant, pnote):
         if pnote and sget(id, "note") != pnote:
             if sget(id, "note") != sget(id, "ci-policy-note"): sset(id, "note-before-ci-policy", sget(id, "note") or "")
             sset(id, "note", pnote); sset(id, "ci-policy-note", pnote)
@@ -2527,6 +2525,10 @@ def sync_merge_label(id, want=None):
                 except Exception: pass
         elif not pnote and pwant == "ready-to-merge" and sget(id, "ci-policy-note") and sget(id, "note") == sget(id, "ci-policy-note"):
             sset(id, "note", sget(id, "note-before-ci-policy") or ""); sdel(id, "ci-policy-note"); sdel(id, "note-before-ci-policy")   # its own hold note goes
+    if want == "ready-to-merge" and head and policy:
+        # queue-30: MAIN-RED, the full-CI request (once per reviewed head) and the plan-A job rule, before the usual CI read
+        pwant, pnote = ci_policy_gate(id, row, url, head, have)
+        _policy_note(pwant, pnote)
         want = pwant
     if want == "ready-to-merge":
         # queue-23 (owner t183u, 10 Dec 2026; bark-recon #67 was merged on this label while its gates jobs had failed at its head): CI on the
@@ -2544,18 +2546,24 @@ def sync_merge_label(id, want=None):
                 sset(id, "note", f"{why}: {'; '.join(bad)[:200]}")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # non-owner items: bound only when the green label is really given
-    trunk_asked = bool(policy and head and sget(id, "ci-full-sha") == head and ci_mode(row["repo"]) == "trunk")
-    if want == "ready-to-merge" and policy and head and not trunk_asked and ci_mode(row["repo"]) == "trunk":
-        # queue-30 (t240 trunk mode): this label step is the full-CI request. Out of draft first, then the label: both "leaves draft"
-        # and "ready-to-merge added to a draft" start a full run, so this order starts exactly one (the label on a PR out of draft
-        # is a label-only run); in the other order the second run would replace the first.
+    trunk = bool(policy and head) and ci_mode(row["repo"]) == "trunk"
+    trunk_asked = trunk and sget(id, "ci-full-sha") == head
+    if want == "ready-to-merge" and trunk and not trunk_asked:
+        # queue-30 (t240 trunk mode): this label step is the full-CI request. Out of draft only (t252 H1): leaving draft starts the
+        # one full run; "ready-to-merge added to a draft" would start a second in the same group and cancel the first (t239).
+        # t252 M1: the CI just read was the light run, so the label is not green yet: it stays in-progress until the run that
+        # leaving draft started is 8/8 (ci_policy_gate -> ci_full_run_state). The later label on a PR out of draft is label-only.
+        at = ci_request_time()
         if info.get("isDraft"):
             r = sh(["gh", "pr", "ready", url], timeout=60)
             if r.returncode != 0: log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}"); return None
             info["isDraft"] = False; log(f"{id}: PR marked ready for review {url} (trunk mode: this starts the one full CI run of {head[:8]})")
-        sset(id, "ci-full-sha", head); trunk_asked = True
+        else: at = "any"   # out of draft already (by hand): a non-draft head always ran full, so any CI run on it counts
+        sset(id, "ci-full-sha", head); sset(id, "ci-full-at", at); trunk_asked = True
         log(f"{id}: full CI requested on {url} head {head[:8]} by the ready-to-merge step (trunk mode; reviews clean on this head; queue-30)")
+        want = "in-progress"
+        _policy_note(want, f"full CI requested at {head[:8]} (out of draft); ready-to-merge waits for 8/8 from that run (t252 M1)")
+    if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # non-owner items: bound only when the green label is really given
     cmd = ["gh", "pr", "edit", url]
     if want not in have: cmd += ["--add-label", want]
     for other in MERGE_LABELS:
@@ -2655,9 +2663,10 @@ def full_ci_item(id, it, head):
     if files is None: return True
     return any(file_in_area(f, p) for f in files for p in paths)
 def ci_jobs_state(url, names):
-    """The named jobs of the CI workflow (settings.ci_workflow_name, default CI) on the PR head: "pass" when each has a passing
-    check, "pending" while one is queued or running or has not reported (a light run's skipped twin does not count), a list of
-    the names that failed or were cancelled, or None on a gh error."""
+    """The named jobs of the CI workflow (settings.ci_workflow_name, default CI) on the PR head, from gh pr checks: "pass" when
+    each has a passing check, "pending" while one is queued or running or has not reported, a list of the names that failed or
+    were cancelled, or None on a gh error. Only for the light jobs (build (22), gates (22)), which really run in a light run:
+    gh pr checks cannot tell a light run's step-skipped "success" from a real one, so 8/8 is read with ci_full_run_state."""
     r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,state,link,workflow"], timeout=60)
     if r.returncode not in (0, 8): return None
     try: checks = json.loads(r.stdout or "[]")
@@ -2669,6 +2678,74 @@ def ci_jobs_state(url, names):
         elif b & {"fail", "cancel"}: bad.append(n)
         elif "pass" not in b: pending = True
     return bad or ("pending" if pending else "pass")
+CI_SETUP_STEPS = ("Set up job", "Complete job")
+CI_REQUEST_SLACK_S = 60   # clock skew allowance: the light run of the head was created long before (it had finished)
+def ci_request_time():
+    """The time recorded with a full-CI request (state/<id>/ci-full-at, UTC), a little before the gh call that makes it."""
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=CI_REQUEST_SLACK_S)).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _ci_ts(s):
+    try: return datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except Exception: return None
+def ci_full_tag(id, head):
+    """t252 M1: the part of the CI cache key that ties a cached answer to the full-CI request of this head ("" before any request,
+    and in manual mode). An answer cached from the light run before the request is never read after it."""
+    at = sget(id, "ci-full-at") if sget(id, "ci-full-sha") == head else None
+    return "" if at is None else "-full-" + (re.sub(r"\D", "", at)[:14] or "any")
+def ci_job_really_ran(j):
+    """A light run's six idle legs skip every step and still report success under the real job names (BLOOM docs/ci.md; t252
+    M1). A job counts as run only when one of its own steps (not GitHub's "Set up job", "Complete job" or a "Post ..." step)
+    succeeded. Fails closed: a job with no step list does not count."""
+    return any(s.get("conclusion") == "success" and s.get("name") not in CI_SETUP_STEPS and not str(s.get("name", "")).startswith("Post ")
+               for s in j.get("steps") or [])
+def ci_full_run_state(id, url, head, names=None):
+    """t252 M1: the named jobs (default the 8 of CI_FULL_JOBS) of the full CI run the runner requested at `head`, read from the
+    run itself (gh run list --commit, then gh run view --json jobs), never from gh pr checks (one check per name, and a light
+    run's idle legs report success under the same names) and never from the light-run answer cached before the request.
+    The run: the newest CI run on `head` created at or after state/<id>/ci-full-at (the request time; "any" = every run on the
+    head, used when the head was out of draft already and so ran full) whose jobs carry the names; label-only runs (bare job
+    names, all skipped) do not count. "pass" when each job succeeded and really ran (ci_job_really_ran); "pending" while there
+    is no such run yet (the window right after the request), it or a job is still going, or a job is only a light run's idle
+    leg; a list of the names that failed, were cancelled or skipped, or are missing from the finished run; None on a gh error."""
+    names = names or CI_FULL_JOBS
+    m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/\d+", url or "")
+    if not m or not head: return None
+    slug, wf = m.group(1), SETTINGS.get("ci_workflow_name", "CI")
+    at = sget(id, "ci-full-at") or ""; since = None if at in ("", "any") else _ci_ts(at)
+    if at not in ("", "any") and since is None: return None
+    r = sh(["gh", "run", "list", "-R", slug, "--commit", head, "--limit", "50", "--json", "databaseId,createdAt,status,conclusion,workflowName,headSha,event"], timeout=60)
+    if r.returncode != 0: return None
+    try: runs = json.loads(r.stdout or "[]")
+    except Exception: return None
+    runs = [x for x in runs if x.get("workflowName") == wf and x.get("headSha", head) == head and x.get("conclusion") != "skipped"
+            and (since is None or (_ci_ts(x.get("createdAt")) or 0) >= since)]
+    runs.sort(key=lambda x: _ci_ts(x.get("createdAt")) or 0, reverse=True)
+    for x in runs[:6]:
+        v = sh(["gh", "run", "view", str(x.get("databaseId")), "-R", slug, "--json", "jobs,status,conclusion"], timeout=60)
+        if v.returncode != 0: return None
+        try: jobs = json.loads(v.stdout or "{}").get("jobs") or []
+        except Exception: return None
+        if not any(j.get("name") in names for j in jobs): continue   # a label-only run, or a queued run with no jobs yet
+        done = (x.get("status") or "") not in CI_RUNNING
+        bad, pending = [], False
+        for n in names:
+            js = [j for j in jobs if j.get("name") == n]
+            if not js:
+                if done: bad.append(f"{n} (not in run {x.get('databaseId')})")
+                else: pending = True
+                continue
+            j = js[-1]
+            if j.get("status") != "completed": pending = True
+            elif j.get("conclusion") == "success":
+                if not ci_job_really_ran(j): pending = True   # a light run's idle leg: the full run is still to come
+            else: bad.append(n)
+        return bad or ("pending" if pending else "pass")
+    return "pending"
+def ci_full_gate(id, url, head, why):
+    """ready-to-merge only at 8/8 of the requested full run (ci_full_run_state); in-progress while it is pending."""
+    st = ci_full_run_state(id, url, head)
+    if st == "pass": return "ready-to-merge", None
+    if isinstance(st, list): return "needs-attention", f"full CI on {head[:8]} is not 8/8: {', '.join(st)} failed or cancelled ({why})"
+    return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started ({why}, t252 M1)"
 def main_red(): return os.path.exists(MAIN_RED_FILE)
 _MAIN_RED = {"logged": 0.0}
 def main_red_note_sync(id):
@@ -2688,11 +2765,14 @@ def ci_policy_gate(id, it, url, head, have):
     mode = ci_mode(it["repo"]); done = sget(id, "ci-full-sha") == head
     if mode == "manual":
         if not done and ci_request_ok(id, head):
-            sset(id, "ci-full-sha", head); sset(id, "ci-full-needed", head)
+            sset(id, "ci-full-sha", head); sset(id, "ci-full-needed", head); sdel(id, "ci-full-at")   # no runner request: no full-run read
             log(f"{id}: full CI needed on {url} head {head[:8]} (reviews clean on this head); T3: dispatch ci.yml once by hand (state/{id}/ci-full-needed; queue-30, no runner dispatch)")
         return "ready-to-merge", None
-    if mode == "trunk":   # the label step below is the request (sync_merge_label records ci-full-sha and undrafts first)
-        if not done and not ci_request_ok(id, head): return "in-progress", f"full CI not requested: the reviews are not clean on head {head[:8]} or a fix round is pending (queue-30)"
+    if mode == "trunk":
+        # before the request: the light CI read decides, then the label step makes the request (out of draft) and holds in-progress;
+        # after it: 8/8 from the run that leaving draft started (t252 M1), never the light-run answer
+        if done: return ci_full_gate(id, url, head, "trunk mode")
+        if not ci_request_ok(id, head): return "in-progress", f"full CI not requested: the reviews are not clean on head {head[:8]} or a fix round is pending (queue-30)"
         return "ready-to-merge", None
     # plan-a
     if not full_ci_item(id, it, head):
@@ -2706,17 +2786,18 @@ def ci_policy_gate(id, it, url, head, have):
         light = ci_unexpected_failures(id, url, head)
         if light is None: return "in-progress", None   # the light run on this head is still going: never replace a run in progress (t239)
         if light: return "ready-to-merge", None          # red light run: the usual CI read marks it needs-attention; no full run for it
+        at = ci_request_time()
         r = sh(["gh", "pr", "edit", url, "--add-label", "full-ci"], timeout=60)
         if r.returncode != 0: log(f"{id}: full-ci label failed on {url}: {r.stderr.strip()[:200]}"); return "in-progress", None
-        sset(id, "ci-full-sha", head)
+        sset(id, "ci-full-sha", head); sset(id, "ci-full-at", at)
         log(f"{id}: full-ci label added on {url} at head {head[:8]} (money, protected or gate PR, reviews clean on this head); ready-to-merge waits for 8/8 (t247)")
-        return "in-progress", f"full-ci requested at {head[:8]}; waits for 8/8 (t247)"
-    if not done:   # the label came from an earlier head: the push of this head already ran the full layout; nothing to request
-        sset(id, "ci-full-sha", head); log(f"{id}: {url} carries full-ci from an earlier head; the full run of {head[:8]} needs no new request (queue-30)")
-    st = ci_jobs_state(url, CI_FULL_JOBS)
-    if st == "pass": return "ready-to-merge", None
-    if isinstance(st, list): return "needs-attention", f"full CI on {head[:8]} is not 8/8: {', '.join(st)} failed or cancelled (t247)"
-    return "in-progress", None
+        return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started (t247, t252 M1)"
+    if not done:
+        # the label came from an earlier head: the push of this head already ran the full layout; nothing to request. Any CI run on
+        # the head counts: ci_full_run_state takes the newest whose jobs really ran, so a light run's idle legs never count
+        sset(id, "ci-full-sha", head); sset(id, "ci-full-at", "any")
+        log(f"{id}: {url} carries full-ci from an earlier head; the full run of {head[:8]} needs no new request (queue-30)")
+    return ci_full_gate(id, url, head, "t247")
 def ci_withdraw_before_push(id, it):
     """Before the runner pushes a new head to a PR that carries a full-CI request, the request is withdrawn first, so the push runs
     the light layout and the new head gets its own request once its reviews are clean (one full run per reviewed head):

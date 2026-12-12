@@ -4,9 +4,12 @@ A scratch BQ_HOME with a BLOOM repo row; every gh call goes to a fake gh (FakeGH
 draft state; git runs for real in throwaway repos. Probes:
  (1) full CI is requested only when every review is clean on the exact PR head and no fix round is pending, once per head
      (state/<id>/ci-full-sha); manual mode writes state/<id>/ci-full-needed and one log line, and never dispatches;
- (2) trunk mode: the ready-to-merge step is the request (out of draft first, then the label: one full run), never back to draft
-     at a requested head, and the request is withdrawn before the runner pushes a new head; plan A (t247): a money or protected
-     PR gets full-ci once per head and needs 8/8, an ordinary PR needs build (22) + gates (22); the full-ci label is in the table;
+ (2) trunk mode: the ready-to-merge step is the request (out of draft only, never the label on a draft: one full run, t252 H1),
+     never back to draft at a requested head, and the request is withdrawn before the runner pushes a new head; plan A (t247): a
+     money or protected PR gets full-ci once per head and needs 8/8, an ordinary PR needs build (22) + gates (22); the full-ci
+     label is in the table; t252 M1, with the real ci_unexpected_failures: 8/8 is read only from the run the request started
+     (created after it, jobs that really ran), never from the light-run answer cached before it nor from the light run's idle
+     legs that report success under the real names;
  (3) failed jobs are re-run only for a run on the current PR head, at most once per run, never for a superseded head;
  (4) a fix round batches every finding of every reviewer in one prompt; a push that only merges main waits while a full run is in
      progress on the head, unless the PR is DIRTY;
@@ -47,7 +50,7 @@ class FakeGH:
     """gh for one PR: labels and draft state change with `gh pr edit` / `gh pr ready`; checks, run heads and runs are set per probe."""
     def __init__(s, head=H1, labels=(), draft=True, checks=(), merge_state="CLEAN"):
         s.head, s.labels, s.draft, s.checks, s.merge_state = head, set(labels), draft, list(checks), merge_state
-        s.calls, s.run_heads, s.runs, s.files = [], {}, [], []
+        s.calls, s.run_heads, s.runs, s.files, s.run_jobs = [], {}, [], [], {}
     def __call__(s, cmd, cwd=None, env=None, timeout=300, input=None):
         cmd = [str(c) for c in cmd]
         if cmd[0] != "gh": return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
@@ -64,7 +67,7 @@ class FakeGH:
         if a == ["pr", "checks"]:
             rc = 8 if any(c.get("bucket") in ("pending", "fail", "cancel") for c in s.checks) else 0
             return R(rc, json.dumps(s.checks))
-        if a == ["run", "view"]: return R(0, json.dumps({"headSha": s.run_heads.get(cmd[3], ""), "status": "completed"}))
+        if a == ["run", "view"]: return R(0, json.dumps({"headSha": s.run_heads.get(cmd[3], ""), "status": "completed", "jobs": s.run_jobs.get(cmd[3], [])}))
         if a == ["run", "list"]: return R(0, json.dumps(s.runs))
         if a == ["pr", "diff"]: return R(0, "\n".join(s.files))
         return R(0)
@@ -98,8 +101,20 @@ def sync(id, gh):
     try: return bq.sync_merge_label(id)
     finally: bq.sh = _real["sh"]
 def ck(name, bucket, wf="CI"): return {"name": name, "bucket": bucket, "workflow": wf, "link": "", "state": ""}
-LIGHT_PASS = [ck("build (22)", "pass"), ck("gates (22)", "pass")] + [ck(n, "skipping") for n in bq.CI_FULL_JOBS if n not in bq.CI_LIGHT_JOBS]
+LIGHT_PASS = [ck(n, "pass") for n in bq.CI_FULL_JOBS]   # BLOOM: a light run's six idle legs skip every step and report success
 FULL_PASS = [ck(n, "pass") for n in bq.CI_FULL_JOBS]
+def at(sec): return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+RAN = [{"name": "Set up job", "conclusion": "success"}, {"name": "Run", "conclusion": "success"}, {"name": "Complete job", "conclusion": "success"}]
+IDLE = [{"name": "Set up job", "conclusion": "success"}, {"name": "Run", "conclusion": "skipped"}, {"name": "Complete job", "conclusion": "success"}]
+def job(n, concl="success", status="completed", ran=True):
+    return {"name": n, "status": status, "conclusion": concl if status == "completed" else "", "steps": RAN if ran else IDLE}
+LIGHT_JOBS = [job(n, ran=n in bq.CI_LIGHT_JOBS) for n in bq.CI_FULL_JOBS]
+FULL_JOBS = [job(n) for n in bq.CI_FULL_JOBS]
+def run(rid, created, status="completed", concl="success", head=H1):
+    return {"databaseId": rid, "createdAt": at(created), "status": status, "conclusion": concl, "workflowName": "CI", "headSha": head, "event": "pull_request"}
+def runs_on(gh, *pairs): gh.runs = [r for r, _ in pairs]; gh.run_jobs = {str(r["databaseId"]): j for r, j in pairs}; return gh
+LIGHT_RUN = (run(101, -3600), LIGHT_JOBS)   # the push of the head, long before any request
+LABEL_ONLY = (run(109, 30, concl="skipped"), [{"name": n, "status": "completed", "conclusion": "skipped", "steps": []} for n in ("build", "unit", "system", "gates")])
 
 # ---- (1) request only when clean on the exact head, no fix pending; once per head; manual mode: ci-full-needed, no dispatch ----
 YML["ci"] = ""   # main's ci.yml has neither rule: manual
@@ -125,24 +140,43 @@ check("1 manual: no workflow dispatch", not any(c[1:3] == ["workflow", "run"] fo
 gh3 = FakeGH(head=H2); bq.sset("p1", "reviewed-sha", H2); bq.sdel("p1", "ready-sha"); sync("p1", gh3)
 check("1 manual: a new reviewed head gets its own request", bq.sget("p1", "ci-full-needed") == H2)
 
-# ---- (2a) trunk mode: the ready-to-merge step is the request ----
+# ---- (2a) trunk mode: the ready-to-merge step is the request; t252 H1 order and M1 full-run read (real ci_unexpected_failures) ----
 YML["ci"] = TRUNK_YML
+bq.ci_unexpected_failures = _real["ci_unexpected_failures"]
 fresh("p2")
-gh = FakeGH(draft=True); w = sync("p2", gh)
+gh = runs_on(FakeGH(draft=True, checks=LIGHT_PASS), LIGHT_RUN); w = sync("p2", gh)
 k = gh.kinds()
-check("2 trunk: label given", w == "ready-to-merge" and "ready-to-merge" in gh.labels and not gh.draft)
-check("2 trunk: out of draft before the label (one full run)", "pr ready" in k and k.index("pr ready") < next(i for i, x in enumerate(k) if "--add-label ready-to-merge" in x))
-check("2 trunk: ci-full-sha recorded", bq.sget("p2", "ci-full-sha") == H1)
-CI[0] = None   # the full run on this head is now pending
-gh2 = FakeGH(labels=gh.labels, draft=False); w = sync("p2", gh2)
-check("2 trunk: pending full run holds the label", w == "in-progress")
+check("2 trunk: out of draft is the request", "pr ready" in k and not gh.draft and bq.sget("p2", "ci-full-sha") == H1 and bq.sget("p2", "ci-full-at"))
+check("2 trunk H1: gh pr ready before any label edit, ready-to-merge never added to a draft",
+      k.index("pr ready") < next(i for i, x in enumerate(k) if x.startswith("pr edit")) and not any("--add-label ready-to-merge" in x for x in k))
+check("2 trunk M1: the light run's green is not the label (in-progress until the full run is 8/8)",
+      w == "in-progress" and "in-progress" in gh.labels and "ready-to-merge" not in gh.labels)
+check("2 trunk M1: the light-run answer was cached before the request (the trap)", bq.sget("p2", f"ci-{H1[:12]}") == "")
+gh2 = runs_on(FakeGH(labels=gh.labels, draft=False, checks=LIGHT_PASS), LIGHT_RUN); w = sync("p2", gh2)
+check("2 trunk M1: before the full run exists, the light run's 8 'pass' checks do not count", w == "in-progress")
 check("2 trunk: never back to draft at a requested head", not any("--undo" in c for c in gh2.calls) and not gh2.draft)
-CI[0] = ["gates (24): urls"]
-gh3 = FakeGH(labels=gh2.labels, draft=False); w = sync("p2", gh3)
-check("2 trunk: red full run needs attention, still out of draft", w == "needs-attention" and not any("--undo" in c for c in gh3.calls))
-CI[0] = []
-gh4 = FakeGH(labels=gh3.labels, draft=False); w = sync("p2", gh4)
-check("2 trunk: green again: label back without a new request", w == "ready-to-merge" and not any(c[1:3] == ["pr", "ready"] for c in gh4.calls))
+gh3 = runs_on(FakeGH(labels=gh2.labels, draft=False, checks=LIGHT_PASS),
+              LIGHT_RUN, (run(102, 0, status="in_progress", concl=""), [job(n, status="in_progress") for n in bq.CI_FULL_JOBS])); w = sync("p2", gh3)
+check("2 trunk M1: pending full run holds the label", w == "in-progress" and "ready-to-merge" not in gh3.labels)
+gh4 = runs_on(FakeGH(labels=gh3.labels, draft=False, checks=LIGHT_PASS),
+              LIGHT_RUN, (run(102, 0, concl="failure"), FULL_JOBS[:-1] + [job("gates (24)", "failure")])); w = sync("p2", gh4)
+check("2 trunk M1: red full run needs attention, still out of draft", w == "needs-attention" and "gates (24)" in (bq.sget("p2", "note") or "")
+      and not any("--undo" in c for c in gh4.calls) and "ready-to-merge" not in gh4.labels)
+gh5 = runs_on(FakeGH(labels=gh4.labels, draft=False, checks=LIGHT_PASS + FULL_PASS), LIGHT_RUN, (run(102, 0), FULL_JOBS), LABEL_ONLY); w = sync("p2", gh5)
+check("2 trunk: 8/8 from the requested run: ready-to-merge, without a new request", w == "ready-to-merge" and not any(c[1:3] == ["pr", "ready"] for c in gh5.calls))
+check("2 trunk M1: CI re-read after the request, not the cached light answer", any(c[1:3] == ["pr", "checks"] for c in gh5.calls))
+check("2 trunk: the hold note goes once it is ready", "8/8" not in (bq.sget("p2", "note") or ""))
+fresh("p2c")
+gh = runs_on(FakeGH(draft=True, checks=LIGHT_PASS), LIGHT_RUN); sync("p2c", gh)
+gh2 = runs_on(FakeGH(labels=gh.labels, draft=False, checks=LIGHT_PASS), LIGHT_RUN, (run(103, 0), LIGHT_JOBS)); w = sync("p2c", gh2)
+check("2 trunk M1: a run after the request whose six legs skip every step is not 8/8", w == "in-progress")
+fresh("p2d")
+gh = runs_on(FakeGH(draft=False, checks=LIGHT_PASS), (run(104, -3600), FULL_JOBS)); w = sync("p2d", gh)
+check("2 trunk: a head out of draft already: no gh pr ready, its full run counts", w == "in-progress"
+      and not any(c[1:3] == ["pr", "ready"] for c in gh.calls) and bq.sget("p2d", "ci-full-at") == "any")
+gh2 = runs_on(FakeGH(labels=gh.labels, draft=False, checks=FULL_PASS), (run(104, -3600), FULL_JOBS)); w = sync("p2d", gh2)
+check("2 trunk: ... and goes ready-to-merge at 8/8", w == "ready-to-merge")
+bq.ci_unexpected_failures = lambda id, url, head: CI[0]
 fresh("p2b", reviewed=H2); bq.sset("p2b", "owner-approved", "owner 2026-12-12 t999: merge")
 gh = FakeGH(); w = sync("p2b", gh)
 check("2 trunk: owner approval without a clean review on the head: no request", w == "in-progress" and bq.sget("p2b", "ci-full-sha") is None and gh.draft)
@@ -162,17 +196,31 @@ check("2 plan A ordinary: build (22) + gates (22) green is enough, no full-ci", 
 gh = FakeGH(checks=[ck("build (22)", "pass"), ck("gates (22)", "fail")]); w = sync("p3", gh)
 check("2 plan A ordinary: red gates (22) needs attention", w == "needs-attention")
 fresh("p4"); MONEY[0] = True
-gh = FakeGH(checks=LIGHT_PASS); w = sync("p4", gh)
-check("2 plan A money: full-ci added once the reviews are clean", "full-ci" in gh.labels and bq.sget("p4", "ci-full-sha") == H1 and w == "in-progress")
+gh = runs_on(FakeGH(checks=LIGHT_PASS), LIGHT_RUN); w = sync("p4", gh)
+check("2 plan A money: full-ci added once the reviews are clean", "full-ci" in gh.labels and bq.sget("p4", "ci-full-sha") == H1
+      and bq.sget("p4", "ci-full-at") and w == "in-progress")
 adds = sum(1 for c in gh.calls if "--add-label" in c and c[c.index("--add-label") + 1] == "full-ci")
-gh2 = FakeGH(labels=gh.labels, checks=LIGHT_PASS + [ck("build (24)", "pending")]); w = sync("p4", gh2)
+gh2 = runs_on(FakeGH(labels=gh.labels, checks=LIGHT_PASS), LIGHT_RUN); w = sync("p4", gh2)
 check("2 plan A money: not added twice", adds == 1 and not any("full-ci" in c and "--add-label" in c for c in gh2.calls))
+check("2 plan A money M1: label added, full run not there yet: the light run's 8 'pass' do not count", w == "in-progress")
+gh2b = runs_on(FakeGH(labels=gh.labels, checks=LIGHT_PASS), LIGHT_RUN, (run(201, 0), LIGHT_JOBS)); w = sync("p4", gh2b)
+check("2 plan A money M1: idle legs (every step skipped) are not passes", w == "in-progress")
+gh2c = runs_on(FakeGH(labels=gh.labels, checks=LIGHT_PASS + FULL_PASS), LIGHT_RUN, (run(199, -1800), FULL_JOBS)); w = sync("p4", gh2c)
+check("2 plan A money M1: a run created before the request does not count, even 8/8", w == "in-progress")
+gh3 = runs_on(FakeGH(labels=gh.labels, checks=LIGHT_PASS), LIGHT_RUN,
+              (run(201, 0, status="in_progress", concl=""), FULL_JOBS[:-1] + [job("gates (24)", status="in_progress")])); w = sync("p4", gh3)
 check("2 plan A money: 7/8 is not ready", w == "in-progress")
-gh3 = FakeGH(labels=gh.labels, checks=FULL_PASS[:-1] + [ck("gates (24)", "fail")]); w = sync("p4", gh3)
+gh4 = runs_on(FakeGH(labels=gh.labels, checks=LIGHT_PASS), LIGHT_RUN, (run(201, 0, concl="failure"), FULL_JOBS[:-1] + [job("gates (24)", "failure")])); w = sync("p4", gh4)
 check("2 plan A money: a red job of the 8 needs attention", w == "needs-attention")
-gh4 = FakeGH(labels=gh.labels, checks=LIGHT_PASS + FULL_PASS); w = sync("p4", gh4)
-check("2 plan A money: 8/8 goes ready-to-merge", w == "ready-to-merge")
+gh5 = runs_on(FakeGH(labels=gh.labels, checks=LIGHT_PASS + FULL_PASS), LIGHT_RUN, (run(201, 0), FULL_JOBS), LABEL_ONLY); w = sync("p4", gh5)
+check("2 plan A money: 8/8 from the requested run goes ready-to-merge (a later label-only run is ignored)", w == "ready-to-merge")
 check("2 plan A money: the hold note goes once it is ready", "8/8" not in (bq.sget("p4", "note") or ""))
+fresh("p4g")   # full-ci kept from an earlier head (a push by someone else): no new request; the newest run whose jobs ran counts
+gh = runs_on(FakeGH(labels={"full-ci"}, checks=LIGHT_PASS), LIGHT_RUN); w = sync("p4g", gh)
+check("2 plan A money: label from an earlier head, only a light run: not 8/8", w == "in-progress" and bq.sget("p4g", "ci-full-at") == "any"
+      and not any("--add-label" in c and "full-ci" in c for c in gh.calls))
+gh = runs_on(FakeGH(labels={"full-ci"}, checks=LIGHT_PASS + FULL_PASS), LIGHT_RUN, (run(205, -60), FULL_JOBS)); w = sync("p4g", gh)
+check("2 plan A money: label from an earlier head, its full run 8/8: ready-to-merge", w == "ready-to-merge")
 fresh("p4b", fix_pending=True)
 gh = FakeGH(checks=LIGHT_PASS); w = sync("p4b", gh)
 check("2 plan A money: no full-ci while a fix round is pending", "full-ci" not in gh.labels and w == "in-progress")
@@ -310,7 +358,7 @@ os.remove(bq.MAIN_RED_FILE)
 YML["ci"] = PLANA_YML
 gh3 = FakeGH(labels=gh.labels, checks=LIGHT_PASS); w = sync("p9", gh3)
 check("t248 label path resumes by itself when the file is gone", "full-ci" in gh3.labels and (bq.sget("p9", "note") or "") != bq.MAIN_RED_NOTE)
-gh4 = FakeGH(labels=gh3.labels, checks=LIGHT_PASS + FULL_PASS); w = sync("p9", gh4)
+gh4 = runs_on(FakeGH(labels=gh3.labels, checks=LIGHT_PASS + FULL_PASS), LIGHT_RUN, (run(301, 0), FULL_JOBS)); w = sync("p9", gh4)
 check("t248 ready-to-merge comes back by itself", w == "ready-to-merge")
 bq.render_status([], "", {}, (0, 10, 0, 10))
 check("t248 no P0 line when main is green", "P0: main red" not in open(bq.P("STATUS.md")).read())
