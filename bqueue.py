@@ -34,6 +34,10 @@ DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds":
             "rate_limit_max_retries": 8, "agent_timeout_min": 300,
             "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0,
             "fan_in_alert": 5, "fan_in_alert_minutes": 60, "fan_in_show": 5, "max_chain": 4,   # queue-26 (owner t193u, 10 Dec 2026)
+            # queue-29 (T3 t242/t246, Charlie 12 Dec 03:09/03:40): planning gate. plan_max_fan_in = N of `bqueue plan-check`;
+            # dir_area_reasons = {item id glob: {directory area: reason}}; merge_first_min = queued items a PR must hold before
+            # its review/fix work goes ahead of new implementation; plan_gate_add = "warn" or "refuse" (see cmd_add).
+            "plan_max_fan_in": 3, "dir_area_reasons": {}, "merge_first_min": 2, "plan_check_minutes": 60, "plan_gate_add": "warn",
             "log_rotate_mb": 20, "log_keep": 5,   # queue-09: logs/runner.log rotates at 20 MB, 5 old files kept
             "worktree_keep": [],   # queue-09: item-id globs whose worktrees prune_worktrees never removes ("*" = none removed)
             "bloom_imported": False}   # true once bark-recon is imported into BLOOM main: BLOOM rows then need gate-11 subjects (import-04 F2)
@@ -3004,6 +3008,190 @@ def chain_warnings(rows):
                        "(areas that do not overlap, no depends)")
     return out
 
+# ---------- planning gate (queue-29, T3 t242 + t246, Charlie 12 Dec 2026 03:09 / 03:40) ----------
+# Lanes idled because one PR held many others (a hub) and items overlapped: 36 BLOOM items declared protected-changes.md, six
+# bark-queue items HOWTO.md and tests/, 49 areas were whole directories. `bqueue plan-check` turns the queue-26 fan-in count into
+# a gate. Violations: (a) a blocker holds more than N queued items (fan_in, unchanged); (b) two runnable items of one repo whose
+# areas overlap while neither depends on the other; (c) a whole-directory area with no reason in settings dir_area_reasons;
+# (d) a depends edge that the prompt or title says exists only because of a shared append-only file (t246). The check only
+# reads: it changes no scheduling rule and never the model column. docs/planning-rules.md has the rules.
+PLAN_SHARED_RE = re.compile(r"protected-changes|HOWTO\.md|howto\.d|\bledgers?\b|package-index|\bindex(?:\.md| file| page| table)\b|"
+                            r"append[- ]only|\bappends? (?:\w+ )?to\b|\bshared (?:\w+ )?(?:file|log|register|ledger|index|document)s?\b", re.I)
+PLAN_ONLY_RE = re.compile(r"\bonly (?:because|for|to|so)\b|\bexists? only\b|\bsolely\b|\bpurely\b|\bjust because\b|\bone[\s-]at[\s-]a[\s-]time\b", re.I)
+PLAN_CODE_RE = re.compile(r"\b(?:owns?|owned|imports?|exports?|builds? on|extends|calls|API|schema)\b")
+PLAN_THIS_DEP_RE = re.compile(r"\b(?:this|that|the (?:first|second|third|last|other)) (?:dependency|depends|edge)\b", re.I)
+def plan_max_fan_in(): return int(SETTINGS.get("plan_max_fan_in", 3))
+def live_running(items):
+    """Items a runner works on now (a status that is not terminal); `bqueue plan-check` and `bqueue add` run outside the loop."""
+    return {x["id"]: x for x in items if status(x["id"]) and status(x["id"]) not in TERMINAL}
+def dir_area_reason(id, area):
+    """The reason settings dir_area_reasons gives for a whole-directory area of item id ({item id glob: {path: reason}}), or None."""
+    cfg = SETTINGS.get("dir_area_reasons") or {}
+    if not isinstance(cfg, dict): return None
+    for pat, paths in sorted(cfg.items()):
+        if not isinstance(paths, dict) or not fnmatch.fnmatch(id, pat): continue
+        why = paths.get(area, paths.get(area.rstrip("/")))
+        if isinstance(why, str) and why.strip(): return why.strip()
+    return None
+def prompt_of(it):
+    p = os.path.join(PROMPTS, it.get("prompt_file") or "")
+    return p if os.path.isfile(p) else None
+PLAN_ID_TOKEN_RE = re.compile(r"(?<![\w./-])[a-z0-9]+(?:-[a-z0-9]+)+(?![\w-])")
+def shared_file_depends(it, deps, prompt_path=None, ids=()):
+    """t246: {dep id: (where, line no, line)} for the depends edges of it that its title or prompt justifies only by a shared
+    append-only file (protected-changes.md, HOWTO.md, a ledger or index). A line counts for a dependency when the text after the
+    dependency's id, up to the next item id named on the line (a dependency or any id in `ids`: a removed dependency's reason
+    must not spill onto the one before it), names a shared file and says "only because", "only for", "one at a time" or the
+    like, and gives no code reason (owns, imports, builds on, API, schema). A line that names no item counts for the last
+    dependency named in the same paragraph when it says "this dependency" or "the second dependency"."""
+    deps = [d for d in deps if d]
+    if not deps: return {}
+    known = set(ids) | set(deps)
+    lines = [("title", 0, it.get("title") or "")]
+    path = prompt_path if prompt_path is not None else prompt_of(it)
+    if path:
+        try: lines += [(path, n, l) for n, l in enumerate(open(path, encoding="utf-8", errors="replace").read().splitlines(), 1)]
+        except OSError: pass
+    out, last = {}, None
+    for where, n, line in lines:
+        if where == "title" or not line.strip(): last = None
+        if not line.strip(): continue
+        hits = [(m.start(), m.group(0)) for m in PLAN_ID_TOKEN_RE.finditer(line) if m.group(0) in known]
+        segs = [(d, line[p + len(d):(hits[k + 1][0] if k + 1 < len(hits) else len(line))]) for k, (p, d) in enumerate(hits) if d in deps]
+        if not hits and last and PLAN_THIS_DEP_RE.search(line): segs = [(last, line)]
+        for d, seg in segs:
+            if d not in out and PLAN_SHARED_RE.search(seg) and PLAN_ONLY_RE.search(seg) and not PLAN_CODE_RE.search(seg):
+                out[d] = (where, n, line.strip())
+        if hits: last = hits[-1][1] if hits[-1][1] in deps else None
+    return out
+def plan_snapshot_hubs(repos, n):
+    """For repos whose open-PR list is unknown here (gh failed, or --offline): the PR blockers of the runner's last count
+    (state/fan-in.json) that held more than n items, as [(key, ids, note)]."""
+    try: snap = json.load(open(P("state", FAN_IN_FILE)))
+    except Exception: return []
+    at = datetime.datetime.fromtimestamp(snap["updated"]).astimezone().strftime("%d %b %H:%M") if snap.get("updated") else "?"
+    slugs = [REPOS[r]["slug"] for r in repos if r in REPOS]
+    return [(k, list(v.get("items") or []), f"runner count of {at}") for k, v in sorted((snap.get("blockers") or {}).items())
+            if any(f"/{s}/pull/" in k for s in slugs) and len(v.get("items") or []) > n]
+def plan_check(items, running, prs_by_repo, n=None, fan=None, ctx=None, prompt_path=None, focus=None):
+    """The planning gate (queue-29). Returns {n, hubs: [(key, ids, note)], overlaps: [(a, b, area_a, area_b)], dirs: [(id, area)],
+    chains: [(id, dep, where, line_no, line)], unknown: [repos], queued, runnable}. fan defaults to fan_in(items, running,
+    prs_by_repo) (the loop passes its own count). A repo whose list is None adds no PR overlaps (and is listed in unknown).
+    focus (a set of ids, `bqueue add`): keep only the violations that involve one of them."""
+    n = plan_max_fan_in() if n is None else int(n)
+    ctx = ctx or fan_ctx(items, prs_by_repo)
+    fan = fan_in(items, running, prs_by_repo, ctx) if fan is None else fan
+    pp = prompt_path or prompt_of
+    queued = [x for x in items if x["id"] not in running and status(x["id"]) is None]
+    unknown = sorted(r for r, v in prs_by_repo.items() if v is None)
+    hubs = [(k, list(v), "") for k, v in sorted(fan.items(), key=lambda kv: (-len(kv[1]), kv[0])) if len(v) > n]
+    seen = {k for k, _v, _w in hubs}
+    hubs += [h for h in plan_snapshot_hubs(unknown, n) if h[0] not in seen]
+    code = [x for x in queued if kind_of(x) != "research" and x["repo"] in REPOS]
+    runnable = [x for x in code if not any(True for _ in dep_blocks(x))]
+    overlaps = []
+    for i, a in enumerate(runnable):
+        for b in runnable[i + 1:]:
+            if a["repo"] != b["repo"] or b["id"] in deps_of(a) or a["id"] in deps_of(b): continue
+            ov = any_overlap(areas_of(a), areas_of(b))
+            if ov: overlaps.append((a["id"], b["id"], ov[0][0], ov[0][1]))
+    dirs = [(x["id"], ar) for x in code for ar in areas_of(x) if ar.endswith("/") and not dir_area_reason(x["id"], ar)]
+    chains, ids = [], {x["id"] for x in items} | {x["id"] for x in parse_tsv(HELD_TSV)}
+    for x in queued:
+        open_deps = [d for d, _k, _w in dep_blocks(x)]
+        for d, (where, ln, line) in sorted(shared_file_depends(x, open_deps, pp(x), ids).items()):
+            chains.append((x["id"], d, relhome(where) if where != "title" else "title", ln, line))
+    if focus is not None:
+        f = set(focus)
+        hubs = [h for h in hubs if h[0][5:] in f and h[0].startswith("item:") or f & set(h[1])]
+        overlaps = [o for o in overlaps if o[0] in f or o[1] in f]
+        dirs = [d for d in dirs if d[0] in f]
+        chains = [c for c in chains if c[0] in f]
+    return {"n": n, "hubs": hubs, "overlaps": overlaps, "dirs": dirs, "chains": chains, "unknown": unknown,
+            "queued": len(queued), "runnable": len(runnable)}
+def plan_total(r): return len(r["hubs"]) + len(r["overlaps"]) + len(r["dirs"]) + len(r["chains"])
+def plan_counts(r):
+    return (f"{len(r['hubs'])} blocker(s) holding more than {r['n']}, {len(r['overlaps'])} runnable overlap pair(s), "
+            f"{len(r['dirs'])} directory area(s) without a reason, {len(r['chains'])} depends edge(s) with no code reason")
+def plan_table(r):
+    """The plan-check table: blockers (count, held ids), overlapping runnable pairs (shared path), directory areas without a
+    reason, depends edges justified only by a shared file (with the prompt line)."""
+    L = [f"plan-check: N={r['n']}; {r['queued']} queued, {r['runnable']} runnable"]
+    if r["unknown"]:
+        L.append(f"note: open-PR list unknown for {', '.join(r['unknown'])}: PR overlaps there are not counted live; PR blockers "
+                 "from the runner's last count (state/fan-in.json) are listed instead")
+    L += ["", f"## a. blockers holding more than {r['n']} queued items: {len(r['hubs'])}"]
+    if r["hubs"]: L.append("blocker\tcount\theld")
+    for k, ids, note in r["hubs"]:
+        L.append(f"{blocker_label(k)}\t{len(ids)}\t{', '.join(ids)}" + (f"\t({note})" if note else ""))
+    L += ["", f"## b. runnable items whose areas overlap (same repo, neither depends on the other): {len(r['overlaps'])}"]
+    if r["overlaps"]: L.append("item\titem\tshared path")
+    for a, b, x, y in r["overlaps"]: L.append(f"{a}\t{b}\t{x if x == y else x + ' / ' + y}")
+    L += ["", f"## c. whole-directory areas without a reason in settings dir_area_reasons: {len(r['dirs'])}"]
+    for id, ar in r["dirs"]: L.append(f"{id}\t{ar}")
+    L += ["", f"## d. depends edges with no code reason (only a shared file, t246): {len(r['chains'])}"]
+    for id, d, where, ln, line in r["chains"]: L.append(f"{id} -> {d}\t{where}" + (f":{ln}" if ln else "") + f"\t{line[:300]}")
+    L += ["", f"summary: {plan_counts(r)}; {plan_total(r)} violation(s)"]
+    return "\n".join(L)
+def plan_json(r):
+    return {"n": r["n"], "queued": r["queued"], "runnable": r["runnable"], "unknown_repos": r["unknown"], "violations": plan_total(r),
+            "hubs": [{"blocker": k, "label": blocker_label(k), "count": len(ids), "held": ids, "note": note} for k, ids, note in r["hubs"]],
+            "overlaps": [{"a": a, "b": b, "area_a": x, "area_b": y} for a, b, x, y in r["overlaps"]],
+            "dirs": [{"id": i, "area": ar} for i, ar in r["dirs"]],
+            "chains": [{"id": i, "depends": d, "where": w, "line_no": ln, "line": line} for i, d, w, ln, line in r["chains"]]}
+def plan_prs(items, offline=False, repos=None):
+    """Open-PR lists for plan-check: the repos of queued items (or `repos`). offline: none read (all unknown), and no gh call is
+    made for merge states either (the gh budget is set to 0, so an unread merge counts as not merged, as in the loop)."""
+    repos = sorted(repos if repos is not None else {x["repo"] for x in items if status(x["id"]) is None and x["repo"] in REPOS})
+    if offline:
+        _gh_budget["left"] = 0
+        return {r: None for r in repos}
+    return {r: open_prs(r) for r in repos}
+def cmd_plan_check(a):
+    """`bqueue plan-check [--n N] [--json] [--offline]`: read-only. Exit 1 with violations, 2 when none were found but a PR list
+    was unknown (the check is incomplete), else 0."""
+    items = parse_tsv(QUEUE_TSV)
+    r = plan_check(items, live_running(items), plan_prs(items, offline=a.offline), n=a.n)
+    print(json.dumps(plan_json(r), indent=1) if a.json else plan_table(r))
+    sys.exit(1 if plan_total(r) else 2 if r["unknown"] else 0)
+def merge_first(it, fan, ctx):
+    """queue-29 merge-first: (n, PR) for the biggest open PR this item continues (reviews, fixes, adopts: item_targets) that holds
+    >= merge_first_min (default 2) queued items; (0, None) otherwise. The loop sorts these before any new implementation."""
+    lim = int(SETTINGS.get("merge_first_min", 2)); best = (0, None)
+    for k in sorted(item_targets(it, ctx)):
+        if k.startswith(("item:", "claim:")): continue
+        c = len(fan.get(k, ()))
+        if c >= lim and c > best[0]: best = (c, k)
+    return best
+_PLAN = {"at": 0.0, "line": ""}
+def plan_status_tick(items, running, prs_by_repo, fan, ctx, now=None):
+    """Every plan_check_minutes (60) the loop runs plan_check on its own fan-in count and logs one line; the counts line is kept
+    for STATUS.md in between. No extra gh call: the loop's PR lists and merge-state cache are used."""
+    now = now or time.time()
+    if _PLAN["line"] and now - _PLAN["at"] < float(SETTINGS.get("plan_check_minutes", 60)) * 60: return _PLAN["line"]
+    r = plan_check(items, running, prs_by_repo, fan=fan, ctx=ctx)
+    at = datetime.datetime.fromtimestamp(now).astimezone().strftime("%H:%M")
+    inc = f"; incomplete: PR list unknown for {', '.join(r['unknown'])}" if r["unknown"] else ""
+    _PLAN.update(at=now, line=f"- Plan check ({at}, hourly, N={r['n']}): {plan_counts(r)}{inc}. Details: `bqueue plan-check`")
+    log(f"plan-check: {plan_total(r)} violation(s): {plan_counts(r)}{inc}")
+    return _PLAN["line"]
+def plan_add_check(rows, src_dir):
+    """`bqueue add`: the planning gate on the incoming rows against the live queue. Returns (report, why-incomplete or None)."""
+    live = parse_tsv(QUEUE_TSV); new = {r["id"] for r in rows}
+    allitems = live + [dict(r) for r in rows]
+    by_id = {x["id"]: x for x in allitems}
+    repos, todo, seen = set(), list(new), set()
+    while todo:   # the new rows' repos and those of every queued item they depend on (transitive holds come through there)
+        i = todo.pop()
+        if i in seen or i not in by_id: continue
+        seen.add(i); x = by_id[i]
+        if x["repo"] in REPOS: repos.add(x["repo"])
+        todo += [d for d in deps_of(x) if d in by_id and (d in new or status(d) is None)]
+    prs = plan_prs(allitems, repos=repos)
+    pp = lambda it: find_prompt(src_dir, it["prompt_file"]) if it["id"] in new else prompt_of(it)
+    r = plan_check(allitems, live_running(live), prs, prompt_path=pp, focus=new)
+    return r, (f"open-PR list unknown for {', '.join(r['unknown'])}" if r["unknown"] else None)
+
 def adopt_own_pr(it, prs):
     """If an open PR's head is this item's own queue branch (queue/<id>-...), e.g. a manual session did the item,
     adopt it: the runner reviews and labels that PR instead of waiting on it forever."""
@@ -3058,8 +3246,9 @@ def status_note(id, st):
     if w: parts.append("WAITING: " + w)
     if n: parts.append(n)
     return "; ".join(parts)
-def render_status(items, reason, workers, brake, fan_lines=None):
-    """fan_lines (queue-26): (the "- Blockers:" header line, the "Waiting for Charlie / T3" fan-in alert section lines)."""
+def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None):
+    """fan_lines (queue-26): (the "- Blockers:" header line, the "Waiting for Charlie / T3" fan-in alert section lines).
+    plan_line (queue-29): the hourly plan-check counts line."""
     L = ["# Bark queue status", "", f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
          "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
          f"- Global: {reason or 'running'}",
@@ -3068,6 +3257,7 @@ def render_status(items, reason, workers, brake, fan_lines=None):
          "- Waiting on: " + ("; ".join(f"{n} {k}" for k, n in sorted(blocker_summary(items).items(), key=lambda kv: -kv[1])) or "nothing queued"),
          f"- Brake: {brake[0]} of {brake[1]} queue PRs wait on Charlie (ready-to-merge or needs-owner-decision); {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)"]
     if fan_lines: L.append(fan_lines[0])
+    if plan_line: L.append(plan_line)
     L += [f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
     if fan_lines and fan_lines[1]: L += fan_lines[1]
     try:
@@ -3211,14 +3401,19 @@ def _loop_once(workers, running):
         held_by_host = []; ready_free = []
         tier_rank = {"hard": 1, "standard": 2, "simple": 3}
         # queue-26: count what each blocker holds; a free lane goes first to the item that clears the biggest blocker
-        fan, alerts, first, fctx = {}, [], {}, None
+        fan, alerts, first, fctx, mfirst = {}, [], {}, None, {}
         try:
             fctx = fan_ctx(items, prs_by_repo)
             fan = fan_in(items, running, prs_by_repo, fctx)
             alerts = fan_in_track(fan, items, running, prs_by_repo, complete=all(v is not None for v in prs_by_repo.values()), ctx=fctx)
             first = {it["id"]: blocker_first(it, fan, fctx) for it in pending}
+            mfirst = {it["id"]: merge_first(it, fan, fctx) for it in pending}   # queue-29: review/fix work on a PR that holds >= 2 items
         except Exception as e: log(f"fan-in count failed (scheduling in file order): {type(e).__name__}: {str(e)[:150]}")
-        pending.sort(key=lambda x: (-first.get(x["id"], (0, None))[0],   # blocker-first; stable sort, so file order breaks ties
+        # queue-29 merge-first fast lane: the review/fix work (continuations, rev-fable-*, an item's own PR) of a PR that holds
+        # merge_first_min or more queued items sorts before any new implementation, so the first free lane of the loop (one start
+        # per pool per loop) goes to it; within each group blocker-first (queue-26) orders as before; file order breaks ties
+        pending.sort(key=lambda x: (0 if mfirst.get(x["id"], (0, None))[0] else 1,
+                                    -first.get(x["id"], (0, None))[0],   # blocker-first; stable sort, so file order breaks ties
                                     0 if item_provider(x) in ("claude", "haiku") else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2)))
         if not reason:
             opencode_usage_note()
@@ -3249,8 +3444,10 @@ def _loop_once(workers, running):
                     if sget(it["id"], "waiting") != r: sset(it["id"], "waiting", r); log(f"{it['id']}: waiting - {r}")
                     continue
                 sset(it["id"], "waiting", ""); sset(it["id"], "claimed", f"queue-runner {now_s()}")
-                bf = first.get(it["id"], (0, None))
-                setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool)" + (f"; blocker-first: clears {blocker_label(bf[1])}, which holds {bf[0]} queued item(s)" if bf[0] else ""))
+                bf = first.get(it["id"], (0, None)); mf = mfirst.get(it["id"], (0, None))
+                setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool)"
+                                                    + (f"; blocker-first: clears {blocker_label(bf[1])}, which holds {bf[0]} queued item(s)" if bf[0] else "")
+                                                    + (f"; merge-first: works on {blocker_label(mf[1])}, which holds {mf[0]} queued item(s)" if mf[0] else ""))
                 t = threading.Thread(target=run_item, args=(it,), daemon=True); workers[it["id"]] = t; running[it["id"]] = it; t.start()
                 pool_used[pool] += 1; started.add(pool); note_start(); host_note_start(pool)
                 time.sleep(2)
@@ -3269,7 +3466,9 @@ def _loop_once(workers, running):
         except Exception as e: log(f"stall check failed: {type(e).__name__}: {str(e)[:100]}")
         try: fan_lines = fan_in_status_lines(fan, alerts, items, running, prs_by_repo, fctx)
         except Exception as e: fan_lines = (f"- Blockers: (unavailable: {str(e)[:120]})", [])
-        render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap), fan_lines); sync_md()
+        try: plan_line = plan_status_tick(items, running, prs_by_repo, fan, fctx) if fctx else None   # queue-29: hourly, counts only
+        except Exception as e: plan_line = f"- Plan check: (unavailable: {type(e).__name__}: {str(e)[:120]})"
+        render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap), fan_lines, plan_line); sync_md()
         return False
 _resync = [0.0]
 
@@ -3427,6 +3626,34 @@ def write_rows(path, rows_text):
     with open(path + ".tmp", "w") as f: f.write(rows_text)
     os.replace(path + ".tmp", path)
 HEADER = "#" + "\t".join(COLS) + "\n"
+def plan_gate(rows, src_dir, override=None):
+    """queue-29 item 2: the plan-check rules on the incoming rows against the live queue. Every violation the rows take part in
+    is printed. settings plan_gate_add "refuse": the add is refused (exit 2, nothing added) unless --plan-override "<reason>" is
+    given; the override and its reason go to logs/runner.log. A check that cannot finish (an unknown PR list, an error) refuses
+    too (fail closed). "warn" (the default while tests/test_fan_in.py still asserts that `bqueue add` never refuses): the
+    violations are printed as warnings and the rows are added."""
+    override = " ".join(str(override or "").split())
+    refuse = str(SETTINGS.get("plan_gate_add", "warn")).lower() == "refuse"
+    try: r, incomplete = plan_add_check(rows, src_dir)
+    except Exception as e: r, incomplete = None, f"plan-check failed ({type(e).__name__}: {str(e)[:120]})"
+    lines = []
+    if r is not None and plan_total(r):
+        lines += [ln for ln in plan_table(r).splitlines()[1:] if ln and not ln.startswith(("note:", "summary:"))]
+    if incomplete: lines.append(f"incomplete: {incomplete}")
+    if not lines: return
+    tag = "plan-check" if refuse else "warn (plan-check)"
+    for ln in lines: print(f"{tag}: {ln}")
+    if not refuse: return
+    what = plan_counts(r) if r is not None else incomplete
+    if not override:
+        print(f"refused by the planning gate (queue-29): {what}" + (f"; {incomplete}" if incomplete and r is not None else "") +
+              ". Narrow the areas, split the rows, add a dir_area_reasons entry, or give --plan-override \"<reason>\" (logged). "
+              "Rules: docs/planning-rules.md. Nothing added")
+        sys.exit(2)
+    who = os.environ.get("SUDO_USER") or getpass.getuser()
+    log(f"plan-check override on add of {', '.join(x['id'] for x in rows)} by {who}: {override[:300]} (violations: {what}"
+        + (f"; {incomplete}" if incomplete and r is not None else "") + ")")
+    print(f"plan-check: override accepted and logged: {override[:300]}")
 def cmd_add(a):
     src = os.path.abspath(a.tsv); sd = os.path.dirname(src)
     rows = parse_tsv(src)
@@ -3441,6 +3668,7 @@ def cmd_add(a):
     try: adm = admission_warnings(rows)   # queue-26: fan-in and chain length; warnings only, the rows are still added
     except Exception as e: adm = [f"fan-in admission check failed ({type(e).__name__}: {str(e)[:120]}); rows added unchecked"]
     for w in adm: print("warn (fan-in):", w)
+    plan_gate(rows, sd, getattr(a, "plan_override", None))
     os.makedirs(PROMPTS, exist_ok=True)
     for it in rows:
         s = find_prompt(sd, it["prompt_file"])
@@ -3681,7 +3909,13 @@ def cmd_opencode_config(a):
 
 def main():
     ap = argparse.ArgumentParser(prog="bqueue"); sp = ap.add_subparsers(dest="c", required=True)
-    s = sp.add_parser("add"); s.add_argument("tsv"); s.add_argument("--hold", action="store_true"); s.set_defaults(f=cmd_add)
+    s = sp.add_parser("add"); s.add_argument("tsv"); s.add_argument("--hold", action="store_true")
+    s.add_argument("--plan-override", default=None, metavar="REASON", help="add rows the planning gate refuses; the reason is logged (queue-29)")
+    s.set_defaults(f=cmd_add)
+    s = sp.add_parser("plan-check", help="planning gate, read-only: hubs, runnable overlaps, unexplained directory areas, shared-file depends (queue-29)")
+    s.add_argument("--n", type=int, default=None, help="max queued items one blocker may hold (default settings plan_max_fan_in, 3)")
+    s.add_argument("--json", action="store_true"); s.add_argument("--offline", action="store_true", help="read no PR list and ask GitHub nothing")
+    s.set_defaults(f=cmd_plan_check)
     s = sp.add_parser("release"); s.add_argument("ids", nargs="*"); s.add_argument("--all", action="store_true"); s.add_argument("--group", action="append"); s.set_defaults(f=cmd_release)
     sp.add_parser("start").set_defaults(f=cmd_start); sp.add_parser("run").set_defaults(f=lambda a: run_loop())
     sp.add_parser("status").set_defaults(f=cmd_status)
