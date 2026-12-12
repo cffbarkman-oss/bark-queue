@@ -1,0 +1,366 @@
+"""queue-30-ci-load-policy (T3 t239, t240, t247, t248; 12 Dec 2026). Run: python3 -I tests/test_ci_policy.py
+
+A scratch BQ_HOME with a BLOOM repo row; every gh call goes to a fake gh (FakeGH) that records it and keeps the PR's labels and
+draft state; git runs for real in throwaway repos. Probes:
+ (1) full CI is requested only when every review is clean on the exact PR head and no fix round is pending, once per head
+     (state/<id>/ci-full-sha); manual mode writes state/<id>/ci-full-needed and one log line, and never dispatches;
+ (2) trunk mode: the ready-to-merge step is the request (out of draft first, then the label: one full run), never back to draft
+     at a requested head, and the request is withdrawn before the runner pushes a new head; plan A (t247): a money or protected
+     PR gets full-ci once per head and needs 8/8, an ordinary PR needs build (22) + gates (22); the full-ci label is in the table;
+ (3) failed jobs are re-run only for a run on the current PR head, at most once per run, never for a superseded head;
+ (4) a fix round batches every finding of every reviewer in one prompt; a push that only merges main waits while a full run is in
+     progress on the head, unless the PR is DIRTY;
+ (5) the runner never cancels or dispatches a workflow run: sh() refuses it without running gh;
+ (6) bqueue ci-load: runs per hour, queued / in progress, duplicates, superseded heads, average queue wait, full-ci per merged PR,
+     --write, and no gh api;
+ (t248) MAIN-RED: no ready-to-merge and no full-ci request while it exists, one log line per hour, the report with the failing
+     runs and the changed files, a P0 line at the top of STATUS.md, and the label comes back by itself."""
+import os, sys, tempfile, importlib.util, json, shutil, subprocess, time, datetime, types, glob
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+home = tempfile.mkdtemp(prefix="bqcipol-")
+for d in ("state", "prompts", "logs"): os.makedirs(os.path.join(home, d))
+shutil.copytree(os.path.join(ROOT, "templates"), os.path.join(home, "templates"))
+shutil.copy(os.path.join(ROOT, "models.json"), home)
+json.dump({}, open(os.path.join(home, "settings.json"), "w"))
+bloom = os.path.join(home, "bloom-checkout")
+json.dump({"BLOOM": {"path": bloom, "slug": "o/BLOOM", "trunk": "main", "check": "true"},
+           "r": {"path": "/nonexistent", "slug": "o/r", "trunk": "main", "check": "true"}}, open(os.path.join(home, "repos.json"), "w"))
+open(os.path.join(home, "prompts", "p.md"), "w").write("Do the thing.\n")
+os.environ.update(BQ_HOME=home, BQ_DRY="1", BQ_QUEUE_MD=os.path.join(home, "QUEUE.md"), BQ_STUB_SECONDS="0")
+for k in ("BQ_FIXTURE_PRS", "BQ_DRY_LEAK", "BQ_POLL"): os.environ.pop(k, None)
+spec = importlib.util.spec_from_file_location("bq", os.path.join(ROOT, "bqueue.py"))
+bq = importlib.util.module_from_spec(spec); spec.loader.exec_module(bq)
+fails = []
+def check(name, cond):
+    if not cond: fails.append(name)
+def g(d, *a):
+    return subprocess.run(["git", "-C", d] + list(a), capture_output=True, text=True, check=True).stdout.strip()
+def runlog():
+    try: return open(bq.P("logs", "runner.log")).read()
+    except OSError: return ""
+
+H1, H2 = "a" * 40, "b" * 40
+URL = "https://github.com/o/BLOOM/pull/7"
+class R:
+    def __init__(s, rc, out="", err=""): s.returncode, s.stdout, s.stderr = rc, out, err
+class FakeGH:
+    """gh for one PR: labels and draft state change with `gh pr edit` / `gh pr ready`; checks, run heads and runs are set per probe."""
+    def __init__(s, head=H1, labels=(), draft=True, checks=(), merge_state="CLEAN"):
+        s.head, s.labels, s.draft, s.checks, s.merge_state = head, set(labels), draft, list(checks), merge_state
+        s.calls, s.run_heads, s.runs, s.files = [], {}, [], []
+    def __call__(s, cmd, cwd=None, env=None, timeout=300, input=None):
+        cmd = [str(c) for c in cmd]
+        if cmd[0] != "gh": return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
+        s.calls.append(cmd); a = cmd[1:3]
+        if a == ["pr", "view"]:
+            return R(0, json.dumps({"state": "OPEN", "isDraft": s.draft, "labels": [{"name": l} for l in sorted(s.labels)],
+                                    "headRefOid": s.head, "mergeStateStatus": s.merge_state}))
+        if a == ["pr", "edit"]:
+            for i, w in enumerate(cmd):
+                if w == "--add-label": s.labels.add(cmd[i + 1])
+                if w == "--remove-label": s.labels.discard(cmd[i + 1])
+            return R(0)
+        if a == ["pr", "ready"]: s.draft = "--undo" in cmd; return R(0)
+        if a == ["pr", "checks"]:
+            rc = 8 if any(c.get("bucket") in ("pending", "fail", "cancel") for c in s.checks) else 0
+            return R(rc, json.dumps(s.checks))
+        if a == ["run", "view"]: return R(0, json.dumps({"headSha": s.run_heads.get(cmd[3], ""), "status": "completed"}))
+        if a == ["run", "list"]: return R(0, json.dumps(s.runs))
+        if a == ["pr", "diff"]: return R(0, "\n".join(s.files))
+        return R(0)
+    def kinds(s):
+        return [" ".join(c[1:3]) + (" --undo" if "--undo" in c else "") + "".join(f" {c[i]} {c[i+1]}" for i, w in enumerate(c) if w in ("--add-label", "--remove-label")) for c in s.calls]
+def it(id, areas="docs/x/", repo="BLOOM"):
+    return {"id": id, "repo": repo, "base": "@trunk", "model": "opus", "prompt_file": "p.md", "areas": areas, "depends": "-",
+            "commit_subject": "docs(<id>): <summary>", "title": "t", "adopt": "-", "kind": "code", "_line": 1}
+ITEMS = []
+YML = {"ci": ""}
+MONEY = [False]
+CI = [[]]
+_real = {k: getattr(bq, k) for k in ("sh", "parse_tsv", "money_item", "pr_changed_files", "ci_unexpected_failures", "m10_seat_on", "ci_main_yml")}
+bq.parse_tsv = lambda f: list(ITEMS)
+bq.money_item = lambda id, areas=None, head=None: MONEY[0]
+bq.pr_changed_files = lambda id, head=None: []
+bq.ci_unexpected_failures = lambda id, url, head: CI[0]
+bq.m10_seat_on = lambda: False
+bq.ci_main_yml = lambda repo: YML["ci"]
+bq.DRY = False
+TRUNK_YML = "on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review, labeled]\n# ready-to-merge trunk mode\n"
+PLANA_YML = TRUNK_YML.replace("ready-to-merge", "full-ci")
+def fresh(id, *, reviewed=H1, status="done", areas="docs/x/", fix_pending=False):
+    shutil.rmtree(bq.P("state", id), ignore_errors=True)
+    bq.sset(id, "pr", URL); bq.sset(id, "status", status)
+    if reviewed: bq.sset(id, "reviewed-sha", reviewed)
+    if fix_pending: open(bq.P("state", id, "fix-pending.json"), "w").write("{}")
+    ITEMS[:] = [it(id, areas)]
+def sync(id, gh):
+    bq.sh = gh
+    try: return bq.sync_merge_label(id)
+    finally: bq.sh = _real["sh"]
+def ck(name, bucket, wf="CI"): return {"name": name, "bucket": bucket, "workflow": wf, "link": "", "state": ""}
+LIGHT_PASS = [ck("build (22)", "pass"), ck("gates (22)", "pass")] + [ck(n, "skipping") for n in bq.CI_FULL_JOBS if n not in bq.CI_LIGHT_JOBS]
+FULL_PASS = [ck(n, "pass") for n in bq.CI_FULL_JOBS]
+
+# ---- (1) request only when clean on the exact head, no fix pending; once per head; manual mode: ci-full-needed, no dispatch ----
+YML["ci"] = ""   # main's ci.yml has neither rule: manual
+fresh("p1", reviewed=H2)   # the reviews saw another commit
+gh = FakeGH(); sync("p1", gh)
+check("1 unreviewed head: no request", bq.sget("p1", "ci-full-sha") is None and bq.sget("p1", "ci-full-needed") is None)
+fresh("p1", fix_pending=True)
+gh = FakeGH(); sync("p1", gh)
+check("1 fix round pending: no request", bq.sget("p1", "ci-full-needed") is None)
+fresh("p1", status="fix-1")
+gh = FakeGH(); sync("p1", gh)
+check("1 item not done: no request", bq.sget("p1", "ci-full-needed") is None)
+fresh("p1")
+n0 = runlog().count("full CI needed on")
+gh = FakeGH(); w = sync("p1", gh)
+check("1 manual: ci-full-needed holds the head", bq.sget("p1", "ci-full-needed") == H1 and bq.sget("p1", "ci-full-sha") == H1)
+check("1 manual: one log line for T3", runlog().count("full CI needed on") == n0 + 1)
+check("1 manual: label still decided by the usual CI read", w == "ready-to-merge")
+os.remove(bq.P("state", "p1", "ci-full-needed"))
+gh2 = FakeGH(labels=gh.labels, draft=gh.draft); sync("p1", gh2)
+check("1 manual: never twice for the same head", not os.path.exists(bq.P("state", "p1", "ci-full-needed")) and runlog().count("full CI needed on") == n0 + 1)
+check("1 manual: no workflow dispatch", not any(c[1:3] == ["workflow", "run"] for c in gh.calls + gh2.calls))
+gh3 = FakeGH(head=H2); bq.sset("p1", "reviewed-sha", H2); bq.sdel("p1", "ready-sha"); sync("p1", gh3)
+check("1 manual: a new reviewed head gets its own request", bq.sget("p1", "ci-full-needed") == H2)
+
+# ---- (2a) trunk mode: the ready-to-merge step is the request ----
+YML["ci"] = TRUNK_YML
+fresh("p2")
+gh = FakeGH(draft=True); w = sync("p2", gh)
+k = gh.kinds()
+check("2 trunk: label given", w == "ready-to-merge" and "ready-to-merge" in gh.labels and not gh.draft)
+check("2 trunk: out of draft before the label (one full run)", "pr ready" in k and k.index("pr ready") < next(i for i, x in enumerate(k) if "--add-label ready-to-merge" in x))
+check("2 trunk: ci-full-sha recorded", bq.sget("p2", "ci-full-sha") == H1)
+CI[0] = None   # the full run on this head is now pending
+gh2 = FakeGH(labels=gh.labels, draft=False); w = sync("p2", gh2)
+check("2 trunk: pending full run holds the label", w == "in-progress")
+check("2 trunk: never back to draft at a requested head", not any("--undo" in c for c in gh2.calls) and not gh2.draft)
+CI[0] = ["gates (24): urls"]
+gh3 = FakeGH(labels=gh2.labels, draft=False); w = sync("p2", gh3)
+check("2 trunk: red full run needs attention, still out of draft", w == "needs-attention" and not any("--undo" in c for c in gh3.calls))
+CI[0] = []
+gh4 = FakeGH(labels=gh3.labels, draft=False); w = sync("p2", gh4)
+check("2 trunk: green again: label back without a new request", w == "ready-to-merge" and not any(c[1:3] == ["pr", "ready"] for c in gh4.calls))
+fresh("p2b", reviewed=H2); bq.sset("p2b", "owner-approved", "owner 2026-12-12 t999: merge")
+gh = FakeGH(); w = sync("p2b", gh)
+check("2 trunk: owner approval without a clean review on the head: no request", w == "in-progress" and bq.sget("p2b", "ci-full-sha") is None and gh.draft)
+bq.sdel("p2b", "owner-approved")
+# withdraw before a runner push: trunk -> back to draft and ready-to-merge removed
+gh = FakeGH(labels={"ready-to-merge"}, draft=False); bq.sh = gh
+bq.ci_withdraw_before_push("p2", it("p2")); bq.sh = _real["sh"]
+check("2 trunk: request withdrawn before a push", "ready-to-merge" not in gh.labels and gh.draft)
+
+# ---- (2b) plan A: full-ci for money / protected PRs, light jobs for the rest ----
+YML["ci"] = PLANA_YML
+fresh("p3")   # ordinary docs PR
+gh = FakeGH(checks=[ck("build (22)", "pass"), ck("gates (22)", "pending")]); w = sync("p3", gh)
+check("2 plan A ordinary: waits for gates (22)", w == "in-progress" and "full-ci" not in gh.labels)
+gh = FakeGH(checks=LIGHT_PASS); w = sync("p3", gh)
+check("2 plan A ordinary: build (22) + gates (22) green is enough, no full-ci", w == "ready-to-merge" and "full-ci" not in gh.labels and bq.sget("p3", "ci-full-sha") is None)
+gh = FakeGH(checks=[ck("build (22)", "pass"), ck("gates (22)", "fail")]); w = sync("p3", gh)
+check("2 plan A ordinary: red gates (22) needs attention", w == "needs-attention")
+fresh("p4"); MONEY[0] = True
+gh = FakeGH(checks=LIGHT_PASS); w = sync("p4", gh)
+check("2 plan A money: full-ci added once the reviews are clean", "full-ci" in gh.labels and bq.sget("p4", "ci-full-sha") == H1 and w == "in-progress")
+adds = sum(1 for c in gh.calls if "--add-label" in c and c[c.index("--add-label") + 1] == "full-ci")
+gh2 = FakeGH(labels=gh.labels, checks=LIGHT_PASS + [ck("build (24)", "pending")]); w = sync("p4", gh2)
+check("2 plan A money: not added twice", adds == 1 and not any("full-ci" in c and "--add-label" in c for c in gh2.calls))
+check("2 plan A money: 7/8 is not ready", w == "in-progress")
+gh3 = FakeGH(labels=gh.labels, checks=FULL_PASS[:-1] + [ck("gates (24)", "fail")]); w = sync("p4", gh3)
+check("2 plan A money: a red job of the 8 needs attention", w == "needs-attention")
+gh4 = FakeGH(labels=gh.labels, checks=LIGHT_PASS + FULL_PASS); w = sync("p4", gh4)
+check("2 plan A money: 8/8 goes ready-to-merge", w == "ready-to-merge")
+check("2 plan A money: the hold note goes once it is ready", "8/8" not in (bq.sget("p4", "note") or ""))
+fresh("p4b", fix_pending=True)
+gh = FakeGH(checks=LIGHT_PASS); w = sync("p4b", gh)
+check("2 plan A money: no full-ci while a fix round is pending", "full-ci" not in gh.labels and w == "in-progress")
+fresh("p4c"); CI[0] = None
+gh = FakeGH(checks=[ck("build (22)", "pending")]); w = sync("p4c", gh)
+check("2 plan A money: no full-ci while the light run is still going (t239)", "full-ci" not in gh.labels and w == "in-progress")
+CI[0] = []; MONEY[0] = False
+fresh("p4d", areas="docs/audit/protected-changes.md")
+gh = FakeGH(checks=LIGHT_PASS); sync("p4d", gh)
+check("2 plan A protected-changes area gets full-ci", "full-ci" in gh.labels)
+bq.SETTINGS["fable_paths"] = ["packages/matching/"]
+fresh("p4e", areas="packages/matching/src/")
+gh = FakeGH(checks=LIGHT_PASS); sync("p4e", gh)
+check("2 plan A settings.fable_paths gets full-ci", "full-ci" in gh.labels)
+bq.SETTINGS.pop("fable_paths")
+gh = FakeGH(labels={"full-ci"}); bq.sh = gh; bq.ci_withdraw_before_push("p4", it("p4")); bq.sh = _real["sh"]
+check("2 plan A: full-ci removed before a runner push", "full-ci" not in gh.labels)
+gh = FakeGH(); bq.sh = gh; bq.ensure_merge_labels(); bq.sh = _real["sh"]
+fc = [c for c in gh.calls if c[1:4] == ["label", "create", "full-ci"]]
+check("2 full-ci in the label table (5319E7, its description)", fc and "5319E7" in fc[0] and bq.CI_LABELS["full-ci"][1] in fc[0])
+check("2 full-ci is not a status label (never removed as one)", "full-ci" not in bq.MERGE_LABELS)
+fresh("p4f"); ITEMS[:] = [it("p4f", repo="r")]
+gh = FakeGH(checks=[ck("build (22)", "pending")]); w = sync("p4f", gh)
+check("2 other repos keep the old rule", w == "ready-to-merge" and "full-ci" not in gh.labels)
+
+# ---- (3) reruns: current head only, once per run, never a superseded head ----
+bq.ci_unexpected_failures = _real["ci_unexpected_failures"]
+def twin(rfail): return [{"name": "g", "bucket": "fail", "link": f"https://github.com/o/BLOOM/actions/runs/{rfail}/job/1", "state": "FAILURE"},
+                         {"name": "g", "bucket": "pass", "link": "https://github.com/o/BLOOM/actions/runs/99/job/2", "state": "SUCCESS"}]
+shutil.rmtree(bq.P("state", "p5"), ignore_errors=True)
+gh = FakeGH(checks=twin(5)); gh.run_heads = {"5": H1}; bq.sh = gh
+r1 = bq.ci_unexpected_failures("p5", URL, H1)
+reruns = [c for c in gh.calls if c[1:3] == ["run", "rerun"]]
+check("3 failed run on the current head is re-run with --failed", r1 is None and len(reruns) == 1 and reruns[0][3] == "5" and "--failed" in reruns[0])
+gh.calls.clear(); bq.ci_unexpected_failures("p5", URL, H1)
+check("3 at most once per run", not any(c[1:3] == ["run", "rerun"] for c in gh.calls))
+shutil.rmtree(bq.P("state", "p6"), ignore_errors=True)
+gh = FakeGH(checks=twin(6)); gh.run_heads = {"6": H2}; bq.sh = gh
+bq.ci_unexpected_failures("p6", URL, H1)
+check("3 never for a superseded head", not any(c[1:3] == ["run", "rerun"] for c in gh.calls) and "superseded" in (bq.sget("p6", "ci-rerun-6") or ""))
+check("3 the run head is read with gh run view, not gh api", any(c[1:3] == ["run", "view"] for c in gh.calls) and not any(c[1] == "api" and "/runs/6" in " ".join(c) for c in gh.calls))
+bq.sh = _real["sh"]; bq.ci_unexpected_failures = lambda id, url, head: CI[0]
+
+# ---- (4a) a fix round batches every finding of every reviewer ----
+bq.DRY = True
+prompts = {}
+_ra = bq.run_agent
+def spy(id, role, runner, wt, prompt, tag, resume_note, report=None):
+    prompts[tag] = prompt; return _ra(id, role, runner, wt, prompt, tag, resume_note, report)
+bq.run_agent = spy; ITEMS[:] = [it("p7-fix-a", repo="r")]; shutil.rmtree(bq.P("state", "p7-fix-a"), ignore_errors=True)   # the dry review blocks once for a -fix- id
+try: bq.run_item(ITEMS[0])
+finally: bq.run_agent = _ra
+check("4 one fix prompt carries the batch rule", "fix1" in prompts and bq.FIX_BATCH_NOTE in prompts["fix1"] and "of every reviewer" in bq.FIX_BATCH_NOTE and "in one push" in bq.FIX_BATCH_NOTE)
+check("4 one fix round per review round (no fix2 for the same review)", sorted(t for t in prompts if t.startswith("fix")) == ["fix1"])
+check("4 the review findings follow the batch rule in that prompt", prompts.get("fix1", "").index(bq.FIX_BATCH_NOTE) < prompts.get("fix1", "").index("# REVIEW FINDINGS TO FIX"))
+bq.DRY = False
+
+# ---- (4b) a merge-main push waits while a full run is in progress on the head, unless DIRTY ----
+tmp = tempfile.mkdtemp(prefix="bqcipol-git-")
+origin = os.path.join(tmp, "origin.git"); wt = os.path.join(tmp, "wt")
+subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], check=True)
+subprocess.run(["git", "clone", "-q", origin, wt], check=True, capture_output=True)
+for a in (["config", "user.email", "q@x"], ["config", "user.name", "q"], ["checkout", "-q", "-b", "main"]): g(wt, *a)
+open(os.path.join(wt, "f"), "w").write("1\n"); g(wt, "add", "f"); g(wt, "commit", "-q", "-m", "base"); g(wt, "push", "-q", "origin", "main")
+g(wt, "checkout", "-q", "-b", "feat"); open(os.path.join(wt, "x"), "w").write("x\n"); g(wt, "add", "x"); g(wt, "commit", "-q", "-m", "work")
+g(wt, "push", "-q", "origin", "feat"); head = g(wt, "rev-parse", "HEAD")
+g(wt, "checkout", "-q", "main"); open(os.path.join(wt, "m"), "w").write("m\n"); g(wt, "add", "m"); g(wt, "commit", "-q", "-m", "main moves"); g(wt, "push", "-q", "origin", "main")
+g(wt, "checkout", "-q", "feat"); g(wt, "merge", "-q", "--no-edit", "main"); g(wt, "fetch", "-q", "origin")
+fresh("p8"); bq.sset("p8", "ci-full-sha", head)
+running = [{"databaseId": 41, "status": "in_progress", "workflowName": "CI", "event": "pull_request", "headSha": head}]
+gh = FakeGH(head=head); gh.runs = running; bq.sh = gh
+held = bq.merge_main_hold(it("p8"), wt, "feat", "main")
+check("4 merge-main push held while the full run is in progress", held and "41" in held)
+gh = FakeGH(head=head, merge_state="DIRTY"); gh.runs = running; bq.sh = gh
+check("4 merge-main push goes out when the PR is DIRTY", bq.merge_main_hold(it("p8"), wt, "feat", "main") is None)
+gh = FakeGH(head=head); gh.runs = [dict(running[0], status="completed")]; bq.sh = gh
+check("4 merge-main push goes out when no full run is in progress", bq.merge_main_hold(it("p8"), wt, "feat", "main") is None)
+open(os.path.join(wt, "y"), "w").write("y\n"); g(wt, "add", "y"); g(wt, "commit", "-q", "-m", "a real fix")
+gh = FakeGH(head=head); gh.runs = running; bq.sh = gh
+check("4 a push with a real fix commit goes out", bq.merge_main_hold(it("p8"), wt, "feat", "main") is None)
+g(wt, "reset", "-q", "--hard", "HEAD~1")
+gh = FakeGH(head=head); gh.runs = running; bq.sh = gh
+pushed = bq.push(it("p8"), wt, "feat")
+check("4 push() holds it and records why", pushed is False and "full CI run 41" in (bq.sget("p8", "merge-main-held") or "") and g(wt, "rev-parse", "origin/feat") == head)
+bq.sh = _real["sh"]
+
+# ---- (5) never cancel, never dispatch ----
+fakebin = tempfile.mkdtemp(prefix="bqcipol-bin-"); marker = os.path.join(fakebin, "ran")
+open(os.path.join(fakebin, "gh"), "w").write(f"#!/bin/sh\necho \"$@\" >> {marker}\n"); os.chmod(os.path.join(fakebin, "gh"), 0o755)
+_path = os.environ["PATH"]; os.environ["PATH"] = fakebin + os.pathsep + _path
+try:
+    for cmd in (["gh", "run", "cancel", "5"], ["gh", "-R", "o/BLOOM", "run", "cancel", "5"], ["gh", "run", "--repo", "o/BLOOM", "cancel", "5"],
+                ["gh", "workflow", "run", "ci.yml", "--ref", "x"], ["gh", "api", "-X", "POST", "repos/o/BLOOM/actions/runs/5/cancel"],
+                ["gh", "api", "--method", "POST", "repos/o/BLOOM/actions/runs/5/force-cancel"], ["gh", "api", "-X", "POST", "repos/o/BLOOM/actions/workflows/ci.yml/dispatches"]):
+        r = bq.sh(cmd)
+        check(f"5 refused: {' '.join(cmd)}", r.returncode != 0 and "never cancels" in r.stderr)
+    check("5 refused commands never reached gh", not os.path.exists(marker))
+    r = bq.sh(["gh", "run", "rerun", "5", "--failed"])
+    check("5 rerun still allowed", r.returncode == 0 and os.path.exists(marker))
+finally: os.environ["PATH"] = _path
+src = open(os.path.join(ROOT, "bqueue.py")).read()
+check("5 no cancel or dispatch call in the runner source", '"run", "cancel"' not in src.replace('["run", "cancel"]', "") and '"workflow", "run"' not in src.replace('["workflow", "run"]', ""))
+
+# ---- (t248) MAIN-RED ----
+os.makedirs(bloom)
+for a in (["init", "-q", "-b", "main"], ["config", "user.email", "q@x"], ["config", "user.name", "q"]): g(bloom, *a)
+open(os.path.join(bloom, "a"), "w").write("a\n"); g(bloom, "add", "a"); g(bloom, "commit", "-q", "-m", "base")
+g(bloom, "checkout", "-q", "-b", "pr"); os.makedirs(os.path.join(bloom, "packages", "k")); open(os.path.join(bloom, "packages", "k", "i.ts"), "w").write("x\n")
+g(bloom, "add", "."); g(bloom, "commit", "-q", "-m", "pr work"); g(bloom, "checkout", "-q", "main"); g(bloom, "merge", "-q", "--no-ff", "-m", "Merge pull request #9", "pr")
+bad = g(bloom, "rev-parse", "HEAD")[:8]
+open(bq.MAIN_RED_FILE, "w").write(f"BLOOM main is RED since now. P0 fix-forward: no merges until green (T3 t248).\n"
+                                  f"CI {bad} failure https://github.com/o/BLOOM/actions/runs/123\npending: \n")
+YML["ci"] = PLANA_YML; MONEY[0] = True
+fresh("p9"); bq.sset("p9", "note", "clean after review round 0")
+gh = FakeGH(checks=LIGHT_PASS + FULL_PASS); w = sync("p9", gh)
+check("t248 no ready-to-merge while main is red", w == "in-progress" and "ready-to-merge" not in gh.labels and "in-progress" in gh.labels)
+check("t248 no full-ci request while main is red", "full-ci" not in gh.labels and bq.sget("p9", "ci-full-sha") is None)
+check("t248 reason is main is red", (bq.sget("p9", "note") or "").startswith("main is red"))
+YML["ci"] = TRUNK_YML
+gh2 = FakeGH(); w = sync("p9", gh2)
+check("t248 trunk mode: no request while main is red", w == "in-progress" and gh2.draft and bq.sget("p9", "ci-full-sha") is None)
+bq._MAIN_RED["logged"] = 0.0; n0 = runlog().count("MAIN-RED: main is red")
+t0 = time.time(); rep = bq.main_red_tick(t0); bq.main_red_tick(t0 + 60); bq.main_red_tick(t0 + 1800)
+check("t248 one log line per hour", runlog().count("MAIN-RED: main is red") == n0 + 1)
+bq.main_red_tick(t0 + 3601)
+check("t248 next line after an hour", runlog().count("MAIN-RED: main is red") == n0 + 2)
+rtext = open(rep).read() if rep else ""
+check("t248 report reports/<date>/main-red-<sha>.md", rep and os.path.basename(rep) == f"main-red-{bad}.md" and os.path.dirname(rep) == bq.report_dir())
+check("t248 report has the failing run URL and the merge's changed files", "https://github.com/o/BLOOM/actions/runs/123" in rtext and "- packages/k/i.ts" in rtext and "\n- a\n" not in rtext)
+check("t248 report written once", bq.main_red_report() is None)
+bq.render_status([], "", {}, (0, 10, 0, 10))
+top = open(bq.P("STATUS.md")).read().splitlines()[:4]
+check("t248 P0 line at the top of STATUS.md", any("P0: main red" in l for l in top))
+os.remove(bq.MAIN_RED_FILE)
+YML["ci"] = PLANA_YML
+gh3 = FakeGH(labels=gh.labels, checks=LIGHT_PASS); w = sync("p9", gh3)
+check("t248 label path resumes by itself when the file is gone", "full-ci" in gh3.labels and (bq.sget("p9", "note") or "") != bq.MAIN_RED_NOTE)
+gh4 = FakeGH(labels=gh3.labels, checks=LIGHT_PASS + FULL_PASS); w = sync("p9", gh4)
+check("t248 ready-to-merge comes back by itself", w == "ready-to-merge")
+bq.render_status([], "", {}, (0, 10, 0, 10))
+check("t248 no P0 line when main is green", "P0: main red" not in open(bq.P("STATUS.md")).read())
+MONEY[0] = False
+
+# ---- (6) bqueue ci-load ----
+now = datetime.datetime(2026, 12, 12, 3, 10, tzinfo=datetime.timezone.utc)
+def iso(m): return (now - datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+runs = [
+    {"databaseId": 1, "workflowName": "CI", "headSha": "c" * 40, "headBranch": "queue/a", "event": "pull_request", "status": "completed", "conclusion": "success", "createdAt": iso(300)},
+    {"databaseId": 2, "workflowName": "CI", "headSha": "c" * 40, "headBranch": "queue/a", "event": "workflow_dispatch", "status": "completed", "conclusion": "success", "createdAt": iso(290)},
+    {"databaseId": 3, "workflowName": "CI", "headSha": "d" * 40, "headBranch": "queue/b", "event": "pull_request", "status": "queued", "conclusion": "", "createdAt": iso(200)},
+    {"databaseId": 4, "workflowName": "CI", "headSha": "e" * 40, "headBranch": "queue/b", "event": "pull_request", "status": "in_progress", "conclusion": "", "createdAt": iso(30)},
+    {"databaseId": 5, "workflowName": "Bloom static quality", "headSha": "e" * 40, "headBranch": "queue/b", "event": "pull_request", "status": "completed", "conclusion": "success", "createdAt": iso(30)},
+    {"databaseId": 6, "workflowName": "CI", "headSha": "c" * 40, "headBranch": "queue/a", "event": "pull_request", "status": "completed", "conclusion": "skipped", "createdAt": iso(100)},
+    {"databaseId": 7, "workflowName": "CI", "headSha": "f" * 40, "headBranch": "queue/old", "event": "pull_request", "status": "completed", "conclusion": "success", "createdAt": iso(60 * 9)},
+]
+def jb(name, start_min, concl="success"): return {"name": name, "conclusion": concl, "startedAt": iso(start_min) if start_min is not None else None}
+jobs = {"1": [jb(n, 280) for n in bq.CI_FULL_JOBS], "2": [jb(n, 250) for n in bq.CI_FULL_JOBS], "4": [jb("build (22)", 20)],
+        "5": [jb("lint", 29)], "6": [jb(n, None, "skipped") for n in bq.CI_FULL_JOBS]}
+prs = [{"number": 11, "headRefName": "queue/a", "headRefOid": "c" * 40, "state": "MERGED", "mergedAt": iso(10), "labels": [{"name": "full-ci"}]},
+       {"number": 12, "headRefName": "queue/b", "headRefOid": "e" * 40, "state": "OPEN", "mergedAt": None, "labels": []}]
+rep = bq.ci_load_report(runs, prs, jobs, now, 6)
+check("6 runs in the window (old run left out)", "- Runs: 6 (5 CI)" in rep)
+check("6 label-only runs counted apart", "label-only runs (every job skipped): 1" in rep)
+check("6 queued and in-progress now", "1 queued (1 CI), 1 in progress" in rep and "oldest queued 200 min" in rep)
+check("6 runs per hour table", "## Runs per hour" in rep and rep.count("\n| 2026-12-1") >= 3)
+check("6 duplicate runs: same head and workflow", "1 extra" in rep and "CI on cccccccc: 1 (pull_request" in rep and ", 6 (" not in rep)
+check("6 superseded-head runs", "Superseded-head runs (not on their PR's current or final head): 1, 1 still queued or running" in rep and "3 CI #12 dddddddd" in rep)
+check("6 average queue wait", "Average queue wait: 17 min over 4 run(s)" in rep)   # waits 20, 40, 10 and 1 min
+check("6 full-ci runs per merged PR", "#11 (full-ci): 2 full of 3 CI run(s); 2 on the merged head" in rep)
+gh = FakeGH(); gh.runs = runs
+def fake_ci(cmd, cwd=None, env=None, timeout=300, input=None):
+    if cmd[:3] == ["gh", "pr", "list"]: gh.calls.append(cmd); return R(0, json.dumps(prs))
+    if cmd[:3] == ["gh", "run", "view"]: gh.calls.append(cmd); return R(0, json.dumps({"jobs": jobs.get(cmd[3], [])}))
+    return gh(cmd, cwd, env, timeout, input)
+bq.sh = fake_ci
+out = os.path.join(bq.report_dir(), "ci-load.md")
+if os.path.exists(out): os.remove(out)
+import io, contextlib
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf): rc = bq.cmd_ci_load(types.SimpleNamespace(repo="BLOOM", hours=6.0, write=True, limit=400, max_views=150))
+bq.sh = _real["sh"]
+check("6 --write writes reports/<date>/ci-load.md", rc == 0 and os.path.exists(out) and "# CI load: last 6.0 h" in open(out).read())
+check("6 no gh api, only run list / run view / pr list", gh.calls and all(c[1] != "api" and c[1:3] in (["run", "list"], ["run", "view"], ["pr", "list"]) for c in gh.calls))
+check("6 queued runs are not viewed", not any(c[1:4] == ["run", "view", "3"] for c in gh.calls))
+p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "bqueue.py"), "ci-load", "--help"], capture_output=True, text=True, env=dict(os.environ, BQ_HOME=home))
+check("6 bqueue ci-load --hours --write in the CLI", p.returncode == 0 and "--hours" in p.stdout and "--write" in p.stdout)
+
+shutil.rmtree(home, ignore_errors=True); shutil.rmtree(tmp, ignore_errors=True); shutil.rmtree(fakebin, ignore_errors=True)
+if fails:
+    print("FAIL:", *fails, sep="\n  "); sys.exit(1)
+print("test_ci_policy: all probes pass")

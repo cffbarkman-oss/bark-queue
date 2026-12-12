@@ -544,7 +544,23 @@ def agent_mode_for(it):
     if any(fnmatch.fnmatch(it["id"], g) for g in cfg.get("exclude", [])): return False
     if cfg.get("exclude_areas_re") and not cfg.get("programs_enabled") and re.search(cfg["exclude_areas_re"], it.get("areas", "")): return False
     return kind_of(it) in cfg.get("kinds", []) or any(fnmatch.fnmatch(it["id"], g) for g in cfg.get("items", []))
+GH_GLOBAL_ARG = ("-R", "--repo", "--hostname")
+def gh_refused(cmd):
+    """queue-30 (T3 t239/t240): the runner never cancels a workflow run and never dispatches one. True for `gh run cancel`,
+    `gh workflow run` (also behind -R/--repo) and a `gh api` call on a run's cancel/force-cancel or a workflow's dispatches path."""
+    if not cmd or os.path.basename(str(cmd[0])) != "gh": return False
+    words, skip = [], False
+    for w in map(str, cmd[1:]):
+        if skip: skip = False; continue
+        if w in GH_GLOBAL_ARG: skip = True; continue
+        if w.startswith("-"): continue
+        words.append(w)
+    if words[:2] in (["run", "cancel"], ["workflow", "run"]): return True
+    return words[:1] == ["api"] and any(re.search(r"/actions/(?:runs/\d+/(?:force-)?cancel|workflows/[^/\s]+/dispatches)\b", w) for w in words)
 def sh(cmd, cwd=None, env=None, timeout=300, input=None):
+    if gh_refused(cmd):
+        log(f"refused: {' '.join(map(str, cmd))[:160]} (queue-30: the runner never cancels or dispatches a workflow run)")
+        return subprocess.CompletedProcess(cmd, 1, "", "refused by the queue-30 CI policy: the runner never cancels or dispatches a workflow run")
     if len(cmd) > 2 and cmd[0] == "git" and cmd[1] == "-C" and in_agent_root(cmd[2]):
         cmd = agent_git_cmd(cmd[1:]); cwd = "/"; env = None   # git on an agent worktree runs as bark-agent (B1)
     return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
@@ -1515,6 +1531,14 @@ def push(it, wt, branch):
             git(wt, "reset", "-q", "--soft", old); log(f"{id}: push repair could not move HEAD; restored {old[:8]}; nothing pushed"); return False
         log(f"{id}: the agent rewrote its own commits in this run (it started from {start[:8]}, which holds origin/{branch} {remote[:8]}); "
             f"its final tree was re-committed as {new[:8]} on top of origin/{branch} (no force-push; was {old[:8]})")
+    # queue-30 (BLOOM CI load): a push that only merges the trunk waits while a full run is in progress on the PR head (task 4),
+    # and a PR that carries a full-CI request has it withdrawn before a new head goes out (one full run per reviewed head)
+    sdel(id, "merge-main-held")
+    try:
+        held = merge_main_hold(it, wt, branch, base_of(it)) if it.get("repo") in REPOS else None
+        if held: log(f"{id}: {held}"); sset(id, "merge-main-held", held); return False
+        if git(wt, "rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() not in ("", "0"): ci_withdraw_before_push(id, it)
+    except Exception as e: log(f"{id}: CI-load check before the push failed (pushing anyway): {type(e).__name__}: {str(e)[:150]}")
     r = sh(["git", "-C", wt, "push", "-u", "origin", branch])
     if r.returncode != 0: log(f"{id}: push failed: {r.stderr.strip()[:300]}"); return False
     sset(id, "pushed-sha", git(wt, "rev-parse", "HEAD").stdout.strip())
@@ -1826,6 +1850,9 @@ def new_review_file(id, rnd, ri):
 def fix_rounds_used(id):
     try: return max(0, int(sget(id, "fix-rounds") or 0))
     except ValueError: return 0
+FIX_BATCH_NOTE = ("Batched fix round (queue-30, BLOOM CI load): this one round addresses every blocking and high finding of every reviewer "
+                  "of this review round below, all in one push; there is no separate round per reviewer, and every push costs a CI run. Do not "
+                  "merge the trunk into the branch unless the PR is conflicting.")
 def run_item(it):
     id = it["id"]
     try: _run_item(it)
@@ -1872,7 +1899,8 @@ def _run_item(it):
     if n == 0:
         setstatus(id, "no-changes" if not is_dirty(wt) else "failed", "no commits made" + ("; uncommitted changes left in " + wt if is_dirty(wt) else "")); return
     if is_dirty(wt): sset(id, "warn", "worktree had uncommitted tracked changes after implement; only commits are pushed")
-    if not push(it, wt, branch): setstatus(id, "failed", "push failed"); return
+    if not push(it, wt, branch):
+        setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed"); return
     pr = sget(id, "pr") or open_pr(it, wt, branch, base, runner["key"])
     if not pr: setstatus(id, "failed", "draft PR creation failed"); return
     sset(id, "pr", pr); sync_md(); log(f"{id}: draft PR {pr}")
@@ -1974,7 +2002,7 @@ def _run_item(it):
         if rnd + 1 > rounds or fix_rounds_used(id) > rnd + 1:   # queue-02: never past the per-item cap (cannot happen after the floor above; fail closed)
             setstatus(id, "done-blocked", f"fix-round cap reached ({fix_rounds_used(id)} of {rounds} used); review still blocking (blocking={blocking} high={high} owner-decision={owner_dec}); PR left draft"); return
         setstatus(id, f"fix-{rnd+1}"); log(f"{id}: fix round {rnd+1} of {rounds} (blocking={blocking} high={high})")
-        fprompt = fix_t + f"\n\nFix round {rnd+1} of {rounds}.\n\n# REVIEW FINDINGS TO FIX\n\n{text}\n\n---\n\n# ITEM PROMPT\n\n{item_prompt}"
+        fprompt = fix_t + f"\n\nFix round {rnd+1} of {rounds}.\n\n{FIX_BATCH_NOTE}\n\n# REVIEW FINDINGS TO FIX\n\n{text}\n\n---\n\n# ITEM PROMPT\n\n{item_prompt}"
         if before is None: before = commits_ahead(wt, base)
         # fix-pending first, then the count: a restart in between finds the record and finishes this same fix round
         tmp = P("state", id, "fix-pending.json.tmp")
@@ -1984,7 +2012,8 @@ def _run_item(it):
         ok, ftext = run_agent(id, "fix", runner, wt, fprompt, f"fix{rnd+1}", resume_note)
         if not ok and commits_ahead(wt, base) == before:
             setstatus(id, "done-blocked", f"fix round {rnd+1} failed: {ftext[:120]}"); return
-        if not push(it, wt, branch): setstatus(id, "failed", "push failed after fix"); return
+        if not push(it, wt, branch):
+            setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed after fix"); return
         sset(id, "review-round", rnd + 1); sdel(id, "fix-pending.json")   # round first: a restart in between re-reviews, it does not re-fix
     setstatus(id, "done-blocked", f"review still blocking after {rounds} fix rounds (blocking={verdict[0]} high={verdict[1]} owner-decision={verdict[2]}); PR left draft")
 
@@ -2063,9 +2092,7 @@ def ci_unexpected_failures(id, url, head):
         rid = _run_id(c)
         if c.get("bucket") == "fail" and rid and any(n == c.get("name") and r != rid for n, r in passed) and not sget(id, f"ci-rerun-{rid}"):
             m = re.search(r"github\.com/([^/]+/[^/]+)/actions/runs/", c.get("link") or "")
-            rr = sh(["gh", "run", "rerun", rid, "--failed", "-R", m.group(1)], timeout=60) if m else None
-            sset(id, f"ci-rerun-{rid}", now_s()); reran = True
-            log(f"{id}: CI check '{c.get('name')}' failed in run {rid} but passed in another run; re-ran the failed jobs once ({'ok' if rr and rr.returncode == 0 else 'rerun failed'})")
+            if m and rerun_failed_once(id, rid, m.group(1), head, c.get("name")) is not False: reran = True   # queue-30: current head only, once per run
     if reran: return None
     known = set(SETTINGS.get("known_trunk_red_gates", []))
     bad, masked, transient, jobs = [], [], False, []
@@ -2094,6 +2121,23 @@ def ci_unexpected_failures(id, url, head):
         bad = later
     if not transient: sset(id, key, "|".join(bad))
     return bad
+def rerun_failed_once(id, rid, slug, head, name=""):
+    """queue-30 task 3: `gh run rerun --failed` only for a run on the current PR head (its headSha read with `gh run view`, never
+    gh api), at most once per run id (state/<id>/ci-rerun-<run id>), never for a superseded head. True when a re-run was started,
+    False when the run is not re-run (already re-run once, or a superseded head), None when the run's head is unknown right now
+    (inconclusive: the CI read waits and asks again at the next label sync)."""
+    if sget(id, f"ci-rerun-{rid}"): return False
+    v = sh(["gh", "run", "view", rid, "-R", slug, "--json", "headSha,status"], timeout=60)
+    try: run_head = json.loads(v.stdout or "{}").get("headSha") or "" if v.returncode == 0 else ""
+    except Exception: run_head = ""
+    if not run_head: return None   # unknown head: not re-run now, not counted as red either
+    if run_head != head:
+        sset(id, f"ci-rerun-{rid}", f"not re-run: run is on {run_head[:8]}, the PR head is {head[:8]} (superseded head) {now_s()}")
+        log(f"{id}: CI run {rid} failed on the superseded head {run_head[:8]} (PR head {head[:8]}); not re-run (queue-30)"); return False
+    rr = sh(["gh", "run", "rerun", rid, "--failed", "-R", slug], timeout=60)
+    sset(id, f"ci-rerun-{rid}", now_s())
+    log(f"{id}: CI check '{name}' failed in run {rid} but passed in another run; re-ran the failed jobs once on head {head[:8]} ({'ok' if rr.returncode == 0 else 'rerun failed'})")
+    return True
 _verify = {}
 NODE24 = "/usr/local/lib/bark-node24/bin/node"   # copy of CI's Node 24 tool (bark-recon CI runs Node 22 and 24); /srv is hidden in the sandbox
 def later_gates_cmd(nxt, base, node24_dir):
@@ -2432,6 +2476,8 @@ def sync_merge_label(id, want=None):
             if r.returncode == 0: log(f"{id}: on-hold: PR returned to draft {url}")
         return "on-hold"
     head = info.get("headRefOid") or ""
+    row = item_row(id); policy = ci_policy_repo(row)   # queue-30: the CI-load rules apply to this PR (BLOOM by default)
+    if policy: main_red_note_sync(id)
     owner = owner_ok(id)   # queue-23 (owner t183u, 10 Dec 2026): an approval lifts the review-binding check and the P4/M10 Fable hold below, never CI
     if want == "ready-to-merge" and head and not owner:
         # rev-bq-04 bq1-002 (c): the green label needs the PR head to be the commit the last clean review saw, checked before CI
@@ -2469,6 +2515,19 @@ def sync_merge_label(id, want=None):
             sset(id, "attention-reason", head); sset(id, "note", f"new commits since the review or approval (was {seen[:8]}, now {head[:8]}): needs a fresh review before merge")
             try: os.remove(os.path.join(sdir(id), "attention-commented"))
             except Exception: pass
+    if want == "ready-to-merge" and head and policy:
+        # queue-30: MAIN-RED, the full-CI request (once per reviewed head) and the plan-A job rule, before the usual CI read
+        pwant, pnote = ci_policy_gate(id, row, url, head, have)
+        if pnote and sget(id, "note") != pnote:
+            if sget(id, "note") != sget(id, "ci-policy-note"): sset(id, "note-before-ci-policy", sget(id, "note") or "")
+            sset(id, "note", pnote); sset(id, "ci-policy-note", pnote)
+            if pwant == "needs-attention":
+                sset(id, "attention-reason", f"ci-policy-{head}")
+                try: os.remove(os.path.join(sdir(id), "attention-commented"))
+                except Exception: pass
+        elif not pnote and pwant == "ready-to-merge" and sget(id, "ci-policy-note") and sget(id, "note") == sget(id, "ci-policy-note"):
+            sset(id, "note", sget(id, "note-before-ci-policy") or ""); sdel(id, "ci-policy-note"); sdel(id, "note-before-ci-policy")   # its own hold note goes
+        want = pwant
     if want == "ready-to-merge":
         # queue-23 (owner t183u, 10 Dec 2026; bark-recon #67 was merged on this label while its gates jobs had failed at its head): CI on the
         # current head is read for every item, owner-approved or not. An approval waives review findings or the gates it names, never CI.
@@ -2486,6 +2545,17 @@ def sync_merge_label(id, want=None):
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
     if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # non-owner items: bound only when the green label is really given
+    trunk_asked = bool(policy and head and sget(id, "ci-full-sha") == head and ci_mode(row["repo"]) == "trunk")
+    if want == "ready-to-merge" and policy and head and not trunk_asked and ci_mode(row["repo"]) == "trunk":
+        # queue-30 (t240 trunk mode): this label step is the full-CI request. Out of draft first, then the label: both "leaves draft"
+        # and "ready-to-merge added to a draft" start a full run, so this order starts exactly one (the label on a PR out of draft
+        # is a label-only run); in the other order the second run would replace the first.
+        if info.get("isDraft"):
+            r = sh(["gh", "pr", "ready", url], timeout=60)
+            if r.returncode != 0: log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}"); return None
+            info["isDraft"] = False; log(f"{id}: PR marked ready for review {url} (trunk mode: this starts the one full CI run of {head[:8]})")
+        sset(id, "ci-full-sha", head); trunk_asked = True
+        log(f"{id}: full CI requested on {url} head {head[:8]} by the ready-to-merge step (trunk mode; reviews clean on this head; queue-30)")
     cmd = ["gh", "pr", "edit", url]
     if want not in have: cmd += ["--add-label", want]
     for other in MERGE_LABELS:
@@ -2494,7 +2564,8 @@ def sync_merge_label(id, want=None):
         r = sh(cmd, timeout=60)
         if r.returncode != 0: log(f"{id}: merge-label edit failed on {url}: {r.stderr.strip()[:200]}")
         else: log(f"{id}: merge label -> {want} on {url}")
-    if want != "ready-to-merge" and not info.get("isDraft") and "ready-to-merge" in have:
+    if want != "ready-to-merge" and not info.get("isDraft") and "ready-to-merge" in have and not trunk_asked:
+        # queue-30: not at a head whose full run was requested in trunk mode: going back out of draft would request a second one
         r = sh(["gh", "pr", "ready", url, "--undo"], timeout=60)   # rev-bq-03 bq3-003: no longer ready -> back to draft
         if r.returncode == 0: log(f"{id}: PR returned to draft ({want}) {url}")
     if want == "ready-to-merge" and info.get("isDraft"):
@@ -2517,7 +2588,7 @@ def ensure_merge_labels():
     """Create or update the five status labels in every repo (owner 2026-12-08 22:18: every open PR carries one)."""
     for repo, r in REPOS.items():
         slug = r["slug"]
-        for name, (color, desc) in MERGE_LABELS.items():
+        for name, (color, desc) in list(MERGE_LABELS.items()) + list(CI_LABELS.items()):   # queue-30 t247: + full-ci
             c = sh(["gh", "label", "create", name, "-R", slug, "--color", color, "--description", desc, "--force"], timeout=60)
             if c.returncode != 0: log(f"label {name} on {slug}: create failed: {c.stderr.strip()[:150]}")
 def unlabeled_prs():
@@ -2530,6 +2601,299 @@ def unlabeled_prs():
         for p in prs:
             if not ({l["name"] for l in p.get("labels", [])} & set(MERGE_LABELS)): out.append((p["url"], p.get("title", "")[:70]))
     return out
+
+# ---------- CI load policy (queue-30; T3 t239, t240, t247, t248, 12 Dec 2026) ----------
+# BLOOM has 2 self-hosted runners and each extra full CI run is 8 jobs of 40-70 minutes. For a PR in settings.ci_policy_repos
+# (default BLOOM) the runner:
+# - asks for full CI only from the label step, only when every review is clean on the exact PR head (reviewed-sha == head) and
+#   no fix round is pending, and at most once per head (state/<id>/ci-full-sha);
+# - picks the way to ask by origin/<trunk>'s .github/workflows/ci.yml (ci_mode): "plan-a" (it contains full-ci, t247): only a
+#   money, protected-region or gate PR gets the label full-ci and needs 8/8; every other PR needs build (22) and gates (22) green
+#   on the reviewed head. "trunk" (it contains the ready-to-merge trunk-mode rule, t240): the ready-to-merge label step is the
+#   request. "manual" (neither, or unreadable): state/<id>/ci-full-needed holds the head and one log line asks T3 to dispatch once;
+# - never dispatches (`gh workflow run`) and never cancels (`gh run cancel`) a workflow run: sh() refuses both (gh_refused);
+# - re-runs failed jobs only for a run on the current PR head, once per run (rerun_failed_once);
+# - holds a push that only merges the trunk while a full run is in progress on the current head, unless the PR is DIRTY;
+# - while MAIN-RED exists (hooks/main-watch.sh, t248) gives no PR ready-to-merge and asks for no full CI.
+CI_LABELS = {"full-ci": ("5319E7", "full CI before merge: money, protected or gate change")}
+CI_FULL_JOBS = ["build (22)", "build (24)", "unit (22)", "unit (24)", "system (22)", "system (24)", "gates (22)", "gates (24)"]
+CI_LIGHT_JOBS = ["build (22)", "gates (22)"]
+CI_FULL_PATHS = [".github/", "scripts/check-*", "docs/audit/protected-changes*"]   # gate and protected-changes files (plus settings.fable_paths)
+CI_RUNNING = ("queued", "in_progress", "waiting", "pending", "requested")
+MAIN_RED_FILE = P("MAIN-RED")
+MAIN_RED_NOTE = "main is red (MAIN-RED): no ready-to-merge until main is green again; the label comes back by itself (t248)"
+def item_row(id): return next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
+def ci_policy_repo(it): return bool(it) and it.get("repo") in (SETTINGS.get("ci_policy_repos") or ["BLOOM"])
+_CI_YML = {}
+def ci_main_yml(repo):
+    """origin/<trunk>:.github/workflows/ci.yml in the runner's checkout of `repo` (read-only git show after a fetch), or None
+    when unreadable. Read at most every settings.ci_yml_refresh_s (600) seconds."""
+    c = _CI_YML.get(repo)
+    if c and time.time() - c[0] < SETTINGS.get("ci_yml_refresh_s", 600): return c[1]
+    r = REPOS.get(repo) or {}; path, trunk = r.get("path"), r.get("trunk") or "main"; text = None
+    if path and os.path.isdir(path):
+        try:
+            sh(["git", "-C", path, "fetch", "-q", "origin", trunk], timeout=120)
+            s = sh(["git", "-C", path, "show", f"origin/{trunk}:.github/workflows/ci.yml"], timeout=60)
+            if s.returncode == 0: text = s.stdout
+        except subprocess.TimeoutExpired: text = None
+    _CI_YML[repo] = (time.time(), text)
+    return text
+def ci_mode(repo):
+    """plan-a (t247 patch on main: ci.yml names full-ci), trunk (t240 patch: ci.yml names ready-to-merge), else manual."""
+    t = ci_main_yml(repo) or ""
+    if "full-ci" in t: return "plan-a"
+    if "ready-to-merge" in t: return "trunk"
+    return "manual"
+def full_ci_item(id, it, head):
+    """t247: money_item() (fails closed on unknown files), or the areas or the PR's changed files match settings.fable_paths or a
+    gate / protected-changes path (CI_FULL_PATHS, settings.full_ci_paths). Unknown changed files count: more CI, never less."""
+    if money_item(id, it.get("areas"), head=head): return True
+    paths = [str(p) for p in list(SETTINGS.get("fable_paths") or []) + list(SETTINGS.get("full_ci_paths", CI_FULL_PATHS))]
+    if any_overlap(areas_of(it), paths): return True
+    files = pr_changed_files(id, head)
+    if files is None: return True
+    return any(file_in_area(f, p) for f in files for p in paths)
+def ci_jobs_state(url, names):
+    """The named jobs of the CI workflow (settings.ci_workflow_name, default CI) on the PR head: "pass" when each has a passing
+    check, "pending" while one is queued or running or has not reported (a light run's skipped twin does not count), a list of
+    the names that failed or were cancelled, or None on a gh error."""
+    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,state,link,workflow"], timeout=60)
+    if r.returncode not in (0, 8): return None
+    try: checks = json.loads(r.stdout or "[]")
+    except Exception: return None
+    wf = SETTINGS.get("ci_workflow_name", "CI"); bad, pending = [], False
+    for n in names:
+        b = {c.get("bucket") for c in checks if c.get("name") == n and c.get("workflow") in (None, "", wf)}
+        if "pending" in b: pending = True
+        elif b & {"fail", "cancel"}: bad.append(n)
+        elif "pass" not in b: pending = True
+    return bad or ("pending" if pending else "pass")
+def main_red(): return os.path.exists(MAIN_RED_FILE)
+_MAIN_RED = {"logged": 0.0}
+def main_red_note_sync(id):
+    """t248: the item's note says "main is red" while MAIN-RED holds its label; the earlier note comes back when the file is gone."""
+    if main_red() or sget(id, "note") != MAIN_RED_NOTE: return
+    sset(id, "note", sget(id, "note-before-main-red") or ""); sdel(id, "note-before-main-red")
+def ci_request_ok(id, head):
+    """Task 1: both (every) reviews clean on the exact PR head and no fix round pending."""
+    return bool(head) and sget(id, "reviewed-sha") == head and status(id) == "done" and not os.path.exists(P("state", id, "fix-pending.json"))
+def ci_policy_gate(id, it, url, head, have):
+    """queue-30: the CI-load rules for a PR whose label would turn ready-to-merge (reviewed-sha and ready-sha already checked).
+    Returns (want, note): want stays "ready-to-merge" when the usual CI read decides next, "in-progress" holds the label,
+    "needs-attention" when a required job failed. note is None to leave the item's note alone."""
+    if main_red():   # t248: no ready-to-merge and no full CI request while main is red
+        if sget(id, "note") != MAIN_RED_NOTE: sset(id, "note-before-main-red", sget(id, "note") or ""); sset(id, "note", MAIN_RED_NOTE)
+        return "in-progress", None
+    mode = ci_mode(it["repo"]); done = sget(id, "ci-full-sha") == head
+    if mode == "manual":
+        if not done and ci_request_ok(id, head):
+            sset(id, "ci-full-sha", head); sset(id, "ci-full-needed", head)
+            log(f"{id}: full CI needed on {url} head {head[:8]} (reviews clean on this head); T3: dispatch ci.yml once by hand (state/{id}/ci-full-needed; queue-30, no runner dispatch)")
+        return "ready-to-merge", None
+    if mode == "trunk":   # the label step below is the request (sync_merge_label records ci-full-sha and undrafts first)
+        if not done and not ci_request_ok(id, head): return "in-progress", f"full CI not requested: the reviews are not clean on head {head[:8]} or a fix round is pending (queue-30)"
+        return "ready-to-merge", None
+    # plan-a
+    if not full_ci_item(id, it, head):
+        st = ci_jobs_state(url, CI_LIGHT_JOBS)
+        if st == "pass": return "ready-to-merge", None
+        if isinstance(st, list): return "needs-attention", f"CI on {head[:8]} failed: {', '.join(st)} (an ordinary PR needs build (22) and gates (22) green on the reviewed head, t247)"
+        return "in-progress", None
+    if "full-ci" not in have:
+        if done: return "in-progress", f"full-ci was requested once on {head[:8]} and the label is gone; not requested twice (T3 looks; queue-30)"
+        if not ci_request_ok(id, head): return "in-progress", f"full CI not requested: the reviews are not clean on head {head[:8]} or a fix round is pending (queue-30)"
+        light = ci_unexpected_failures(id, url, head)
+        if light is None: return "in-progress", None   # the light run on this head is still going: never replace a run in progress (t239)
+        if light: return "ready-to-merge", None          # red light run: the usual CI read marks it needs-attention; no full run for it
+        r = sh(["gh", "pr", "edit", url, "--add-label", "full-ci"], timeout=60)
+        if r.returncode != 0: log(f"{id}: full-ci label failed on {url}: {r.stderr.strip()[:200]}"); return "in-progress", None
+        sset(id, "ci-full-sha", head)
+        log(f"{id}: full-ci label added on {url} at head {head[:8]} (money, protected or gate PR, reviews clean on this head); ready-to-merge waits for 8/8 (t247)")
+        return "in-progress", f"full-ci requested at {head[:8]}; waits for 8/8 (t247)"
+    if not done:   # the label came from an earlier head: the push of this head already ran the full layout; nothing to request
+        sset(id, "ci-full-sha", head); log(f"{id}: {url} carries full-ci from an earlier head; the full run of {head[:8]} needs no new request (queue-30)")
+    st = ci_jobs_state(url, CI_FULL_JOBS)
+    if st == "pass": return "ready-to-merge", None
+    if isinstance(st, list): return "needs-attention", f"full CI on {head[:8]} is not 8/8: {', '.join(st)} failed or cancelled (t247)"
+    return "in-progress", None
+def ci_withdraw_before_push(id, it):
+    """Before the runner pushes a new head to a PR that carries a full-CI request, the request is withdrawn first, so the push runs
+    the light layout and the new head gets its own request once its reviews are clean (one full run per reviewed head):
+    plan-a: the full-ci label is removed; trunk: ready-to-merge is removed and the PR goes back to draft. Neither is a CI trigger."""
+    url = sget(id, "pr")
+    if not url or not ci_policy_repo(it): return
+    mode = ci_mode(it["repo"])
+    if mode == "manual": return
+    info = pr_info(url)
+    if not info or info.get("state") != "OPEN": return
+    have = {l["name"] for l in info.get("labels", [])}
+    drop = [l for l in (["full-ci"] if mode == "plan-a" else ["ready-to-merge"]) if l in have]
+    if drop:
+        r = sh(["gh", "pr", "edit", url] + [x for l in drop for x in ("--remove-label", l)], timeout=60)
+        log(f"{id}: before the push: removed {', '.join(drop)} on {url} ({'ok' if r.returncode == 0 else 'failed: ' + r.stderr.strip()[:120]}; queue-30)")
+    if mode == "trunk" and not info.get("isDraft"):
+        r = sh(["gh", "pr", "ready", url, "--undo"], timeout=60)
+        log(f"{id}: before the push: {url} back to draft so the new head runs light CI ({'ok' if r.returncode == 0 else 'failed'}; queue-30)")
+def full_ci_in_progress(id, slug, head):
+    """A CI workflow run on `head` that is not finished and is a full run: dispatched, a push run, or on a head the runner asked
+    full CI for (ci-full-sha). The run id, "" when none, None when gh cannot tell."""
+    r = sh(["gh", "run", "list", "-R", slug, "--commit", head, "--limit", "50", "--json", "databaseId,status,workflowName,event,headSha"], timeout=60)
+    if r.returncode != 0: return None
+    try: runs = json.loads(r.stdout or "[]")
+    except Exception: return None
+    wf = SETTINGS.get("ci_workflow_name", "CI"); asked = sget(id, "ci-full-sha") == head
+    for x in runs:
+        if x.get("workflowName") == wf and x.get("status") in CI_RUNNING and x.get("headSha", head) == head and (asked or x.get("event") in ("workflow_dispatch", "push")):
+            return str(x.get("databaseId") or "?")
+    return ""
+def merge_main_hold(it, wt, branch, base):
+    """Task 4: a push whose new commits only merge origin/<base> (no commit of its own) waits while a full CI run is in progress on
+    the PR's current head, unless the PR is conflicting (mergeStateStatus DIRTY). The reason, or None to push."""
+    id = it["id"]; url = sget(id, "pr")
+    if not url or not ci_policy_repo(it): return None
+    new = git(wt, "rev-list", f"origin/{branch}..HEAD")
+    if new.returncode != 0 or not new.stdout.strip(): return None
+    own = git(wt, "rev-list", "--no-merges", f"origin/{branch}..HEAD", f"^origin/{base}")
+    if own.returncode != 0 or own.stdout.strip(): return None   # the push carries real work (fixes): it goes out
+    v = sh(["gh", "pr", "view", url, "--json", "headRefOid,mergeStateStatus"], timeout=60)
+    try: pv = json.loads(v.stdout or "{}") if v.returncode == 0 else {}
+    except Exception: pv = {}
+    head = pv.get("headRefOid") or ""
+    if not head or pv.get("mergeStateStatus") == "DIRTY": return None
+    m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/\d+", url)
+    rid = full_ci_in_progress(id, m.group(1), head) if m else None
+    if not rid: return None
+    return f"merge-main update not pushed: full CI run {rid} is in progress on the PR head {head[:8]} and the PR is not conflicting (queue-30 task 4); the merge stays in the worktree until the run ends"
+MAIN_RED_LINE_RE = re.compile(r"^(.+?) ([0-9a-f]{7,40}) (\S+) (https://\S+)\s*$")
+def main_red_runs():
+    """The failing runs listed in MAIN-RED: (workflow, sha, conclusion, url)."""
+    try: text = open(MAIN_RED_FILE, encoding="utf-8", errors="replace").read()
+    except OSError: return []
+    return [m.groups() for m in (MAIN_RED_LINE_RE.match(l.strip()) for l in text.splitlines()) if m]
+def main_red_report(repo="BLOOM"):
+    """t248: reports/<date>/main-red-<sha>.md, written once per failing main commit: the failing run URLs and the files the merge
+    that broke main changed (first-parent diff; read-only git in the runner's checkout, one fetch if the commit is not there)."""
+    runs = main_red_runs()
+    if not runs: return None
+    sha = runs[0][1]
+    if glob.glob(P("reports", "*", f"main-red-{sha}.md")): return None
+    path = (REPOS.get(repo) or {}).get("path") or ""; files, subject = [], ""
+    if path and os.path.isdir(path):
+        if git(path, "cat-file", "-e", sha + "^{commit}").returncode != 0: git(path, "fetch", "-q", "origin", (REPOS.get(repo) or {}).get("trunk") or "main")
+        lg = git(path, "log", "-1", "--format=%H %s", sha)
+        if lg.returncode == 0: subject = lg.stdout.strip()
+        d = git(path, "diff", "--name-only", f"{sha}^1", sha)
+        if d.returncode == 0: files = [x for x in d.stdout.splitlines() if x.strip()]
+    out = os.path.join(report_dir(), f"main-red-{sha}.md")
+    L = [f"# P0: main red at {sha} ({repo})", "", f"- Seen: {now_s()} (MAIN-RED, hooks/main-watch.sh)",
+         "- Rule (t248): every push to main must be fully green; a red main is a P0 fix-forward. No PR gets ready-to-merge and no",
+         "  full CI is requested until MAIN-RED is gone. The runner does not queue the fix: T3 decides the areas and the model.", "",
+         "## Failing runs", ""] + [f"- {w} {s} {c}: {u}" for w, s, c, u in runs] + ["", "## The merge that broke it", "",
+         f"- Commit: {subject or sha + ' (not readable in the local checkout)'}", ""] + ([f"- {f}" for f in files] or ["- (changed files not readable)"])
+    open(out, "w").write(scrub("\n".join(L) + "\n"))
+    log(f"P0: main red at {sha}: wrote {relhome(out)} ({len(runs)} failing run(s), {len(files)} changed file(s))")
+    return out
+def main_red_tick(now=None):
+    """Every loop: one log line per hour while MAIN-RED exists, and its report once per failing commit."""
+    if not main_red(): _MAIN_RED["logged"] = 0.0; return None
+    now = now or time.time()
+    if now - _MAIN_RED["logged"] >= 3600:
+        _MAIN_RED["logged"] = now
+        log("MAIN-RED: main is red; no BLOOM PR gets ready-to-merge and no full CI is requested until it is gone (t248)")
+    return main_red_report()
+def main_red_status_line():
+    if not main_red(): return None
+    runs = main_red_runs()
+    first = f" First failing: {runs[0][0]} at {runs[0][1]} ({runs[0][2]}) {runs[0][3]}." if runs else ""
+    rep = (glob.glob(P("reports", "*", f"main-red-{runs[0][1]}.md")) if runs else []) or [""]
+    return (f"**P0: main red** - every push to main must be fully green; fix forward. No ready-to-merge, no full CI request.{first}"
+            + (f" Report: {relhome(rep[0])}" if rep[0] else ""))
+
+# ---------- bqueue ci-load (queue-30 task 6): from gh run list / gh run view / gh pr list only (no gh api) ----------
+def _ts(s):
+    try: return datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except Exception: return None
+def ci_load_report(runs, prs, jobs, now, hours, trunk="main", wf="CI"):
+    """Markdown: runs per hour, queued and in-progress counts, duplicate runs (same head and workflow, more than one run that took
+    a runner), superseded-head runs, the average queue wait (first job start - run creation), full-ci runs per merged PR.
+    runs: gh run list JSON; prs: gh pr list JSON; jobs: {run id: gh run view jobs list}; now: aware datetime."""
+    since = now - datetime.timedelta(hours=hours)
+    win = [r for r in runs if (_ts(r.get("createdAt")) or now) >= since]
+    def jobs_of(r): return jobs.get(str(r.get("databaseId")))
+    def label_only(r):
+        j = jobs_of(r); return bool(j) and r.get("status") == "completed" and all(x.get("conclusion") == "skipped" for x in j)
+    def is_full(r):
+        j = jobs_of(r)
+        if r.get("workflowName") != wf or not j: return False
+        ran = [x for x in j if x.get("conclusion") != "skipped"]
+        return len(ran) >= len(CI_FULL_JOBS) or any(str(x.get("name", "")).endswith("(24)") for x in ran)
+    L = [f"# CI load: last {hours} h (until {now.astimezone().strftime('%Y-%m-%d %H:%M %Z')})", "",
+         f"- Runs: {len(win)} ({sum(1 for r in win if r.get('workflowName') == wf)} {wf}); label-only runs (every job skipped): {sum(1 for r in win if label_only(r))}"]
+    q = [r for r in runs if r.get("status") in ("queued", "waiting", "pending", "requested")]
+    ip = [r for r in runs if r.get("status") == "in_progress"]
+    oldest = min((_ts(r.get("createdAt")) for r in q if _ts(r.get("createdAt"))), default=None)
+    L.append(f"- Now: {len(q)} queued ({sum(1 for r in q if r.get('workflowName') == wf)} {wf}), {len(ip)} in progress"
+             + (f"; oldest queued {int((now - oldest).total_seconds() // 60)} min" if oldest else ""))
+    waits = []
+    for r in win:
+        j = jobs_of(r) or []; c = _ts(r.get("createdAt"))
+        st = [t for t in (_ts(x.get("startedAt")) for x in j if x.get("conclusion") != "skipped") if t and t.year > 2000]
+        if c and st: waits.append(max(0.0, (min(st) - c).total_seconds()))
+    L.append(f"- Average queue wait: {int(sum(waits) / len(waits) // 60)} min over {len(waits)} run(s) that started a job" if waits else "- Average queue wait: no started run with job times in the window")
+    L += ["", "## Runs per hour", "", "| Hour | Runs | " + wf + " |", "|---|---|---|"]
+    per = {}
+    for r in win:
+        t = _ts(r.get("createdAt"))
+        if t: k = t.astimezone().strftime("%Y-%m-%d %H:00"); a = per.setdefault(k, [0, 0]); a[0] += 1; a[1] += r.get("workflowName") == wf
+    L += [f"| {k} | {a[0]} | {a[1]} |" for k, a in sorted(per.items())] or ["| - | 0 | 0 |"]
+    groups = {}
+    for r in win:
+        if not label_only(r): groups.setdefault((r.get("headSha"), r.get("workflowName")), []).append(r)
+    dup = {k: v for k, v in groups.items() if len(v) > 1}
+    L += ["", f"## Duplicate runs (same head and workflow, more than one run): {sum(len(v) - 1 for v in dup.values())} extra", ""]
+    L += [f"- {w} on {str(s)[:8]}: " + ", ".join(f"{x.get('databaseId')} ({x.get('event')}, {x.get('status')}/{x.get('conclusion') or '-'})" for x in v) for (s, w), v in sorted(dup.items(), key=lambda kv: str(kv[0]))] or ["- none"]
+    by_branch = {}
+    for p in sorted(prs, key=lambda p: (p.get("state") == "OPEN", int(p.get("number") or 0))): by_branch[p.get("headRefName")] = p   # open PR wins, else the newest
+    sup = [r for r in win if r.get("headBranch") != trunk and r.get("headBranch") in by_branch and by_branch[r["headBranch"]].get("headRefOid")
+           and r.get("headSha") != by_branch[r["headBranch"]]["headRefOid"] and not label_only(r)]
+    L += ["", f"## Superseded-head runs (not on their PR's current or final head): {len(sup)}"
+          + (f", {sum(1 for r in sup if r.get('status') != 'completed')} still queued or running" if sup else ""), ""]
+    L += [f"- {r.get('databaseId')} {r.get('workflowName')} #{by_branch[r['headBranch']].get('number')} {str(r.get('headSha'))[:8]} (head now {str(by_branch[r['headBranch']]['headRefOid'])[:8]}): {r.get('status')}/{r.get('conclusion') or '-'}" for r in sup] or ["- none"]
+    merged = [p for p in prs if p.get("mergedAt") and (_ts(p.get("mergedAt")) or since) >= since]
+    L += ["", f"## Full CI runs per merged PR (merged in the window): {len(merged)} PR(s)", ""]
+    for p in sorted(merged, key=lambda p: int(p.get("number") or 0)):
+        rs = [r for r in runs if r.get("headBranch") == p.get("headRefName") and r.get("workflowName") == wf]
+        lab = "full-ci" in {l.get("name") for l in p.get("labels") or []}
+        L.append(f"- #{p.get('number')}{' (full-ci)' if lab else ''}: {sum(1 for r in rs if is_full(r))} full of {len(rs)} {wf} run(s)"
+                 + (f"; {sum(1 for r in rs if is_full(r) and r.get('headSha') == p.get('headRefOid'))} on the merged head" if rs else ""))
+    if not merged: L.append("- none")
+    return "\n".join(L) + "\n"
+def cmd_ci_load(a):
+    repo = a.repo; r = REPOS.get(repo)
+    if not r: print(f"unknown repo {repo}"); return 1
+    slug, trunk = r["slug"], r.get("trunk") or "main"
+    q = sh(["gh", "run", "list", "-R", slug, "--limit", str(a.limit), "--json",
+            "databaseId,workflowName,headSha,headBranch,event,status,conclusion,createdAt,startedAt,updatedAt,url"], timeout=120)
+    if q.returncode != 0: print(f"gh run list failed: {q.stderr.strip()[:200]}"); return 1
+    runs = json.loads(q.stdout or "[]")
+    p = sh(["gh", "pr", "list", "-R", slug, "--state", "all", "--limit", "300", "--json", "number,headRefName,headRefOid,state,mergedAt,labels"], timeout=120)
+    try: prs = json.loads(p.stdout or "[]") if p.returncode == 0 else []
+    except Exception: prs = []
+    now = datetime.datetime.now(datetime.timezone.utc); since = now - datetime.timedelta(hours=a.hours)
+    jobs = {}
+    for x in [x for x in runs if (_ts(x.get("createdAt")) or now) >= since and x.get("status") not in ("queued", "waiting", "pending", "requested")][:a.max_views]:
+        v = sh(["gh", "run", "view", str(x["databaseId"]), "-R", slug, "--json", "jobs"], timeout=60)
+        try: jobs[str(x["databaseId"])] = json.loads(v.stdout or "{}").get("jobs") or [] if v.returncode == 0 else None
+        except Exception: pass
+    jobs = {k: v for k, v in jobs.items() if v is not None}
+    text = ci_load_report(runs, prs, jobs, now, a.hours, trunk, SETTINGS.get("ci_workflow_name", "CI"))
+    if not prs: text += "\n(gh pr list failed or empty: superseded heads and merged PRs not counted)\n"
+    print(text, end="")
+    if a.write:
+        out = os.path.join(report_dir(), "ci-load.md"); open(out, "w").write(text); print(f"written: {relhome(out)}")
+    return 0
+
 def ready_items(items):
     out = []
     for it in items:
@@ -3060,7 +3424,9 @@ def status_note(id, st):
     return "; ".join(parts)
 def render_status(items, reason, workers, brake, fan_lines=None):
     """fan_lines (queue-26): (the "- Blockers:" header line, the "Waiting for Charlie / T3" fan-in alert section lines)."""
-    L = ["# Bark queue status", "", f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
+    try: red = main_red_status_line()   # queue-30 (t248): a red main is the first thing in STATUS.md
+    except Exception as e: red = f"**P0: main red** (details unavailable: {str(e)[:80]})"
+    L = ["# Bark queue status", ""] + ([red, ""] if red else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
          "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
          f"- Global: {reason or 'running'}",
          f"- Host: {host_line()}",
@@ -3184,6 +3550,8 @@ def _loop_once(workers, running):
         except Exception as e: log(f"tmp sweep failed: {str(e)[:150]}")
         try: trunk_baseline_tick()   # queue-10: one trunk-check run per new trunk SHA, in the background
         except Exception as e: log(f"trunk baseline start failed: {str(e)[:150]}")
+        try: main_red_tick()   # queue-30 (t248): MAIN-RED log line per hour and its report once per failing main commit
+        except Exception as e: log(f"main-red check failed: {str(e)[:150]}")
         pending = [it for it in items if status(it["id"]) is None]
         if not pending and not workers:
             log("queue empty; stopping. No new prompts are generated automatically."); sync_md()
@@ -3688,6 +4056,10 @@ def main():
     s = sp.add_parser("costs", help="per-item and per-pool totals of costs/all.tsv"); s.add_argument("--item"); s.add_argument("--since", help="YYYY-MM-DD")
     s.set_defaults(f=cmd_costs)
     sp.add_parser("labels").set_defaults(f=cmd_labels)
+    s = sp.add_parser("ci-load", help="CI load from gh run list (no gh api): runs per hour, queued, duplicates, superseded heads, queue wait")
+    s.add_argument("--hours", type=float, default=6); s.add_argument("--repo", default="BLOOM"); s.add_argument("--write", action="store_true", help="also write reports/<date>/ci-load.md")
+    s.add_argument("--limit", type=int, default=400, help="runs read from gh run list"); s.add_argument("--max-views", type=int, default=150, help="gh run view calls for job times")
+    s.set_defaults(f=cmd_ci_load)
     sp.add_parser("health").set_defaults(f=cmd_health)
     sp.add_parser("watchdog").set_defaults(f=cmd_watchdog)
     s = sp.add_parser("bloom-subjects", help="after the bark-recon import: BLOOM rows docs(<id>) -> ci(<id>) (dry run unless --apply)")
