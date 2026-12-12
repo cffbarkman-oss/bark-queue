@@ -3,16 +3,16 @@
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import os, time, threading, datetime, glob
 from bqlib.common import DRY, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, now_s
-from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, relhome, reload_settings
+from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, pace_state, relhome, reload_settings
 from bqlib.state import acquire_runner_lock, pause_until, sget, sset, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
 from bqlib.github import (CI_FULL_JOBS, _gh_budget, ci_job_really_ran, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
     merge_signal_for, open_prs, pr_info)
 from bqlib.overlap import blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first
-from bqlib.models import item_provider, opencode_usage_note, resolve_model, setstatus, sync_merge_label
+from bqlib.models import fable_pace_mode, fable_rank, item_provider, opencode_usage_note, resolve_model, setstatus, sync_merge_label
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
-from bqlib.scheduler import (STALL_STATE, _HOST, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
-    host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, plan_status_tick,
+from bqlib.scheduler import (STALL_STATE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
+    host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
     prune_worktrees, requeue_interrupted, unknown_repo_reasons, write_heartbeat)
 
 def pace_status_note():
@@ -20,6 +20,15 @@ def pace_status_note():
     c = pace_cfg()
     if not c["enabled"]: return ""
     return f" (paced {c['min_slots']}-{c['max_slots']}" + (", last-day xhigh boost" if pace_boost_until() else "") + ")"
+def fable_warning_line():
+    """queue-38 (rf7-006): the STATUS.md warning while the pacer cannot read the /usage Fable line (state fable_unread_since)."""
+    if not pace_cfg()["enabled"]: return None
+    st = pace_state(); since = st.get("fable_unread_since") or _pace.get("unreadable_since")   # no Fable line / no /usage at all
+    if not since: return None
+    try: at = datetime.datetime.fromtimestamp(float(since)).astimezone().strftime("%a %d %b %H:%M %Z")
+    except Exception: at = str(since)
+    return (f"- **WARNING: Fable pacing blind** - the /usage Fable line cannot be read since {at}; Fable mode stays "
+            f"`{fable_pace_mode()}` until it is readable again or the stored Fable reset passes. Check `bqueue pace --dry`.")
 def main_red_status_line():
     if not main_red(): return None
     runs = main_red_runs()
@@ -166,6 +175,9 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None)
          f"- Last start: {max(0, int((time.time() - last_start_ts()) // 60))} min ago" + (f"; **{STALL_STATE['alert']}**" if STALL_STATE.get("alert") else ""),
          "- Waiting on: " + ("; ".join(f"{n} {k}" for k, n in sorted(blocker_summary(items).items(), key=lambda kv: -kv[1])) or "nothing queued"),
          f"- Brake: {brake[0]} of {brake[1]} queue PRs wait on Charlie (ready-to-merge or needs-owner-decision); {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)"]
+    try: fw = fable_warning_line()
+    except Exception as e: fw = f"- **WARNING: Fable pacing state unreadable** ({type(e).__name__})"
+    if fw: L.append(fw)
     if fan_lines: L.append(fan_lines[0])
     if plan_line: L.append(plan_line)
     L += [f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
@@ -216,7 +228,7 @@ def _loop_once(workers, running):
         except Exception as e: log(f"trunk baseline start failed: {str(e)[:150]}")
         try: main_red_tick()   # queue-30 (t248): MAIN-RED log line per hour and its report once per failing main commit
         except Exception as e: log(f"main-red check failed: {str(e)[:150]}")
-        try: pace_tick()   # queue-21: usage pacing every pace.minutes, in the background
+        try: pace_tick(held=claude_lanes_held(workers, running))   # queue-21: usage pacing every pace.minutes, in the background
         except Exception as e: log(f"pace step start failed: {str(e)[:150]}")
         pending = [it for it in items if status(it["id"]) is None]
         if not pending and not workers:
@@ -256,7 +268,14 @@ def _loop_once(workers, running):
         # queue-29 merge-first fast lane: the review/fix work (continuations, rev-fable-*, an item's own PR) of a PR that holds
         # merge_first_min or more queued items sorts before any new implementation, so the first free lane of the loop (one start
         # per pool per loop) goes to it; within each group blocker-first (queue-26) orders as before; file order breaks ties
-        pending.sort(key=lambda x: (0 if mfirst.get(x["id"], (0, None))[0] else 1,
+        # queue-38 (owner M11 order, rf7-005): in Fable priority mode, P4 re-reviews (fable_only) go first, then the Fable rows
+        # that keep Fable (money_item / settings.fable_paths); every other row keeps the order below. fable_rank is 2 for all in `all`.
+        frank = {}
+        try:
+            if fable_pace_mode() == "priority": frank = {it["id"]: fable_rank(it) for it in pending}
+        except Exception as e: log(f"Fable priority order failed (file order): {type(e).__name__}: {str(e)[:150]}")
+        pending.sort(key=lambda x: (frank.get(x["id"], 2),
+                                    0 if mfirst.get(x["id"], (0, None))[0] else 1,
                                     -first.get(x["id"], (0, None))[0],   # blocker-first; stable sort, so file order breaks ties
                                     0 if item_provider(x) in ("claude", "haiku") else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2)))
         if not reason:

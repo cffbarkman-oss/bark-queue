@@ -10,7 +10,7 @@ from bqlib.tsv import GATE11_SUBJECT_RE, bloom_imported, kind_of, sync_md
 from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
     is_dirty, kill_group, merge_main_hold, post_agent_text, sandbox_cmd, sh, stop_unit)
 from bqlib.overlap import base_of
-from bqlib.models import (fable_only, fable_pace_mode, fable_seat_counts, fable_standin, is_limit_error, is_overload, money_item,
+from bqlib.models import (fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, is_limit_error, is_overload, money_item,
     oc_model_arg, open_pr, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label, wait_pause)
 
 def agent_mode_for(it):
@@ -389,8 +389,8 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
         elif runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and fable_pace_mode() == "priority" and \
-             not fable_only(id) and not money_item(id):
-            eff = dict(runner, model="opus", effort="high", fallback="fable-pace")   # owner 9 Dec M11: Fable kept for P4 re-reviews and money work
+             not fable_only(id) and not fable_reserve_item(id):
+            eff = dict(runner, model="opus", effort="high", fallback="fable-pace")   # owner 9 Dec M11: Fable kept for P4 re-reviews and money work (queue-38: + settings.fable_paths)
             log(f"{id}: Fable paced (M11 priority mode); running {tag} on opus (high) instead")
         grant = nonce = None
         if runner.get("runner") == "claude":
