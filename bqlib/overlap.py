@@ -72,7 +72,9 @@ def overlap_blocks(it, running, prs, claims=None):
     for rid, rit in running.items():
         if rit["repo"] != it["repo"] or kind_of(rit) == "research": continue   # research writes nothing in the repo (audit 2026-12-09)
         B = areas_of(rit)
-        # owner pick O1 (9 Dec): never two items on the protected-changes register at once, folds included (rev-bq-02 bq2-001)
+        # owner pick O1 (9 Dec): never two items on the protected-changes register at once, folds included (rev-bq-02 bq2-001).
+        # queue-31: while a fragment mapping is active, areas_of() carries the item's own fragment instead of the shared file, so
+        # two mapped items no longer meet here; an area that still covers the file (a directory such as docs/audit/) still does.
         o1 = next((f for f in exclusive if any(file_in_area(f, a) for a in A) and any(file_in_area(f, b) for b in B)), None)
         if o1: yield item_key(rid), f"both edit {o1}: waits for running item {rid} (O1)"; continue
         # a trunk-merge (fold) item touches almost everything, so it does not wait for other running items (audit 2026-12-08);
@@ -260,6 +262,9 @@ def chain_warnings(rows):
 # areas overlap while neither depends on the other; (c) a whole-directory area with no reason in settings dir_area_reasons;
 # (d) a depends edge that the prompt or title says exists only because of a shared append-only file (t246). The check only
 # reads: it changes no scheduling rule and never the model column. docs/planning-rules.md has the rules.
+# queue-31: (b) uses areas_of(), so two items of a repo whose fragment mapping is active no longer form a pair on the shared file
+# (each carries its own fragment). (d) reads prompt text and is unchanged: a depends edge that only a shared file justifies is
+# still reported, because with fragments that edge serialises the items for nothing.
 PLAN_SHARED_RE = re.compile(r"protected-changes|HOWTO\.md|howto\.d|\bledgers?\b|package-index|\bindex(?:\.md| file| page| table)\b|"
                             r"append[- ]only|\bappends? (?:\w+ )?to\b|\bshared (?:\w+ )?(?:file|log|register|ledger|index|document)s?\b", re.I)
 PLAN_ONLY_RE = re.compile(r"\bonly (?:because|for|to|so)\b|\bexists? only\b|\bsolely\b|\bpurely\b|\bjust because\b|\bone[\s-]at[\s-]a[\s-]time\b", re.I)

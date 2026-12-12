@@ -1,9 +1,9 @@
 """bqlib/tsv.py: queue.tsv and queue-held.tsv parsing, the QUEUE.md and areas mirrors, gate-11 subjects, row writing and retry.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, re, time, shutil, datetime
+import os, re, time, shutil, datetime, subprocess
 from bqlib.common import COLS, DRY, HELD_TSV, HOME, MD_BEGIN, MD_END, OPT_COLS, P, PROMPTS, QUEUE_MD, QUEUE_TSV, STATE, TERMINAL, now_s
-from bqlib.settings import SETTINGS, log, scrub
+from bqlib.settings import REPOS, SETTINGS, log, scrub
 from bqlib.state import LOCK, RETRYABLE, RETRY_ARCHIVE, fix_rounds_used, sdir, sget, sset, status
 
 # ---------- items and state ----------
@@ -19,7 +19,95 @@ def parse_tsv(path):
         for k, c in enumerate(OPT_COLS): it[c] = (f[len(COLS) + k].strip() or "-") if len(f) > len(COLS) + k else "-"
         items.append(it)
     return items
-def areas_of(it): return [a.strip() for a in it["areas"].split(",") if a.strip() and a.strip() != "-"]
+def declared_areas(it):
+    """The areas column as written in the row (queue.tsv / queue-held.tsv), without the fragment mapping."""
+    return [a.strip() for a in str(it.get("areas") or "").split(",") if a.strip() and a.strip() != "-"]
+
+# ---------- fragment areas (queue-31, T3 12 Dec 2026 19:50) ----------
+# Shared append-only files serialised every item that named them (BLOOM docs/audit/protected-changes.md: 49 rows; bark-queue
+# HOWTO.md). BLOOM #125: new protected-change rows go to docs/audit/protected-changes.d/<item-id>.md, one fragment per item, and
+# BLOOM's gates read the shared file plus every fragment. settings.fragment_areas = {repo: [{"shared": path, "fragment": pattern
+# with {id}, "active_when": path on the repo trunk}]}; optional "how" (a hint for the prompt line, {id} filled in) and "what"
+# (the word for what goes in the file, default "Rows"). A mapping is active while active_when exists on origin/<trunk> of the
+# repo checkout (git cat-file -e, cached FRAGMENT_TTL seconds). While it is active, areas_of() replaces the shared path by the
+# item's own fragment path, so overlap, fan-in, the planning gate and never_parallel_files no longer serialise on the shared
+# file; write_areas_file() adds the fragment to the item's gate-11 row; build_prompts tells the agents (bqlib/agents.py).
+FRAGMENT_AREAS_DEFAULT = {
+    "BLOOM": [{"shared": "docs/audit/protected-changes.md", "fragment": "docs/audit/protected-changes.d/{id}.md",
+               "active_when": "docs/audit/protected-changes.d/README.md",
+               "how": 'BLOOM: node scripts/register-self-row.mjs --id {id} <region> <sha256> "<reason>"'}],
+    "bark-queue": [{"shared": "HOWTO.md", "fragment": "docs/howto.d/{id}.md", "active_when": "docs/howto.d/README.md",
+                    "what": "Additions"}],
+}
+FRAGMENT_TTL = 300       # seconds an active_when answer is kept in memory
+FRAGMENT_ERR_TTL = 60    # an unreadable checkout is asked again sooner (inactive meanwhile: items serialise as before)
+_FRAG_CACHE = {}         # (repo checkout, ref, path) -> (checked at, exists)
+FRAG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+def _norm_area(a): return a[2:] if a.startswith("./") else a
+def fragment_cfg():
+    """settings.fragment_areas when it is a JSON object, else the built-in default for BLOOM and bark-queue."""
+    cfg = SETTINGS.get("fragment_areas")
+    return cfg if isinstance(cfg, dict) else FRAGMENT_AREAS_DEFAULT
+def _git_has(root, ref, path):
+    """True / False: path exists at ref in the checkout root; None when git cannot answer (no checkout, git error)."""
+    if not root or not os.path.isdir(root): return None
+    try:
+        r = subprocess.run(["git", "-C", root, "cat-file", "-e", f"{ref}:{path}"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError): return None
+    if r.returncode == 0: return True
+    # cat-file -e exits 128 with "Not a valid object name" / "path ... does not exist" for a missing path; other errors are unknown
+    return False if re.search(r"does not exist|not a valid object name|invalid object name", r.stderr or "", re.I) else None
+def trunk_has(repo, path, now=None):
+    """Whether path exists on origin/<trunk> of the repo checkout (repos.json), cached in memory. Unknown counts as False."""
+    r = REPOS.get(repo) or {}
+    root, ref = r.get("path"), "origin/" + (r.get("trunk") or "main")
+    key = (root, ref, path); now = time.time() if now is None else now
+    hit = _FRAG_CACHE.get(key)
+    if hit and now - hit[0] < (FRAGMENT_TTL if hit[1] is not None else FRAGMENT_ERR_TTL): return bool(hit[1])
+    ans = _git_has(root, ref, path)
+    _FRAG_CACHE[key] = (now, ans)
+    return bool(ans)
+def fragment_maps(repo):
+    """The repo's well-formed mappings that are active now: [{"shared", "fragment", "how", "what"}]. A fragment pattern without
+    {id}, or one equal to its shared path, is ignored (two items would share one file again)."""
+    rows = fragment_cfg().get(repo) if repo else None
+    out = []
+    for m in rows if isinstance(rows, list) else []:
+        if not isinstance(m, dict): continue
+        shared, frag, when = (m.get(k) for k in ("shared", "fragment", "active_when"))
+        if not all(isinstance(v, str) and v.strip() for v in (shared, frag, when)) or "{id}" not in frag or frag == shared: continue
+        if not trunk_has(repo, when.strip()): continue
+        out.append({"shared": _norm_area(shared.strip()), "fragment": frag.strip(), "how": m.get("how") if isinstance(m.get("how"), str) else "",
+                    "what": m.get("what") if isinstance(m.get("what"), str) and m.get("what").strip() else "Rows"})
+    return out
+def item_fragments(it):
+    """[(shared path, this item's fragment path, mapping)] for every active mapping of the item's repo; [] when there is none,
+    or the row has no repo or an id that is not a plain file name."""
+    id = str(it.get("id") or "")
+    if not it.get("repo") or not FRAG_ID_RE.match(id) or ".." in id: return []
+    return [(m["shared"], m["fragment"].replace("{id}", id), m) for m in fragment_maps(it["repo"])]
+def areas_of(it):
+    """The item's areas for overlap, fan-in, the planning gate and never_parallel_files: the declared areas, with each shared
+    path of an active fragment mapping replaced by the item's own fragment path (queue-31). Unchanged for a repo with no active
+    mapping, and for a dict with no repo or id (money and fable-path checks pass {"areas": ...})."""
+    A = declared_areas(it)
+    if not A: return A
+    sub = {s: f for s, f, _m in item_fragments(it)}
+    if not sub: return A
+    own = set(sub.values()); out = []
+    for a in A:
+        b = sub.get(_norm_area(a), a)
+        if b in own and b in out: continue   # the fragment once, even if the row also declares it
+        out.append(b)
+    return out
+def scope_areas(it):
+    """The areas the implement, review and fix prompts name: areas_of(it) plus the item's fragment paths of every active mapping
+    (an item of a mapped repo may always write its own fragment, never the shared file). The raw column when nothing is mapped."""
+    frs = item_fragments(it)
+    if not frs: return it.get("areas") or "-"
+    A = areas_of(it)
+    return ",".join(A + [f for _s, f, _m in frs if f not in A])
 def kind_of(it):
     k = (it.get("kind") or "-").strip().lower()
     return "research" if k in ("research", "audit") else "code"
@@ -35,6 +123,8 @@ def write_areas_file():
         waivers = SETTINGS.get("area_waivers", {})   # owner 9 Dec P3: each dated waiver's exact paths join that item's row
         def areas_row(it):
             extra = [w for w in waivers.get(it["id"], {}).get("paths", []) if w not in it["areas"].split(",")]
+            # queue-31: while a fragment mapping is active, the item's own fragment is in scope too (never another item's)
+            extra += [f for _s, f, _m in item_fragments(it) if f not in it["areas"].split(",") and f not in extra]
             return ",".join([a for a in it["areas"].split(",") if a and a != "-"] + extra) or it["areas"]
         rows = ["#id\tareas"] + [f"{it['id']}\t{areas_row(it)}" for it in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)]
         known = {r.split("\t", 1)[0] for r in rows}

@@ -210,5 +210,24 @@
     "_by": "pace",
     "_since": "2026-12-09T17:35+01:00",
     "_note": "owner M11 (9 Dec night): priority = Fable only for P4 re-reviews and money/wallet/on-chain/authority items"
+  },
+  "fragment_areas": {
+    "BLOOM": [
+      {
+        "shared": "docs/audit/protected-changes.md",
+        "fragment": "docs/audit/protected-changes.d/{id}.md",
+        "active_when": "docs/audit/protected-changes.d/README.md",
+        "how": "BLOOM: node scripts/register-self-row.mjs --id {id} <region> <sha256> \"<reason>\""
+      }
+    ],
+    "bark-queue": [
+      {
+        "shared": "HOWTO.md",
+        "fragment": "docs/howto.d/{id}.md",
+        "active_when": "docs/howto.d/README.md",
+        "what": "Additions"
+      }
+    ],
+    "_note": "queue-31 (T3 12 Dec 2026 19:50): while active_when exists on origin/<trunk> of the repo checkout (cached 5 min), an item's areas carry its own fragment instead of the shared file (overlap, fan-in, plan-check, never_parallel_files), its gate-11 row adds the fragment, and its prompts say to write the fragment, never the shared file. Without this key the runner uses the same two rows built in (bqlib/tsv.py FRAGMENT_AREAS_DEFAULT). docs/howto.d/queue-31-fragment-areas.md"
   }
 }
