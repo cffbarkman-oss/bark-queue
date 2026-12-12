@@ -1,0 +1,342 @@
+"""bqlib/status.py: STATUS.md, status notes, the cost and CI-load reports, and the run loop (each pass ends by rendering STATUS.md).
+
+Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
+import os, time, threading, datetime, glob
+from bqlib.common import DRY, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, now_s
+from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, relhome, reload_settings
+from bqlib.state import acquire_runner_lock, pause_until, sget, sset, status
+from bqlib.tsv import kind_of, parse_tsv, sync_md
+from bqlib.github import (CI_FULL_JOBS, _gh_budget, ci_job_really_ran, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
+    merge_signal_for, open_prs, pr_info)
+from bqlib.overlap import blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first
+from bqlib.models import item_provider, opencode_usage_note, resolve_model, setstatus, sync_merge_label
+from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
+from bqlib.scheduler import (STALL_STATE, _HOST, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
+    host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, plan_status_tick,
+    prune_worktrees, requeue_interrupted, unknown_repo_reasons, write_heartbeat)
+
+def pace_status_note():
+    """' (paced 3-10[, last-day xhigh boost])' for the STATUS.md slots line, '' while pacing is off."""
+    c = pace_cfg()
+    if not c["enabled"]: return ""
+    return f" (paced {c['min_slots']}-{c['max_slots']}" + (", last-day xhigh boost" if pace_boost_until() else "") + ")"
+def main_red_status_line():
+    if not main_red(): return None
+    runs = main_red_runs()
+    first = f" First failing: {runs[0][0]} at {runs[0][1]} ({runs[0][2]}) {runs[0][3]}." if runs else ""
+    rep = (glob.glob(P("reports", "*", f"main-red-{runs[0][1]}.md")) if runs else []) or [""]
+    return (f"**P0: main red** - every push to main must be fully green; fix forward. No ready-to-merge, no full CI request.{first}"
+            + (f" Report: {relhome(rep[0])}" if rep[0] else ""))
+
+# ---------- bqueue ci-load (queue-30 task 6): from gh run list / gh run view / gh pr list only (no gh api) ----------
+def _ts(s):
+    try: return datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except Exception: return None
+def ci_load_report(runs, prs, jobs, now, hours, trunk="main", wf="CI"):
+    """Markdown: runs per hour, queued and in-progress counts, duplicate runs (same head and workflow, more than one run that took
+    a runner), superseded-head runs, the average queue wait (first job start - run creation), full-ci runs per merged PR.
+    runs: gh run list JSON; prs: gh pr list JSON; jobs: {run id: gh run view jobs list}; now: aware datetime."""
+    since = now - datetime.timedelta(hours=hours)
+    win = [r for r in runs if (_ts(r.get("createdAt")) or now) >= since]
+    def jobs_of(r): return jobs.get(str(r.get("databaseId")))
+    def label_only(r):
+        j = jobs_of(r); return bool(j) and r.get("status") == "completed" and all(x.get("conclusion") == "skipped" for x in j)
+    def is_full(r):
+        j = jobs_of(r)
+        if r.get("workflowName") != wf or not j: return False
+        ran = [x for x in j if ci_job_really_ran(x)]   # fix1: a light run's idle legs report success with every step skipped
+        return len(ran) >= len(CI_FULL_JOBS) or any(str(x.get("name", "")).endswith("(24)") for x in ran)
+    L = [f"# CI load: last {hours} h (until {now.astimezone().strftime('%Y-%m-%d %H:%M %Z')})", "",
+         f"- Runs: {len(win)} ({sum(1 for r in win if r.get('workflowName') == wf)} {wf}); label-only runs (every job skipped): {sum(1 for r in win if label_only(r))}"]
+    q = [r for r in runs if r.get("status") in ("queued", "waiting", "pending", "requested")]
+    ip = [r for r in runs if r.get("status") == "in_progress"]
+    oldest = min((_ts(r.get("createdAt")) for r in q if _ts(r.get("createdAt"))), default=None)
+    L.append(f"- Now: {len(q)} queued ({sum(1 for r in q if r.get('workflowName') == wf)} {wf}), {len(ip)} in progress"
+             + (f"; oldest queued {int((now - oldest).total_seconds() // 60)} min" if oldest else ""))
+    waits = []
+    for r in win:
+        j = jobs_of(r) or []; c = _ts(r.get("createdAt"))
+        st = [t for t in (_ts(x.get("startedAt")) for x in j if x.get("conclusion") != "skipped") if t and t.year > 2000]
+        if c and st: waits.append(max(0.0, (min(st) - c).total_seconds()))
+    L.append(f"- Average queue wait: {int(sum(waits) / len(waits) // 60)} min over {len(waits)} run(s) that started a job" if waits else "- Average queue wait: no started run with job times in the window")
+    L += ["", "## Runs per hour", "", "| Hour | Runs | " + wf + " |", "|---|---|---|"]
+    per = {}
+    for r in win:
+        t = _ts(r.get("createdAt"))
+        if t: k = t.astimezone().strftime("%Y-%m-%d %H:00"); a = per.setdefault(k, [0, 0]); a[0] += 1; a[1] += r.get("workflowName") == wf
+    L += [f"| {k} | {a[0]} | {a[1]} |" for k, a in sorted(per.items())] or ["| - | 0 | 0 |"]
+    groups = {}
+    for r in win:
+        if not label_only(r): groups.setdefault((r.get("headSha"), r.get("workflowName")), []).append(r)
+    dup = {k: v for k, v in groups.items() if len(v) > 1}
+    L += ["", f"## Duplicate runs (same head and workflow, more than one run): {sum(len(v) - 1 for v in dup.values())} extra", ""]
+    L += [f"- {w} on {str(s)[:8]}: " + ", ".join(f"{x.get('databaseId')} ({x.get('event')}, {x.get('status')}/{x.get('conclusion') or '-'})" for x in v) for (s, w), v in sorted(dup.items(), key=lambda kv: str(kv[0]))] or ["- none"]
+    by_branch = {}
+    for p in sorted(prs, key=lambda p: (p.get("state") == "OPEN", int(p.get("number") or 0))): by_branch[p.get("headRefName")] = p   # open PR wins, else the newest
+    sup = [r for r in win if r.get("headBranch") != trunk and r.get("headBranch") in by_branch and by_branch[r["headBranch"]].get("headRefOid")
+           and r.get("headSha") != by_branch[r["headBranch"]]["headRefOid"] and not label_only(r)]
+    L += ["", f"## Superseded-head runs (not on their PR's current or final head): {len(sup)}"
+          + (f", {sum(1 for r in sup if r.get('status') != 'completed')} still queued or running" if sup else ""), ""]
+    L += [f"- {r.get('databaseId')} {r.get('workflowName')} #{by_branch[r['headBranch']].get('number')} {str(r.get('headSha'))[:8]} (head now {str(by_branch[r['headBranch']]['headRefOid'])[:8]}): {r.get('status')}/{r.get('conclusion') or '-'}" for r in sup] or ["- none"]
+    merged = [p for p in prs if p.get("mergedAt") and (_ts(p.get("mergedAt")) or since) >= since]
+    L += ["", f"## Full CI runs per merged PR (merged in the window): {len(merged)} PR(s)", ""]
+    for p in sorted(merged, key=lambda p: int(p.get("number") or 0)):
+        rs = [r for r in runs if r.get("headBranch") == p.get("headRefName") and r.get("workflowName") == wf]
+        lab = "full-ci" in {l.get("name") for l in p.get("labels") or []}
+        L.append(f"- #{p.get('number')}{' (full-ci)' if lab else ''}: {sum(1 for r in rs if is_full(r))} full of {len(rs)} {wf} run(s)"
+                 + (f"; {sum(1 for r in rs if is_full(r) and r.get('headSha') == p.get('headRefOid'))} on the merged head" if rs else ""))
+    if not merged: L.append("- none")
+    return "\n".join(L) + "\n"
+
+def ready_items(items):
+    out = []
+    for it in items:
+        id = it["id"]; url = sget(id, "pr")
+        if url and status(id) == "done" and kind_of(it) != "research" and url not in _final_prs:
+            info = pr_info(url)
+            if info is not None and info.get("state") in ("MERGED", "CLOSED"): _final_prs.add(url)   # audit 2026-12-08: 30 gh calls per loop
+            if info is not None and info.get("state") == "OPEN":
+                labels = {l["name"] for l in info.get("labels", [])}
+                seen = sget(id, "ready-sha")
+                if "on-hold" in labels or sget(id, "on-hold"): continue
+                if "ready-to-merge" not in labels or info.get("isDraft"): continue   # rev-bq-03 bq3-003: Merge now follows the label
+                if seen and info.get("headRefOid") and info["headRefOid"] != seen: continue   # pushed after the review (bq1-002)
+                out.append((id, url, info))
+    return out
+_final_prs = set()
+def host_line():
+    h = _HOST["snap"]; hd = _HOST["hold"]
+    f = lambda v, u="": "n/a" if v is None else f"{v:.0f}{u}"
+    held = [k for k in ("claude", "opencode", "mem") if hd.get(k)]
+    return (f"CPU busy {f(h.get('busy'), '%')} (2-min average), CPU pressure {f(h.get('psi_cpu60'), '%')} (1 min) / {f(h.get('psi_cpu10'), '%')} (10 s), "
+            f"memory free {f(h.get('mem_avail_mb'), ' MB')}, I/O stall {f(h.get('psi_io_full60'), '%')}, load average {f(h.get('load1'))} on {os.cpu_count()} CPUs, "
+            f"runnable {h.get('runnable', 'n/a')}, in disk wait {h.get('d_state', 'n/a')}; start guard: "
+            + ("THROTTLING " + "/".join(held) + " (one start per few minutes)" if held else "open"))
+def blocker_summary(items):
+    """Counts of what every waiting queued item waits on, to show why lanes are idle."""
+    c = {}
+    for it in items:
+        if status(it["id"]) is not None: continue
+        w = sget(it["id"], "waiting") or "not evaluated yet"
+        k = ("dependencies (a merge or a finished item)" if w.startswith("depends on") else
+             "overlap with an open PR or running item" if w.startswith(("areas overlap", "both edit")) else
+             "Fable usage window" if "Fable" in w else "owner-wait brake" if w.startswith("brake") else
+             "usage-limit pause" if "pause" in w else "a free lane (normal)" if w.startswith("ready:") else
+             "host load throttle" if w.startswith(("host busy", "host memory")) else "other: " + w[:50])
+        c[k] = c.get(k, 0) + 1
+    return c
+def fan_in_status_lines(fan, alerts, items, running, prs_by_repo, ctx=None):
+    """STATUS.md lines: the Blockers header line (top fan_in_show) and the Waiting for Charlie / T3 section for fan-in alerts."""
+    top = sorted(fan.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:int(SETTINGS.get("fan_in_show", 5))]
+    head = "- Blockers: " + ("; ".join(f"{blocker_label(k)} holds {len(v)} item{'s' if len(v) != 1 else ''} ({', '.join(v[:4])}{', ...' if len(v) > 4 else ''})"
+                                         for k, v in top) if top else "none (no queued item waits on a PR, a running item or a dependency)")
+    sec = []
+    if alerts:
+        sec = [f"## Waiting for Charlie / T3 (fan-in alert: one blocker holds {fan_in_alert()} or more queued items for over {int(float(SETTINGS.get('fan_in_alert_minutes', 60)))} minutes)", ""]
+        for key, ids, mins, why in alerts:
+            where = "" if key.startswith(("item:", "claim:")) else f" {key}"
+            sec.append(f"- {blocker_label(key)}{where} holds {len(ids)} items for {mins} min: {why}. Held: {', '.join(ids[:12])}{' ...' if len(ids) > 12 else ''}")
+        sec.append("")
+    return head, sec
+
+def model_label(it):
+    rn = resolve_model(it["model"]) or {}
+    k = " [research]" if kind_of(it) == "research" else ""
+    return (it["model"] if rn.get("model", it["model"]) == it["model"] else f"{it['model']} ({rn['model'].split('/')[-1]})") + k
+def status_note(id, st):
+    """The STATUS.md Note. queued: the waiting reason; terminal: the outcome note. queue-03 (research-12 F4): every other status
+    (claimed, preparing, implementing, reviewing, re-review-N, fix-N, rate-limited, researching ...) shows the current phase and
+    reviewer (state/<id>/phase, written by run_agent), the waiting reason (state/<id>/waiting, written by wait_pause) and the note."""
+    if st == "queued": return sget(id, "waiting") or ""
+    if st in TERMINAL: return sget(id, "note") or ""
+    w = sget(id, "waiting"); n = sget(id, "note")
+    parts = ["phase: " + (sget(id, "phase") or f"{st} (no agent running)")]
+    if w: parts.append("WAITING: " + w)
+    if n: parts.append(n)
+    return "; ".join(parts)
+def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None):
+    """fan_lines (queue-26): (the "- Blockers:" header line, the "Waiting for Charlie / T3" fan-in alert section lines).
+    plan_line (queue-29): the hourly plan-check counts line."""
+    try: red = main_red_status_line()   # queue-30 (t248): a red main is the first thing in STATUS.md
+    except Exception as e: red = f"**P0: main red** (details unavailable: {str(e)[:80]})"
+    L = ["# Bark queue status", ""] + ([red, ""] if red else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}{pace_status_note()}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
+         "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
+         f"- Global: {reason or 'running'}",
+         f"- Host: {host_line()}",
+         f"- Last start: {max(0, int((time.time() - last_start_ts()) // 60))} min ago" + (f"; **{STALL_STATE['alert']}**" if STALL_STATE.get("alert") else ""),
+         "- Waiting on: " + ("; ".join(f"{n} {k}" for k, n in sorted(blocker_summary(items).items(), key=lambda kv: -kv[1])) or "nothing queued"),
+         f"- Brake: {brake[0]} of {brake[1]} queue PRs wait on Charlie (ready-to-merge or needs-owner-decision); {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)"]
+    if fan_lines: L.append(fan_lines[0])
+    if plan_line: L.append(plan_line)
+    L += [f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
+    if fan_lines and fan_lines[1]: L += fan_lines[1]
+    try:
+        ready = ready_items(items)
+        if ready:
+            L += ["## Merge now (clean review: out of draft, labeled `ready-to-merge`)", ""] + \
+                 [f"- {id}: {url}" + (" (still draft: run `bqueue labels`)" if info and info.get("isDraft") else "") for id, url, info in ready] + [""]
+        L += ["Only merge PRs that are out of draft and labeled `ready-to-merge`. On bark-recon the `gates` check shows the trunk's known red line (`whole:packages/execution/`) until #52 merges and records its digest; the runner labels `ready-to-merge` only when every other gate is green.", ""]
+    except Exception as e:
+        L += [f"(merge-now list unavailable: {str(e)[:120]})", ""]
+    owner_of = {sget(it["id"], "pr"): it["id"] for it in items if sget(it["id"], "pr")}
+    ask = [(it["id"], sget(it["id"], "pr")) for it in items if sget(it["id"], "pr") and owner_of.get(sget(it["id"], "pr")) == it["id"] and not sget(it["id"], "owner-approved") and not sget(it["id"], "cleared")
+           and merge_signal_for(status(it["id"]) or "queued", sget(it["id"], "note") or "") == "needs-owner-decision"]
+    if ask: L += ["## Waiting for Charlie's decision (labeled `needs-owner-decision`; the question is in the PR's review comment)", ""] + [f"- {i}: {u}" for i, u in ask] + [""]
+    L += ["| ID | Status | Model | PR | Note |", "|---|---|---|---|---|"]
+    for it in items:
+        id = it["id"]; st = status(id) or "queued"
+        note = status_note(id, st); lim = 120 if st in TERMINAL or st == "queued" else 320
+        if sget(id, "owner-approved"): note = "owner-approved: " + (sget(id, "owner-approved") or "").splitlines()[0][:90]
+        elif sget(id, "cleared") and st == "done-blocked": note = "blocker cleared: " + (sget(id, "cleared") or "").splitlines()[0][:90]
+        L.append(f"| {id} | {st} | {model_label(it)} | {sget(id,'pr') or '-'} | {(note or '').replace('|', '/')[:lim]} |")
+    open(P("STATUS.md.tmp"), "w").write("\n".join(L) + "\n"); os.replace(P("STATUS.md.tmp"), P("STATUS.md"))
+def run_loop():
+    lock = acquire_runner_lock()
+    for d in (PROMPTS, STATE, LOGS, REVIEWS): os.makedirs(d, exist_ok=True)
+    log(f"bqueue runner start pid={os.getpid()} dry={DRY}")
+    kill_leftover_agents()
+    requeue_interrupted(parse_tsv(QUEUE_TSV))
+    workers = {}; running = {}
+    while True:
+        try:
+            if _loop_once(workers, running): break
+        except Exception as e:   # audit 2026-12-08: a gh call that timed out raised here and would have ended the runner, idling every lane
+            log(f"runner loop error (continuing): {type(e).__name__}: {str(e)[:200]}")
+        time.sleep(SETTINGS["poll_seconds"])
+def _loop_once(workers, running):
+    if True:
+        reload_settings()
+        for id in [i for i, t in workers.items() if not t.is_alive()]: workers.pop(id); running.pop(id, None)
+        items = parse_tsv(QUEUE_TSV)
+        try: prune_worktrees(items)
+        except Exception as e: log(f"worktree prune failed: {str(e)[:150]}")
+        try: sweep_tmp(items)
+        except Exception as e: log(f"tmp sweep failed: {str(e)[:150]}")
+        try: trunk_baseline_tick()   # queue-10: one trunk-check run per new trunk SHA, in the background
+        except Exception as e: log(f"trunk baseline start failed: {str(e)[:150]}")
+        try: main_red_tick()   # queue-30 (t248): MAIN-RED log line per hour and its report once per failing main commit
+        except Exception as e: log(f"main-red check failed: {str(e)[:150]}")
+        try: pace_tick()   # queue-21: usage pacing every pace.minutes, in the background
+        except Exception as e: log(f"pace step start failed: {str(e)[:150]}")
+        pending = [it for it in items if status(it["id"]) is None]
+        if not pending and not workers:
+            log("queue empty; stopping. No new prompts are generated automatically."); sync_md()
+            render_status(items, "finished (list empty)", workers, (0, SETTINGS["brake_open_prs"], 0, SETTINGS.get("brake_total_prs", SETTINGS["brake_open_prs"]))); return True
+        reason = global_reason(items)   # STOP file / wait-for-process gate only (applies to every pool)
+        gh_budget_reset()   # queue-02: at most gh_calls_per_poll scheduler gh calls in this poll
+        prs_by_repo = {r: open_prs(r) for r in sorted({it["repo"] for it in pending if it["repo"] in REPOS})}
+        unknown = unknown_repo_reasons(prs_by_repo)
+        for r, why in unknown.items(): gh_note("unknown-prs:" + r, f"{r}: {why}")
+        if _gh_budget["refused"]: gh_note("gh-budget", f"gh call budget for this poll used up ({SETTINGS.get('gh_calls_per_poll', 20)} calls, {_gh_budget['refused']} refused); the rest waits for the next poll")
+        ow, bc, brake_unknown = brake_counts(items, prs_by_repo)
+        bc += len([i for i in workers if not sget(i, "pr") and kind_of(running[i]) != "research"])  # running code items will open a PR
+        total_cap = SETTINGS.get("brake_total_prs", SETTINGS["brake_open_prs"])
+        brake = bool(brake_unknown) or ow >= SETTINGS["brake_open_prs"] or bc >= total_cap
+        brake_why = (f"brake: open-PR list of {', '.join(brake_unknown)} never read, so the queue PR count is unknown (fail closed, queue-02)" if brake_unknown
+                     else f"brake: {ow} queue PRs wait on Charlie (limit {SETTINGS['brake_open_prs']})" if ow >= SETTINGS["brake_open_prs"]
+                     else f"brake: {bc} queue PRs open in total (safety cap {total_cap})")
+        pool_used = {"claude": 0, "opencode": 0, "haiku": 0}
+        for i in workers: pool_used[item_provider(running[i])] += 1
+        legacy_guard = not host_cfg()["enabled"]   # set host_guard.enabled=false to get the old load-average guard back
+        load_high = legacy_guard and load_per_cpu() > SETTINGS["max_load_per_cpu"]
+        claude_load_high = legacy_guard and load_per_cpu() > SETTINGS.get("claude_max_load_per_cpu", 1.5)
+        try: host_update(host_sample())
+        except Exception as e: log(f"host sample failed (guard open): {type(e).__name__}: {str(e)[:100]}")
+        held_by_host = []; ready_free = []
+        tier_rank = {"hard": 1, "standard": 2, "simple": 3}
+        # queue-26: count what each blocker holds; a free lane goes first to the item that clears the biggest blocker
+        fan, alerts, first, fctx, mfirst = {}, [], {}, None, {}
+        try:
+            fctx = fan_ctx(items, prs_by_repo)
+            fan = fan_in(items, running, prs_by_repo, fctx)
+            alerts = fan_in_track(fan, items, running, prs_by_repo, complete=all(v is not None for v in prs_by_repo.values()), ctx=fctx)
+            first = {it["id"]: blocker_first(it, fan, fctx) for it in pending}
+            mfirst = {it["id"]: merge_first(it, fan, fctx) for it in pending}   # queue-29: review/fix work on a PR that holds >= 2 items
+        except Exception as e: log(f"fan-in count failed (scheduling in file order): {type(e).__name__}: {str(e)[:150]}")
+        # queue-29 merge-first fast lane: the review/fix work (continuations, rev-fable-*, an item's own PR) of a PR that holds
+        # merge_first_min or more queued items sorts before any new implementation, so the first free lane of the loop (one start
+        # per pool per loop) goes to it; within each group blocker-first (queue-26) orders as before; file order breaks ties
+        pending.sort(key=lambda x: (0 if mfirst.get(x["id"], (0, None))[0] else 1,
+                                    -first.get(x["id"], (0, None))[0],   # blocker-first; stable sort, so file order breaks ties
+                                    0 if item_provider(x) in ("claude", "haiku") else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2)))
+        if not reason:
+            opencode_usage_note()
+            started = set()
+            for it in pending:
+                pool = item_provider(it)
+                cap = SETTINGS.get(f"{pool}_slots", SETTINGS["claude_slots"])
+                full = pool_used[pool] >= cap or pool in started   # one start per pool per loop, so the load reading stays true (bq2-006)
+                if time.time() < pause_until(pool):
+                    r = f"{pool} usage-limit pause until " + datetime.datetime.fromtimestamp(pause_until(pool)).astimezone().strftime("%H:%M %Z")
+                elif pool == "opencode" and load_high:
+                    r = f"server load high ({load_per_cpu():.1f} per CPU); holding OpenCode starts so Claude work keeps its speed"
+                elif pool in ("claude", "haiku") and claude_load_high:
+                    r = f"server load very high ({load_per_cpu():.1f} per CPU); holding Claude starts"
+                elif it["repo"] in unknown:   # queue-02: nothing starts in a repo whose open-PR list is unknown, research included
+                    r = unknown[it["repo"]]
+                elif brake and kind_of(it) != "research":
+                    r = brake_why
+                else:
+                    if not full: adopt_own_pr(it, prs_by_repo.get(it["repo"]))
+                    r = item_reason(it, items, running, prs_by_repo)
+                if not r and full: r = f"ready: waiting for a free {pool} lane ({cap} in use)"   # audit 2026-12-08: stale reasons stayed in the status
+                if not r:
+                    ready_free.append(it["id"])
+                    r = host_hold_reason(pool)   # load guard v2: only an item that is otherwise ready can be held, and only as a throttle
+                    if r: held_by_host.append(it["id"])
+                if r:
+                    if sget(it["id"], "waiting") != r: sset(it["id"], "waiting", r); log(f"{it['id']}: waiting - {r}")
+                    continue
+                sset(it["id"], "waiting", ""); sset(it["id"], "claimed", f"queue-runner {now_s()}")
+                bf = first.get(it["id"], (0, None)); mf = mfirst.get(it["id"], (0, None))
+                setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool)"
+                                                    + (f"; blocker-first: clears {blocker_label(bf[1])}, which holds {bf[0]} queued item(s)" if bf[0] else "")
+                                                    + (f"; merge-first: works on {blocker_label(mf[1])}, which holds {mf[0]} queued item(s)" if mf[0] else ""))
+                t = threading.Thread(target=run_item, args=(it,), daemon=True); workers[it["id"]] = t; running[it["id"]] = it; t.start()
+                pool_used[pool] += 1; started.add(pool); note_start(); host_note_start(pool)
+                time.sleep(2)
+        if time.time() - _resync[0] > SETTINGS.get("label_resync_seconds", 600):
+            _resync[0] = time.time()
+            owner_of = {}   # a PR shared by several items (fold-11 then fold-11b on #11): only the latest item labels it (audit 2026-12-09)
+            for it in items:
+                if sget(it["id"], "pr"): owner_of[sget(it["id"], "pr")] = it["id"]
+            for it in items:
+                i = it["id"]; u = sget(i, "pr")
+                if u and owner_of.get(u) == i and u not in _final_prs and status(i) in TERMINAL_OK and kind_of(it) != "research":
+                    try:
+                        if sync_merge_label(i) == "closed": _final_prs.add(u)
+                    except Exception as e: log(f"{i}: label resync failed: {str(e)[:150]}")
+        try: write_heartbeat(); check_stall(items, ready_free if not reason else [], held_by_host, reason)
+        except Exception as e: log(f"stall check failed: {type(e).__name__}: {str(e)[:100]}")
+        try: fan_lines = fan_in_status_lines(fan, alerts, items, running, prs_by_repo, fctx)
+        except Exception as e: fan_lines = (f"- Blockers: (unavailable: {str(e)[:120]})", [])
+        try: plan_line = plan_status_tick(items, running, prs_by_repo, fan, fctx) if fctx else None   # queue-29: hourly, counts only
+        except Exception as e: plan_line = f"- Plan check: (unavailable: {type(e).__name__}: {str(e)[:120]})"
+        render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap), fan_lines, plan_line); sync_md()
+        return False
+_resync = [0.0]
+def read_costs(path=None):
+    """Rows of costs/all.tsv as dicts (COST_COLS names; a row from before queue-03 has no effort/pool: the pool is read from the
+    model then)."""
+    f = path or P("costs", "all.tsv"); rows = []
+    if not os.path.exists(f): return rows
+    for line in open(f, encoding="utf-8", errors="replace").read().splitlines():
+        if not line.strip() or line.startswith("time\t"): continue
+        v = line.split("\t"); r = dict(zip(COST_COLS, v + [""] * (len(COST_COLS) - len(v))))
+        if not r["pool"]:
+            m = r["model"].lower()
+            r["pool"] = "opencode" if "opencode" in m or "/" in m else "haiku" if "haiku" in m else "claude"
+        rows.append(r)
+    return rows
+def cost_totals(rows, key):
+    """{key value: {sessions, priced, cost, input, output}}; a row with no cost_usd (OpenCode reports none) counts as unpriced."""
+    out = {}
+    for r in rows:
+        t = out.setdefault(r[key], {"sessions": 0, "priced": 0, "cost": 0.0, "input": 0, "output": 0})
+        t["sessions"] += 1
+        try: t["cost"] += float(r["cost_usd"]); t["priced"] += 1
+        except ValueError: pass
+        for k in ("input", "output"):
+            try: t[k] += int(float(r[k]))
+            except ValueError: pass
+    return out
