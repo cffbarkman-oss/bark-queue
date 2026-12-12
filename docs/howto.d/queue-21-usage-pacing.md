@@ -26,6 +26,11 @@ From each weekly reset, the runner moves the number of Claude lanes so that week
   - at most 3 lanes up or down per step;
   - always between `pace.min_slots` and `pace.max_slots`;
   - no increase while the 5-hour window is at 90% or more. A cut still happens.
+- **A T3 boost with `claude_slots`** sets the lane count when the boost starts, or when its `claude_slots` or `until`
+  changes, as with hooks/pace.py. The count stays inside `pace.min_slots`/`pace.max_slots`, so for a boost above
+  `max_slots`, raise `max_slots` too. The pacer then paces from that count: the burn is measured from that moment, so the
+  first change can come 60 minutes later. When the boost ends, the lanes stay where they are and the next steps pace them
+  towards the weekly line again (hooks/pace.py went back to the pre-boost `claude_slots` instead).
 - **A new week** (a new reset time, or a weekly figure more than 5 points below the last sample) clears the samples. It
   also ends the old week's last-day boost.
 - **State:** the lane count, samples, last change, last-day boost and Fable mode are kept in `state/usage-pace.json`. The
@@ -94,6 +99,11 @@ Limits, stated plainly:
 - **Agents that run as `bark` itself** (adopted worktrees, and programs areas while the sandbox has no Rust toolchain) can
   write to `/srv/bark-queue`. They could forge a grant just as they could already edit `settings.json`. For those runs the
   boundary is only the Claude deny rules, as before.
+- **The wrapper guards only the runner's own call path.** The sandbox mounts `/home/bark/.npm-global` read-only and loads
+  the agent's Claude token, so any agent can start the real binary `/home/bark/.npm-global/bin/claude --effort max -p ...`
+  from its Bash tool. That skips the wrapper and runs a new Claude session at any effort, as it could before queue-21. What
+  the grant does guarantee is narrower: the runner's own agent call runs at the effort the runner chose, and nothing an
+  agent does raises that call's effort. Closing the direct path is outside this item.
 - **The nonce window.** Inside a granted call, a process started by that agent could in theory read the nonce from the
   stdin pipe before the wrapper does, during the first milliseconds. That still gives it only the xhigh this call was
   already granted.
@@ -120,9 +130,10 @@ Limits, stated plainly:
 | --- | --- |
 | Hold the lanes at N | `pace.min_slots = pace.max_slots = N` (the next loop applies it) |
 | Raise or lower the floor or ceiling | `pace.min_slots` / `pace.max_slots`; `pace_min_slots` still raises the floor (owner t222: never below 4 without T3) |
-| Stop pacing | `pace.enabled = false`. The lanes are `claude_slots` again (and `boost.claude_slots` while a boost runs). |
+| Stop pacing | `pace.enabled = false`. The lanes are `claude_slots` again (and `boost.claude_slots` straight from settings while a boost runs). |
 | Fable mode by hand | `settings.fable_pace = {"mode": "priority"}` or `{"mode": "all"}`, without `_by: pace`. This wins over the pacer; delete it to hand the mode back. |
 | xhigh for everything for a while | `settings.boost = {"until": ..., "effort": "xhigh"}` as before. The runner grants every non-Haiku run; the end time still ends it by itself. |
+| More lanes for a while (allowance boost) | `settings.boost = {"until": ..., "claude_slots": N}`. While pacing is on, N sets the paced count when the boost starts (inside `min_slots`/`max_slots`), and the pacer paces from there; it can cut again if the burn is too fast for the boost end. To hold N for the whole boost, also set `pace.min_slots = N`. The other boost keys (`haiku_slots`, load gate, `agent_cpus`) apply as before. |
 | No xhigh for CRITICAL items | `pace.critical_xhigh = false` (boosts still grant xhigh) |
 | End the last-day boost early | delete `boost_until` from `state/usage-pace.json`, or set `pace.enabled = false` |
 | See or try a step | `bqueue pace`, `bqueue pace --dry`, `bqueue pace --step` |

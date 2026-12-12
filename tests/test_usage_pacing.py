@@ -6,7 +6,8 @@ A scratch BQ_HOME (dry run). Probes:
      band or with too few samples, the 5-hour guard (no increase at 90% or more; a cut still happens), at most 3 lanes per step
      both ways, the bounds (pace.min_slots / max_slots and the older pace_min_slots floor);
  (2) a new week clears the samples (week drop and a new reset time) and ends the old week's last-day boost;
- (3) lanes live in state/usage-pace.json: settings.json is never written, reload_settings applies the paced count, pacing off
+ (3) lanes live in state/usage-pace.json: settings.json is never written, reload_settings applies the paced count, a T3
+     boost's claude_slots seeds the paced count (once per boost, inside the bounds, saved only by the runner), pacing off
      hands the lanes back to claude_slots;
  (4) the last-day boost: on when lanes are at the top and the burn is still below the needed rate in the last 24 h, never when
      lanes are below the top, off again when burning too fast; it grants xhigh to every Claude run (never Haiku);
@@ -125,6 +126,34 @@ check("3 pacing is off unless enabled is a JSON true", bq.SETTINGS["claude_slots
 settings()
 os.remove(bq.pace_file()); bq.reload_settings()
 check("3 no state yet: the lanes start from claude_slots", bq.SETTINGS["claude_slots"] == 5)
+# review fix round 1: a T3 boost's claude_slots seeds the paced lanes (hooks/pace.py paced from boost.claude_slots)
+B_UNTIL = (bq.datetime.datetime.now() + bq.datetime.timedelta(hours=3)).astimezone().isoformat(timespec="minutes")
+fresh(4, [(4, 15)], last_change=NOW - 5 * 3600)
+settings(boost={"until": B_UNTIL, "claude_slots": 10})
+check("3 boost claude_slots 10 with paced state 4: the runner runs 10 lanes", bq.SETTINGS["claude_slots"] == 10)
+check("3 a non-runner reload (bqueue status) does not write the seed", bq.pace_state().get("lanes") == 4)
+r = step(usage(20, 100))   # burn 1.25 %/h vs need 0.8 since the old change would cut 4 -> 3; the seed resets the burn window
+st = bq.pace_state()
+check("3 the pacing step starts from the boost lanes and saves the seed",
+      r["lanes"] == st["lanes"] == 10 and st.get("boost_seed") == f"{B_UNTIL}|10" and r["changed"] and "T3 boost claude_slots" in r["why"])
+check("3 the seed restarts the burn window (no change from the pre-boost burn)", abs(st.get("last_change", 0) - NOW) < 1 and "too few samples" in r["why"])
+bq.reload_settings()
+check("3 reload after the seed: still 10 lanes", bq.SETTINGS["claude_slots"] == 10)
+st["lanes"] = 7; bq.pace_save(st); bq.reload_settings()   # the pacer cut during the boost: the same boost does not re-seed
+check("3 the same boost does not re-seed over a later pacing step", bq.SETTINGS["claude_slots"] == 7)
+settings(boost={"until": B_UNTIL, "claude_slots": 9})
+check("3 T3 changes the boost's claude_slots: seeded again", bq.SETTINGS["claude_slots"] == 9)
+settings(boost={"until": B_UNTIL, "claude_slots": 14})
+check("3 boost lanes stay inside max_slots", bq.SETTINGS["claude_slots"] == 10)
+bq._IS_RUNNER[0] = True; bq.DRY = False
+try:
+    settings(boost={"until": B_UNTIL, "claude_slots": 8})
+    check("3 the runner process saves the seed on reload", bq.pace_state().get("lanes") == 8 and bq.pace_state().get("boost_seed") == f"{B_UNTIL}|8")
+finally:
+    bq._IS_RUNNER[0] = False; bq.DRY = True
+settings(boost={"until": "2000-01-01T00:00+00:00", "claude_slots": 3})
+check("3 an expired boost seeds nothing", bq.SETTINGS["claude_slots"] == 8)
+settings(); os.remove(bq.pace_file()); bq.reload_settings()
 
 # ---- (4) last-day boost ----
 def row(id, model="opus", areas="docs/x/"):

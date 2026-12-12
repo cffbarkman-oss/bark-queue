@@ -1709,9 +1709,30 @@ def pace_save(st):
     tmp = pace_file() + f".tmp{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f: json.dump(st, f, indent=1)
     os.replace(tmp, pace_file())
+def pace_seed_boost(st, now=None):
+    """review fix (queue-21 round 1): a T3 settings.boost with claude_slots sets the paced lane count when the boost starts (or its
+    claude_slots or until changes), as hooks/pace.py paced from boost.claude_slots; the pacer then paces from there (the burn is
+    measured from that moment) and keeps the count when the boost ends. Inside pace.min_slots/max_slots. Changes `st` in place;
+    True when it did."""
+    b = SETTINGS.get("boost") if isinstance(SETTINGS.get("boost"), dict) else {}
+    if not boost_until() or "claude_slots" not in b: return False
+    try: n = int(b["claude_slots"])
+    except Exception: return False
+    key = f"{b.get('until')}|{n}"
+    if st.get("boost_seed") == key: return False
+    c = pace_cfg()
+    st["boost_seed"] = key; st["lanes"] = max(c["min_slots"], min(c["max_slots"], n)); st["last_change"] = now or time.time()
+    return True
 def pace_lanes(base=None):
-    """The Claude lane count while pacing is on: the paced count in state, else `base` (settings claude_slots), inside the bounds."""
-    c = pace_cfg(); st = pace_state()
+    """The Claude lane count while pacing is on: the paced count in state, else `base` (settings claude_slots), inside the bounds.
+    A T3 boost's claude_slots seeds the count first (pace_seed_boost); only the runner process saves that seed, other callers
+    (`bqueue status`) see the same count without writing state."""
+    c = pace_cfg()
+    with PACE_LOCK:
+        st = pace_state()
+        if pace_seed_boost(st):
+            if _IS_RUNNER[0] and not DRY:
+                pace_save(st); pace_log(f"pace: T3 boost claude_slots {SETTINGS['boost'].get('claude_slots')}: Claude lanes -> {st['lanes']}, paced from there")
     try: n = int(st.get("lanes", base if base is not None else SETTINGS.get("claude_slots", 3)))
     except Exception: n = int(base or 3)
     return max(c["min_slots"], min(c["max_slots"], n))
@@ -1800,6 +1821,7 @@ def pace_apply(u, now=None, dry=False):
             samples = []; st.pop("last_change", None); st.pop("boost_until", None)
         samples.append([now, u["week"], u.get("session")])
         st["samples"] = samples[-16:]; st["reset"] = u["reset"]
+        seeded = pace_seed_boost(st, now)   # a new T3 boost's claude_slots: the lanes start there, the burn is judged from now
         hours_left = max((u["reset"] - now) / 3600, 0.25)
         bu = boost_until()   # owner 10 Dec t179u/t189u: during T3's boost the target is the boost end, not the weekly reset
         if bu: hours_left = max(min(hours_left, (bu - now) / 3600), 0.25)
@@ -1818,7 +1840,8 @@ def pace_apply(u, now=None, dry=False):
         new = slots
         session = u.get("session") or 0
         why = f"week {u['week']}%, 5h {u.get('session')}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + \
-              (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)") + (" (new week: samples cleared)" if new_week else "")
+              (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)") + (" (new week: samples cleared)" if new_week else "") + \
+              (f"; T3 boost claude_slots: lanes set to {slots}" if seeded else "")
         if too_fast or too_slow:
             target = round(slots * need / max(rate, 0.25))   # proportional: lanes x needed / actual burn
             if target < slots: target = max(c["min_slots"], target, slots - PACE_STEP)
@@ -1826,7 +1849,7 @@ def pace_apply(u, now=None, dry=False):
             if target > slots and session >= PACE_SESSION_GUARD:
                 target = slots; why += f"; 5-hour window at {session}%: no increase"
             new = target
-        changed = new != slots or st.get("lanes") != new
+        changed = new != slots or st.get("lanes") != new or seeded
         if new != slots: st["last_change"] = now
         st["lanes"] = new
         pb = float(st.get("boost_until") or 0) if float(st.get("boost_until") or 0) > now else 0
