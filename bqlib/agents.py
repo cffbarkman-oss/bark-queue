@@ -10,7 +10,7 @@ from bqlib.tsv import GATE11_SUBJECT_RE, bloom_imported, kind_of, sync_md
 from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
     is_dirty, kill_group, merge_main_hold, post_agent_text, sandbox_cmd, sh, stop_unit)
 from bqlib.overlap import base_of
-from bqlib.models import (fable_only, fable_pace_mode, fable_seat_counts, fable_standin, is_limit_error, is_overload, money_item,
+from bqlib.models import (fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, is_limit_error, is_overload, money_item,
     oc_model_arg, open_pr, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label, wait_pause)
 
 def agent_mode_for(it):
@@ -355,6 +355,8 @@ def phase_text(tag, eff):
     return f"{phase_label(tag)} on {eff.get('model')} ({effective_effort(eff)}, {eff_pool(eff)} pool)" + \
            ({"fable": ", Fable-limit fallback", "fable-pace": ", Fable paced (M11)"}.get(eff.get("fallback"), ""))
 LAST_EFF = {}  # item id -> the runner entry its last agent call actually used (differs from the item's model during the Fable fallback)
+CLAUDE_RUNNING = {"n": 0}   # queue-38 (rf7-007): Claude-pool agent calls running right now; the pacer judges the burn per running agent
+def claude_running(): return CLAUDE_RUNNING["n"]
 RESUME_PROMPT = ("You were interrupted before you finished (a usage limit or a runner restart). Your instructions have not changed. "
                  "Run `git status` and `git diff` to see what is already in the worktree, then continue the task from where you stopped "
                  "and finish it. End with the same final line the original instructions ask for.")
@@ -389,8 +391,8 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
         elif runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and fable_pace_mode() == "priority" and \
-             not fable_only(id) and not money_item(id):
-            eff = dict(runner, model="opus", effort="high", fallback="fable-pace")   # owner 9 Dec M11: Fable kept for P4 re-reviews and money work
+             not fable_only(id) and not fable_reserve_item(id):
+            eff = dict(runner, model="opus", effort="high", fallback="fable-pace")   # owner 9 Dec M11: Fable kept for P4 re-reviews and money work (queue-38: + settings.fable_paths)
             log(f"{id}: Fable paced (M11 priority mode); running {tag} on opus (high) instead")
         grant = nonce = None
         if runner.get("runner") == "claude":
@@ -422,7 +424,13 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
                     json.dump({"cmd": cmd, "env": env_extra, "cwd": wt, "effort_grant": " ".join(open(grant).read().split()[:3]) if grant else None}, f)
                 rc = dry_agent(id, role, json_out, attempt)
             elif runner["runner"] == "claude":
-                rc = run_cmd(cmd, wt, json_out, use_token=True, id=id, stdin_text=nonce + "\n" if nonce else None)
+                counted = eff_pool(eff) == "claude"   # Opus/Fable lanes, the ones the pacer moves (Haiku has its own pool)
+                if counted:
+                    with LOCK: CLAUDE_RUNNING["n"] += 1
+                try: rc = run_cmd(cmd, wt, json_out, use_token=True, id=id, stdin_text=nonce + "\n" if nonce else None)
+                finally:
+                    if counted:
+                        with LOCK: CLAUDE_RUNNING["n"] = max(0, CLAUDE_RUNNING["n"] - 1)
             else:
                 rc = run_cmd(cmd, wt, json_out, env_extra=env_extra, id=id)
         finally: drop_effort_grant(grant)   # the grant lives exactly as long as this agent call

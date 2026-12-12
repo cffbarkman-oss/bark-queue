@@ -4,15 +4,15 @@ Moved out of bqueue.py unchanged (queue-33); the module map and the layering rul
 import os, json, re, time, subprocess, threading, fnmatch, datetime
 from zoneinfo import ZoneInfo
 from bqlib.common import DRY, P, PROMPTS, STATE, STOPFILE, TERMINAL, _IS_RUNNER, now_s
-from bqlib.settings import (PACE_FAST, PACE_LOCK, PACE_SESSION_GUARD, PACE_SLOW, PACE_STEP, REPOS, SETTINGS, boost_until, log, pace_cfg,
-    pace_log, pace_save, pace_seed_boost, pace_state)
+from bqlib.settings import (FABLE_WARN_EVERY, PACE_CUT_WAIT_BOUNDS, PACE_CUT_WAIT_DEFAULT, PACE_FAST, PACE_LOCK, PACE_SESSION_GUARD, PACE_SLOW,
+    PACE_STEP, REPOS, SETTINGS, boost_until, log, pace_cfg, pace_log, pace_save, pace_seed_boost, pace_state)
 from bqlib.state import sdir, sget, sset, status
 from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
 from bqlib.github import AGENT_ROOT, agent_repo_path, git, in_agent_root, last_open_prs, sh
 from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
     plan_counts, plan_total)
 from bqlib.models import fable_mode, fable_wait, opencode_ready, resolve_model
-from bqlib.agents import CLAUDE, sweep_effort_grants
+from bqlib.agents import CLAUDE, claude_running, sweep_effort_grants
 
 _USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
 def usage_reset(text, now=None):
@@ -58,22 +58,72 @@ def read_usage(now=None):
     except Exception as e:
         pace_log(f"pace: /usage call failed ({type(e).__name__}); no change"); return None
     return parse_usage(r.stdout + r.stderr, now)
-def pace_apply(u, now=None, dry=False):
+def median_item_minutes(path=None, now=None, days=14):
+    """queue-38 (rf7-007): the median item duration in minutes, from costs/all.tsv: per item, the time from its first to its last
+    cost row in the last `days` days (each row is written when an agent session ends, so the first session's own length is not
+    in it). Items with one row are skipped. Fewer than 3 items: PACE_CUT_WAIT_DEFAULT (60). Kept inside PACE_CUT_WAIT_BOUNDS."""
+    now = now or time.time(); f = path or P("costs", "all.tsv"); span = {}
+    try: lines = open(f, encoding="utf-8", errors="replace").read().splitlines()
+    except Exception: return PACE_CUT_WAIT_DEFAULT
+    for line in lines:
+        v = line.split("\t")
+        if len(v) < 2 or v[0] == "time": continue
+        try: t = time.mktime(time.strptime(v[0][:16], "%Y-%m-%d %H:%M"))   # now_s(): local time, minutes
+        except Exception: continue
+        if now - t > days * 86400: continue
+        a = span.setdefault(v[1], [t, t]); a[0] = min(a[0], t); a[1] = max(a[1], t)
+    d = sorted((b - a) / 60 for a, b in span.values() if b > a)
+    if len(d) < 3: return PACE_CUT_WAIT_DEFAULT
+    m = d[len(d) // 2] if len(d) % 2 else (d[len(d) // 2 - 1] + d[len(d) // 2]) / 2
+    return max(PACE_CUT_WAIT_BOUNDS[0], min(PACE_CUT_WAIT_BOUNDS[1], m))
+def _fable_bookkeeping(st, u, now, dry):
+    """queue-38 (rf7-006), inside pace_apply on a readable /usage: the Fable weekly reset puts the mode back to `all`; a reading
+    with no Fable line keeps the last mode, marks state/usage-pace.json `fable_unread_since` (STATUS.md shows a warning while it
+    is set) and logs one line per hour. Returns (why text, changed); the marker alone is not a change (no lane or mode moved)."""
+    why, changed = [], False
+    fr = float(st.get("fable_reset") or 0)
+    if fr and now >= fr:   # the week the mode was decided for is over; the hysteresis starts again from `all`
+        if st.get("fable_mode", "all") != "all":
+            st["fable_mode"] = "all"; st["fable_since"] = now_s(); changed = True
+            why.append("Fable weekly reset: mode back to all")
+        st.pop("fable_reset", None)
+    if u and u.get("fable") is not None and u.get("fable_reset"):
+        st["fable_reset"] = u["fable_reset"]
+        if st.pop("fable_unread_since", None) is not None: st.pop("fable_warned", None); why.append("Fable line readable again")
+        return why, changed
+    if not st.get("fable_unread_since"): st["fable_unread_since"] = now
+    if now - float(st.get("fable_warned") or 0) >= FABLE_WARN_EVERY:
+        st["fable_warned"] = now
+        if not dry:
+            since = datetime.datetime.fromtimestamp(float(st["fable_unread_since"])).astimezone().strftime("%a %H:%M")
+            pace_log(f"pace: WARNING: the /usage Fable line (\"Current week (Fable)\") cannot be read since {since}; Fable mode stays "
+                     f"{st.get('fable_mode') or 'all'} (it goes back to all at the stored Fable reset, if one is known)")
+    return why, changed
+def pace_apply(u, now=None, dry=False, agents=None):
     """One pacing step on a /usage reading `u` (parse_usage). Updates state/usage-pace.json and returns it, with `why` and `changed`
     (dry=True: decides and returns, writes and logs nothing; `bqueue pace --dry`).
-    The lane rule, the rounding error band and the last-day boost are those of hooks/pace.py (logs/pace.log keeps the line)."""
+    The lane rule, the rounding error band and the last-day boost are those of hooks/pace.py (logs/pace.log keeps the line).
+    queue-38 (rf7-007): `agents` is the average number of Claude-pool agents that ran since the last step (pace_tick). The burn
+    is judged per running agent, so agents that still run after a cut do not make the next step cut again; samples without the
+    count (older state, or no count given) judge it per lane as before. After a cut, no further cut until one median item
+    duration (median_item_minutes) has passed. Floor (pace.min_slots / pace_min_slots), 3-lane step and 5-hour guard unchanged."""
     now = now or time.time(); c = pace_cfg()
     with PACE_LOCK:
         st = pace_state()
         if not u or not u.get("reset"):
-            if not dry: pace_log("pace: /usage unreadable; no change")
+            # queue-38: no state is written (as before); the runner remembers since when, and STATUS.md warns (fable_warning_line).
+            # The Fable weekly reset still ends priority mode: fable_pace_mode reads the stored reset time.
+            if not dry:
+                _pace["unreadable_since"] = _pace.get("unreadable_since") or now
+                pace_log("pace: /usage unreadable; no change")
             return dict(st, why="unreadable", changed=False)
+        if not dry: _pace["unreadable_since"] = None
         samples = [s for s in st.get("samples", []) if isinstance(s, list) and len(s) >= 2 and now - s[0] < 6 * 3600]
         new_week = bool(samples and u["week"] < samples[-1][1] - 5) or \
                    bool(st.get("reset") and abs(float(st["reset"]) - u["reset"]) > 3600 and now >= float(st["reset"]) - 300)
         if new_week:   # a new week started: old samples measure the old week's burn, the last-day boost belongs to the old week
             samples = []; st.pop("last_change", None); st.pop("boost_until", None)
-        samples.append([now, u["week"], u.get("session")])
+        samples.append([now, u["week"], u.get("session"), None if agents is None else round(float(agents), 2)])
         st["samples"] = samples[-16:]; st["reset"] = u["reset"]
         seeded = pace_seed_boost(st, now)   # a new T3 boost's claude_slots: the lanes start there, the burn is judged from now
         hours_left = max((u["reset"] - now) / 3600, 0.25)
@@ -85,6 +135,11 @@ def pace_apply(u, now=None, dry=False):
         old = [x for x in samples if x[0] >= last and now - x[0] >= 3600]
         span_h = (now - old[0][0]) / 3600 if old else None
         rate = (u["week"] - old[0][1]) / span_h if old else None
+        # queue-38: Claude agents that really ran over the window, time-weighted (a sample's count covers the gap before it)
+        run_avg = None
+        if old:
+            seg = [(b[0] - a[0], b[3]) for a, b in zip(samples, samples[1:]) if a[0] >= old[0][0] and len(b) > 3 and b[3] is not None]
+            if seg and sum(g for g, _ in seg) >= 0.5 * (now - old[0][0]): run_avg = sum(g * n for g, n in seg) / sum(g for g, _ in seg)
         # /usage gives whole percents: each reading can be off by 1 point, so the burn is known to +-1/span_h %/h. Act only when it is
         # out of band even after that error (9 Dec 20:00: a 1-point rounding made the lanes swing 9 -> 6 -> 5 -> 8 -> 5)
         err = 1.0 / span_h if span_h else None
@@ -94,17 +149,27 @@ def pace_apply(u, now=None, dry=False):
         new = slots
         session = u.get("session") or 0
         why = f"week {u['week']}%, 5h {u.get('session')}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + \
-              (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)") + (" (new week: samples cleared)" if new_week else "") + \
+              (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)") + \
+              (f" over {run_avg:.1f} running agents" if run_avg is not None else "") + (" (new week: samples cleared)" if new_week else "") + \
               (f"; T3 boost claude_slots: lanes set to {slots}" if seeded else "")
         if too_fast or too_slow:
-            target = round(slots * need / max(rate, 0.25))   # proportional: lanes x needed / actual burn
+            # lanes = needed rate / burn per running agent; without a count, per lane as before (lanes x needed / burn)
+            per = max(run_avg, 1.0) if run_avg is not None else slots
+            target = round(per * need / max(rate, 0.25))
+            # per agent, idle lanes can put the target on the wrong side: behind the line never cuts, ahead of it never raises
+            target = max(target, slots) if too_slow else min(target, slots)
             if target < slots: target = max(c["min_slots"], target, slots - PACE_STEP)
             else: target = min(c["max_slots"], slots + PACE_STEP, target)
             if target > slots and session >= PACE_SESSION_GUARD:
                 target = slots; why += f"; 5-hour window at {session}%: no increase"
+            if target < slots and st.get("last_cut"):
+                wait = median_item_minutes(now=now); gone = (now - float(st["last_cut"])) / 60
+                if gone < wait:   # agents started before the last cut are still running: wait for them before judging again
+                    target = slots; why += f"; cut wait: {gone:.0f} of {wait:.0f} min (median item duration) since the last cut: no cut"
             new = target
         changed = new != slots or st.get("lanes") != new or seeded
         if new != slots: st["last_change"] = now
+        if new < slots: st["last_cut"] = now
         st["lanes"] = new
         pb = float(st.get("boost_until") or 0) if float(st.get("boost_until") or 0) > now else 0
         # last day, allowance left, lanes already at the top, burn still below the needed rate: xhigh for every Claude run
@@ -113,8 +178,11 @@ def pace_apply(u, now=None, dry=False):
         elif pb and rate is not None and rate - err > need * 1.3:
             st.pop("boost_until", None); changed = True; why += "; last-day boost off (burning too fast)"
         elif not pb: st.pop("boost_until", None)
-        fmode, fwhy = fable_mode(u, now)
-        why += "; " + fwhy
+        bwhy, bch = _fable_bookkeeping(st, u, now, dry)
+        fmode, fwhy = fable_mode(u, now, st.get("fable_mode") or "all")
+        why += "".join("; " + w for w in bwhy) + "; " + fwhy + \
+               ("" if fmode else f" (Fable line unreadable since {datetime.datetime.fromtimestamp(float(st['fable_unread_since'])).astimezone().strftime('%a %H:%M')}: mode stays {st.get('fable_mode') or 'all'})")
+        changed = changed or bch
         if fmode and st.get("fable_mode") != fmode:
             st["fable_mode"] = fmode; st["fable_since"] = now_s(); changed = True
         st["last_tick"] = now; st["last_why"] = why
@@ -123,20 +191,34 @@ def pace_apply(u, now=None, dry=False):
         pace_save(st)
     pace_log(line)
     return dict(st, why=line, changed=changed)
-_pace = {"thread": None, "last": 0.0}
+_pace = {"thread": None, "last": 0.0, "acc": None, "unreadable_since": None}
+def pace_note_agents(n, now=None):
+    """queue-38: add the running Claude agent count `n` to the time-weighted average since the last step (one call per loop)."""
+    now = now or time.time(); a = _pace["acc"]
+    if a is None: _pace["acc"] = [0.0, 0.0, now, n]; return
+    dt = max(0.0, now - a[2]); a[0] += a[3] * dt; a[1] += dt; a[2] = now; a[3] = n
+def pace_take_agents(now=None):
+    """The average running Claude agents since the last step (the current count when no time has passed), and restart it."""
+    now = now or time.time(); pace_note_agents(claude_running(), now); a = _pace["acc"]
+    avg = a[0] / a[1] if a[1] > 0 else float(a[3])
+    _pace["acc"] = [0.0, 0.0, now, a[3]]
+    return avg
 def pace_tick(now=None):
     """Called every runner loop: once per pace.minutes, read /usage and take one pacing step in the background (the /usage call can
-    take up to 2 minutes). Only the runner process, never a dry run. True when a step started."""
+    take up to 2 minutes). Only the runner process, never a dry run. True when a step started.
+    queue-38: every call also samples the running Claude agent count for the step's per-agent burn."""
     now = now or time.time(); c = pace_cfg()
     if DRY or not c["enabled"] or not _IS_RUNNER[0]: return False
+    pace_note_agents(claude_running(), now)
     if (_pace["thread"] and _pace["thread"].is_alive()): return False
     if not _pace["last"]:   # after a restart, keep the 30-minute rhythm from the last step in state
         try: _pace["last"] = float(pace_state().get("last_tick") or 0)
         except Exception: pass
     if now - _pace["last"] < c["minutes"] * 60: return False
     _pace["last"] = now
+    agents = pace_take_agents(now)
     def run():
-        try: pace_apply(read_usage(), time.time())
+        try: pace_apply(read_usage(), time.time(), agents=agents)
         except Exception as e: pace_log(f"pace: step failed ({type(e).__name__}: {str(e)[:120]}); no change")
         try: sweep_effort_grants()
         except Exception: pass

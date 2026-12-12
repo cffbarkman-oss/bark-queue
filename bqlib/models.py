@@ -3,7 +3,7 @@
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import os, json, re, time, subprocess, threading, fnmatch, datetime, urllib.request
 from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, now_s
-from bqlib.settings import (FABLE_AHEAD, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, boost_effort, boost_until, log,
+from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, boost_effort, boost_until, log,
     pace_boost_until, pace_cfg, pace_state, scrub)
 from bqlib.state import pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
 from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
@@ -223,20 +223,49 @@ def fable_pace_mode():
     hooks/pace.py left behind (`_by: pace`) is ignored while the runner paces."""
     fp = SETTINGS.get("fable_pace") or {}
     if fp.get("mode") and fp.get("_by") != "pace": return str(fp["mode"])
-    if pace_cfg()["enabled"]: return str(pace_state().get("fable_mode") or "all")
+    if pace_cfg()["enabled"]:
+        st = pace_state()
+        try: fr = float(st.get("fable_reset") or 0)
+        except Exception: fr = 0
+        if fr and time.time() >= fr: return "all"   # queue-38: the Fable weekly reset ends priority mode, also before the next step reads /usage
+        return str(st.get("fable_mode") or "all")
     return str(fp.get("mode") or "all")
-def fable_mode(u, now):
-    """Owner M11 (9 Dec night): pace Fable to its own weekly reset with a ~15% reserve until the last day (hooks/pace.py rule)."""
+def fable_mode(u, now, prev=None):
+    """Owner M11 (9 Dec night): pace Fable to its own weekly reset with a ~15% reserve until the last day (hooks/pace.py rule).
+    queue-38 (rf7-006): a 2-point hysteresis on the line. From `all` (or no `prev`), priority starts only above line + 5; from
+    `priority` it ends only below line + 3, so a whole-percent reading on the edge does not flip the mode every step.
+    (None, why) when the reading has no Fable line: the caller keeps the last mode and warns (pace_apply)."""
     if u.get("fable") is None or not u.get("fable_reset"): return None, "fable n/a"
     left = max((u["fable_reset"] - now) / 3600, 0)
     line = max(0.0, min(100.0, (168 - left) / 168 * 100))
     f = u["fable"]
     if boost_until() or pace_boost_until(now): return "all", f"fable {f}% (boost active: Fable not paced) -> all"   # owner 10 Dec t191u/t192u
+    edge = FABLE_LEAVE if prev == "priority" else FABLE_AHEAD
     if f >= 100: mode = "all"                                    # at the limit the runner's Fable pause and P4 hold take over
     elif left > 24 and f >= 100 - FABLE_RESERVE: mode = "priority"
-    elif f > line + FABLE_AHEAD: mode = "priority"
+    elif (f >= line + edge) if prev == "priority" else (f > line + edge): mode = "priority"
     else: mode = "all"
-    return mode, f"fable {f}% (line {line:.0f}%, {left:.0f} h to its reset) -> {mode}"
+    return mode, f"fable {f}% (line {line:.0f}%, {'stays until below' if prev == 'priority' else 'starts above'} line + {edge}, {left:.0f} h to its reset) -> {mode}"
+def fable_reserve_item(id, areas=None, head=None):
+    """queue-38 (rf7-005, owner M11 order): a Fable row that keeps Fable in priority mode after the P4 re-reviews: money_item (by
+    declared areas or the PR's real files, fail closed), or areas / PR files under settings.fable_paths (queue-32) when that list
+    is set. Any other Fable row runs on Opus high while Fable is paced."""
+    if areas is None: areas = next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")
+    if money_item(id, areas, head): return True
+    paths = [str(p) for p in (SETTINGS.get("fable_paths") or [])]
+    if not paths: return False
+    if any_overlap(areas_of({"areas": str(areas or "")}), paths): return True
+    files = pr_changed_files(id, head)
+    return files is None or any(file_in_area(f, p) for f in files for p in paths)
+def fable_rank(it):
+    """queue-38 (rf7-005): the scheduler's Fable order in priority mode (owner M11: P4 re-reviews, then CRITICAL money items):
+    0 = a fable_only row (P4 re-review), 1 = a Fable row that fable_reserve_item keeps on Fable, 2 = everything else. All 2 while
+    the mode is `all`."""
+    if fable_pace_mode() != "priority": return 2
+    if fable_only(it["id"]): return 0
+    if "fable" not in str((resolve_model(it.get("model", "")) or {}).get("model", it.get("model", ""))): return 2
+    try: return 1 if fable_reserve_item(it["id"], it.get("areas")) else 2
+    except Exception: return 1   # fail closed: an error reading the PR keeps the row in the reserve group
 def critical_item(id, row=None):
     """CRITICAL (owner Q5 A): the item's declared areas match the P4 money paths (p4_money_areas: money, wallet, on-chain program,
     authority; docs, gates and runner files excluded), or its queue row runs on Fable. Returns the reason, or "" when not CRITICAL."""

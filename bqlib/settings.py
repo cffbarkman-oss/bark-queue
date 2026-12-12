@@ -369,6 +369,10 @@ PACE_FAST, PACE_SLOW = 1.15, 0.85      # rate band around the needed rate
 PACE_STEP = 3                          # at most 3 lanes per step
 PACE_SESSION_GUARD = 90                # 5-hour window at or above this: no increase (more lanes would only queue)
 FABLE_RESERVE, FABLE_AHEAD = 15, 5     # owner M11: ~15% kept for CRITICAL work until the last day; tolerance above the line
+FABLE_LEAVE = 3                        # queue-38 (rf7-006): priority starts above line + FABLE_AHEAD and ends only below line + FABLE_LEAVE
+FABLE_WARN_EVERY = 3600                # queue-38 (rf7-006): one log line per hour while the /usage Fable line cannot be read
+PACE_CUT_WAIT_DEFAULT = 60             # queue-38 (rf7-007): minutes after a cut before the next cut, when costs/all.tsv gives no median
+PACE_CUT_WAIT_BOUNDS = (30, 360)       # the median item duration is kept inside these minutes (a ledger with odd rows cannot stop cuts for days)
 PACE_LOCK = threading.RLock()
 def pace_cfg():
     """settings.pace with defaults. enabled must be a JSON true (absent = off: settings.claude_slots rules, as before queue-21).
