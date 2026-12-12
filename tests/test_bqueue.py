@@ -62,6 +62,17 @@ check("gh error is inconclusive", ci_with(1, []) is None)
 check("no checks is inconclusive", ci_with(0, []) is None)
 check("pending is inconclusive", ci_with(8, [{"name": "gates", "bucket": "pending"}]) is None)
 check("cancelled needs attention", ci_with(8, [{"name": "gates", "bucket": "cancel"}]) == ["gates: cancelled (re-run it)"])
+# t265 (queue-30c): a cancelled check replaced by a newer run of the same check on the head is not a failure; a label change drops the cached answer
+_lk = lambda run: f"https://github.com/o/r/actions/runs/{run}/job/2"
+check("t265 cancelled check with a newer passing run of the same name is superseded", ci_with(0, [{"name": "gates (22)", "bucket": "cancel", "link": _lk(1)}, {"name": "gates (22)", "bucket": "pass", "link": _lk(9)}]) == [])
+check("t265 cancelled check with a pending twin is inconclusive", ci_with(8, [{"name": "gates (22)", "bucket": "cancel", "link": _lk(1)}, {"name": "gates (22)", "bucket": "pending", "link": _lk(9)}]) is None)
+check("t265 cancelled check with a different name still needs attention", ci_with(8, [{"name": "gates (22)", "bucket": "cancel", "link": _lk(1)}, {"name": "build (22)", "bucket": "pass", "link": _lk(9)}]) == ["gates (22): cancelled (re-run it)"])
+check("t265 a cancelled twin from the same run does not supersede", ci_with(8, [{"name": "gates (22)", "bucket": "cancel", "link": _lk(1)}, {"name": "gates (22)", "bucket": "pass", "link": _lk(1)}]) == ["gates (22): cancelled (re-run it)"])
+check("t265 a cancel with no run id is still a cancel", ci_with(8, [{"name": "gates (22)", "bucket": "cancel"}, {"name": "gates (22)", "bucket": "pass"}]) == ["gates (22): cancelled (re-run it)"])
+_cached = ci_with(0, [{"name": "gates (22)", "bucket": "pass", "link": _lk(9)}])
+bq.sh = lambda cmd, timeout=None, **k: R(8, json.dumps([{"name": "gates (22)", "bucket": "fail", "link": ""}]))
+check("t265 same labels reuse the cached answer", _cached == [] and bq.ci_unexpected_failures("ci-x", "u", "a" * 40) == [])
+check("t265 adding full-ci drops the cached answer", bq.ci_unexpected_failures("ci-x", "u", "a" * 40, {"full-ci"}) == ["gates (22)"])
 check("log unreadable is inconclusive", ci_with(8, [{"name": "gates", "bucket": "fail", "link": link}], log_rc=1) is None)
 known_log = ("2026-12-09T10:00:00.0Z failed: protected-regions\n2026-12-09T10:00:00.1Z FAIL protected-regions (1ms)\n"
              "2026-12-09T10:00:00.2Z protected regions check failed: whole:packages/execution/: protected digest changed (expected aa, got bb)\n"
@@ -206,7 +217,7 @@ bq.parse_tsv = lambda f: [it("rs-x", "packages/a/")]
 bq.status = lambda i: "done"
 bq.sh = lambda cmd, timeout=None, **k: (_calls.append(cmd), R(0))[1]
 bq.pr_comment = lambda *a, **k: None
-bq.ci_unexpected_failures = lambda id, url, head: []
+bq.ci_unexpected_failures = lambda id, url, head, labels=None: []
 def _label(head, reviewed=None, pushed=None, ready=None):
     for f in os.listdir(bq.sdir("rs-x")) if os.path.isdir(bq.sdir("rs-x")) else []: os.remove(os.path.join(bq.sdir("rs-x"), f))
     bq.sset("rs-x", "pr", "https://github.com/o/r/pull/9")
@@ -461,7 +472,7 @@ if _live is not None:
 _saved_l = (bq.pr_info, bq.status, bq.ci_unexpected_failures, bq.parse_tsv, bq.pr_comment)
 bq.pr_changed_files = _pcf_real
 bq.parse_tsv = lambda f: [it("lt-x", "packages/a/"), it("rev-fable-lt-x", "packages/a/")]
-bq.status = lambda i: "done"; bq.pr_comment = lambda *a, **k: None; bq.ci_unexpected_failures = lambda id, url, head: []
+bq.status = lambda i: "done"; bq.pr_comment = lambda *a, **k: None; bq.ci_unexpected_failures = lambda id, url, head, labels=None: []
 _calls = []
 def _lt(head, files, seat=None, other_seat=None, diff=None):
     for i in ("lt-x", "rev-fable-lt-x"):

@@ -501,7 +501,7 @@ def label(id, st, note, owner=False, marker=True):
     bq.DRY = False
     bq.pr_info = lambda url: {"state": "OPEN", "isDraft": True, "labels": [], "headRefOid": head}
     bq.sh = lambda cmd, **k: (calls.append(cmd), R(0))[1]
-    bq.parse_tsv = lambda p: []; bq.ci_unexpected_failures = lambda i, u, h: []; bq.money_item = lambda *a, **k: False
+    bq.parse_tsv = lambda p: []; bq.ci_unexpected_failures = lambda i, u, h, l=None: []; bq.money_item = lambda *a, **k: False
     try: return bq.sync_merge_label(id), calls
     finally: (bq.DRY, bq.pr_info, bq.sh, bq.parse_tsv, bq.ci_unexpected_failures, bq.money_item) = saved
 got, calls = label("lab-g", "done", "clean after review round 0", marker=False)
