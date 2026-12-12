@@ -538,6 +538,35 @@ check("t265 ci_jobs_state: a cancel whose replacement failed is the failure", jo
 check("t265 ci_jobs_state: a lone cancel is a failure", jobs_state([ck2("build (22)", "pass", 2), ck2("gates (22)", "cancel", 1)]) == ["gates (22)"])
 check("t265 ci_jobs_state: a cancel of another workflow does not stand in", jobs_state([ck2("build (22)", "pass", 2), ck2("gates (22)", "cancel", 1), ck2("gates (22)", "pass", 2, wf="Other")]) == ["gates (22)"])
 
+check("t265 ci_jobs_state: an OLDER pass does not hide a newer cancel", jobs_state([ck2("build (22)", "cancel", 9), ck2("build (22)", "pass", 1), ck2("gates (22)", "pass", 9)]) == ["build (22)"])
+check("t265 ci_jobs_state: a skipped twin does not hide a cancel", jobs_state([ck2("build (22)", "cancel", 1), ck2("build (22)", "skipping", 9), ck2("gates (22)", "pass", 9)]) == ["build (22)"])
+# create fails with the label: retried once without it; a failing mode read never stops the PR
+def create_retry(areas, fail_label=True):
+    calls = []
+    def fsh(cmd, cwd=None, env=None, timeout=300, input=None):
+        calls.append([str(c) for c in cmd])
+        if fail_label and "--label" in cmd: return R(1, "", "could not add label: 'full-ci' not found")
+        return R(0, "https://github.com/o/BLOOM/pull/9\n")
+    row = it("fc1", areas); row["title"] = "t"; bq.sh = fsh
+    try: url = bq.open_pr(row, "/nonexistent", "queue/fc1", "main", "opus")
+    finally: bq.sh = _real["sh"]
+    return url, calls
+url, calls = create_retry("packages/execution/src/a.ts")
+check("t265 a create that fails with the label is retried once without it", url == "https://github.com/o/BLOOM/pull/9" and len(calls) == 2 and labelled(calls[0]) and not labelled(calls[1]))
+_wf = bq.wants_full_ci
+def _boom(it): raise RuntimeError("ci.yml unreadable")
+bq.wants_full_ci = _boom
+try: url, calls = create_retry("packages/execution/src/a.ts", fail_label=False)
+finally: bq.wants_full_ci = _wf
+check("t265 a failing full-ci decision opens the PR without the label", url == "https://github.com/o/BLOOM/pull/9" and len(calls) == 1 and not labelled(calls[0]))
+# L1: the cancelled light run behind a newer full run is not the run to read
+bq.sset("fc1", "ci-full-at", "any"); bq.sset("fc1", "pr", URL)
+gh = runs_on(FakeGH(), (run(2, 20, status="queued", concl=""), []), (run(1, 10, concl="cancelled"), [job(n, concl="cancelled") for n in bq.CI_FULL_JOBS]))
+bq.sh = gh; st = bq.ci_full_run_state("fc1", URL, H1); bq.sh = _real["sh"]
+check("t265 the newer full run still queued: pending, not the cancelled light run's failures", st == "pending")
+gh = runs_on(FakeGH(), (run(1, 10, concl="cancelled"), [job(n, concl="cancelled") for n in bq.CI_FULL_JOBS]))
+bq.sh = gh; st = bq.ci_full_run_state("fc1", URL, H1); bq.sh = _real["sh"]
+check("t265 a lone cancelled run is still read (the newest run counts)", isinstance(st, list) and len(st) == 8)
 shutil.rmtree(home, ignore_errors=True); shutil.rmtree(tmp, ignore_errors=True); shutil.rmtree(fakebin, ignore_errors=True)
 if fails:
     print("FAIL:", *fails, sep="\n  "); sys.exit(1)
