@@ -6,7 +6,7 @@ from bqlib.common import DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, REVIEWS, TE
 from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, boost_effort, log, plain_under_home, relhome, scrub, ss_redact
 from bqlib.state import (LOCK, fix_rounds_used, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
     set_pause, sget, sset, status)
-from bqlib.tsv import GATE11_SUBJECT_RE, bloom_imported, kind_of, sync_md
+from bqlib.tsv import GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, kind_of, scope_areas, sync_md
 from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
     is_dirty, kill_group, merge_main_hold, post_agent_text, sandbox_cmd, sh, stop_unit)
 from bqlib.overlap import base_of
@@ -681,7 +681,7 @@ def tpl(name, **kw):
     for k, v in kw.items(): s = s.replace("{" + k + "}", str(v))
     return s
 def build_prompts(it, base, wt, branch, runner):
-    item_prompt = open(os.path.join(PROMPTS, it["prompt_file"]), encoding="utf-8").read()
+    item_prompt = raw_prompt = open(os.path.join(PROMPTS, it["prompt_file"]), encoding="utf-8").read()
     if bloom_imported() and it["repo"] == "BLOOM" and SETTINGS.get("recon_closed"):   # t226: items written for bark-recon now run in BLOOM
         item_prompt = ("Runner note (t226): BLOOM main is the single trunk; bark-recon was imported into it (99f9e652) and takes no new work. "
                        "Where the task text below says bark-recon or frontier/round3b-2026-12, read BLOOM and main: same tree, same gates (npm run check).\n\n" + item_prompt)
@@ -697,11 +697,43 @@ def build_prompts(it, base, wt, branch, runner):
             item_prompt = (f"Runner note: this row's commit subject `{subj}` fails gate 11, which BLOOM main runs since the import. "
                            "It needs T3 to set a fix(review-<id>), review(<id>) or ci(<id>) subject on the queue row; "
                            "report this in your final answer.\n\n" + item_prompt)
-    kw = dict(id=it["id"], repo=it["repo"], base=base, areas=it["areas"], subject=it["commit_subject"].replace("<id>", it["id"]),
+    frags = item_fragments(it) if kind_of(it) != "research" else []
+    notes = fragment_prompt_notes(it, raw_prompt, frags, base)
+    if notes: item_prompt = "\n".join(notes) + "\n\n" + item_prompt   # queue-31: first, so it wins over "add a row to <shared>"
+    kw = dict(id=it["id"], repo=it["repo"], base=base, areas=scope_areas(it) if frags else it["areas"], subject=it["commit_subject"].replace("<id>", it["id"]),
               wt=wt, branch=branch, title=it["title"], model=runner["key"], check=REPOS[it["repo"]].get("check", "see CLAUDE.md / AGENTS.md"))
     kw["reportdir"] = report_dir()
     kw["baseline"] = tb_cfg()["root"]   # queue-10: review.md point 4 reads <baseline>/<repo>/<sha>/ when its `done` exists
-    return item_prompt, tpl("implement.md", **kw), tpl("review.md", **kw), tpl("fix.md", **kw), tpl("research.md", **kw)
+    review = tpl("review.md", **kw)
+    if frags: review += "\n\n" + "\n".join(fragment_review_notes(base, frags))
+    return item_prompt, tpl("implement.md", **kw), review, tpl("fix.md", **dict(kw, areas=fix_areas(it, frags, kw["areas"]))), tpl("research.md", **kw)
+def fix_areas(it, frags, areas):
+    """queue-31 review round 2: an open PR may already have changed a mapped shared file it declares (before the mapping went
+    live). Its review flags that as must-fix, so the fix prompt keeps the declared shared file in scope, only to undo that change."""
+    declared = {a[2:] if a.startswith("./") else a for a in declared_areas(it)}
+    keep = [s for s, _f, _m in frags if s in declared and s not in areas.split(",")]
+    return ",".join([areas] + keep) if keep else areas
+def fragment_line(it, shared, frag, m, base="main"):
+    fid = fragment_id(it) or it["id"]
+    how = (m.get("how") or "").replace("{id}", fid).strip()
+    own = "" if fid == it["id"] else f" (the fragment of the branch this row continues, not one named {it['id']})"
+    return (f"Runner note (queue-31): {m.get('what') or 'Rows'} for {shared} go into {frag}{own} only" + (f" ({how})" if how else "")
+            + f"; never edit {shared}, except to undo this PR's own earlier change to it "
+            f"(`git checkout origin/{base} -- {shared}`, in a new commit, with those rows moved into {frag}).")
+def fragment_prompt_notes(it, prompt_text, frags, base="main"):
+    """queue-31: one line per active fragment mapping whose shared file the item's declared areas name, or (on that repo) whose
+    path or file name the item's prompt mentions. The implement and fix prompts carry it before the task text, so a prompt that
+    says "add a row to docs/audit/protected-changes.md" writes the item's own fragment instead. The one exception (review round
+    2): a fix round may restore the shared file to the trunk's copy, which the review's must-fix line asks for."""
+    declared = {a[2:] if a.startswith("./") else a for a in declared_areas(it)}
+    return [fragment_line(it, s, f, m, base) for s, f, m in frags
+            if s in declared or s in (prompt_text or "") or os.path.basename(s) in (prompt_text or "")]
+def fragment_review_notes(base, frags):
+    """queue-31: the review prompt line for each active mapping of the item's repo: a PR that still changes the shared file is a
+    must-fix finding (count it in blocking); the rows belong in the item's own fragment."""
+    return [f"Runner note (queue-31): {s} is frozen history on this repo; {m.get('what') or 'Rows'} go into one fragment per item. "
+            f"If `git diff origin/{base}...HEAD` changes {s}, that is a must-fix finding (count it in blocking): move the change "
+            f"into {f} in a new commit, so the PR no longer changes {s}." for s, f, m in frags]
 
 REVIEW_RE = re.compile(r"REVIEW\s+\S+\s+blocking=(\d+)\s+residual-high=(\d+)(?:\s+owner-decision=(\d+))?")
 def parse_review(text):
