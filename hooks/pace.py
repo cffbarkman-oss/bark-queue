@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Claude allowance pacing (owner pick Q5 A, 9 Dec 2026 late; lanes direction 9 Dec ~16:50).
+"""RETIRED by queue-21 (12 Dec 2026): the queue runner paces the Claude lanes itself (bqueue.py pace_tick / pace_apply, state in
+state/usage-pace.json, bounds in settings.pace). T3 disables bark-pace.timer after the queue-21 merge; do not run this next to
+the runner (both would pace). Kept only as the record of the interim rule; see docs/howto.d/queue-21-usage-pacing.md.
+
+Claude allowance pacing (owner pick Q5 A, 9 Dec 2026 late; lanes direction 9 Dec ~16:50).
 
 Every 30 minutes (systemd timer bark-pace.timer, user bark): read `claude -p /usage`, compare the recent burn rate with
 the rate that ends the week at about 100% exactly at the weekly reset, and move the Claude lane count one step:

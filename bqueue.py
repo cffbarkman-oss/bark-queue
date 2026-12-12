@@ -77,12 +77,10 @@ def reload_settings():
         for k in [k for k in SETTINGS if k not in fresh]: SETTINGS.pop(k, None)
     u = boost_until()
     if u: SETTINGS.update({k: v for k, v in SETTINGS["boost"].items() if k in BOOST_KEYS})
+    if pace_cfg()["enabled"]: SETTINGS["claude_slots"] = pace_lanes(SETTINGS.get("claude_slots"))   # queue-21: lanes from state/
     if DRY or HOME != "/home/bark/code/bark-queue": return
-    try:   # the claude wrapper (~/.local/bin/claude) passes xhigh through only while this file holds a future time
-        if u and SETTINGS["boost"].get("effort") == "xhigh":
-            if (open(EFFORT_BOOST_FILE).read().strip() if os.path.exists(EFFORT_BOOST_FILE) else "") != str(int(u)):
-                open(EFFORT_BOOST_FILE, "w").write(str(int(u)))
-        elif os.path.exists(EFFORT_BOOST_FILE): os.remove(EFFORT_BOOST_FILE)
+    try:   # queue-21: xhigh is granted per agent run (write_effort_grant); the old global boost file let every process use xhigh
+        if os.path.exists(EFFORT_BOOST_FILE): os.remove(EFFORT_BOOST_FILE); log(f"removed {EFFORT_BOOST_FILE}: effort is granted per agent run now (queue-21)")
     except Exception as e: log(f"effort boost file: {str(e)[:120]}")
 SETTINGS.update(env_settings())
 REPOS = load_json("repos.json", {})
@@ -1088,14 +1086,21 @@ def sweep_tmp(items, now=None):
         shutil.rmtree(d, ignore_errors=True); gone.append(d)
     if gone: log(f"tmp sweep: removed {len(gone)} leftover temp folder(s) of finished items: {', '.join(os.path.basename(g.rstrip('/')) for g in gone)[:300]}")
     return gone
-def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None):
+def feed_stdin(p, text):
+    """Write `text` to the child's stdin and close it (a short line fits the pipe buffer, so this never blocks on the child)."""
+    if not text or not p.stdin: return
+    try: p.stdin.write(text.encode()); p.stdin.close()
+    except Exception: pass
+def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None):
+    """stdin_text (queue-21): one line written to the agent's stdin, then closed (the effort-grant nonce the claude wrapper reads)."""
     cpus = agent_cpus(id)
     if id and in_agent_root(wt):   # B1: the agent runs as bark-agent in its sandbox; tokens come from its own files
         cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id))
         if cpus: cmd = cmd[:cmd.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + cmd[cmd.index("--"):]
         pf = P("state", id, "agent.pid")
         with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
-            p = subprocess.Popen(cmd, cwd="/", stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            p = subprocess.Popen(cmd, cwd="/", stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            feed_stdin(p, stdin_text)
             open(pf, "w").write(f"{p.pid}\n")
             try: return p.wait(timeout=SETTINGS["agent_timeout_min"] * 60)
             except subprocess.TimeoutExpired:
@@ -1124,7 +1129,8 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None):
     if id and nv > 0 and shutil.which("nice"): cmd = ["nice", "-n", str(nv)] + (["ionice", "-c2", "-n", "6"] if shutil.which("ionice") else []) + cmd   # agents yield to CI and interactive work
     pf = P("state", id, "agent.pid") if id else None
     with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
-        p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+        p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+        feed_stdin(p, stdin_text)
         if pf: open(pf, "w").write(f"{p.pid}\n")
         try: return p.wait(timeout=SETTINGS["agent_timeout_min"] * 60)
         except subprocess.TimeoutExpired:
@@ -1175,13 +1181,15 @@ def read_opencode(json_out):
 COST_COLS = ["time", "item", "phase", "model", "input", "output", "cache_read", "cost_usd", "effort", "pool"]
 def effective_effort(eff):
     """The effort an agent call really runs at. OpenCode: the reasoning variant passed with the model (owner 9 Dec 21:04), or "-".
-    Claude: the claude wrapper (hooks/claude-wrapper.sh) runs xhigh/max as high, and as xhigh only while an xhigh boost is on."""
+    Claude: the claude wrapper (hooks/claude-wrapper.sh) runs xhigh/max as high, and as xhigh only for a run the runner granted
+    xhigh (queue-21: eff["effort_grant"], set by _run_agent from run_effort; a T3 xhigh boost grants every non-Haiku run)."""
     if not eff: return "-"
     if eff.get("runner") == "opencode":
         m = oc_model_arg(eff)
         return m.split("#", 1)[1] if "#" in m else "-"
     e = str(eff.get("effort") or "high")
-    if e in ("xhigh", "max"): e = "xhigh" if boost_until() and (SETTINGS.get("boost") or {}).get("effort") == "xhigh" else "high"
+    if e in ("xhigh", "max"):
+        e = "xhigh" if eff.get("effort_grant") == "xhigh" or (boost_effort(eff.get("model")) in ("xhigh", "max") and "effort_grant" not in eff) else "high"
     return e
 def eff_pool(eff): return (eff or {}).get("pool") or provider_of(eff)   # claude / opencode / haiku (Haiku's own lane pool)
 def log_cost(id, phase, who, d, effort="", pool=""):
@@ -1270,8 +1278,17 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
              not fable_only(id) and not money_item(id):
             eff = dict(runner, model="opus", effort="high", fallback="fable-pace")   # owner 9 Dec M11: Fable kept for P4 re-reviews and money work
             log(f"{id}: Fable paced (M11 priority mode); running {tag} on opus (high) instead")
-        if runner.get("runner") == "claude" and boost_effort(eff.get("model")):
-            eff = dict(eff, effort=boost_effort(eff.get("model")))   # header and cost rows name the effort that really ran
+        grant = nonce = None
+        if runner.get("runner") == "claude":
+            # queue-21: the runner decides the effort of this run (high, or xhigh for CRITICAL work and boosts) and grants xhigh to
+            # this session only; the claude wrapper honours nothing else. Header and cost rows name the effort that really ran.
+            want, ewhy = run_effort(id, eff)
+            if want == "xhigh":
+                grant, nonce = write_effort_grant(sid, id)
+                eff = dict(eff, effort="xhigh", effort_grant="xhigh", effort_why=ewhy) if grant else dict(eff, effort_grant=None)
+                if grant and not resuming: log(f"{id}: {tag} runs at xhigh ({ewhy})")
+            else:
+                eff = dict(eff, effort_grant=None)
         sset(id, "phase", phase_text(tag, eff))
         cmd, env_extra = agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report)
         if runner["runner"] == "claude" and not SETTINGS.get("claude_guardrails", True):
@@ -1285,13 +1302,16 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             if why:   # no OpenCode run without the PATH gh guard (the second layer)
                 log(f"{id}: OpenCode not started for {tag}: the gh guard is missing ({why})")
                 return False, f"OpenCode gh guard missing: {why}"
-        if DRY:
-            with open(P("state", id, f"dry-cmd-{tag}.json"), "w") as f: json.dump({"cmd": cmd, "env": env_extra, "cwd": wt}, f)
-            rc = dry_agent(id, role, json_out, attempt)
-        elif runner["runner"] == "claude":
-            rc = run_cmd(cmd, wt, json_out, use_token=True, id=id)
-        else:
-            rc = run_cmd(cmd, wt, json_out, env_extra=env_extra, id=id)
+        try:
+            if DRY:
+                with open(P("state", id, f"dry-cmd-{tag}.json"), "w") as f:
+                    json.dump({"cmd": cmd, "env": env_extra, "cwd": wt, "effort_grant": " ".join(open(grant).read().split()[:3]) if grant else None}, f)
+                rc = dry_agent(id, role, json_out, attempt)
+            elif runner["runner"] == "claude":
+                rc = run_cmd(cmd, wt, json_out, use_token=True, id=id, stdin_text=nonce + "\n" if nonce else None)
+            else:
+                rc = run_cmd(cmd, wt, json_out, env_extra=env_extra, id=id)
+        finally: drop_effort_grant(grant)   # the grant lives exactly as long as this agent call
         # queue-08: scan and redact the transcript before the result, the error text or anything made from them is read, logged,
         # stored or posted. A hit is recorded in state/<id>/secret-hit; the item then ends blocked (secret_gate).
         secret_sweep(id, [json_out, json_out[:-5] + ".err"])
@@ -1647,9 +1667,308 @@ def money_item(id, areas=None, head=None):
         log(f"{id}: P4: changed files unknown; treated as money (fail closed)"); return True
     return p4_money_areas(",".join(files))
 def fable_pace_mode():
-    """Owner 9 Dec M11: hooks/pace.py writes settings.fable_pace.mode. 'priority' = Fable is ahead of its line to the reset
-    or inside the ~15% reserve: only P4 re-reviews (fable_only) and money/wallet/on-chain/authority items use Fable."""
-    return str((SETTINGS.get("fable_pace") or {}).get("mode") or "all")
+    """Owner 9 Dec M11: 'priority' = Fable is ahead of its line to the reset or inside the ~15% reserve: only P4 re-reviews
+    (fable_only) and money/wallet/on-chain/authority items use Fable. queue-21: the runner's pacer keeps the mode in
+    state/usage-pace.json. A settings.fable_pace.mode that T3 wrote by hand (no `_by: pace`) overrides it; the one the retired
+    hooks/pace.py left behind (`_by: pace`) is ignored while the runner paces."""
+    fp = SETTINGS.get("fable_pace") or {}
+    if fp.get("mode") and fp.get("_by") != "pace": return str(fp["mode"])
+    if pace_cfg()["enabled"]: return str(pace_state().get("fable_mode") or "all")
+    return str(fp.get("mode") or "all")
+
+# ---------- usage pacing (queue-21; owner 9 Dec late Q5 A, lanes direction, 9 Dec evening "Allowance") ----------
+# Every pace.minutes (30) the runner reads `claude -p /usage` and moves the Claude lane count so weekly usage follows a straight
+# line to about 100% at the weekly reset: lanes x needed rate / burn rate since the last change, at most 3 lanes per step, no
+# increase while the 5-hour window is at 90% or more. Same rule as the interim hooks/pace.py, which this replaces. The lane count,
+# the samples, the last-day boost and the Fable mode live in state/usage-pace.json, never in the tracked settings.json; settings
+# keeps the bounds and the off switch: pace = {enabled, min_slots, max_slots, minutes, critical_xhigh}.
+PACE_FAST, PACE_SLOW = 1.15, 0.85      # rate band around the needed rate
+PACE_STEP = 3                          # at most 3 lanes per step
+PACE_SESSION_GUARD = 90                # 5-hour window at or above this: no increase (more lanes would only queue)
+FABLE_RESERVE, FABLE_AHEAD = 15, 5     # owner M11: ~15% kept for CRITICAL work until the last day; tolerance above the line
+PACE_LOCK = threading.RLock()
+def pace_cfg():
+    """settings.pace with defaults. enabled must be a JSON true (absent = off: settings.claude_slots rules, as before queue-21).
+    min_slots also honours the older settings.pace_min_slots floor (owner t220/t222: never below 4 without T3)."""
+    c = SETTINGS.get("pace") if isinstance(SETTINGS.get("pace"), dict) else {}
+    def num(v, d):
+        try: return int(v)
+        except Exception: return d
+    lo = max(1, num(c.get("min_slots"), 3), num(SETTINGS.get("pace_min_slots"), 0))
+    hi = max(lo, num(c.get("max_slots"), 10))
+    return {"enabled": c.get("enabled") is True, "min_slots": lo, "max_slots": hi, "minutes": max(5, num(c.get("minutes"), 30)),
+            "critical_xhigh": c.get("critical_xhigh", True) is not False}
+def pace_file(): return P("state", "usage-pace.json")
+def pace_state():
+    try:
+        d = json.load(open(pace_file()))
+        return d if isinstance(d, dict) else {}
+    except Exception: return {}
+def pace_save(st):
+    os.makedirs(P("state"), exist_ok=True)
+    tmp = pace_file() + f".tmp{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f: json.dump(st, f, indent=1)
+    os.replace(tmp, pace_file())
+def pace_seed_boost(st, now=None):
+    """review fix (queue-21 round 1): a T3 settings.boost with claude_slots sets the paced lane count when the boost starts (or its
+    claude_slots or until changes), as hooks/pace.py paced from boost.claude_slots; the pacer then paces from there (the burn is
+    measured from that moment) and keeps the count when the boost ends. Inside pace.min_slots/max_slots. Changes `st` in place;
+    True when it did."""
+    b = SETTINGS.get("boost") if isinstance(SETTINGS.get("boost"), dict) else {}
+    if not boost_until() or "claude_slots" not in b: return False
+    try: n = int(b["claude_slots"])
+    except Exception: return False
+    key = f"{b.get('until')}|{n}"
+    if st.get("boost_seed") == key: return False
+    c = pace_cfg()
+    st["boost_seed"] = key; st["lanes"] = max(c["min_slots"], min(c["max_slots"], n)); st["last_change"] = now or time.time()
+    return True
+def pace_lanes(base=None):
+    """The Claude lane count while pacing is on: the paced count in state, else `base` (settings claude_slots), inside the bounds.
+    A T3 boost's claude_slots seeds the count first (pace_seed_boost); only the runner process saves that seed, other callers
+    (`bqueue status`) see the same count without writing state."""
+    c = pace_cfg()
+    with PACE_LOCK:
+        st = pace_state()
+        if pace_seed_boost(st):
+            if _IS_RUNNER[0] and not DRY:
+                pace_save(st); pace_log(f"pace: T3 boost claude_slots {SETTINGS['boost'].get('claude_slots')}: Claude lanes -> {st['lanes']}, paced from there")
+    try: n = int(st.get("lanes", base if base is not None else SETTINGS.get("claude_slots", 3)))
+    except Exception: n = int(base or 3)
+    return max(c["min_slots"], min(c["max_slots"], n))
+def pace_boost_until(now=None):
+    """End (epoch) of the pacer's last-day boost, 0 when none is active. Only while pacing is on."""
+    if not pace_cfg()["enabled"]: return 0
+    try: u = float(pace_state().get("boost_until") or 0)
+    except Exception: return 0
+    return u if (now or time.time()) < u else 0
+def pace_log(msg):
+    log(msg)
+    try:
+        os.makedirs(LOGS, exist_ok=True)
+        with open(os.path.join(LOGS, "pace.log"), "a", encoding="utf-8") as f: f.write(f"{now_s()} {msg}\n")
+    except Exception: pass
+_USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
+def usage_reset(text, now=None):
+    """Epoch of 'resets Dec 15, 7am (...)' in a /usage line (the hooks/pace.py parser), None when absent."""
+    m = re.search(r"resets (\w{3}) (\d{1,2}), (\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?", text)
+    if not m or m.group(1) not in _USAGE_MONTHS: return None
+    try: z = ZoneInfo(m.group(6)) if m.group(6) else datetime.datetime.now().astimezone().tzinfo
+    except Exception: z = datetime.datetime.now().astimezone().tzinfo
+    n = datetime.datetime.fromtimestamp(now or time.time(), z)
+    h = int(m.group(3)) % 12 + (12 if m.group(5) == "pm" else 0)
+    year = n.year + (1 if _USAGE_MONTHS[m.group(1)] < n.month - 6 else 0)
+    try: return datetime.datetime(year, _USAGE_MONTHS[m.group(1)], int(m.group(2)), h, int(m.group(4) or 0), tzinfo=z).timestamp()
+    except ValueError: return None
+def parse_usage(out, now=None):
+    """{week, session, reset, fable, fable_reset} from `claude -p /usage` output, None when the weekly line is missing."""
+    week = re.search(r"Current week \(all models\):\s*(\d+)% used[^\n]*", out)
+    sess = re.search(r"Current session:\s*(\d+)% used", out)
+    fable = re.search(r"Current week \(Fable\):\s*(\d+)% used[^\n]*", out)
+    if not week: return None
+    return {"week": int(week.group(1)), "session": int(sess.group(1)) if sess else None, "reset": usage_reset(week.group(0), now),
+            "fable": int(fable.group(1)) if fable else None, "fable_reset": usage_reset(fable.group(0), now) if fable else None}
+def pace_cwd():
+    """bq6-001 (owner 9 Dec 22:28), kept from hooks/pace.py: never run Claude in the shared host /tmp. A runner-owned 0700 folder
+    with no project settings (.claude/, CLAUDE.md, .mcp.json) and its own TMPDIR; raises when that cannot be guaranteed."""
+    import stat as _stat
+    d = P("state", "pace-cwd")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    st = os.lstat(d)
+    if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid(): raise RuntimeError(f"{d} is not a folder owned by this user")
+    os.chmod(d, 0o700)
+    foreign = [n for n in (".claude", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json") if os.path.lexists(os.path.join(d, n))]
+    if foreign: raise RuntimeError(f"{d} holds project settings {foreign}; refusing to run claude there")
+    tmp = os.path.join(d, "tmp"); os.makedirs(tmp, mode=0o700, exist_ok=True)
+    return d, tmp
+def read_usage(now=None):
+    """Run `claude --setting-sources user -p /usage` (user settings only, never a project's hooks) in pace_cwd. None on failure."""
+    try: cwd, tmp = pace_cwd()
+    except Exception as e:
+        pace_log(f"pace: private working folder not usable ({e}); no claude run, no change"); return None
+    cmd = ["bash", "-c", 'set -a; [ -f "$HOME/.config/bark/claude.env" ] && . "$HOME/.config/bark/claude.env"; set +a; exec "$@"', "_",
+           CLAUDE, "--setting-sources", "user", "-p", "/usage"]   # the same token loading as an agent call (run_cmd use_token)
+    try: r = subprocess.run(cmd, cwd=cwd, env=dict(os.environ, TMPDIR=tmp), capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        pace_log(f"pace: /usage call failed ({type(e).__name__}); no change"); return None
+    return parse_usage(r.stdout + r.stderr, now)
+def fable_mode(u, now):
+    """Owner M11 (9 Dec night): pace Fable to its own weekly reset with a ~15% reserve until the last day (hooks/pace.py rule)."""
+    if u.get("fable") is None or not u.get("fable_reset"): return None, "fable n/a"
+    left = max((u["fable_reset"] - now) / 3600, 0)
+    line = max(0.0, min(100.0, (168 - left) / 168 * 100))
+    f = u["fable"]
+    if boost_until() or pace_boost_until(now): return "all", f"fable {f}% (boost active: Fable not paced) -> all"   # owner 10 Dec t191u/t192u
+    if f >= 100: mode = "all"                                    # at the limit the runner's Fable pause and P4 hold take over
+    elif left > 24 and f >= 100 - FABLE_RESERVE: mode = "priority"
+    elif f > line + FABLE_AHEAD: mode = "priority"
+    else: mode = "all"
+    return mode, f"fable {f}% (line {line:.0f}%, {left:.0f} h to its reset) -> {mode}"
+def pace_apply(u, now=None, dry=False):
+    """One pacing step on a /usage reading `u` (parse_usage). Updates state/usage-pace.json and returns it, with `why` and `changed`
+    (dry=True: decides and returns, writes and logs nothing; `bqueue pace --dry`).
+    The lane rule, the rounding error band and the last-day boost are those of hooks/pace.py (logs/pace.log keeps the line)."""
+    now = now or time.time(); c = pace_cfg()
+    with PACE_LOCK:
+        st = pace_state()
+        if not u or not u.get("reset"):
+            if not dry: pace_log("pace: /usage unreadable; no change")
+            return dict(st, why="unreadable", changed=False)
+        samples = [s for s in st.get("samples", []) if isinstance(s, list) and len(s) >= 2 and now - s[0] < 6 * 3600]
+        new_week = bool(samples and u["week"] < samples[-1][1] - 5) or \
+                   bool(st.get("reset") and abs(float(st["reset"]) - u["reset"]) > 3600 and now >= float(st["reset"]) - 300)
+        if new_week:   # a new week started: old samples measure the old week's burn, the last-day boost belongs to the old week
+            samples = []; st.pop("last_change", None); st.pop("boost_until", None)
+        samples.append([now, u["week"], u.get("session")])
+        st["samples"] = samples[-16:]; st["reset"] = u["reset"]
+        seeded = pace_seed_boost(st, now)   # a new T3 boost's claude_slots: the lanes start there, the burn is judged from now
+        hours_left = max((u["reset"] - now) / 3600, 0.25)
+        bu = boost_until()   # owner 10 Dec t179u/t189u: during T3's boost the target is the boost end, not the weekly reset
+        if bu: hours_left = max(min(hours_left, (bu - now) / 3600), 0.25)
+        need = max(100 - u["week"], 0) / hours_left
+        # burn since the last lane change only (a cut is judged on the new lane count), over at least 60 minutes
+        last = float(st.get("last_change") or 0)
+        old = [x for x in samples if x[0] >= last and now - x[0] >= 3600]
+        span_h = (now - old[0][0]) / 3600 if old else None
+        rate = (u["week"] - old[0][1]) / span_h if old else None
+        # /usage gives whole percents: each reading can be off by 1 point, so the burn is known to +-1/span_h %/h. Act only when it is
+        # out of band even after that error (9 Dec 20:00: a 1-point rounding made the lanes swing 9 -> 6 -> 5 -> 8 -> 5)
+        err = 1.0 / span_h if span_h else None
+        too_fast = rate is not None and rate - err > PACE_FAST * need
+        too_slow = rate is not None and rate + err < PACE_SLOW * need
+        slots = max(c["min_slots"], min(c["max_slots"], int(st.get("lanes") or SETTINGS.get("claude_slots", 3))))
+        new = slots
+        session = u.get("session") or 0
+        why = f"week {u['week']}%, 5h {u.get('session')}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + \
+              (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)") + (" (new week: samples cleared)" if new_week else "") + \
+              (f"; T3 boost claude_slots: lanes set to {slots}" if seeded else "")
+        if too_fast or too_slow:
+            target = round(slots * need / max(rate, 0.25))   # proportional: lanes x needed / actual burn
+            if target < slots: target = max(c["min_slots"], target, slots - PACE_STEP)
+            else: target = min(c["max_slots"], slots + PACE_STEP, target)
+            if target > slots and session >= PACE_SESSION_GUARD:
+                target = slots; why += f"; 5-hour window at {session}%: no increase"
+            new = target
+        changed = new != slots or st.get("lanes") != new or seeded
+        if new != slots: st["last_change"] = now
+        st["lanes"] = new
+        pb = float(st.get("boost_until") or 0) if float(st.get("boost_until") or 0) > now else 0
+        # last day, allowance left, lanes already at the top, burn still below the needed rate: xhigh for every Claude run
+        if too_slow and hours_left <= 24 and not pb and not bu and new >= c["max_slots"] and u["week"] < 95:
+            st["boost_until"] = u["reset"] - 300; changed = True; why += "; last-day xhigh boost on"
+        elif pb and rate is not None and rate - err > need * 1.3:
+            st.pop("boost_until", None); changed = True; why += "; last-day boost off (burning too fast)"
+        elif not pb: st.pop("boost_until", None)
+        fmode, fwhy = fable_mode(u, now)
+        why += "; " + fwhy
+        if fmode and st.get("fable_mode") != fmode:
+            st["fable_mode"] = fmode; st["fable_since"] = now_s(); changed = True
+        st["last_tick"] = now; st["last_why"] = why
+        line = f"pace: {why}; Claude lanes {slots} -> {new}" + ("" if changed else " (no change)")
+        if dry: return dict(st, why=line, changed=changed)
+        pace_save(st)
+    pace_log(line)
+    return dict(st, why=line, changed=changed)
+def pace_status_note():
+    """' (paced 3-10[, last-day xhigh boost])' for the STATUS.md slots line, '' while pacing is off."""
+    c = pace_cfg()
+    if not c["enabled"]: return ""
+    return f" (paced {c['min_slots']}-{c['max_slots']}" + (", last-day xhigh boost" if pace_boost_until() else "") + ")"
+_pace = {"thread": None, "last": 0.0}
+def pace_tick(now=None):
+    """Called every runner loop: once per pace.minutes, read /usage and take one pacing step in the background (the /usage call can
+    take up to 2 minutes). Only the runner process, never a dry run. True when a step started."""
+    now = now or time.time(); c = pace_cfg()
+    if DRY or not c["enabled"] or not _IS_RUNNER[0]: return False
+    if (_pace["thread"] and _pace["thread"].is_alive()): return False
+    if not _pace["last"]:   # after a restart, keep the 30-minute rhythm from the last step in state
+        try: _pace["last"] = float(pace_state().get("last_tick") or 0)
+        except Exception: pass
+    if now - _pace["last"] < c["minutes"] * 60: return False
+    _pace["last"] = now
+    def run():
+        try: pace_apply(read_usage(), time.time())
+        except Exception as e: pace_log(f"pace: step failed ({type(e).__name__}: {str(e)[:120]}); no change")
+        try: sweep_effort_grants()
+        except Exception: pass
+    th = threading.Thread(target=run, daemon=True, name="usage-pace"); _pace["thread"] = th; th.start()
+    return True
+
+# ---------- per-run effort (queue-21; owner 8 Dec 10:30 high by default, 9 Dec late Q5 A xhigh for CRITICAL and the last day) ----------
+# The claude wrapper (~/.local/bin/claude, copy hooks/claude-wrapper.sh) runs --effort xhigh/max as high unless the runner granted
+# xhigh to that very agent run. A grant is two halves:
+#  - a file named after the run's Claude session id in EFFORT_GRANT_DIR: `xhigh <until epoch> <item> <sha256 of a nonce>`, owned by
+#    the runner's user, in a folder only that user can write (0711, so nobody else can list it);
+#  - the nonce itself, a fresh random value per agent call, written once to the agent's stdin. The wrapper reads that one line
+#    before it starts Claude, so neither Claude nor anything the agent starts sees it, and it is in no argv, environment or file.
+# An agent cannot write a grant (it runs as bark-agent, or under deny rules), the wrapper reads no environment variable for it, and
+# a session id read from `ps` or `systemctl show` is not enough without the nonce: an agent can raise neither its own effort nor
+# use another run's grant. The grant is removed when the call ends and expires by itself after the agent timeout.
+EFFORT_GRANT_DIR_LIVE = "/srv/bark-queue/effort-grants"
+SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+def effort_grant_dir():
+    return EFFORT_GRANT_DIR_LIVE if os.path.realpath(HOME) == "/home/bark/code/bark-queue" else P("state", "effort-grants")
+def queue_row(id):
+    return next((x for x in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV) if x["id"] == id), None)
+def critical_item(id, row=None):
+    """CRITICAL (owner Q5 A): the item's declared areas match the P4 money paths (p4_money_areas: money, wallet, on-chain program,
+    authority; docs, gates and runner files excluded), or its queue row runs on Fable. Returns the reason, or "" when not CRITICAL."""
+    row = row or queue_row(id)
+    if not row: return ""
+    if p4_money_areas(row.get("areas", "")): return "CRITICAL money areas"
+    if "fable" in str((resolve_model(row.get("model", "")) or {}).get("model", row.get("model", ""))): return "CRITICAL Fable item"
+    return ""
+def run_effort(id, eff):
+    """(effort, reason) the runner grants one Claude agent call: ("xhigh", why) or (None, "") for the model's own effort (high).
+    - T3's settings.boost with effort xhigh, or the pacer's last-day boost: every Claude run except Haiku.
+    - CRITICAL money areas: always, on Fable or on the Opus stand-in.
+    - CRITICAL because the row is a Fable row: while it really runs on Fable. The Opus stand-in for a Fable row (Fable limit, owner
+      8 Dec 11:51 / 9 Dec 12:30) and the M11-paced Opus run (non-money work, 9 Dec night) run Opus high as those decisions say.
+    Gates, docs and runner items stay high. settings pace.critical_xhigh = false turns off the CRITICAL part only."""
+    if not eff or eff.get("runner") != "claude" or "haiku" in str(eff.get("model")): return None, ""
+    if boost_effort(eff.get("model")) in ("xhigh", "max"): return "xhigh", "boost"   # max is never used: a max boost grants xhigh
+    if pace_boost_until(): return "xhigh", "last-day boost"
+    if not pace_cfg()["critical_xhigh"]: return None, ""
+    why = critical_item(id)
+    if why == "CRITICAL money areas": return "xhigh", why
+    if why and "fable" in str(eff.get("model")) and not eff.get("fallback"): return "xhigh", why
+    return None, ""
+def write_effort_grant(sid, id, effort="xhigh"):
+    """Grant `effort` to the Claude session `sid` (one agent call). Returns (grant path, nonce for the agent's stdin), or
+    (None, None) when the session id is not a uuid or the folder is not usable (the run then stays at high)."""
+    import hashlib, secrets
+    if not sid or not SID_RE.match(str(sid)): return None, None
+    d = effort_grant_dir()
+    try:
+        os.makedirs(d, mode=0o711, exist_ok=True)
+        if os.path.islink(d) or os.lstat(d).st_uid != os.getuid(): raise RuntimeError(f"{d} is not a folder owned by the runner")
+        os.chmod(d, 0o711)
+        until = int(time.time() + SETTINGS["agent_timeout_min"] * 60 + 600)
+        nonce = secrets.token_hex(16)
+        path = os.path.join(d, sid); tmp = path + ".tmp"
+        with open(tmp, "w") as f: f.write(f"{effort} {until} {id} {hashlib.sha256(nonce.encode()).hexdigest()}\n")
+        os.chmod(tmp, 0o644); os.replace(tmp, path)
+        return path, nonce
+    except Exception as e:
+        log(f"{id}: effort grant not written ({str(e)[:120]}); this run stays at high"); return None, None
+def drop_effort_grant(path):
+    if path:
+        try: os.remove(path)
+        except FileNotFoundError: pass
+        except Exception as e: log(f"effort grant {os.path.basename(path)[:8]} not removed: {str(e)[:100]}")
+def sweep_effort_grants(now=None):
+    """Remove expired grants (a runner killed mid-run leaves its grant behind until it expires). Returns how many were removed."""
+    d = effort_grant_dir(); now = now or time.time(); n = 0
+    try: names = os.listdir(d)
+    except Exception: return 0
+    for name in names:
+        p = os.path.join(d, name)
+        try: until = int(open(p).read().split()[1])
+        except Exception: until = 0
+        if until <= now:
+            try: os.remove(p); n += 1
+            except Exception: pass
+    return n
 def owner_ok(id):
     """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule).
     queue-23 (owner t183u, 10 Dec 2026): it lifts the review-binding check and the P4/M10 Fable hold at label time, never CI."""
@@ -3759,7 +4078,7 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None)
     plan_line (queue-29): the hourly plan-check counts line."""
     try: red = main_red_status_line()   # queue-30 (t248): a red main is the first thing in STATUS.md
     except Exception as e: red = f"**P0: main red** (details unavailable: {str(e)[:80]})"
-    L = ["# Bark queue status", ""] + ([red, ""] if red else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
+    L = ["# Bark queue status", ""] + ([red, ""] if red else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}{pace_status_note()}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
          "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
          f"- Global: {reason or 'running'}",
          f"- Host: {host_line()}",
@@ -3886,6 +4205,8 @@ def _loop_once(workers, running):
         except Exception as e: log(f"trunk baseline start failed: {str(e)[:150]}")
         try: main_red_tick()   # queue-30 (t248): MAIN-RED log line per hour and its report once per failing main commit
         except Exception as e: log(f"main-red check failed: {str(e)[:150]}")
+        try: pace_tick()   # queue-21: usage pacing every pace.minutes, in the background
+        except Exception as e: log(f"pace step start failed: {str(e)[:150]}")
         pending = [it for it in items if status(it["id"]) is None]
         if not pending and not workers:
             log("queue empty; stopping. No new prompts are generated automatically."); sync_md()
@@ -4346,6 +4667,18 @@ def cmd_health(a):
     print(host_line()); print(f"last start: {max(0, int((time.time() - last_start_ts()) // 60))} min ago")
     if os.path.exists(P("state", "stall-alert")): print(open(P("state", "stall-alert")).read().strip())
     print("guard settings:", json.dumps(host_cfg()))
+def cmd_pace(a):
+    """queue-21: the usage pacer's bounds and state; --dry reads /usage and prints the step it would take; --step takes it now."""
+    c = pace_cfg(); st = pace_state()
+    print("pace settings:", json.dumps(c))
+    print(f"lanes now: {pace_lanes(SETTINGS.get('claude_slots')) if c['enabled'] else SETTINGS.get('claude_slots')}"
+          + ("" if c["enabled"] else " (pacing off: settings claude_slots)"))
+    pb = pace_boost_until()
+    print("last-day boost:", datetime.datetime.fromtimestamp(pb).astimezone().strftime("%F %H:%M %Z") if pb else "off")
+    print("fable mode:", fable_pace_mode(), "| last step:", st.get("last_why", "none"))
+    if a.dry or a.step:
+        r = pace_apply(read_usage(), time.time(), dry=a.dry)
+        print(("would do: " if a.dry else "did: ") + str(r.get("why")))
 def cmd_pause(a):
     h, m = a.hhmm.split(":"); n = datetime.datetime.now().astimezone()
     t = n.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
@@ -4446,6 +4779,8 @@ def main():
     s.add_argument("--limit", type=int, default=400, help="runs read from gh run list"); s.add_argument("--max-views", type=int, default=150, help="gh run view calls for job times")
     s.set_defaults(f=cmd_ci_load)
     sp.add_parser("health").set_defaults(f=cmd_health)
+    s = sp.add_parser("pace", help="usage pacer (queue-21): bounds, lanes, last-day boost; --dry prints the next step, --step takes it")
+    s.add_argument("--dry", action="store_true"); s.add_argument("--step", action="store_true"); s.set_defaults(f=cmd_pace)
     sp.add_parser("watchdog").set_defaults(f=cmd_watchdog)
     s = sp.add_parser("bloom-subjects", help="after the bark-recon import: BLOOM rows docs(<id>) -> ci(<id>) (dry run unless --apply)")
     s.add_argument("--apply", action="store_true"); s.set_defaults(f=cmd_bloom_subjects)
