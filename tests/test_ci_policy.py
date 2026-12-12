@@ -185,6 +185,32 @@ bq.sdel("p2b", "owner-approved")
 gh = FakeGH(labels={"ready-to-merge"}, draft=False); bq.sh = gh
 bq.ci_withdraw_before_push("p2", it("p2")); bq.sh = _real["sh"]
 check("2 trunk: request withdrawn before a push", "ready-to-merge" not in gh.labels and gh.draft)
+# fix round 2 (t252 H1 on every path): requested at this head, back in draft (the push after the withdraw failed), 8/8 done:
+# gh pr ready comes before ready-to-merge is added, so the label never lands on a draft
+ITEMS[:] = [it("p2")]
+gh = runs_on(FakeGH(labels=gh.labels, draft=True, checks=FULL_PASS), LIGHT_RUN, (run(102, 0), FULL_JOBS)); w = sync("p2", gh)
+k = gh.kinds()
+check("2 trunk H1: back in draft at a requested head: gh pr ready before the ready-to-merge label",
+      w == "ready-to-merge" and "pr ready" in k and "pr edit --add-label ready-to-merge" in " | ".join(k)
+      and k.index("pr ready") < next(i for i, x in enumerate(k) if "--add-label ready-to-merge" in x) and not gh.draft)
+check("2 trunk H1: ... and only once out of draft", sum(1 for c in gh.calls if c[1:3] == ["pr", "ready"]) == 1)
+gh = runs_on(FakeGH(draft=True, checks=FULL_PASS), LIGHT_RUN, (run(102, 0), FULL_JOBS))
+gh.__class__ = type("FailReady", (FakeGH,), {"__call__": lambda s, cmd, **kw: (s.calls.append([str(c) for c in cmd]), R(1, "", "boom"))[1]
+                                             if [str(c) for c in cmd][1:3] == ["pr", "ready"] else FakeGH.__call__(s, cmd, **kw)})
+w = sync("p2", gh)
+check("2 trunk H1: gh pr ready failing: ready-to-merge is not added to the draft", w is None and "ready-to-merge" not in gh.labels and gh.draft)
+# fix round 2: a manual-mode record (ci-full-needed, no runner request) is not a trunk-mode request once the patch lands
+YML["ci"] = ""
+fresh("p2e")
+gh = FakeGH(draft=False, checks=LIGHT_PASS); w = sync("p2e", gh)
+check("2 manual -> trunk: the manual record first", bq.sget("p2e", "ci-full-needed") == H1 and bq.sget("p2e", "ci-full-at") is None and w == "ready-to-merge")
+YML["ci"] = TRUNK_YML
+gh2 = runs_on(FakeGH(labels=gh.labels, draft=False, checks=LIGHT_PASS), (run(104, -3600), FULL_JOBS)); w = sync("p2e", gh2)
+check("2 manual -> trunk at the same head: the runner's request is made (ci-full-at), not taken as done",
+      w == "in-progress" and bq.sget("p2e", "ci-full-at") == "any" and bq.sget("p2e", "ci-full-needed") is None
+      and "p2e: full CI requested" in runlog())
+gh3 = runs_on(FakeGH(labels=gh2.labels, draft=False, checks=FULL_PASS), (run(104, -3600), FULL_JOBS)); w = sync("p2e", gh3)
+check("2 manual -> trunk: ... and ready-to-merge at 8/8", w == "ready-to-merge")
 
 # ---- (2b) plan A: full-ci for money / protected PRs, light jobs for the rest ----
 YML["ci"] = PLANA_YML
@@ -221,6 +247,19 @@ check("2 plan A money: label from an earlier head, only a light run: not 8/8", w
       and not any("--add-label" in c and "full-ci" in c for c in gh.calls))
 gh = runs_on(FakeGH(labels={"full-ci"}, checks=LIGHT_PASS + FULL_PASS), LIGHT_RUN, (run(205, -60), FULL_JOBS)); w = sync("p4g", gh)
 check("2 plan A money: label from an earlier head, its full run 8/8: ready-to-merge", w == "ready-to-merge")
+# fix round 2: manual -> plan A at the same head: the manual record is no full-ci request; the label is added, no false note
+YML["ci"] = ""
+fresh("p4h")
+gh = runs_on(FakeGH(checks=LIGHT_PASS), LIGHT_RUN); w = sync("p4h", gh)
+check("2 manual -> plan A: the manual record first", bq.sget("p4h", "ci-full-needed") == H1 and bq.sget("p4h", "ci-full-sha") == H1 and w == "ready-to-merge")
+YML["ci"] = PLANA_YML
+gh2 = runs_on(FakeGH(labels=gh.labels, draft=gh.draft, checks=LIGHT_PASS), LIGHT_RUN); w = sync("p4h", gh2)
+check("2 manual -> plan A at the same head: full-ci is added once",
+      "full-ci" in gh2.labels and bq.sget("p4h", "ci-full-at") and bq.sget("p4h", "ci-full-needed") is None and w == "in-progress")
+check("2 manual -> plan A: no false 'requested once, label gone' note", "label is gone" not in (bq.sget("p4h", "note") or ""))
+gh3 = runs_on(FakeGH(labels=gh2.labels, checks=LIGHT_PASS + FULL_PASS), LIGHT_RUN, (run(206, 0), FULL_JOBS)); w = sync("p4h", gh3)
+check("2 manual -> plan A: ... and ready-to-merge at 8/8 without a second label", w == "ready-to-merge"
+      and not any("--add-label" in c and "full-ci" in c for c in gh3.calls))
 fresh("p4b", fix_pending=True)
 gh = FakeGH(checks=LIGHT_PASS); w = sync("p4b", gh)
 check("2 plan A money: no full-ci while a fix round is pending", "full-ci" not in gh.labels and w == "in-progress")

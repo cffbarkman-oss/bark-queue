@@ -54,6 +54,12 @@ The mode comes from origin/main's `.github/workflows/ci.yml` in the runner's BLO
 
 The runner never calls `gh workflow run` in any mode.
 
+A request record is tied to its mode. In plan-a and trunk mode, only a request the runner made itself counts
+(`ci-full-sha` together with `ci-full-at`). A manual-mode record (`ci-full-sha` and `ci-full-needed`, no `ci-full-at`:
+the runner started nothing) does not. So when the plan-A or trunk-mode patch lands, a PR whose reviews were already clean
+gets its `full-ci` label or its trunk-mode request at the same head. It is not held as "requested once". The runner's
+own request clears `ci-full-needed`.
+
 ### Plan A (t247)
 
 - **Ordinary PR.** It needs `build (22)` and `gates (22)` green on the reviewed head (the light layout), plus the usual
@@ -92,6 +98,10 @@ In Charlie's trunk-mode patch, two events start a full run on a PR: leaving draf
    which is a label-only run;
 4. never sends the PR back to draft while the head is still `ci-full-sha`. Going back to draft and out again would be a
    second request.
+
+On every path where `ready-to-merge` is given to a draft (for example a PR that was already requested at this head and is
+back in draft, by hand or after a withdraw whose push failed), `gh pr ready` runs before the label edit. If it fails in
+trunk mode, the label is not touched on that sync.
 
 A PR that is already out of draft (by hand) is not touched: a head out of draft always ran full, so any CI run on the head
 may count (`ci-full-at` is `any`).

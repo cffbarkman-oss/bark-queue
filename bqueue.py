@@ -2547,7 +2547,7 @@ def sync_merge_label(id, want=None):
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
     trunk = bool(policy and head) and ci_mode(row["repo"]) == "trunk"
-    trunk_asked = trunk and sget(id, "ci-full-sha") == head
+    trunk_asked = trunk and ci_runner_requested(id, head)   # fix round 2: a manual-mode record is no trunk-mode request
     if want == "ready-to-merge" and trunk and not trunk_asked:
         # queue-30 (t240 trunk mode): this label step is the full-CI request. Out of draft only (t252 H1): leaving draft starts the
         # one full run; "ready-to-merge added to a draft" would start a second in the same group and cancel the first (t239).
@@ -2559,10 +2559,19 @@ def sync_merge_label(id, want=None):
             if r.returncode != 0: log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}"); return None
             info["isDraft"] = False; log(f"{id}: PR marked ready for review {url} (trunk mode: this starts the one full CI run of {head[:8]})")
         else: at = "any"   # out of draft already (by hand): a non-draft head always ran full, so any CI run on it counts
-        sset(id, "ci-full-sha", head); sset(id, "ci-full-at", at); trunk_asked = True
+        sset(id, "ci-full-sha", head); sset(id, "ci-full-at", at); sdel(id, "ci-full-needed"); trunk_asked = True
         log(f"{id}: full CI requested on {url} head {head[:8]} by the ready-to-merge step (trunk mode; reviews clean on this head; queue-30)")
         want = "in-progress"
         _policy_note(want, f"full CI requested at {head[:8]} (out of draft); ready-to-merge waits for 8/8 from that run (t252 M1)")
+    if want == "ready-to-merge" and info.get("isDraft"):
+        # t252 H1 on every path (fix round 2): out of draft before the label edit. In trunk mode ready-to-merge added to a draft
+        # starts a full run, and leaving draft right after starts a second in the same group that cancels the first (t239); this
+        # path is reached when a PR already requested at this head is back in draft (by hand, or a withdraw whose push failed).
+        r = sh(["gh", "pr", "ready", url], timeout=60)
+        if r.returncode != 0:
+            log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}")
+            if trunk: return None   # trunk mode: never ready-to-merge on a draft
+        else: info["isDraft"] = False; log(f"{id}: PR marked ready for review {url}")
     if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # non-owner items: bound only when the green label is really given
     cmd = ["gh", "pr", "edit", url]
     if want not in have: cmd += ["--add-label", want]
@@ -2576,10 +2585,6 @@ def sync_merge_label(id, want=None):
         # queue-30: not at a head whose full run was requested in trunk mode: going back out of draft would request a second one
         r = sh(["gh", "pr", "ready", url, "--undo"], timeout=60)   # rev-bq-03 bq3-003: no longer ready -> back to draft
         if r.returncode == 0: log(f"{id}: PR returned to draft ({want}) {url}")
-    if want == "ready-to-merge" and info.get("isDraft"):
-        r = sh(["gh", "pr", "ready", url], timeout=60)
-        if r.returncode != 0: log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}")
-        else: log(f"{id}: PR marked ready for review {url}")
     if want in ("needs-attention", "needs-owner-decision") and not sget(id, "attention-commented"):
         note = sget(id, "note") or st
         cf = P("state", id, "attention-comment.md")
@@ -2755,6 +2760,11 @@ def main_red_note_sync(id):
 def ci_request_ok(id, head):
     """Task 1: both (every) reviews clean on the exact PR head and no fix round pending."""
     return bool(head) and sget(id, "reviewed-sha") == head and status(id) == "done" and not os.path.exists(P("state", id, "fix-pending.json"))
+def ci_runner_requested(id, head):
+    """A full-CI request the runner itself made at `head` (trunk or plan-a: ci-full-sha with ci-full-at). A manual-mode record
+    (ci-full-sha and ci-full-needed, no ci-full-at: the runner started nothing) is not one, so when the trunk-mode or plan-A
+    patch lands, a PR whose reviews were clean before the switch gets its request at the same head (fix round 2)."""
+    return bool(head) and sget(id, "ci-full-sha") == head and bool(sget(id, "ci-full-at"))
 def ci_policy_gate(id, it, url, head, have):
     """queue-30: the CI-load rules for a PR whose label would turn ready-to-merge (reviewed-sha and ready-sha already checked).
     Returns (want, note): want stays "ready-to-merge" when the usual CI read decides next, "in-progress" holds the label,
@@ -2762,7 +2772,8 @@ def ci_policy_gate(id, it, url, head, have):
     if main_red():   # t248: no ready-to-merge and no full CI request while main is red
         if sget(id, "note") != MAIN_RED_NOTE: sset(id, "note-before-main-red", sget(id, "note") or ""); sset(id, "note", MAIN_RED_NOTE)
         return "in-progress", None
-    mode = ci_mode(it["repo"]); done = sget(id, "ci-full-sha") == head
+    mode = ci_mode(it["repo"])
+    done = sget(id, "ci-full-sha") == head if mode == "manual" else ci_runner_requested(id, head)   # the record is tied to its mode
     if mode == "manual":
         if not done and ci_request_ok(id, head):
             sset(id, "ci-full-sha", head); sset(id, "ci-full-needed", head); sdel(id, "ci-full-at")   # no runner request: no full-run read
@@ -2789,13 +2800,13 @@ def ci_policy_gate(id, it, url, head, have):
         at = ci_request_time()
         r = sh(["gh", "pr", "edit", url, "--add-label", "full-ci"], timeout=60)
         if r.returncode != 0: log(f"{id}: full-ci label failed on {url}: {r.stderr.strip()[:200]}"); return "in-progress", None
-        sset(id, "ci-full-sha", head); sset(id, "ci-full-at", at)
+        sset(id, "ci-full-sha", head); sset(id, "ci-full-at", at); sdel(id, "ci-full-needed")
         log(f"{id}: full-ci label added on {url} at head {head[:8]} (money, protected or gate PR, reviews clean on this head); ready-to-merge waits for 8/8 (t247)")
         return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started (t247, t252 M1)"
     if not done:
         # the label came from an earlier head: the push of this head already ran the full layout; nothing to request. Any CI run on
         # the head counts: ci_full_run_state takes the newest whose jobs really ran, so a light run's idle legs never count
-        sset(id, "ci-full-sha", head); sset(id, "ci-full-at", "any")
+        sset(id, "ci-full-sha", head); sset(id, "ci-full-at", "any"); sdel(id, "ci-full-needed")
         log(f"{id}: {url} carries full-ci from an earlier head; the full run of {head[:8]} needs no new request (queue-30)")
     return ci_full_gate(id, url, head, "t247")
 def ci_withdraw_before_push(id, it):
