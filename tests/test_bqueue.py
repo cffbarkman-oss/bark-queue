@@ -278,7 +278,7 @@ if _fo is None: bq.SETTINGS.pop("fable_only", None)
 else: bq.SETTINGS["fable_only"] = _fo
 
 # ======== queue-22-pr1-mustfix (rev-bq-07 / rev-fable-bq-07 must-fixes on PR #1) ========
-import shutil, stat, subprocess, types
+import shutil, stat, subprocess, types, glob
 _here = os.path.dirname(os.path.abspath(__file__))
 _real_sh = lambda cmd, cwd=None, env=None, timeout=300, input=None: _sp.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
 class RR:
@@ -927,7 +927,10 @@ check("queue-10 review prompt: P12 comparison rule unchanged",
       "any protected-regions line on this branch that the trunk does not show is **blocking** (owner 9 Dec P12), even if the trunk is already red on another line." in _rv
       and "a gate that passes on `origin/t` but fails on this branch (for example gate 11 `commit scope`) is never \"known\" or \"the trunk's\"; it is **blocking**" in _rv)
 check("queue-10 review prompt has no unfilled placeholder", "{baseline}" not in _rv and "{repo}" not in _rv and "{base}" not in _rv)
-check("queue-10 the runner loop calls the baseline tick", "trunk_baseline_tick()" in open(os.path.join(_here, "..", "bqueue.py"), encoding="utf-8").read().split("def _loop_once", 1)[1].split("\ndef ", 1)[0])
+# queue-33b: the runner's code is in bqlib/*.py (bqueue.py is the entry point only), so the check reads every module
+_bqsrc = [open(_p, encoding="utf-8").read() for _p in sorted(glob.glob(os.path.join(_here, "..", "bqlib", "*.py")))]
+check("queue-10 the runner loop calls the baseline tick", [_s for _s in _bqsrc if "def _loop_once" in _s]
+      and all("trunk_baseline_tick()" in _s.split("def _loop_once", 1)[1].split("\ndef ", 1)[0] for _s in _bqsrc if "def _loop_once" in _s))
 bq.sh, bq.tb_repo_path, bq.tb_worktree, bq.tb_run_step, bq._tb_write, bq.DRY, bq._IS_RUNNER[0] = _tbs[:7]
 bq.SETTINGS.clear(); bq.SETTINGS.update(_tbs[7]); bq.REPOS.clear(); bq.REPOS.update(_tbs[8]); bq._tb.update(thread=None, last=0.0)
 shutil.rmtree(_tbr, ignore_errors=True)

@@ -20,7 +20,7 @@ A scratch BQ_HOME (dry run). Probes:
      nonce on to Claude; the runner side ignores the environment too;
  (7) Fable mode (M11) from state, T3's hand override, the stale `_by: pace` value ignored; /usage parsing; pace_tick rhythm;
      `bqueue pace` in the CLI."""
-import os, sys, tempfile, importlib.util, json, shutil, subprocess, time, getpass, stat
+import os, sys, tempfile, importlib.util, json, shutil, subprocess, time, getpass, stat, glob
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqpace-")
 for d in ("state", "prompts", "logs"): os.makedirs(os.path.join(home, d))
@@ -313,7 +313,9 @@ os.environ.update(BQ_EFFORT="xhigh", BARK_EFFORT_GRANT="xhigh", CLAUDE_CODE_EFFO
 check("6 runner: environment does not raise a plain item", bq.run_effort("plain-docs", OPUS) == (None, ""))
 check("6 runner: effective effort of an ungranted xhigh run is high", bq.effective_effort(dict(OPUS, effort="xhigh", effort_grant=None)) == "high")
 for k in ("BQ_EFFORT", "BARK_EFFORT_GRANT", "CLAUDE_CODE_EFFORT"): os.environ.pop(k)
-check("6 runner: claude agents get the nonce on stdin, not in argv", "stdin_text=nonce" in open(os.path.join(ROOT, "bqueue.py")).read())
+# queue-33b: the runner's code is in bqlib/*.py (bqueue.py is the entry point only), so the check reads every module
+_bqsrc = "\n".join(open(p, encoding="utf-8").read() for p in sorted(glob.glob(os.path.join(ROOT, "bqlib", "*.py"))))
+check("6 runner: claude agents get the nonce on stdin, not in argv", "stdin_text=nonce" in _bqsrc)
 
 # ---- (7) Fable mode, /usage parsing, tick, CLI ----
 bq.pace_save({"fable_mode": "priority"})

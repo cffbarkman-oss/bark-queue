@@ -218,8 +218,11 @@ check("(3) the live runner.log stays under the limit plus one line", os.path.get
 check("(3) default is 20 MB and 5 files", (bq.DEFAULT_SETTINGS["log_rotate_mb"], bq.DEFAULT_SETTINGS["log_keep"]) == (20, 5))
 
 # ---------- (4) dead settings ----------
-src = open(BQ).read()
-check("(4) max_parallel gone from bqueue.py", "max_parallel" not in src.replace("max_parallel / BQ_MAX_PARALLEL", "") and "BQ_MAX_PARALLEL\"" not in src)
+# queue-33b: the runner source is bqueue.py (the entry point) and bqlib/*.py, where the code is
+_bqfiles = [BQ] + sorted(glob.glob(os.path.join(ROOT, "bqlib", "*.py")))
+src = "\n".join(open(p, encoding="utf-8").read() for p in _bqfiles)
+check("(4) the runner source read is bqueue.py and bqlib/*.py", len(_bqfiles) > 2 and "DEFAULT_SETTINGS" in src)
+check("(4) max_parallel gone from the runner source (bqueue.py, bqlib/*.py)", "max_parallel" not in src.replace("max_parallel / BQ_MAX_PARALLEL", "") and "BQ_MAX_PARALLEL\"" not in src)
 check("(4) opencode_usage_pause_pct gone from defaults", "opencode_usage_pause_pct" not in bq.DEFAULT_SETTINGS and "max_parallel" not in bq.DEFAULT_SETTINGS)
 check("(4) max_parallel gone from settings.json", "max_parallel" not in json.load(open(os.path.join(ROOT, "settings.json"))))
 howto = open(os.path.join(ROOT, "HOWTO.md")).read()

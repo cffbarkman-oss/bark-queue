@@ -413,7 +413,10 @@ try:
     r = bq.sh(["gh", "run", "rerun", "5", "--failed"])
     check("5 rerun still allowed", r.returncode == 0 and os.path.exists(marker))
 finally: os.environ["PATH"] = _path
-src = open(os.path.join(ROOT, "bqueue.py")).read()
+# queue-33b: the runner source is bqueue.py (the entry point) and bqlib/*.py, where the code is
+_bqfiles = [os.path.join(ROOT, "bqueue.py")] + sorted(glob.glob(os.path.join(ROOT, "bqlib", "*.py")))
+src = "\n".join(open(p, encoding="utf-8").read() for p in _bqfiles)
+check("5 the runner source read is bqueue.py and bqlib/*.py (the sh refusal is in it)", len(_bqfiles) > 2 and '["run", "cancel"]' in src)
 check("5 no cancel or dispatch call in the runner source", '"run", "cancel"' not in src.replace('["run", "cancel"]', "") and '"workflow", "run"' not in src.replace('["workflow", "run"]', ""))
 
 # ---- (t248) MAIN-RED ----

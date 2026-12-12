@@ -8,6 +8,9 @@ changed no function body, output text, log line, state file or settings key.
 `bqueue.py`.** Two items that touch different modules can then run in parallel. An item that changes how modules fit
 together (a new module, the layer order, `bqueue.py` itself) declares `bqueue.py,bqlib/`.
 
+Runner items declare `bqlib/<module>.py`; `bqlib/` is money-routed like `bqueue.py` (`MONEY_RE` in `bqlib/models.py`: Argon plus
+Opus review for OpenCode items, the extra Opus for Haiku items; queue-33b, T3 t268).
+
 | Module | Concern | Main functions |
 |---|---|---|
 | `common.py` | Paths under the queue home, queue columns, terminal states, flags every module shares | `P`, `HOME`, `DRY`, `COLS`, `TERMINAL`, `now_s`, `_IS_RUNNER` |
