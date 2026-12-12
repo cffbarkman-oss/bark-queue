@@ -180,25 +180,66 @@ bq.ci_unexpected_failures = lambda id, url, head: CI[0]
 fresh("p2b", reviewed=H2); bq.sset("p2b", "owner-approved", "owner 2026-12-12 t999: merge")
 gh = FakeGH(); w = sync("p2b", gh)
 check("2 trunk: owner approval without a clean review on the head: no request", w == "in-progress" and bq.sget("p2b", "ci-full-sha") is None and gh.draft)
+nb = bq.sget("p2b", "note") or ""
+check("2 trunk fix1: the note names the approval and the real reason, plus the T3 step of trunk mode",
+      nb.startswith("owner-approved (kept)") and "saw bbbbbbbb, not the PR head aaaaaaaa" in nb and "state/p2b/ci-full-at" in nb and "out of draft" in nb)
 bq.sdel("p2b", "owner-approved")
 # withdraw before a runner push: trunk -> back to draft and ready-to-merge removed
 gh = FakeGH(labels={"ready-to-merge"}, draft=False); bq.sh = gh
 bq.ci_withdraw_before_push("p2", it("p2")); bq.sh = _real["sh"]
 check("2 trunk: request withdrawn before a push", "ready-to-merge" not in gh.labels and gh.draft)
-# fix round 2 (t252 H1 on every path): requested at this head, back in draft (the push after the withdraw failed), 8/8 done:
-# gh pr ready comes before ready-to-merge is added, so the label never lands on a draft
+# fix1: requested at this head, back in draft (the push after the withdraw failed, or drafted by hand), 8/8 done: the runner
+# neither takes it out of draft again nor adds ready-to-merge to the draft (either starts a second full run); T3 decides
 ITEMS[:] = [it("p2")]
 gh = runs_on(FakeGH(labels=gh.labels, draft=True, checks=FULL_PASS), LIGHT_RUN, (run(102, 0), FULL_JOBS)); w = sync("p2", gh)
-k = gh.kinds()
-check("2 trunk H1: back in draft at a requested head: gh pr ready before the ready-to-merge label",
-      w == "ready-to-merge" and "pr ready" in k and "pr edit --add-label ready-to-merge" in " | ".join(k)
-      and k.index("pr ready") < next(i for i, x in enumerate(k) if "--add-label ready-to-merge" in x) and not gh.draft)
-check("2 trunk H1: ... and only once out of draft", sum(1 for c in gh.calls if c[1:3] == ["pr", "ready"]) == 1)
-gh = runs_on(FakeGH(draft=True, checks=FULL_PASS), LIGHT_RUN, (run(102, 0), FULL_JOBS))
-gh.__class__ = type("FailReady", (FakeGH,), {"__call__": lambda s, cmd, **kw: (s.calls.append([str(c) for c in cmd]), R(1, "", "boom"))[1]
-                                             if [str(c) for c in cmd][1:3] == ["pr", "ready"] else FakeGH.__call__(s, cmd, **kw)})
-w = sync("p2", gh)
-check("2 trunk H1: gh pr ready failing: ready-to-merge is not added to the draft", w is None and "ready-to-merge" not in gh.labels and gh.draft)
+check("2 trunk fix1: back in draft at a requested head: no second gh pr ready, no ready-to-merge on the draft",
+      w == "in-progress" and not any(c[1:3] == ["pr", "ready"] for c in gh.calls) and "ready-to-merge" not in gh.labels and gh.draft)
+check("2 trunk fix1: ... with a note for T3", "T3: take it out of draft by hand" in (bq.sget("p2", "note") or ""))
+gh2 = runs_on(FakeGH(labels=gh.labels, draft=False, checks=FULL_PASS), LIGHT_RUN, (run(102, 0), FULL_JOBS), (run(108, 20), FULL_JOBS)); w = sync("p2", gh2)
+check("2 trunk fix1: once T3 took it out of draft, ready-to-merge at 8/8 of the newest run, and the hold note goes",
+      w == "ready-to-merge" and not any(c[1:3] == ["pr", "ready"] for c in gh2.calls) and "out of draft by hand" not in (bq.sget("p2", "note") or ""))
+# fix1 (round-2 blocking 1): an unreadable ci.yml never downgrades the mode; a requested PR never goes green on the light run
+fresh("p2u")
+gh = runs_on(FakeGH(draft=True, checks=LIGHT_PASS), LIGHT_RUN); sync("p2u", gh)
+check("2 fix1: trunk request made first", bq.ci_runner_requested("p2u", H1) and not gh.draft)
+check("2 fix1: the mode read is kept in state/ci-mode-BLOOM", open(bq.P("state", "ci-mode-BLOOM")).read().strip() == "trunk")
+YML["ci"] = None   # main's ci.yml unreadable from now on (fetch and git show both failed)
+gh2 = runs_on(FakeGH(labels=gh.labels, draft=False, checks=LIGHT_PASS), LIGHT_RUN); w = sync("p2u", gh2)
+check("2 fix1: ci.yml unreadable after a trunk request: the last mode holds, light run is not ready-to-merge",
+      bq.ci_mode("BLOOM") == "trunk" and w == "in-progress" and "ready-to-merge" not in gh2.labels)
+bq._CI_MODE_LAST.clear()   # a runner restart: the mode comes back from state/ci-mode-BLOOM
+check("2 fix1: after a restart the last mode comes from the state file", bq.ci_mode("BLOOM") == "trunk")
+bq._CI_MODE_LAST.clear(); os.remove(bq.P("state", "ci-mode-BLOOM"))
+check("2 fix1: never readable: the mode is unknown, not manual", bq.ci_mode("BLOOM") == "unknown")
+gh3 = runs_on(FakeGH(labels=gh2.labels, draft=False, checks=LIGHT_PASS), LIGHT_RUN); w = sync("p2u", gh3)
+check("2 fix1: unknown mode with a runner request: held in-progress, never ready-to-merge from the light run",
+      w == "in-progress" and "ready-to-merge" not in gh3.labels and "unknown" in (bq.sget("p2u", "note") or "")
+      and not any(c[1:3] == ["pr", "ready"] for c in gh3.calls))
+gh4 = FakeGH(labels={"ready-to-merge", "full-ci"}, draft=False); bq.sh = gh4
+bq.ci_withdraw_before_push("p2u", it("p2u")); bq.sh = _real["sh"]
+check("2 fix1: unknown mode with a request on record: withdrawn both ways before a push", not ({"ready-to-merge", "full-ci"} & gh4.labels) and gh4.draft)
+fresh("p2v")
+gh5 = FakeGH(draft=False, checks=LIGHT_PASS); w = sync("p2v", gh5)
+check("2 fix1: unknown mode without a runner request: no request made, the usual CI read decides",
+      w == "ready-to-merge" and bq.sget("p2v", "ci-full-sha") is None and "full-ci" not in gh5.labels)
+YML["ci"] = TRUNK_YML
+check("2 fix1: readable again: the mode follows ci.yml", bq.ci_mode("BLOOM") == "trunk")
+# the real ci_main_yml: a fetch that fails still reads the local origin/<trunk>; a failed read is not cached
+zrepo = tempfile.mkdtemp(prefix="bqcipol-yml-")
+for a in (["init", "-q", "-b", "main"], ["config", "user.email", "q@x"], ["config", "user.name", "q"]): g(zrepo, *a)
+os.makedirs(os.path.join(zrepo, ".github", "workflows")); open(os.path.join(zrepo, ".github", "workflows", "ci.yml"), "w").write("# full-ci plan a\n")
+g(zrepo, "add", "."); g(zrepo, "commit", "-q", "-m", "ci"); g(zrepo, "update-ref", "refs/remotes/origin/main", "HEAD")
+def slow_fetch(cmd, cwd=None, env=None, timeout=300, input=None):
+    if "fetch" in cmd: raise subprocess.TimeoutExpired(cmd, timeout)
+    return _real["sh"](cmd, cwd=cwd, env=env, timeout=timeout, input=input)
+bq.REPOS["Z"] = {"path": zrepo, "slug": "o/Z", "trunk": "main", "check": "true"}; bq.sh = slow_fetch
+try:
+    check("2 fix1: fetch timeout: git show of the local ref still reads ci.yml", "full-ci" in (_real["ci_main_yml"]("Z") or ""))
+    bq._CI_YML.pop("Z", None); bq.REPOS["Z"]["trunk"] = "nosuch"
+    check("2 fix1: unreadable ci.yml returns None and is not cached", _real["ci_main_yml"]("Z") is None and "Z" not in bq._CI_YML)
+    bq.REPOS["Z"]["trunk"] = "main"
+    check("2 fix1: a failed read is not cached: the next call reads again", "full-ci" in (_real["ci_main_yml"]("Z") or ""))
+finally: bq.sh = _real["sh"]; bq.REPOS.pop("Z", None); bq._CI_YML.pop("Z", None); shutil.rmtree(zrepo, ignore_errors=True)
 # fix round 2: a manual-mode record (ci-full-needed, no runner request) is not a trunk-mode request once the patch lands
 YML["ci"] = ""
 fresh("p2e")
@@ -263,6 +304,12 @@ check("2 manual -> plan A: ... and ready-to-merge at 8/8 without a second label"
 fresh("p4b", fix_pending=True)
 gh = FakeGH(checks=LIGHT_PASS); w = sync("p4b", gh)
 check("2 plan A money: no full-ci while a fix round is pending", "full-ci" not in gh.labels and w == "in-progress")
+check("2 plan A fix1: the note says a fix round is pending", "a fix round is pending" in (bq.sget("p4b", "note") or ""))
+fresh("p4k", status="done-blocked"); bq.sset("p4k", "cleared", "T3 12 Dec: fine")
+gh = FakeGH(checks=LIGHT_PASS); w = sync("p4k", gh)
+nk = bq.sget("p4k", "note") or ""
+check("2 plan A fix1: cleared item: held, the note says cleared and gives the plan-A T3 step",
+      w == "in-progress" and "full-ci" not in gh.labels and nk.startswith("cleared by T3 (kept)") and "add the full-ci label by hand" in nk)
 fresh("p4c"); CI[0] = None
 gh = FakeGH(checks=[ck("build (22)", "pending")]); w = sync("p4c", gh)
 check("2 plan A money: no full-ci while the light run is still going (t239)", "full-ci" not in gh.labels and w == "in-progress")
@@ -328,11 +375,16 @@ g(wt, "checkout", "-q", "-b", "feat"); open(os.path.join(wt, "x"), "w").write("x
 g(wt, "push", "-q", "origin", "feat"); head = g(wt, "rev-parse", "HEAD")
 g(wt, "checkout", "-q", "main"); open(os.path.join(wt, "m"), "w").write("m\n"); g(wt, "add", "m"); g(wt, "commit", "-q", "-m", "main moves"); g(wt, "push", "-q", "origin", "main")
 g(wt, "checkout", "-q", "feat"); g(wt, "merge", "-q", "--no-edit", "main"); g(wt, "fetch", "-q", "origin")
-fresh("p8"); bq.sset("p8", "ci-full-sha", head)
+fresh("p8"); bq.sset("p8", "ci-full-sha", head); bq.sset("p8", "ci-full-needed", head)   # a manual-mode record first
 running = [{"databaseId": 41, "status": "in_progress", "workflowName": "CI", "event": "pull_request", "headSha": head}]
 gh = FakeGH(head=head); gh.runs = running; bq.sh = gh
+check("4 fix1: a manual-mode record (no ci-full-at) does not hold a merge-main push behind a light PR run",
+      bq.merge_main_hold(it("p8"), wt, "feat", "main") is None)
+bq.sdel("p8", "ci-full-needed"); bq.sset("p8", "ci-full-at", "any")   # the runner's own request
 held = bq.merge_main_hold(it("p8"), wt, "feat", "main")
 check("4 merge-main push held while the full run is in progress", held and "41" in held)
+check("4 fix1: the held reason says T3 pushes or runs bqueue retry after the run", "bqueue retry p8" in held and "after run 41 ends" in held
+      and "until the run ends" not in held)
 gh = FakeGH(head=head, merge_state="DIRTY"); gh.runs = running; bq.sh = gh
 check("4 merge-main push goes out when the PR is DIRTY", bq.merge_main_hold(it("p8"), wt, "feat", "main") is None)
 gh = FakeGH(head=head); gh.runs = [dict(running[0], status="completed")]; bq.sh = gh
@@ -414,21 +466,25 @@ runs = [
     {"databaseId": 5, "workflowName": "Bloom static quality", "headSha": "e" * 40, "headBranch": "queue/b", "event": "pull_request", "status": "completed", "conclusion": "success", "createdAt": iso(30)},
     {"databaseId": 6, "workflowName": "CI", "headSha": "c" * 40, "headBranch": "queue/a", "event": "pull_request", "status": "completed", "conclusion": "skipped", "createdAt": iso(100)},
     {"databaseId": 7, "workflowName": "CI", "headSha": "f" * 40, "headBranch": "queue/old", "event": "pull_request", "status": "completed", "conclusion": "success", "createdAt": iso(60 * 9)},
+    {"databaseId": 8, "workflowName": "CI", "headSha": "c" * 40, "headBranch": "queue/a", "event": "pull_request", "status": "completed", "conclusion": "success", "createdAt": iso(120)},
 ]
-def jb(name, start_min, concl="success"): return {"name": name, "conclusion": concl, "startedAt": iso(start_min) if start_min is not None else None}
+def jb(name, start_min, concl="success", ran=True):
+    return {"name": name, "conclusion": concl, "startedAt": iso(start_min) if start_min is not None else None,
+            "steps": [] if concl == "skipped" else RAN if ran else IDLE}
 jobs = {"1": [jb(n, 280) for n in bq.CI_FULL_JOBS], "2": [jb(n, 250) for n in bq.CI_FULL_JOBS], "4": [jb("build (22)", 20)],
-        "5": [jb("lint", 29)], "6": [jb(n, None, "skipped") for n in bq.CI_FULL_JOBS]}
+        "5": [jb("lint", 29)], "6": [jb(n, None, "skipped") for n in bq.CI_FULL_JOBS],
+        "8": [jb(n, 115, ran=n in bq.CI_LIGHT_JOBS) for n in bq.CI_FULL_JOBS]}   # fix1: a light run: six idle legs report success
 prs = [{"number": 11, "headRefName": "queue/a", "headRefOid": "c" * 40, "state": "MERGED", "mergedAt": iso(10), "labels": [{"name": "full-ci"}]},
        {"number": 12, "headRefName": "queue/b", "headRefOid": "e" * 40, "state": "OPEN", "mergedAt": None, "labels": []}]
 rep = bq.ci_load_report(runs, prs, jobs, now, 6)
-check("6 runs in the window (old run left out)", "- Runs: 6 (5 CI)" in rep)
+check("6 runs in the window (old run left out)", "- Runs: 7 (6 CI)" in rep)
 check("6 label-only runs counted apart", "label-only runs (every job skipped): 1" in rep)
 check("6 queued and in-progress now", "1 queued (1 CI), 1 in progress" in rep and "oldest queued 200 min" in rep)
 check("6 runs per hour table", "## Runs per hour" in rep and rep.count("\n| 2026-12-1") >= 3)
-check("6 duplicate runs: same head and workflow", "1 extra" in rep and "CI on cccccccc: 1 (pull_request" in rep and ", 6 (" not in rep)
+check("6 duplicate runs: same head and workflow", "2 extra" in rep and "CI on cccccccc: 1 (pull_request" in rep and ", 8 (pull_request" in rep and ", 6 (" not in rep)
 check("6 superseded-head runs", "Superseded-head runs (not on their PR's current or final head): 1, 1 still queued or running" in rep and "3 CI #12 dddddddd" in rep)
-check("6 average queue wait", "Average queue wait: 17 min over 4 run(s)" in rep)   # waits 20, 40, 10 and 1 min
-check("6 full-ci runs per merged PR", "#11 (full-ci): 2 full of 3 CI run(s); 2 on the merged head" in rep)
+check("6 average queue wait", "Average queue wait: 15 min over 5 run(s)" in rep)   # waits 20, 40, 10, 1 and 5 min
+check("6 full-ci runs per merged PR (fix1: the light run with idle legs is not full)", "#11 (full-ci): 2 full of 4 CI run(s); 2 on the merged head" in rep)
 gh = FakeGH(); gh.runs = runs
 def fake_ci(cmd, cwd=None, env=None, timeout=300, input=None):
     if cmd[:3] == ["gh", "pr", "list"]: gh.calls.append(cmd); return R(0, json.dumps(prs))

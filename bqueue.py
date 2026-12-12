@@ -2551,8 +2551,11 @@ def sync_merge_label(id, want=None):
                 sset(id, "note", f"{why}: {'; '.join(bad)[:200]}")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    trunk = bool(policy and head) and ci_mode(row["repo"]) == "trunk"
-    trunk_asked = trunk and ci_runner_requested(id, head)   # fix round 2: a manual-mode record is no trunk-mode request
+    pmode = ci_mode(row["repo"]) if policy and head else ""
+    trunk = pmode == "trunk"
+    # fix round 2: a manual-mode record is no trunk-mode request. fix1: at an unknown mode (main's ci.yml unreadable) a runner
+    # request is treated like a trunk-mode one here: never back to draft and out again at that head (a second full run)
+    trunk_asked = pmode in ("trunk", "unknown") and ci_runner_requested(id, head)
     if want == "ready-to-merge" and trunk and not trunk_asked:
         # queue-30 (t240 trunk mode): this label step is the full-CI request. Out of draft only (t252 H1): leaving draft starts the
         # one full run; "ready-to-merge added to a draft" would start a second in the same group and cancel the first (t239).
@@ -2568,14 +2571,19 @@ def sync_merge_label(id, want=None):
         log(f"{id}: full CI requested on {url} head {head[:8]} by the ready-to-merge step (trunk mode; reviews clean on this head; queue-30)")
         want = "in-progress"
         _policy_note(want, f"full CI requested at {head[:8]} (out of draft); ready-to-merge waits for 8/8 from that run (t252 M1)")
+    if want == "ready-to-merge" and trunk and info.get("isDraft"):
+        # fix1: trunk mode, back in draft at a head whose one full run the runner already requested and that run is 8/8 (drafted
+        # by hand, or a withdraw whose push failed). Out of draft would start a second full run on the same head, and
+        # ready-to-merge added to a draft starts one too: neither is done. T3 decides; the label stays in-progress.
+        want = "in-progress"
+        _policy_note(want, f"trunk mode: back in draft at {head[:8]}, whose one full run was requested and is 8/8; the runner does not "
+                           f"take it out of draft again (that starts a second full run on the same head). T3: take it out of draft by hand "
+                           f"if a second run is acceptable; ready-to-merge then follows 8/8 of the newest run (queue-30)")
     if want == "ready-to-merge" and info.get("isDraft"):
-        # t252 H1 on every path (fix round 2): out of draft before the label edit. In trunk mode ready-to-merge added to a draft
-        # starts a full run, and leaving draft right after starts a second in the same group that cancels the first (t239); this
-        # path is reached when a PR already requested at this head is back in draft (by hand, or a withdraw whose push failed).
+        # t252 H1 on every path (fix round 2): out of draft before the label edit (plan A or manual mode: neither event starts a
+        # run there; trunk mode is held above)
         r = sh(["gh", "pr", "ready", url], timeout=60)
-        if r.returncode != 0:
-            log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}")
-            if trunk: return None   # trunk mode: never ready-to-merge on a draft
+        if r.returncode != 0: log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}")
         else: info["isDraft"] = False; log(f"{id}: PR marked ready for review {url}")
     if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # non-owner items: bound only when the green label is really given
     cmd = ["gh", "pr", "edit", url]
@@ -2643,26 +2651,45 @@ MAIN_RED_NOTE = "main is red (MAIN-RED): no ready-to-merge until main is green a
 def item_row(id): return next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
 def ci_policy_repo(it): return bool(it) and it.get("repo") in (SETTINGS.get("ci_policy_repos") or ["BLOOM"])
 _CI_YML = {}
+_CI_MODE_LAST = {}
 def ci_main_yml(repo):
-    """origin/<trunk>:.github/workflows/ci.yml in the runner's checkout of `repo` (read-only git show after a fetch), or None
-    when unreadable. Read at most every settings.ci_yml_refresh_s (600) seconds."""
+    """origin/<trunk>:.github/workflows/ci.yml in the runner's checkout of `repo` (read-only git show), or None when unreadable.
+    Read at most every settings.ci_yml_refresh_s (600) seconds. The fetch is best effort: when it fails or times out, git show
+    of the local ref (the last fetched main) still runs (fix1). A failed read is not cached, so the next call tries again."""
     c = _CI_YML.get(repo)
     if c and time.time() - c[0] < SETTINGS.get("ci_yml_refresh_s", 600): return c[1]
     r = REPOS.get(repo) or {}; path, trunk = r.get("path"), r.get("trunk") or "main"; text = None
     if path and os.path.isdir(path):
+        try: sh(["git", "-C", path, "fetch", "-q", "origin", trunk], timeout=120)
+        except subprocess.TimeoutExpired: log(f"ci.yml of {repo}: git fetch timed out; reading the local origin/{trunk} (queue-30)")
         try:
-            sh(["git", "-C", path, "fetch", "-q", "origin", trunk], timeout=120)
             s = sh(["git", "-C", path, "show", f"origin/{trunk}:.github/workflows/ci.yml"], timeout=60)
             if s.returncode == 0: text = s.stdout
         except subprocess.TimeoutExpired: text = None
-    _CI_YML[repo] = (time.time(), text)
+    if text is not None: _CI_YML[repo] = (time.time(), text)
     return text
+def _ci_mode_file(repo): return P("state", f"ci-mode-{re.sub(r'[^A-Za-z0-9_.-]', '_', str(repo))}")
 def ci_mode(repo):
-    """plan-a (t247 patch on main: ci.yml names full-ci), trunk (t240 patch: ci.yml names ready-to-merge), else manual."""
-    t = ci_main_yml(repo) or ""
-    if "full-ci" in t: return "plan-a"
-    if "ready-to-merge" in t: return "trunk"
-    return "manual"
+    """plan-a (t247 patch on main: ci.yml names full-ci), trunk (t240 patch: ci.yml names ready-to-merge), else manual.
+    fix1: a failed read never downgrades the mode. The last mode read from a readable ci.yml is kept (in memory and in
+    state/ci-mode-<repo>, so a runner restart keeps it); "unknown" only when no read ever worked. ci_policy_gate holds a PR
+    the runner already requested at "unknown" (in-progress), so a light run can never stand in for the full run."""
+    t = ci_main_yml(repo)
+    if t is None:
+        last = _CI_MODE_LAST.get(repo)
+        if not last:
+            try: last = open(_ci_mode_file(repo)).read().strip()
+            except OSError: last = ""
+            if last in ("plan-a", "trunk", "manual"): _CI_MODE_LAST[repo] = last
+            else: last = ""
+        return last or "unknown"
+    mode = "plan-a" if "full-ci" in t else "trunk" if "ready-to-merge" in t else "manual"
+    if _CI_MODE_LAST.get(repo) != mode:
+        _CI_MODE_LAST[repo] = mode
+        try:
+            with open(_ci_mode_file(repo), "w") as f: f.write(mode + "\n")
+        except OSError as e: log(f"ci mode of {repo}: cannot write {relhome(_ci_mode_file(repo))}: {e}")
+    return mode
 def full_ci_item(id, it, head):
     """t247: money_item() (fails closed on unknown files), or the areas or the PR's changed files match settings.fable_paths or a
     gate / protected-changes path (CI_FULL_PATHS, settings.full_ci_paths). Unknown changed files count: more CI, never less."""
@@ -2765,6 +2792,20 @@ def main_red_note_sync(id):
 def ci_request_ok(id, head):
     """Task 1: both (every) reviews clean on the exact PR head and no fix round pending."""
     return bool(head) and sget(id, "reviewed-sha") == head and status(id) == "done" and not os.path.exists(P("state", id, "fix-pending.json"))
+def ci_request_block_note(id, head, mode):
+    """fix1: why full CI is not requested at `head`, with the real reason (an owner approval or T3's cleared note is not a clean
+    review; the reviews saw another commit; a fix round is pending) and, for an approved or cleared item, the T3 step of the mode."""
+    rs = sget(id, "reviewed-sha") or ""; st = status(id) or "queued"
+    if os.path.exists(P("state", id, "fix-pending.json")): why = "a fix round is pending"
+    elif rs != head: why = f"the last clean review saw {rs[:8] or 'no commit'}, not the PR head {head[:8]}"
+    elif st != "done": why = f"the item is {st}, not done (not every reviewer is clean)"
+    else: why = "the reviews are not clean on this head"
+    who = "owner-approved" if owner_ok(id) else "cleared by T3" if sget(id, "cleared") else ""
+    if not who: return f"full CI not requested: {why} (queue-30)"
+    step = (f"add the full-ci label by hand once the light run on {head[:8]} has finished; the label then waits for 8/8 of that run" if mode == "plan-a"
+            else f"write the full head SHA ({head[:8]}...) into state/{id}/ci-full-sha and the UTC time (or any, if the PR is already out of draft) into state/{id}/ci-full-at, then take the PR out of draft; the label then waits for 8/8 of that run")
+    return (f"{who} (kept), but the runner asks full CI only on a clean review of the exact head: {why}. "
+            f"An approval never stands in for CI (queue-23). T3: {step} (queue-30, docs/ci-policy.md)")
 def ci_runner_requested(id, head):
     """A full-CI request the runner itself made at `head` (trunk or plan-a: ci-full-sha with ci-full-at). A manual-mode record
     (ci-full-sha and ci-full-needed, no ci-full-at: the runner started nothing) is not one, so when the trunk-mode or plan-A
@@ -2778,6 +2819,11 @@ def ci_policy_gate(id, it, url, head, have):
         if sget(id, "note") != MAIN_RED_NOTE: sset(id, "note-before-main-red", sget(id, "note") or ""); sset(id, "note", MAIN_RED_NOTE)
         return "in-progress", None
     mode = ci_mode(it["repo"])
+    if mode == "unknown":
+        # fix1: main's ci.yml was never readable: never fall back to the light run for a PR the runner already requested (t252 M1)
+        if ci_runner_requested(id, head):
+            return "in-progress", f"full CI requested at {head[:8]}, but main's ci.yml is unreadable, so the CI mode is unknown; ready-to-merge waits until it is readable (T3 checks the runner's checkout; queue-30)"
+        return "ready-to-merge", None   # no runner request: nothing to protect; no new request while the mode is unknown
     done = sget(id, "ci-full-sha") == head if mode == "manual" else ci_runner_requested(id, head)   # the record is tied to its mode
     if mode == "manual":
         if not done and ci_request_ok(id, head):
@@ -2788,7 +2834,7 @@ def ci_policy_gate(id, it, url, head, have):
         # before the request: the light CI read decides, then the label step makes the request (out of draft) and holds in-progress;
         # after it: 8/8 from the run that leaving draft started (t252 M1), never the light-run answer
         if done: return ci_full_gate(id, url, head, "trunk mode")
-        if not ci_request_ok(id, head): return "in-progress", f"full CI not requested: the reviews are not clean on head {head[:8]} or a fix round is pending (queue-30)"
+        if not ci_request_ok(id, head): return "in-progress", ci_request_block_note(id, head, mode)
         return "ready-to-merge", None
     # plan-a
     if not full_ci_item(id, it, head):
@@ -2798,7 +2844,7 @@ def ci_policy_gate(id, it, url, head, have):
         return "in-progress", None
     if "full-ci" not in have:
         if done: return "in-progress", f"full-ci was requested once on {head[:8]} and the label is gone; not requested twice (T3 looks; queue-30)"
-        if not ci_request_ok(id, head): return "in-progress", f"full CI not requested: the reviews are not clean on head {head[:8]} or a fix round is pending (queue-30)"
+        if not ci_request_ok(id, head): return "in-progress", ci_request_block_note(id, head, mode)
         light = ci_unexpected_failures(id, url, head)
         if light is None: return "in-progress", None   # the light run on this head is still going: never replace a run in progress (t239)
         if light: return "ready-to-merge", None          # red light run: the usual CI read marks it needs-attention; no full run for it
@@ -2822,24 +2868,27 @@ def ci_withdraw_before_push(id, it):
     if not url or not ci_policy_repo(it): return
     mode = ci_mode(it["repo"])
     if mode == "manual": return
+    if mode == "unknown" and not sget(id, "ci-full-at"): return   # fix1: no runner request was ever made: nothing to withdraw
     info = pr_info(url)
     if not info or info.get("state") != "OPEN": return
     have = {l["name"] for l in info.get("labels", [])}
-    drop = [l for l in (["full-ci"] if mode == "plan-a" else ["ready-to-merge"]) if l in have]
+    # fix1: mode unknown (main's ci.yml unreadable) with a runner request on record: withdraw both ways (neither is a CI trigger)
+    want_drop = ["full-ci"] if mode == "plan-a" else ["ready-to-merge"] if mode == "trunk" else ["full-ci", "ready-to-merge"]
+    drop = [l for l in want_drop if l in have]
     if drop:
         r = sh(["gh", "pr", "edit", url] + [x for l in drop for x in ("--remove-label", l)], timeout=60)
         log(f"{id}: before the push: removed {', '.join(drop)} on {url} ({'ok' if r.returncode == 0 else 'failed: ' + r.stderr.strip()[:120]}; queue-30)")
-    if mode == "trunk" and not info.get("isDraft"):
+    if mode in ("trunk", "unknown") and not info.get("isDraft"):
         r = sh(["gh", "pr", "ready", url, "--undo"], timeout=60)
         log(f"{id}: before the push: {url} back to draft so the new head runs light CI ({'ok' if r.returncode == 0 else 'failed'}; queue-30)")
 def full_ci_in_progress(id, slug, head):
     """A CI workflow run on `head` that is not finished and is a full run: dispatched, a push run, or on a head the runner asked
-    full CI for (ci-full-sha). The run id, "" when none, None when gh cannot tell."""
+    full CI for itself (ci_runner_requested: ci-full-sha with ci-full-at). The run id, "" when none, None when gh cannot tell."""
     r = sh(["gh", "run", "list", "-R", slug, "--commit", head, "--limit", "50", "--json", "databaseId,status,workflowName,event,headSha"], timeout=60)
     if r.returncode != 0: return None
     try: runs = json.loads(r.stdout or "[]")
     except Exception: return None
-    wf = SETTINGS.get("ci_workflow_name", "CI"); asked = sget(id, "ci-full-sha") == head
+    wf = SETTINGS.get("ci_workflow_name", "CI"); asked = ci_runner_requested(id, head)   # fix1: a manual-mode record started no run
     for x in runs:
         if x.get("workflowName") == wf and x.get("status") in CI_RUNNING and x.get("headSha", head) == head and (asked or x.get("event") in ("workflow_dispatch", "push")):
             return str(x.get("databaseId") or "?")
@@ -2861,7 +2910,7 @@ def merge_main_hold(it, wt, branch, base):
     m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/\d+", url)
     rid = full_ci_in_progress(id, m.group(1), head) if m else None
     if not rid: return None
-    return f"merge-main update not pushed: full CI run {rid} is in progress on the PR head {head[:8]} and the PR is not conflicting (queue-30 task 4); the merge stays in the worktree until the run ends"
+    return f"merge-main update not pushed: full CI run {rid} is in progress on the PR head {head[:8]} and the PR is not conflicting (queue-30 task 4); the merge commit stays unpushed in the worktree and nothing pushes it by itself: T3 pushes it, or runs `bqueue retry {id}`, after run {rid} ends"
 MAIN_RED_LINE_RE = re.compile(r"^(.+?) ([0-9a-f]{7,40}) (\S+) (https://\S+)\s*$")
 def main_red_runs():
     """The failing runs listed in MAIN-RED: (workflow, sha, conclusion, url)."""
@@ -2923,7 +2972,7 @@ def ci_load_report(runs, prs, jobs, now, hours, trunk="main", wf="CI"):
     def is_full(r):
         j = jobs_of(r)
         if r.get("workflowName") != wf or not j: return False
-        ran = [x for x in j if x.get("conclusion") != "skipped"]
+        ran = [x for x in j if ci_job_really_ran(x)]   # fix1: a light run's idle legs report success with every step skipped
         return len(ran) >= len(CI_FULL_JOBS) or any(str(x.get("name", "")).endswith("(24)") for x in ran)
     L = [f"# CI load: last {hours} h (until {now.astimezone().strftime('%Y-%m-%d %H:%M %Z')})", "",
          f"- Runs: {len(win)} ({sum(1 for r in win if r.get('workflowName') == wf)} {wf}); label-only runs (every job skipped): {sum(1 for r in win if label_only(r))}"]

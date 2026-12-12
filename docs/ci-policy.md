@@ -38,19 +38,39 @@ Full CI is requested only from the label step (`sync_merge_label`), and only whe
 
 The head is recorded in `state/<id>/ci-full-sha`. A head that already has a request never gets another one.
 
-An owner approval (`owner-approved`) without a clean review on the exact head does not request full CI. Such a PR waits
-(`in-progress`, with a note) until T3 looks. Under plan A an ordinary PR needs no request, so it is not held.
+An owner approval (`owner-approved`) or T3's `cleared` note without a clean review on the exact head does not request
+full CI. Under plan A an ordinary PR needs no request, so it is not held. A PR that needs a request waits at `in-progress`.
+Its note gives the real reason: the approval or `cleared` note (kept), and why there is no request (the last clean review
+saw another commit, a fix round is pending, or the item is not `done`). The note also gives the T3 step for the mode:
+
+- **plan-a:** add the `full-ci` label by hand once the light run on the head has finished. The runner records the label
+  as the request at that head (`ci-full-at` is `any`) and gives `ready-to-merge` only at 8/8.
+- **trunk:** write the full head SHA into `state/<id>/ci-full-sha` and the UTC time into `state/<id>/ci-full-at` (or
+  `any` if the PR is already out of draft). Then take the PR out of draft, which starts the one full run. `ready-to-merge`
+  follows at 8/8 of that run.
+- **manual:** nothing to do for the request. T3 dispatches ci.yml once by hand, as for every PR in manual mode.
 
 ## How it is requested: three modes
 
 The mode comes from origin/main's `.github/workflows/ci.yml` in the runner's BLOOM checkout. The runner reads it with
-`git show` after a fetch, at most every `ci_yml_refresh_s` (600 s).
+`git show` of the local `origin/main` ref, at most every `ci_yml_refresh_s` (600 s). It fetches first, but that is best
+effort: if the fetch fails or times out, `git show` still runs on the last fetched main.
 
 | `ci.yml` on main contains | Mode | Request |
 |---|---|---|
 | `full-ci` (t247 plan A delta patch) | plan-a | the `full-ci` label, only for money, protected or gate PRs |
 | `ready-to-merge` (t240 trunk-mode patch) | trunk | the runner's `ready-to-merge` step itself |
-| neither, or unreadable | manual | `state/<id>/ci-full-needed` with the head and one log line: T3 dispatches once by hand |
+| neither | manual | `state/<id>/ci-full-needed` with the head and one log line: T3 dispatches once by hand |
+
+**An unreadable `ci.yml` never downgrades the mode.** A failed read is not cached, so the next call tries again. Until a
+read works, the runner keeps the last mode it read, in memory and in `state/ci-mode-<repo>` (so a runner restart keeps it
+too). A failed read therefore never turns plan-a or trunk into manual, where a light run's idle legs could give a
+requested PR `ready-to-merge` (t252 M1). Only when no read has ever worked is the mode `unknown`:
+
+- a PR the runner already requested is held at `in-progress`, with a note asking T3 to check the runner's checkout;
+- a PR with no runner request gets none, and the usual CI read decides, as in manual mode;
+- before a push, a request on record is withdrawn both ways: `full-ci` and `ready-to-merge` are removed and the PR goes back
+  to draft. None of these is a CI trigger.
 
 The runner never calls `gh workflow run` in any mode.
 
@@ -99,9 +119,11 @@ In Charlie's trunk-mode patch, two events start a full run on a PR: leaving draf
 4. never sends the PR back to draft while the head is still `ci-full-sha`. Going back to draft and out again would be a
    second request.
 
-On every path where `ready-to-merge` is given to a draft (for example a PR that was already requested at this head and is
-back in draft, by hand or after a withdraw whose push failed), `gh pr ready` runs before the label edit. If it fails in
-trunk mode, the label is not touched on that sync.
+A PR that was already requested at this head and is back in draft (by hand, or after a withdraw whose push failed) is
+not taken out of draft again, even at 8/8. Leaving draft would start a second full run on the same head, and so would
+`ready-to-merge` added to a draft. The label stays `in-progress`, with a note for T3. If T3 accepts a second run, T3 takes
+the PR out of draft by hand, and `ready-to-merge` follows 8/8 of the newest run. Under plan A and in manual mode neither
+event starts a run, so there `gh pr ready` still runs before the label edit.
 
 A PR that is already out of draft (by hand) is not touched: a head out of draft always ran full, so any CI run on the head
 may count (`ci-full-at` is `any`).
@@ -147,10 +169,10 @@ passed in another. Before rerunning, the runner reads the run's head with `gh ru
   one round and one push. It also says not to merge the trunk unless the PR is conflicting.
 - **Merge-main pushes.** A push whose new commits only merge `origin/<base>` (no commit of its own) is not pushed while
   a full CI run is in progress on the PR's current head, unless the PR is conflicting (`mergeStateStatus` `DIRTY`).
-  - A full run here means a CI run on that head that is still going and was asked for by the runner (`ci-full-sha`),
-    dispatched, or started by a push.
-  - The merge stays in the worktree. The item ends `done-blocked` with the reason in `state/<id>/merge-main-held`, and
-    T3 pushes after the run ends.
+  - A full run here means a CI run on that head that is still going and was asked for by the runner itself
+    (`ci-full-sha` with `ci-full-at`; a manual-mode record started no run), dispatched, or started by a push.
+  - The merge commit stays unpushed in the worktree and nothing pushes it by itself. The item ends `done-blocked` with the
+    reason in `state/<id>/merge-main-held`. After the run ends, T3 pushes it or runs `bqueue retry <id>`.
   - A push that also carries real fix commits always goes out.
 
 ## Never cancel (task 5, t239)
@@ -178,8 +200,10 @@ heads, merged PRs, labels); never `gh api`. It prints:
 - superseded-head runs: runs on a PR branch whose SHA is not the PR's current (or, once merged, final) head, and how
   many of them still hold a place in the queue;
 - the average queue wait: the first job's start minus the run's creation, over the runs that started a job;
-- full-ci runs per merged PR: for each PR merged in the window, its full CI runs (8 jobs, or a Node 24 job, ran), its
-  CI runs in total, and the full runs on the merged head.
+- full-ci runs per merged PR: for each PR merged in the window, its full CI runs, its CI runs in total, and the full runs
+  on the merged head. A run is full when 8 jobs really ran, or one Node 24 job really ran. "Really ran" is the same test
+  as in "Reading the full run" (`ci_job_really_ran`): a light run's idle legs report success with every step skipped, so
+  a light run never counts as full.
 
 With `--write` it also writes `reports/<date>/ci-load.md`. Queued runs are not viewed (they have no job times yet).
 
@@ -194,4 +218,4 @@ With `--write` it also writes `reports/<date>/ci-load.md`. Queued runs are not v
   (fails closed) until T3 looks.
 - Mode detection is by string (`full-ci` or `ready-to-merge` in main's `ci.yml`). A ci.yml that names either string for
   another reason would switch the mode.
-- `bqueue ci-load` decides "full run" from job names and counts, and only within the runs that `--limit` reads.
+- `bqueue ci-load` decides "full run" from job names and their steps, and only within the runs that `--limit` reads.
