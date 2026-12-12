@@ -55,6 +55,7 @@ class FakeGH:
         cmd = [str(c) for c in cmd]
         if cmd[0] != "gh": return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
         s.calls.append(cmd); a = cmd[1:3]
+        if a == ["pr", "view"] and ".headRefName" in cmd: return R(0, "queue/the-branch\n")
         if a == ["pr", "view"]:
             return R(0, json.dumps({"state": "OPEN", "isDraft": s.draft, "labels": [{"name": l} for l in sorted(s.labels)],
                                     "headRefOid": s.head, "mergeStateStatus": s.merge_state}))
@@ -567,6 +568,69 @@ check("t265 the newer full run still queued: pending, not the cancelled light ru
 gh = runs_on(FakeGH(), (run(1, 10, concl="cancelled"), [job(n, concl="cancelled") for n in bq.CI_FULL_JOBS]))
 bq.sh = gh; st = bq.ci_full_run_state("fc1", URL, H1); bq.sh = _real["sh"]
 check("t265 a lone cancelled run is still read (the newest run counts)", isinstance(st, list) and len(st) == 8)
+
+# ---- t266: a PR head whose own ci.yml predates plan A: the full-ci label starts no run, so T3 dispatches ci.yml once ----
+OLD_YML = "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n"
+check("t266 ci.yml parse: plan-A trigger lists labeled", bq.ci_yml_runs_on_label(PLANA_YML))
+check("t266 ci.yml parse: old ci.yml (pull_request with no types) has no label trigger", not bq.ci_yml_runs_on_label(OLD_YML))
+check("t266 ci.yml parse: types without labeled, and a labeled elsewhere, do not count",
+      not bq.ci_yml_runs_on_label("on:\n  pull_request:\n    types: [opened, synchronize]\n  workflow_dispatch:\n# labeled\n")
+      and not bq.ci_yml_runs_on_label("") and not bq.ci_yml_runs_on_label(None))
+_rp = bq.REPOS["BLOOM"].get("path"); bq.REPOS["BLOOM"]["path"] = home
+def fake_git(old, head=H1, fetch_rc=0, show_rc=0):
+    def f(cmd, cwd=None, env=None, timeout=300, input=None):
+        cmd = [str(c) for c in cmd]; k = cmd[3] if cmd[:2] == ["git", "-C"] else ""
+        if k == "fetch": return R(fetch_rc)
+        if k == "cat-file": return R(0 if head == H1 else 1)
+        if k == "show": return R(show_rc, old)
+        return R(1)
+    return f
+try:
+    bq.sh = fake_git(OLD_YML); a = bq.ci_head_label_trigger("BLOOM", URL, H1)
+    bq.sh = fake_git(PLANA_YML); b = bq.ci_head_label_trigger("BLOOM", URL, H1)
+    bq.sh = fake_git(OLD_YML, head=H2); c = bq.ci_head_label_trigger("BLOOM", URL, H1)
+    bq.sh = fake_git(OLD_YML, fetch_rc=1); d = bq.ci_head_label_trigger("BLOOM", URL, H1)
+    bq.sh = fake_git("", show_rc=1); e = bq.ci_head_label_trigger("BLOOM", URL, H1)
+finally: bq.sh = _real["sh"]; bq.REPOS["BLOOM"]["path"] = _rp
+check("t266 head ci.yml: old file -> no label trigger; plan-A file -> trigger", a is False and b is True)
+check("t266 head ci.yml: another head, a failed fetch or a missing file fail open (the old behaviour)", c is True and d is True and e is True)
+check("t266 head ci.yml: a failed fetch logs the unknown", "label-trigger check unknown (fetch failed)" in runlog() and "head not fetched" in runlog())
+SIB = "on:\n    issues:\n        types: [labeled]\n    pull_request:\n        branches: [main]\n"
+check("t266 ci.yml parse (review L2): a comment, a sibling event with labeled, paths-ignore and a trailing comment do not count",
+      not bq.ci_yml_runs_on_label("on:\n  pull_request: # labeled\n    branches: [main]\n")
+      and not bq.ci_yml_runs_on_label("on:\n  pull_request:\n    # types: [labeled]\n    branches: [main]\n")
+      and not bq.ci_yml_runs_on_label(SIB)
+      and not bq.ci_yml_runs_on_label("on:\n  pull_request:\n    paths-ignore: ['labeled/**']\n")
+      and not bq.ci_yml_runs_on_label("# labeled\non:\n  pull_request:\n"))
+check("t266 ci.yml parse: flow list, block list, inline map, CRLF, plan-A shape",
+      bq.ci_yml_runs_on_label("on:\n  pull_request:\n    types: [opened, labeled]\n") and bq.ci_yml_runs_on_label("on:\n  pull_request:\n    types:\n      - opened\n      - labeled\n")
+      and bq.ci_yml_runs_on_label("on:\n  pull_request: {types: [labeled]}\n") and bq.ci_yml_runs_on_label("on:\r\n  pull_request:\r\n    types: [labeled]\r\n")
+      and bq.ci_yml_runs_on_label(PLANA_YML))
+YML["ci"] = PLANA_YML; _hl = bq.ci_head_label_trigger; MONEY[0] = True
+fresh("p6"); bq.ci_head_label_trigger = lambda repo, url, head: False
+try:
+    gh = runs_on(FakeGH(checks=LIGHT_PASS), LIGHT_RUN); w = sync("p6", gh)
+    check("t266 old-ci.yml head: the label is still added once, held in-progress with the dispatch note", w == "in-progress" and "full-ci" in gh.labels
+          and bq.sget("p6", "ci-full-dispatch-needed") == H1 and "dispatch" in (bq.sget("p6", "note") or "") and "queue/the-branch" in (bq.sget("p6", "note") or "") and "t266" in runlog())
+    gh2 = runs_on(FakeGH(labels=gh.labels, checks=LIGHT_PASS), LIGHT_RUN); w = sync("p6", gh2)
+    check("t266 old-ci.yml head: the next loop keeps the dispatch note while no run exists", w == "in-progress" and "dispatch" in (bq.sget("p6", "note") or "")
+          and not any("--add-label" in c and "full-ci" in c for c in gh2.calls))
+    gh2q = runs_on(FakeGH(labels=gh.labels, checks=LIGHT_PASS), LIGHT_RUN, (run(300, 5, status="queued", concl=""), [])); w = sync("p6", gh2q)
+    check("t266 old-ci.yml head (review M2): a dispatched run exists after the request: the note says it is queued, not 'dispatch'",
+          w == "in-progress" and "dispatched run is queued or running" in (bq.sget("p6", "note") or ""))
+    gh3 = runs_on(FakeGH(labels=gh.labels, checks=LIGHT_PASS + FULL_PASS), LIGHT_RUN, (run(301, 5), FULL_JOBS)); w = sync("p6", gh3)
+    check("t266 old-ci.yml head: the dispatched run (any event) at 8/8 goes ready-to-merge", w == "ready-to-merge")
+    gh4 = runs_on(FakeGH(labels=gh.labels, checks=LIGHT_PASS), LIGHT_RUN, (run(302, 5, concl="failure"), FULL_JOBS[:-1] + [job("gates (24)", "failure")])); w = sync("p6", gh4)
+    check("t266 old-ci.yml head: a red dispatched run needs attention", w == "needs-attention")
+finally: bq.ci_head_label_trigger = _hl
+fresh("p7"); bq.ci_head_label_trigger = lambda repo, url, head: True
+try:
+    gh = runs_on(FakeGH(checks=LIGHT_PASS), LIGHT_RUN); w = sync("p7", gh)
+    check("t266 plan-A ci.yml head: the old request path, no dispatch note", w == "in-progress" and "full-ci" in gh.labels
+          and bq.sget("p7", "ci-full-dispatch-needed") is None and "dispatch" not in (bq.sget("p7", "note") or ""))
+finally: bq.ci_head_label_trigger = _hl
+MONEY[0] = False
+
 shutil.rmtree(home, ignore_errors=True); shutil.rmtree(tmp, ignore_errors=True); shutil.rmtree(fakebin, ignore_errors=True)
 if fails:
     print("FAIL:", *fails, sep="\n  "); sys.exit(1)
