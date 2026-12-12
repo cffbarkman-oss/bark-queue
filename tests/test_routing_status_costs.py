@@ -2,8 +2,9 @@
 
 Dry runs in a scratch BQ_HOME (BQ_DRY=1: stub agents, no network, no gh, nothing pushed).
  (1) routing: MONEY_RE reads the declared areas only, never the title; the optional review_model column (12th) is read when
-     present, replaces the first reviewer, never drops Argon or Opus from a money OpenCode item, and `bqueue add` refuses an
-     unknown key;
+     present, only adds a reviewer (it runs first) and never replaces or drops one (Argon, the item's own Claude reviewer, Argon
+     plus Opus on money items, the second_review copy of the implementing model, the M10 Fable seat), and `bqueue add` refuses
+     an unknown key;
  (2) a reviewer whose pool is paused does not stall the other reviewers (it runs last), and while it waits the item shows the
      phase, the reviewer and the waiting reason in STATUS.md and `bqueue status`; every non-terminal status shows a phase;
  (3) costs/all.tsv: no row for a usage-limit error; the effective model and effort (Fable->Opus fallback, the claude wrapper's
@@ -52,11 +53,32 @@ x = item("rt-col11")
 check("1 an 11-column row reads review_model as '-'", x["review_model"] == "-")
 x = item("rt-over", review_model="opus")
 check("1 the 12th column is read as review_model", x["review_model"] == "opus")
-check("1 review_model replaces the first reviewer of a non-money item", revs(x) == [OPUS])
+check("1 review_model adds a first reviewer to a non-money item and keeps Argon", revs(x) == [OPUS, ARGON])
 x = item("rt-over-money", areas="docs/audit/protected-changes.md", review_model="opus")
-check("1 review_model never drops Argon or Opus from a money OpenCode item", sorted(revs(x)) == sorted([OPUS, ARGON]) and revs(x)[0] == OPUS)
+check("1 review_model never drops Argon or Opus from a money OpenCode item", revs(x) == [ARGON, OPUS])
 x = item("rt-over-claude", model="opus", review_model="fable")
-check("1 review_model on a Claude item", revs(x)[0] == "fable")
+check("1 review_model on a Claude item adds the reviewer and keeps the item's own", revs(x) == ["fable", OPUS])
+# queue-03 review round 0: a weaker review_model must never downgrade a review gate
+MM = bq.resolve_model("simple")["model"]
+x = item("rt-down-docs", review_model="simple")
+check("1 (c) review_model=simple on an OpenCode docs item keeps Gemini Argon", revs(x) == [MM, ARGON])
+x = item("rt-down-runner", model="opus", areas="bqueue.py,guard/,settings.json", review_model="simple")
+check("1 review_model=simple on an Opus runner/guard item keeps the Opus review", revs(x) == [MM, OPUS])
+x = item("rt-down-guard", model="opus", areas="guard/gh.v2", review_model="go-review")
+check("1 review_model=go-review on an Opus guard item keeps the Opus review", revs(x) == [ARGON, OPUS])
+saved = dict(bq.SETTINGS)
+try:
+    bq.SETTINGS.update(review_same_model=True, second_review={"rt-down-vault*": "fable"})
+    x = item("rt-down-vault", model="opus", areas="programs/vault/", review_model="simple")
+    check("1 (a) review_same_model + second_review: the copy is the implementing model's reviewer, not the override",
+          revs(x) == [MM, OPUS, OPUS])
+    bq.SETTINGS.pop("review_same_model")
+    bq.SETTINGS["second_review"] = {}
+    x = item("rt-down-vault-m10", model="opus", areas="programs/vault/", review_model="simple")
+    r = revs(x)
+    check("1 (b) M10 on: review_model=simple keeps the Opus review and the Fable seat", r[:2] == [MM, OPUS] and "fable" in r)
+finally:
+    bq.SETTINGS.clear(); bq.SETTINGS.update(saved)
 x = item("rt-over-bad", review_model="nope")
 check("1 an unknown review_model (edited by hand) falls back to the default reviewer", revs(x) == [ARGON])
 errs, _ = bq.validate_rows([dict(bq.parse_tsv(bq.QUEUE_TSV)[0], _line=1)], set(), home)

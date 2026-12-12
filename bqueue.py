@@ -15,7 +15,7 @@ STOPFILE, PAUSEFILE = P("STOP"), P("state", "pause-until")
 QUEUE_MD = os.environ.get("BQ_QUEUE_MD", "/home/bark/bark-context/QUEUE.md")
 COLS = ["id", "repo", "base", "model", "prompt_file", "areas", "depends", "commit_subject", "title", "adopt", "kind"]
 # queue-03 (research-12 F2): optional columns after `kind`. A row may stop after `kind`; a missing optional column reads as "-".
-# review_model = a models.json key (or claude:<m> / opencode:<m>) that replaces the item's first reviewer (reviewers_for; HOWTO step 3).
+# review_model = a models.json key (or claude:<m> / opencode:<m>) added as an extra, first reviewer; it never replaces one (reviewers_for; HOWTO step 3).
 OPT_COLS = ["review_model"]
 TERMINAL_OK = {"done", "done-blocked"}
 TERMINAL = TERMINAL_OK | {"failed", "no-changes"}
@@ -1675,17 +1675,19 @@ def reviewers_for(it, runner):
     touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus).
     second_review and the M10 Fable seat apply to every runner, OpenCode included (rev-bq-07 bq7-001).
     queue-03 (research-12 F2): MONEY_RE reads the declared areas only, never the title (finding ids such as `money-curve-011` in a
-    title sent docs items to the Claude pool). The optional review_model column replaces the first reviewer; it never removes a
-    reviewer the owner rules add (Argon plus Opus for money OpenCode items, the Haiku extra Opus, second_review, the M10 seat)."""
+    title sent docs items to the Claude pool). The optional review_model column only adds a reviewer: it runs first unless its
+    model already reviews the item, and never replaces or removes one (the default Argon / same-Claude-model reviewer, Argon plus
+    Opus for money OpenCode items, the Haiku extra Opus, second_review, the M10 seat). A weaker model there cannot downgrade a
+    review gate (queue-03 review round 0)."""
     over = review_override(it)
     if runner["runner"] == "opencode":
         argon = resolve_model(runner.get("review", "go-review")) or resolve_model("opus")
-        revs = [over or argon]
+        revs = [argon]
         if it["model"] == "fable" or money_areas(it) or money_item(it["id"], it["areas"]):
             for need in (argon, resolve_model("opus")):   # owner 2026-12-08 19:10: Argon PLUS Opus, whatever review_model says
                 if need and not any(r.get("model") == need.get("model") for r in revs): revs.append(need)
     else:
-        revs = [over or resolve_model(runner.get("review", "opus")) or resolve_model("opus")]
+        revs = [resolve_model(runner.get("review", "opus")) or resolve_model("opus")]
         if runner.get("pool") == "haiku" and money_areas(it) and not any(r.get("model") == "opus" for r in revs):
             revs.append(resolve_model("opus"))   # Haiku items on money/wallet/on-chain/auth/runner paths: extra Opus review (same rule as OpenCode, 8 Dec 19:10)
     # CRITICAL items get a second, different-model reviewer (owner 6 Dec #17 B, 8 Dec G10/N5/R6): settings.second_review = {id glob: model key}
@@ -1698,6 +1700,9 @@ def reviewers_for(it, runner):
             if x and x.get("model") == revs[0].get("model"): x = resolve_model("fable" if "opus" in str(x.get("model")) else "opus")
             if x: revs.append(x)
             break
+    # queue-03: the review_model override is added in front, after the owner rules above have read the default reviewer
+    # (revs[0]), so second_review's "fresh session of the implementing model" copy is never the override model.
+    if over and not any(r.get("model") == over.get("model") for r in revs): revs.insert(0, over)
     if m10_seat_on() and not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
         if time.time() < pause_until("fable") and not fable_standin():   # Fable is out and no stand-in counts: hold for a rev-fable row instead
             if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
