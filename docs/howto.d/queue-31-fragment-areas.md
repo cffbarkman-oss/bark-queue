@@ -44,9 +44,13 @@ For every item of that repo (an item id that is a plain file name):
 3. **Implement and fix prompts.** When the item's declared areas name the shared file, or its prompt mentions it (path or file
    name), the item prompt starts with one line, before the gate-11 subject note:
    `Runner note (queue-31): Rows for docs/audit/protected-changes.md go into docs/audit/protected-changes.d/<id>.md only
-   (BLOOM: node scripts/register-self-row.mjs --id <id> <region> <sha256> "<reason>"); never edit docs/audit/protected-changes.md.`
+   (BLOOM: node scripts/register-self-row.mjs --id <id> <region> <sha256> "<reason>"); never edit docs/audit/protected-changes.md,
+   except to undo this PR's own earlier change to it (`git checkout origin/<base> -- docs/audit/protected-changes.md`, in a new
+   commit, with those rows moved into docs/audit/protected-changes.d/<id>.md).`
    The areas these prompts name (`{areas}` in the templates) carry the fragment instead of the shared file, plus the item's
-   fragment when it did not name the shared file.
+   fragment when it did not name the shared file. The fix prompt also keeps the shared file when the row declares it, so a fix
+   round may restore it to the trunk's copy (review round 2: otherwise "touch only these areas" and "never edit" contradict the
+   review's must-fix line, and the PR fails review every round).
 4. **Review prompt.** For every item of the repo, a line after the template: a diff that changes the shared file is a must-fix
    finding, counted in `blocking`; the change moves into the item's fragment in a new commit. No template file changed.
 
@@ -66,7 +70,8 @@ row continues. An adopted branch that is not a queue branch keeps the row's own 
 - A queued row that lists `docs/audit/protected-changes.md` keeps working: it is mapped when it runs, and its prompt says to
   write the fragment, even where the prompt file says "add a row to docs/audit/protected-changes.md".
 - An item whose open PR already edited the shared file keeps its PR. Its next review flags the change as must-fix, and the
-  next fix round moves the rows into its fragment through the prompt line. An open PR that changes the shared file no longer
+  next fix round moves the rows into its fragment through the prompt line, and restores the shared file from the trunk (the one
+  edit of it the prompt allows). An open PR that changes the shared file no longer
   holds mapped items (they do not write that file).
 
 ## What it does not do

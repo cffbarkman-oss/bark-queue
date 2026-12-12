@@ -166,12 +166,20 @@ trunk(BLOOM_ON)
 RUNNER = {"runner": "claude", "model": "opus", "key": "opus"}
 def prompts(it): return bq.build_prompts(it, "main", "/wt/x", "b", RUNNER)
 LINE = (f"Runner note (queue-31): Rows for {PROT} go into docs/audit/protected-changes.d/prot-a.md only (BLOOM: node scripts/register-self-row.mjs "
-        f"--id prot-a <region> <sha256> \"<reason>\"); never edit {PROT}.")
+        f"--id prot-a <region> <sha256> \"<reason>\"); never edit {PROT}, except to undo this PR's own earlier change to it "
+        f"(`git checkout origin/main -- {PROT}`, in a new commit, with those rows moved into docs/audit/protected-changes.d/prot-a.md).")
 ip, impl, rev, fix, _res = prompts(a)
 check("5 on: the item prompt starts with the fragment line", ip.startswith(LINE + "\n\n") and ip.endswith(P_ROW))
-check("5 on: implement and fix name the fragment as an area, not the shared file",
-      all("Touch only these areas: packages/x/,docs/audit/protected-changes.d/prot-a.md." in t or
-          "touch only these areas: packages/x/,docs/audit/protected-changes.d/prot-a.md;" in t for t in (impl, fix)))
+check("5 on: implement names the fragment as an area, not the shared file",
+      "Touch only these areas: packages/x/,docs/audit/protected-changes.d/prot-a.md." in impl)
+check("5 on: fix keeps the declared shared file in scope, only to undo an earlier change to it (review round 2)",
+      f"touch only these areas: packages/x/,docs/audit/protected-changes.d/prot-a.md,{PROT};" in fix
+      and f"except to undo this PR's own earlier change to it (`git checkout origin/main -- {PROT}`" in ip)
+ip2, _i2, rev2, fix2, _r2 = bq.build_prompts(a, "develop", "/wt/x", "b", RUNNER)
+check("5 on: the undo hint and the review must-fix line name the run's base",
+      f"`git checkout origin/develop -- {PROT}`" in ip2 and f"git diff origin/develop...HEAD` changes {PROT}" in rev2)
+check("5 on: a fix prompt for an item that does not declare the shared file does not add it",
+      PROT not in bq.build_prompts(row("prompt-only", "BLOOM", "packages/m/", "prot.md"), "main", "/wt/x", "b", RUNNER)[3].split("touch only these areas:")[1].split(";")[0])
 check("5 on: the review prompt's declared areas carry the fragment", "declared areas (packages/x/,docs/audit/protected-changes.d/prot-a.md)" in rev)
 check("5 on: the review prompt has the must-fix line",
       f"If `git diff origin/main...HEAD` changes {PROT}, that is a must-fix finding (count it in blocking)" in rev
@@ -194,7 +202,8 @@ trunk(BLOOM_ON, BQ_ON)
 qh = row("queue-h", "bark-queue", "bqlib/tsv.py", "howto.md")
 ip, _i, rev, _f, _r = prompts(qh)
 check("5 bark-queue: HOWTO.md named in the prompt: additions go to docs/howto.d/<id>.md, no BLOOM hint",
-      ip.splitlines()[0] == "Runner note (queue-31): Additions for HOWTO.md go into docs/howto.d/queue-h.md only; never edit HOWTO.md.")
+      ip.splitlines()[0] == "Runner note (queue-31): Additions for HOWTO.md go into docs/howto.d/queue-h.md only; never edit HOWTO.md, except to undo this "
+      "PR's own earlier change to it (`git checkout origin/main -- HOWTO.md`, in a new commit, with those rows moved into docs/howto.d/queue-h.md).")
 bq.SETTINGS["bloom_imported"] = True
 ab = dict(a, commit_subject="ci(<id>): <summary>")
 ip = prompts(ab)[0]
@@ -213,7 +222,8 @@ ip, impl, rev, fix, _res = prompts(ad)
 check("5b the prompt line names the branch fragment and --id of the branch item",
       ip.splitlines()[0] == f"Runner note (queue-31): Rows for {PROT} go into {FR01} (the fragment of the branch this row continues, "
       f"not one named rev-fable-prot-01) only (BLOOM: node scripts/register-self-row.mjs --id prot-01-protected-index <region> "
-      f"<sha256> \"<reason>\"); never edit {PROT}.")
+      f"<sha256> \"<reason>\"); never edit {PROT}, except to undo this PR's own earlier change to it (`git checkout origin/main -- {PROT}`, "
+      f"in a new commit, with those rows moved into {FR01}).")
 check("5b implement, fix and review scope name the branch fragment", all(FR01 in t and "rev-fable-prot-01.md" not in t for t in (impl, fix, rev)))
 check("5b an adopted branch that is not a queue branch keeps the row's own id",
       bq.fragment_id(dict(ad, adopt="/wt/x|feature/foo")) == "rev-fable-prot-01")

@@ -698,7 +698,7 @@ def build_prompts(it, base, wt, branch, runner):
                            "It needs T3 to set a fix(review-<id>), review(<id>) or ci(<id>) subject on the queue row; "
                            "report this in your final answer.\n\n" + item_prompt)
     frags = item_fragments(it) if kind_of(it) != "research" else []
-    notes = fragment_prompt_notes(it, raw_prompt, frags)
+    notes = fragment_prompt_notes(it, raw_prompt, frags, base)
     if notes: item_prompt = "\n".join(notes) + "\n\n" + item_prompt   # queue-31: first, so it wins over "add a row to <shared>"
     kw = dict(id=it["id"], repo=it["repo"], base=base, areas=scope_areas(it) if frags else it["areas"], subject=it["commit_subject"].replace("<id>", it["id"]),
               wt=wt, branch=branch, title=it["title"], model=runner["key"], check=REPOS[it["repo"]].get("check", "see CLAUDE.md / AGENTS.md"))
@@ -706,19 +706,27 @@ def build_prompts(it, base, wt, branch, runner):
     kw["baseline"] = tb_cfg()["root"]   # queue-10: review.md point 4 reads <baseline>/<repo>/<sha>/ when its `done` exists
     review = tpl("review.md", **kw)
     if frags: review += "\n\n" + "\n".join(fragment_review_notes(base, frags))
-    return item_prompt, tpl("implement.md", **kw), review, tpl("fix.md", **kw), tpl("research.md", **kw)
-def fragment_line(it, shared, frag, m):
+    return item_prompt, tpl("implement.md", **kw), review, tpl("fix.md", **dict(kw, areas=fix_areas(it, frags, kw["areas"]))), tpl("research.md", **kw)
+def fix_areas(it, frags, areas):
+    """queue-31 review round 2: an open PR may already have changed a mapped shared file it declares (before the mapping went
+    live). Its review flags that as must-fix, so the fix prompt keeps the declared shared file in scope, only to undo that change."""
+    declared = {a[2:] if a.startswith("./") else a for a in declared_areas(it)}
+    keep = [s for s, _f, _m in frags if s in declared and s not in areas.split(",")]
+    return ",".join([areas] + keep) if keep else areas
+def fragment_line(it, shared, frag, m, base="main"):
     fid = fragment_id(it) or it["id"]
     how = (m.get("how") or "").replace("{id}", fid).strip()
     own = "" if fid == it["id"] else f" (the fragment of the branch this row continues, not one named {it['id']})"
     return (f"Runner note (queue-31): {m.get('what') or 'Rows'} for {shared} go into {frag}{own} only" + (f" ({how})" if how else "")
-            + f"; never edit {shared}.")
-def fragment_prompt_notes(it, prompt_text, frags):
+            + f"; never edit {shared}, except to undo this PR's own earlier change to it "
+            f"(`git checkout origin/{base} -- {shared}`, in a new commit, with those rows moved into {frag}).")
+def fragment_prompt_notes(it, prompt_text, frags, base="main"):
     """queue-31: one line per active fragment mapping whose shared file the item's declared areas name, or (on that repo) whose
     path or file name the item's prompt mentions. The implement and fix prompts carry it before the task text, so a prompt that
-    says "add a row to docs/audit/protected-changes.md" writes the item's own fragment instead."""
+    says "add a row to docs/audit/protected-changes.md" writes the item's own fragment instead. The one exception (review round
+    2): a fix round may restore the shared file to the trunk's copy, which the review's must-fix line asks for."""
     declared = {a[2:] if a.startswith("./") else a for a in declared_areas(it)}
-    return [fragment_line(it, s, f, m) for s, f, m in frags
+    return [fragment_line(it, s, f, m, base) for s, f, m in frags
             if s in declared or s in (prompt_text or "") or os.path.basename(s) in (prompt_text or "")]
 def fragment_review_notes(base, frags):
     """queue-31: the review prompt line for each active mapping of the item's repo: a PR that still changes the shared file is a
