@@ -46,6 +46,9 @@ disabled). This item does not change it. The files that replace this row's areas
   - `money_item` (declared areas or the PR's real files; it fails closed);
   - a Fable row whose areas or PR files fall under `settings.fable_paths` (queue-32), when that list is set.
 - `run_agent` uses the same test, so a `fable_paths` row also keeps Fable. Every other Fable row runs on Opus high, as today.
+- The sort makes no GitHub call (review round 1). It ranks from the declared areas and from PR files the runner has already
+  cached for the last push (`pr_files_cached`). A row whose PR files are not cached ranks with the reserve group (fail closed).
+  `run_agent` still reads the PR's files when the row starts, so the model choice is unchanged.
 - In mode `all` the order is unchanged.
 
 **Lane step (rf7-007)**
@@ -76,8 +79,8 @@ disabled). This item does not change it. The files that replace this row's areas
   between rounds (CI, pauses) are included. Watch the `cut wait` lines in `logs/pace.log` for the first days.
 - **Fable rows run before merge-first work** in `priority` mode. This is the owner's M11 order. If it starves merge-first work,
   T3 can set `settings.fable_pace = {"mode": "all"}`.
-- The scheduler order calls `money_item` for Fable rows that have a PR, which can read the PR's files (cached per head). This
-  happens only in `priority` mode.
+- A Fable row with a PR whose files are not in the runner's cache yet (for example right after a restart) sorts with the
+  reserve group in `priority` mode, even if its PR turns out not to touch money. It still runs on Opus high when it starts.
 - The live `settings.json` still holds the `fable_pace` entry left by hooks/pace.py (`_by: pace`). The runner ignores it while
   pacing is on (queue-21). Remove it when convenient.
 

@@ -10,7 +10,7 @@ from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, find_prompt, gate11_
 from bqlib.github import (ci_dispatch_note, ci_head_label_trigger, CI_FULL_PATHS, CI_LIGHT_JOBS, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
     cancel_superseded, ci_full_gate, ci_full_tag, ci_jobs_state, ci_mode, ci_policy_repo, ci_request_block_note, ci_request_ok,
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
-    later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, pr_info,
+    later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, _pr_files_cache, pr_info,
     rerun_failed_once, sandbox_cmd, sh, stop_unit, unknown_red_lines, waiver_tag)
 from bqlib.overlap import any_overlap, file_in_area
 
@@ -246,25 +246,41 @@ def fable_mode(u, now, prev=None):
     elif (f >= line + edge) if prev == "priority" else (f > line + edge): mode = "priority"
     else: mode = "all"
     return mode, f"fable {f}% (line {line:.0f}%, {'stays until below' if prev == 'priority' else 'starts above'} line + {edge}, {left:.0f} h to its reset) -> {mode}"
-def fable_reserve_item(id, areas=None, head=None):
+def pr_files_cached(id):
+    """queue-38 review: the item's PR files as far as the runner already knows them, never a gh call. [] when the item has no
+    PR (or a dry run); the list pr_changed_files cached for the runner's last push; None when nothing is cached (unknown)."""
+    url = sget(id, "pr")
+    if not url or DRY: return []
+    head = sget(id, "pushed-sha") or ""
+    c = _pr_files_cache.get((url, head))
+    if c and (head or time.time() - c[0] < SETTINGS["gh_poll_seconds"]): return list(c[1])
+    return None
+def fable_reserve_item(id, areas=None, head=None, fetch=True):
     """queue-38 (rf7-005, owner M11 order): a Fable row that keeps Fable in priority mode after the P4 re-reviews: money_item (by
     declared areas or the PR's real files, fail closed), or areas / PR files under settings.fable_paths (queue-32) when that list
-    is set. Any other Fable row runs on Opus high while Fable is paced."""
+    is set. Any other Fable row runs on Opus high while Fable is paced.
+    fetch=False (the scheduler's sort, every loop): the PR files come only from the cache (pr_files_cached), so the sort makes no
+    gh call outside the queue-02 gh budget; files not cached count as unknown, which fails closed (True). run_agent passes
+    fetch=True and reads the PR's files when the row starts."""
     if areas is None: areas = next((x["areas"] for x in parse_tsv(QUEUE_TSV) if x["id"] == id), "")
-    if money_item(id, areas, head): return True
+    if p4_money_areas(areas): return True
     paths = [str(p) for p in (SETTINGS.get("fable_paths") or [])]
-    if not paths: return False
-    if any_overlap(areas_of({"areas": str(areas or "")}), paths): return True
-    files = pr_changed_files(id, head)
-    return files is None or any(file_in_area(f, p) for f in files for p in paths)
+    if paths and any_overlap(areas_of({"areas": str(areas or "")}), paths): return True
+    files = pr_changed_files(id, head) if fetch else pr_files_cached(id)
+    if files is None:
+        if fetch: log(f"{id}: P4: changed files unknown; treated as money (fail closed)")
+        return True
+    if p4_money_areas(",".join(files)): return True
+    return bool(paths) and any(file_in_area(f, p) for f in files for p in paths)
 def fable_rank(it):
     """queue-38 (rf7-005): the scheduler's Fable order in priority mode (owner M11: P4 re-reviews, then CRITICAL money items):
     0 = a fable_only row (P4 re-review), 1 = a Fable row that fable_reserve_item keeps on Fable, 2 = everything else. All 2 while
-    the mode is `all`."""
+    the mode is `all`. It never calls gh (fetch=False): a row whose PR files are not cached yet ranks 1 (fail closed); run_agent
+    still makes the full check when the row starts."""
     if fable_pace_mode() != "priority": return 2
     if fable_only(it["id"]): return 0
     if "fable" not in str((resolve_model(it.get("model", "")) or {}).get("model", it.get("model", ""))): return 2
-    try: return 1 if fable_reserve_item(it["id"], it.get("areas")) else 2
+    try: return 1 if fable_reserve_item(it["id"], it.get("areas"), fetch=False) else 2
     except Exception: return 1   # fail closed: an error reading the PR keeps the row in the reserve group
 def critical_item(id, row=None):
     """CRITICAL (owner Q5 A): the item's declared areas match the P4 money paths (p4_money_areas: money, wallet, on-chain program,

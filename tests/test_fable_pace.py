@@ -9,7 +9,7 @@ A scratch BQ_HOME (dry run). Probes:
  (3) the Fable weekly reset puts the mode back to `all` (at read time, and in state at the next step);
  (4) priority order: fable_rank (P4 re-review 0, Fable money / fable_paths row 1, rest 2) and the real loop starting the
      fable_only row first in priority mode, file order in `all`; a dry run_agent keeps Fable for a fable_paths row and moves a
-     plain Fable row to Opus;
+     plain Fable row to Opus; the sort makes no gh call (PR files from the cache only, not cached ranks 1), also in one real loop;
  (5) lane step: the burn is judged per running Claude agent (agents still running after a cut do not cut again), the running
      count is a time-weighted average, no second cut inside one median item duration (costs/all.tsv, default 60 min), the
      median itself, and the floor (pace.min_slots / pace_min_slots) and the 3-lane step."""
@@ -174,6 +174,51 @@ e = go("core-fable")
 check("4 run_agent, priority: a fable_paths row keeps Fable", "fable" in str(e.get("model")) and not e.get("fallback"))
 e = go("money-fable")
 check("4 run_agent, priority: a money row keeps Fable", "fable" in str(e.get("model")) and not e.get("fallback"))
+
+# queue-38 review (blocking): the priority sort makes no gh call. Before, fable_rank -> money_item -> pr_changed_files ran
+# `gh pr view` / `gh pr diff` on the scheduler thread outside the queue-02 gh budget, every loop, for every waiting Fable row with a PR.
+import subprocess
+gh_calls, prf_calls = [], []
+_sh, _pr_info, _prf = bq.sh, bq.pr_info, bq.pr_changed_files
+def _rec_sh(cmd, *a, **k):
+    if cmd and cmd[0] == "gh": gh_calls.append(cmd); return subprocess.CompletedProcess(cmd, 1, "", "stubbed: no gh in probes")
+    return _sh(cmd, *a, **k)
+bq.sh = _rec_sh
+bq.pr_info = lambda *a, **k: (gh_calls.append(["gh", "pr", "view"]), {})[1]
+URL, SHA = "https://github.com/o/r/pull/9", "c" * 40
+settings(pace={"enabled": False}, claude_slots=1, fable_pace={"mode": "priority"})
+write_queue(ROWS)
+bq.DRY = False; bq.time.sleep = lambda s: None   # pr_changed_files' head retries
+try:
+    bq._pr_files_cache.clear(); bq.sset("plain-fable", "pr", URL); bq.sset("plain-fable", "pushed-sha", SHA)
+    check("4 no gh: a Fable row whose PR files are not cached ranks 1 (fail closed)", bq.fable_rank(R["plain-fable"]) == 1)
+    bq._pr_files_cache[(URL, SHA)] = (time.time(), ["docs/spec/x.md"])
+    check("4 no gh: cached non-money PR files rank 2", bq.fable_rank(R["plain-fable"]) == 2)
+    bq._pr_files_cache[(URL, SHA)] = (time.time(), ["packages/wallet/src/pay.ts"])
+    check("4 no gh: cached money PR files rank 1", bq.fable_rank(R["plain-fable"]) == 1)
+    bq.sdel("plain-fable", "pr")
+    check("4 no gh: no PR, plain areas rank 2", bq.fable_rank(R["plain-fable"]) == 2)
+    check("4 no gh: fable_rank made no gh call", gh_calls == [])
+    bq.sset("plain-fable", "pr", URL); bq._pr_files_cache.clear()
+    check("4 run_agent's path (fetch) still reads the PR and fails closed on a gh error",
+          bq.fable_reserve_item("plain-fable", R["plain-fable"]["areas"]) is True and gh_calls != [])
+finally:
+    bq.DRY = True; bq._pr_files_cache.clear(); bq.time.sleep = _sleep
+# the real loop in priority mode with Fable rows that have PRs: the sort never reaches pr_changed_files or gh
+gh_calls.clear()
+bq.pr_changed_files = lambda *a, **k: (prf_calls.append(a), None)[1]
+bq.run_item = lambda it: started.append(it["id"]); bq.time.sleep = lambda s: None; bq.load_per_cpu = lambda: 0.0
+for i in os.listdir(bq.P("state")):
+    if os.path.isdir(bq.P("state", i)): shutil.rmtree(bq.P("state", i))
+for i in ("plain-fable", "core-fable", "money-fable"): bq.sset(i, "pr", URL); bq.sset(i, "pushed-sha", SHA)
+started.clear(); workers = {}
+bq._loop_once(workers, {})
+for t in workers.values(): t.join()
+check("4 loop, priority: the sort made no gh call and no PR-files read", gh_calls == [] and prf_calls == [] and started == ["rev-fable-money"])
+bq.sh, bq.pr_info, bq.pr_changed_files = _sh, _pr_info, _prf
+bq.run_item = _run_item; bq.time.sleep = _sleep; bq.load_per_cpu = _load
+for i in os.listdir(bq.P("state")):
+    if os.path.isdir(bq.P("state", i)): shutil.rmtree(bq.P("state", i))
 
 # ---- (5) lane step ----
 settings()
