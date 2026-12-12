@@ -1285,7 +1285,7 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             want, ewhy = run_effort(id, eff)
             if want == "xhigh":
                 grant, nonce = write_effort_grant(sid, id)
-                eff = dict(eff, effort="xhigh", effort_grant="xhigh" if grant else None, effort_why=ewhy)
+                eff = dict(eff, effort="xhigh", effort_grant="xhigh", effort_why=ewhy) if grant else dict(eff, effort_grant=None)
                 if grant and not resuming: log(f"{id}: {tag} runs at xhigh ({ewhy})")
             else:
                 eff = dict(eff, effort_grant=None)

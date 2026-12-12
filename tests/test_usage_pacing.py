@@ -1,0 +1,344 @@
+"""queue-21-usage-pacing (owner 9 Dec late Q5 A, 9 Dec evening "Allowance", 8 Dec 10:30, 8 Dec 11:51 / 9 Dec 12:30, M11).
+Run: python3 -I tests/test_usage_pacing.py
+
+A scratch BQ_HOME (dry run). Probes:
+ (1) the lane rule (hooks/pace.py's, now in bqueue.pace_apply): cut when burning fast, raise when behind, no change inside the
+     band or with too few samples, the 5-hour guard (no increase at 90% or more; a cut still happens), at most 3 lanes per step
+     both ways, the bounds (pace.min_slots / max_slots and the older pace_min_slots floor);
+ (2) a new week clears the samples (week drop and a new reset time) and ends the old week's last-day boost;
+ (3) lanes live in state/usage-pace.json: settings.json is never written, reload_settings applies the paced count, pacing off
+     hands the lanes back to claude_slots;
+ (4) the last-day boost: on when lanes are at the top and the burn is still below the needed rate in the last 24 h, never when
+     lanes are below the top, off again when burning too fast; it grants xhigh to every Claude run (never Haiku);
+ (5) CRITICAL effort routing: P4 money areas -> xhigh on any Claude model, Fable rows -> xhigh while on Fable, the Opus stand-in
+     and gates/docs/runner items -> high, Haiku and OpenCode untouched, critical_xhigh=false; a dry run_agent passes the effort,
+     writes the grant for its session only during the call and books the effort that ran;
+ (6) an agent cannot request xhigh: the claude wrapper (hooks/claude-wrapper.sh, run for real against a scratch grant folder)
+     clamps xhigh/max to high without a runner grant, ignores environment variables, needs the stdin nonce (a session id alone is
+     not enough), refuses grants that are expired, symlinked, in a writable folder or owned by someone else, and never passes the
+     nonce on to Claude; the runner side ignores the environment too;
+ (7) Fable mode (M11) from state, T3's hand override, the stale `_by: pace` value ignored; /usage parsing; pace_tick rhythm;
+     `bqueue pace` in the CLI."""
+import os, sys, tempfile, importlib.util, json, shutil, subprocess, time, getpass, stat
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+home = tempfile.mkdtemp(prefix="bqpace-")
+for d in ("state", "prompts", "logs"): os.makedirs(os.path.join(home, d))
+shutil.copytree(os.path.join(ROOT, "templates"), os.path.join(home, "templates"))
+shutil.copy(os.path.join(ROOT, "models.json"), home)
+SETTINGS_FILE = os.path.join(home, "settings.json")
+BASE_SETTINGS = {"claude_slots": 5, "pace": {"enabled": True, "min_slots": 3, "max_slots": 10}}
+json.dump(BASE_SETTINGS, open(SETTINGS_FILE, "w"))
+json.dump({"r": {"path": "/nonexistent", "slug": "o/r", "trunk": "main", "check": "true"}}, open(os.path.join(home, "repos.json"), "w"))
+open(os.path.join(home, "prompts", "p.md"), "w").write("Do the thing.\n")
+os.environ.update(BQ_HOME=home, BQ_DRY="1", BQ_QUEUE_MD=os.path.join(home, "QUEUE.md"), BQ_STUB_SECONDS="0")
+for k in ("BQ_FIXTURE_PRS", "BQ_DRY_LEAK", "BQ_POLL"): os.environ.pop(k, None)
+spec = importlib.util.spec_from_file_location("bq", os.path.join(ROOT, "bqueue.py"))
+bq = importlib.util.module_from_spec(spec); spec.loader.exec_module(bq)
+bq.reload_settings()
+fails = []
+def check(name, cond):
+    if not cond: fails.append(name)
+
+NOW = time.time()
+def usage(week, reset_h, session=10, fable=None, fable_reset_h=None):
+    return {"week": week, "session": session, "reset": NOW + reset_h * 3600,
+            "fable": fable, "fable_reset": NOW + fable_reset_h * 3600 if fable_reset_h is not None else None}
+def fresh(lanes=None, samples=(), **extra):
+    """state/usage-pace.json with `lanes` and samples given as (hours ago, week %)."""
+    st = {"samples": [[NOW - h * 3600, w, 10] for h, w in samples]}
+    if lanes is not None: st["lanes"] = lanes
+    st.update(extra); bq.pace_save(st)
+def step(u, **kw):
+    return bq.pace_apply(u, NOW, **kw)
+def settings(**kw):
+    s = json.loads(json.dumps(BASE_SETTINGS)); s.update(kw); json.dump(s, open(SETTINGS_FILE, "w")); bq.reload_settings()
+
+# ---- (1) lane rule ----
+settings()
+# need = 80% left / 100 h = 0.8 %/h; burn 1.25 %/h over 4 h (err 0.25): 1.0 > 1.15 x 0.8 -> too fast; 6 x 0.8 / 1.25 = 3.84 -> 4
+fresh(6, [(4, 15)]); r = step(usage(20, 100))
+check("1 cut when burning fast (6 -> 4, proportional)", r["lanes"] == 4 and r["changed"] and "Claude lanes 6 -> 4" in r["why"])
+check("1 a cut records the change time (the next burn is measured from it)", abs(bq.pace_state().get("last_change", 0) - NOW) < 1)
+# need = 80 / 50 = 1.6 %/h; burn 1.0 over 5 h (err 0.2): 1.2 < 0.85 x 1.6 -> behind; 4 x 1.6 / 1.0 = 6.4 -> 6
+fresh(4, [(5, 15)]); r = step(usage(20, 50))
+check("1 raise when behind (4 -> 6, proportional)", r["lanes"] == 6 and "Claude lanes 4 -> 6" in r["why"])
+# need 0.8, burn 0.75 over 4 h: inside the band even before the rounding error
+fresh(5, [(4, 17)]); r = step(usage(20, 100))
+check("1 no change inside the band", r["lanes"] == 5 and not r["changed"] and "(no change)" in r["why"] and "last_change" not in bq.pace_state())
+# burn 1.5 over 1 h would be too fast, but the 1-point rounding error (1 %/h over 1 h) keeps it in band
+fresh(5, [(1, 18.5)]); r = step(usage(20, 100))
+check("1 rounding error band: 1 h of samples is not enough to cut", r["lanes"] == 5 and not r["changed"])
+fresh(5, [(0.5, 10)]); r = step(usage(20, 100))
+check("1 too few samples (under 60 min): no change", r["lanes"] == 5 and "too few samples" in r["why"])
+# the 5-hour guard
+fresh(4, [(5, 15)]); r = step(usage(20, 50, session=92))
+check("1 5-hour window at 92%: no increase", r["lanes"] == 4 and "5-hour window at 92%" in r["why"])
+fresh(4, [(5, 15)]); r = step(usage(20, 50, session=90))
+check("1 5-hour window at exactly 90%: no increase", r["lanes"] == 4)
+fresh(4, [(5, 15)]); r = step(usage(20, 50, session=89))
+check("1 5-hour window at 89%: the raise happens", r["lanes"] == 6)
+fresh(6, [(4, 15)]); r = step(usage(20, 100, session=95))
+check("1 5-hour guard never blocks a cut", r["lanes"] == 4)
+# at most 3 lanes per step
+fresh(4, [(4, 19)]); r = step(usage(20, 50))     # 4 x 1.6 / 0.25 = 25.6 -> capped at 4 + 3
+check("1 raise limited to 3 lanes per step (4 -> 7)", r["lanes"] == 7)
+fresh(10, [(4, 10)]); r = step(usage(30, 100))    # need 0.7, burn 5: 10 x 0.7 / 5 = 1.4 -> capped at 10 - 3
+check("1 cut limited to 3 lanes per step (10 -> 7)", r["lanes"] == 7)
+# bounds
+fresh(9, [(4, 19)]); r = step(usage(20, 50))
+check("1 never above max_slots (9 -> 10)", r["lanes"] == 10)
+fresh(4, [(4, 10)]); r = step(usage(30, 100))
+check("1 never below min_slots (4 -> 3)", r["lanes"] == 3)
+settings(pace_min_slots=5)
+fresh(7, [(4, 10)]); r = step(usage(30, 100))
+check("1 the older pace_min_slots floor still holds (owner t220/t222)", r["lanes"] == 5 and bq.pace_cfg()["min_slots"] == 5)
+settings(pace={"enabled": True, "min_slots": 6, "max_slots": 6})
+fresh(6, [(4, 19)]); r = step(usage(20, 50))
+check("1 min_slots = max_slots pins the lanes (T3 override)", r["lanes"] == 6)
+settings()
+
+# ---- (2) a new week ----
+fresh(6, [(2, 88), (1, 90)], last_change=NOW - 7200, boost_until=NOW + 600, reset=NOW - 600)
+r = step(usage(2, 168))
+st = bq.pace_state()
+check("2 new reset time: samples cleared to the new reading", len(st["samples"]) == 1 and st["samples"][0][1] == 2 and "new week" in r["why"])
+check("2 new week: the old week's boost and change time are gone", "boost_until" not in st and "last_change" not in st)
+check("2 new week: no lane change from the old week's burn", r["lanes"] == 6)
+fresh(6, [(2, 48), (1, 50)], reset=NOW + 100 * 3600)
+r = step(usage(3, 100))
+check("2 week drops more than 5 points with the same reset: samples cleared", len(bq.pace_state()["samples"]) == 1 and "new week" in r["why"])
+fresh(6, [(2, 48), (1, 50)], reset=NOW + 100 * 3600)
+r = step(usage(50, 100))
+check("2 same week: samples kept", len(bq.pace_state()["samples"]) == 3)
+
+# ---- (3) lanes in state/, not settings.json ----
+before = open(SETTINGS_FILE, "rb").read()
+fresh(8, [(4, 15)]); step(usage(20, 100))
+check("3 settings.json is never written by the pacer", open(SETTINGS_FILE, "rb").read() == before)
+bq.reload_settings()
+check("3 reload_settings applies the paced lane count", bq.SETTINGS["claude_slots"] == bq.pace_state()["lanes"] == 5)
+check("3 STATUS.md slots line names the pacing", bq.pace_status_note() == " (paced 3-10)")
+settings(pace={"enabled": False})
+check("3 pacing off: the lanes are settings claude_slots again", bq.SETTINGS["claude_slots"] == 5 and bq.pace_status_note() == "")
+settings(claude_slots=7, pace={})
+check("3 pacing is off unless enabled is a JSON true", bq.SETTINGS["claude_slots"] == 7 and not bq.pace_cfg()["enabled"])
+settings()
+os.remove(bq.pace_file()); bq.reload_settings()
+check("3 no state yet: the lanes start from claude_slots", bq.SETTINGS["claude_slots"] == 5)
+
+# ---- (4) last-day boost ----
+def row(id, model="opus", areas="docs/x/"):
+    return "\t".join([id, "r", "@trunk", model, "p.md", areas, "-", f"queue({id}): x", "t", "-", "-"])
+def write_queue(rows):
+    open(bq.QUEUE_TSV, "w").write(bq.HEADER + "".join(r + "\n" for r in rows))
+write_queue([row("plain-docs"), row("haiku-x", "haiku", "packages/frontier-ledger/src/"),
+             row("money-x", "opus", "packages/frontier-ledger/src/,docs/ledger.md"), row("fable-docs", "fable", "docs/spec/x.md"),
+             row("gate-x", "opus", "scripts/check-gates.mjs,docs/review/wallet.md"), row("runner-x", "opus", "bqueue.py,settings.json,hooks/"),
+             row("oc-money", "volume", "packages/frontier-ledger/src/")])
+OPUS, FABLE, HAIKU = bq.resolve_model("opus"), bq.resolve_model("fable"), bq.resolve_model("haiku")
+# 20 h left, week 50: need 2.5 %/h; burn 1.0 over 4 h: behind; lanes already at 10
+fresh(10, [(4, 46)]); r = step(usage(50, 20))
+st = bq.pace_state()
+check("4 last day, lanes at the top, burn below need: boost on until the reset - 5 min",
+      abs(st.get("boost_until", 0) - (NOW + 20 * 3600 - 300)) < 1 and "last-day xhigh boost on" in r["why"])
+check("4 last-day boost grants xhigh to a plain item", bq.run_effort("plain-docs", OPUS) == ("xhigh", "last-day boost"))
+check("4 last-day boost: never Haiku", bq.run_effort("haiku-x", HAIKU) == (None, ""))
+check("4 STATUS.md names the last-day boost", "last-day xhigh boost" in bq.pace_status_note())
+r = step(usage(50, 20))
+check("4 boost stays on while still behind", bq.pace_boost_until() > NOW and "boost off" not in r["why"])
+fresh(10, [(4, 30)], boost_until=NOW + 3600); r = step(usage(50, 20))   # burn 5 %/h, need 2.5
+check("4 boost off again when burning too fast", "boost_until" not in bq.pace_state() and "last-day boost off" in r["why"])
+fresh(6, [(4, 46)]); r = step(usage(50, 20))
+check("4 no boost while lanes are below the top (they rise first)", "boost_until" not in bq.pace_state() and r["lanes"] == 9)
+fresh(10, [(4, 46)]); r = step(usage(50, 30))
+check("4 no boost more than 24 h before the reset", "boost_until" not in bq.pace_state())
+fresh(10, [(4, 92)]); r = step(usage(96, 20))
+check("4 no boost with 95% or more used", "boost_until" not in bq.pace_state())
+settings(pace={"enabled": False}); fresh(10, boost_until=NOW + 3600)
+check("4 pacing off: a boost left in state grants nothing", bq.pace_boost_until() == 0 and bq.run_effort("plain-docs", OPUS) == (None, ""))
+settings(); os.remove(bq.pace_file())
+
+# ---- (5) CRITICAL effort routing ----
+check("5 CRITICAL money areas -> xhigh on opus", bq.run_effort("money-x", OPUS) == ("xhigh", "CRITICAL money areas"))
+check("5 CRITICAL money areas -> xhigh on the Opus stand-in for Fable", bq.run_effort("money-x", dict(OPUS, fallback="fable")) == ("xhigh", "CRITICAL money areas"))
+check("5 Fable row -> xhigh while it runs on Fable", bq.run_effort("fable-docs", FABLE) == ("xhigh", "CRITICAL Fable item"))
+check("5 Fable row on the Opus stand-in (Fable limit, 8 Dec 11:51) -> high", bq.run_effort("fable-docs", dict(OPUS, fallback="fable")) == (None, ""))
+check("5 Fable row paced to Opus (M11) -> high", bq.run_effort("fable-docs", dict(OPUS, fallback="fable-pace")) == (None, ""))
+check("5 docs item stays high", bq.run_effort("plain-docs", OPUS) == (None, ""))
+check("5 gates item (and a docs path that names wallet) stays high", bq.run_effort("gate-x", OPUS) == (None, ""))
+check("5 runner item stays high", bq.run_effort("runner-x", OPUS) == (None, ""))
+check("5 Haiku never xhigh, even on money areas", bq.run_effort("haiku-x", HAIKU) == (None, ""))
+check("5 OpenCode is untouched", bq.run_effort("oc-money", bq.resolve_model("volume")) == (None, ""))
+check("5 unknown item stays high", bq.run_effort("not-in-queue", OPUS) == (None, ""))
+settings(pace={"enabled": True, "critical_xhigh": False})
+check("5 critical_xhigh=false: money item high", bq.run_effort("money-x", OPUS) == (None, ""))
+settings()
+bq.SETTINGS["boost"] = {"until": (bq.datetime.datetime.now() + bq.datetime.timedelta(hours=1)).astimezone().isoformat(), "effort": "max"}
+check("5 a T3 boost grants xhigh (max is never used)", bq.run_effort("plain-docs", OPUS) == ("xhigh", "boost"))
+bq.SETTINGS.pop("boost")
+# a dry agent call: effort on the command line, the grant exists only during the call, the cost row names the effort that ran
+gdir = bq.effort_grant_dir()
+seen = {}
+_dry = bq.dry_agent
+def spy(id, role, json_out, attempt):
+    seen[id] = sorted(os.listdir(gdir)) if os.path.isdir(gdir) else []
+    return _dry(id, role, json_out, attempt)
+bq.dry_agent = spy
+def go(id, runner):
+    w = bq.P("dry-wt", id); os.makedirs(w, exist_ok=True)
+    ok = bq.run_agent(id, "implement", runner, w, "do it", "implement", "resume")
+    return ok, json.load(open(bq.P("state", id, "dry-cmd-implement.json")))
+ok, rec = go("money-x", OPUS)
+cmd = rec["cmd"]; sid = cmd[cmd.index("--session-id") + 1]
+check("5 dry run: CRITICAL call passes --effort xhigh", ok[0] and cmd[cmd.index("--effort") + 1] == "xhigh")
+check("5 dry run: the grant names this session and exists during the call", seen.get("money-x") == [sid] and (rec["effort_grant"] or "").startswith("xhigh "))
+check("5 dry run: the grant is removed when the call ends", os.path.isdir(gdir) and not os.listdir(gdir))
+check("5 grant folder is 0711 (nobody else can list it)", os.path.isdir(gdir) and stat.S_IMODE(os.stat(gdir).st_mode) == 0o711)
+rows = [x for x in bq.read_costs() if x["item"] == "money-x"]
+check("5 the cost row books xhigh", rows and rows[-1]["effort"] == "xhigh")
+ok, rec = go("plain-docs", OPUS)
+cmd = rec["cmd"]
+check("5 dry run: a plain call passes --effort high and gets no grant", cmd[cmd.index("--effort") + 1] == "high" and seen.get("plain-docs") == [] and rec["effort_grant"] is None)
+rows = [x for x in bq.read_costs() if x["item"] == "plain-docs"]
+check("5 the cost row books high", rows and rows[-1]["effort"] == "high")
+bq.dry_agent = _dry
+# grant files: content, expiry sweep, bad session ids
+p, nonce = bq.write_effort_grant("0" * 8 + "-0000-4000-8000-" + "0" * 12, "money-x")
+words = open(p).read().split()
+check("5 grant file holds the hash of the nonce, never the nonce", len(words) == 4 and words[0] == "xhigh" and nonce not in open(p).read()
+      and words[3] == __import__("hashlib").sha256(nonce.encode()).hexdigest() and stat.S_IMODE(os.stat(p).st_mode) == 0o644)
+check("5 grant expires after the agent timeout", NOW + bq.SETTINGS["agent_timeout_min"] * 60 < int(words[1]) < NOW + bq.SETTINGS["agent_timeout_min"] * 60 + 3600)
+check("5 sweep keeps a live grant", bq.sweep_effort_grants() == 0 and os.path.exists(p))
+check("5 sweep removes an expired grant", bq.sweep_effort_grants(now=int(words[1]) + 1) == 1 and not os.path.exists(p))
+check("5 no grant for a session id that is not a uuid", bq.write_effort_grant("../../x", "money-x") == (None, None) and bq.write_effort_grant(None, "x") == (None, None))
+
+# ---- (6) an agent cannot request xhigh ----
+wdir = tempfile.mkdtemp(prefix="bqpace-wrap-")
+grants = os.path.join(wdir, "grants"); os.makedirs(grants); os.chmod(grants, 0o711)
+fake = os.path.join(wdir, "real-claude")
+open(fake, "w").write('#!/usr/bin/env bash\nprintf "ARGS %s\\n" "$*"\nprintf "STDIN %s\\n" "$(cat)"\n'); os.chmod(fake, 0o755)
+src = open(os.path.join(ROOT, "hooks", "claude-wrapper.sh")).read()
+check("6 wrapper: grant folder, owner and real claude are fixed lines", src.count("GRANT_DIR=/srv/bark-queue/effort-grants\n") == 1
+      and src.count("GRANT_OWNER=bark\n") == 1 and src.count("REAL_CLAUDE=/home/bark/.npm-global/bin/claude\n") == 1)
+check("6 wrapper: the old global boost file is not read", "effort-boost-until\"" not in src and "f=/srv/bark-queue/effort-boost-until" not in src)
+def wrapper(owner=None):
+    w = os.path.join(wdir, f"claude-{owner or 'me'}")
+    s = src.replace("GRANT_DIR=/srv/bark-queue/effort-grants", f"GRANT_DIR={grants}").replace("GRANT_OWNER=bark", f"GRANT_OWNER={owner or getpass.getuser()}")
+    open(w, "w").write(s.replace("REAL_CLAUDE=/home/bark/.npm-global/bin/claude", f"REAL_CLAUDE={fake}")); os.chmod(w, 0o755)
+    return w
+W = wrapper()
+def run(args, stdin=None, env=None, w=None):
+    e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": wdir}; e.update(env or {})
+    p = subprocess.run([w or W] + args, input=stdin if stdin is not None else "", capture_output=True, text=True, env=e, timeout=30)
+    out = dict(l.split(" ", 1) if " " in l else (l, "") for l in p.stdout.splitlines())
+    return out.get("ARGS", ""), out.get("STDIN", "")
+SID = "1234abcd-0000-4000-8000-00000000beef"
+def grant(sid=SID, until=None, nonce="ab" * 16, mode=0o644):
+    path = os.path.join(grants, sid)
+    h = __import__("hashlib").sha256(nonce.encode()).hexdigest()
+    open(path, "w").write(f"xhigh {until or int(time.time()) + 3600} money-x {h}\n"); os.chmod(path, mode)
+    return nonce
+a, _ = run(["-p", "x", "--effort", "xhigh"])
+check("6 xhigh without a session is clamped to high", "--effort high" in a and "xhigh" not in a)
+a, _ = run(["-p", "x", "--effort=max"])
+check("6 --effort=max without a grant -> --effort=high", "--effort=high" in a)
+a, _ = run(["-p", "x", "--effort", "xhigh", "--session-id", SID],
+           env={"BARK_EFFORT": "xhigh", "BQ_EFFORT_GRANT": "xhigh", "EFFORT": "xhigh", "CLAUDE_EFFORT": "xhigh", "BOOST": "1"})
+check("6 environment variables an agent can set grant nothing", "--effort high" in a)
+n = grant()
+a, si = run(["-p", "x", "--effort", "xhigh", "--session-id", SID], stdin=n + "\n")
+check("6 runner grant + nonce on stdin -> xhigh", "--effort xhigh" in a)
+check("6 the nonce is not passed on to Claude", n not in si and si == "")
+a, _ = run(["-p", "x", "--effort", "max", "--resume", SID], stdin=n + "\nrest")
+check("6 max with a grant -> xhigh (never max), --resume names the session", "--effort xhigh" in a and "max" not in a)
+a, si = run(["-p", "x", "--effort", "xhigh", "--session-id", SID], stdin=n + "\nprompt text\n")
+check("6 stdin after the nonce line reaches Claude unchanged", "--effort xhigh" in a and si == "prompt text")
+a, _ = run(["-p", "x", "--effort", "xhigh", "--session-id", SID])
+check("6 a session id seen in ps is not enough (no nonce)", "--effort high" in a)
+a, _ = run(["-p", "x", "--effort", "xhigh", "--session-id", SID], stdin="cd" * 16 + "\n")
+check("6 a wrong nonce grants nothing", "--effort high" in a)
+a, _ = run(["-p", "x", "--effort", "xhigh", "--session-id", "1234abcd-0000-4000-8000-00000000dead"], stdin=n + "\n")
+check("6 a grant is for its own session only", "--effort high" in a)
+grant(until=int(time.time()) - 5)
+a, _ = run(["-p", "x", "--effort", "xhigh", "--session-id", SID], stdin=n + "\n")
+check("6 an expired grant grants nothing", "--effort high" in a)
+grant(mode=0o666)
+a, _ = run(["-p", "x", "--effort", "xhigh", "--session-id", SID], stdin=n + "\n")
+check("6 a world-writable grant file grants nothing", "--effort high" in a)
+grant(); os.chmod(grants, 0o777)
+a, _ = run(["-p", "x", "--effort", "xhigh", "--session-id", SID], stdin=n + "\n")
+check("6 a grant in a writable folder grants nothing (anyone could have put it there)", "--effort high" in a)
+os.chmod(grants, 0o711)
+a, _ = run(["-p", "x", "--effort", "xhigh", "--session-id", SID], stdin=n + "\n", w=wrapper("root"))
+check("6 a grant not owned by the runner's user grants nothing", "--effort high" in a)
+other = os.path.join(wdir, "forged"); open(other, "w").write(open(os.path.join(grants, SID)).read())
+LINK = "1234abcd-0000-4000-8000-00000000f00d"; os.symlink(other, os.path.join(grants, LINK))
+a, _ = run(["-p", "x", "--effort", "xhigh", "--session-id", LINK], stdin=n + "\n")
+check("6 a symlinked grant grants nothing", "--effort high" in a)
+a, _ = run(["-p", "x", "--effort", "high", "--session-id", SID], stdin=n + "\n")
+check("6 a high call stays high", "--effort high" in a)
+a, _ = run(["-p", "/usage"])
+check("6 calls without --effort pass unchanged", a == "-p /usage")
+# runner side: nothing an agent can set in the environment changes the decision
+os.environ.update(BQ_EFFORT="xhigh", BARK_EFFORT_GRANT="xhigh", CLAUDE_CODE_EFFORT="xhigh")
+check("6 runner: environment does not raise a plain item", bq.run_effort("plain-docs", OPUS) == (None, ""))
+check("6 runner: effective effort of an ungranted xhigh run is high", bq.effective_effort(dict(OPUS, effort="xhigh", effort_grant=None)) == "high")
+for k in ("BQ_EFFORT", "BARK_EFFORT_GRANT", "CLAUDE_CODE_EFFORT"): os.environ.pop(k)
+check("6 runner: claude agents get the nonce on stdin, not in argv", "stdin_text=nonce" in open(os.path.join(ROOT, "bqueue.py")).read())
+
+# ---- (7) Fable mode, /usage parsing, tick, CLI ----
+bq.pace_save({"fable_mode": "priority"})
+check("7 Fable mode comes from state while pacing", bq.fable_pace_mode() == "priority")
+bq.SETTINGS["fable_pace"] = {"mode": "all", "_by": "pace"}
+check("7 the stale settings value hooks/pace.py left is ignored", bq.fable_pace_mode() == "priority")
+bq.SETTINGS["fable_pace"] = {"mode": "all"}
+check("7 T3's hand-written fable_pace wins", bq.fable_pace_mode() == "all")
+bq.SETTINGS.pop("fable_pace")
+check("7 M11 reserve: 90% with 100 h left -> priority", bq.fable_mode(usage(10, 100, fable=90, fable_reset_h=100), NOW)[0] == "priority")
+check("7 M11 behind the line -> all", bq.fable_mode(usage(10, 100, fable=30, fable_reset_h=100), NOW)[0] == "all")
+check("7 M11 ahead of the line by more than 5 -> priority", bq.fable_mode(usage(10, 100, fable=50, fable_reset_h=100), NOW)[0] == "priority")
+check("7 M11 reserve released in the last day", bq.fable_mode(usage(10, 100, fable=90, fable_reset_h=20), NOW)[0] == "all")
+fresh(5, [(4, 17)]); r = step(usage(20, 100, fable=90, fable_reset_h=100))
+check("7 pace step stores the Fable mode", bq.pace_state().get("fable_mode") == "priority" and bq.fable_pace_mode() == "priority")
+out = ("Current session: 41% used · resets 6pm (Europe/Stockholm)\nCurrent week (all models): 37% used · resets Dec 17, 7am (Europe/Stockholm)\n"
+       "Current week (Fable): 52% used · resets Dec 17, 7am (Europe/Stockholm)\n")
+u = bq.parse_usage(out, NOW)
+exp = bq.datetime.datetime(bq.datetime.datetime.fromtimestamp(NOW).year + (1 if bq.datetime.datetime.fromtimestamp(NOW).month < 6 else 0), 12, 17, 7, 0,
+                           tzinfo=bq.ZoneInfo("Europe/Stockholm")).timestamp()
+check("7 /usage parsed: week, 5-hour window, Fable, reset", u and u["week"] == 37 and u["session"] == 41 and u["fable"] == 52 and u["reset"] == exp == u["fable_reset"])
+check("7 /usage without the weekly line -> None", bq.parse_usage("Not logged in", NOW) is None)
+before = json.dumps(bq.pace_state(), sort_keys=True)
+r = step(None)
+check("7 unreadable /usage: no change", r["why"] == "unreadable" and json.dumps(bq.pace_state(), sort_keys=True) == before)
+r = step(usage(20, 100), dry=True)
+check("7 dry step writes nothing", json.dumps(bq.pace_state(), sort_keys=True) == before and r["why"].startswith("pace: "))
+check("7 no pacing step in a dry run or outside the runner", bq.pace_tick() is False)
+_real = (bq.DRY, bq._IS_RUNNER[0], bq.read_usage, bq.sweep_effort_grants)
+calls = []
+bq.DRY, bq._IS_RUNNER[0] = False, True
+bq.read_usage = lambda now=None: (calls.append(1), usage(20, 100))[1]
+bq.sweep_effort_grants = lambda now=None: 0
+bq._pace.update(thread=None, last=0.0); fresh(5, [(4, 17)], last_tick=NOW - 31 * 60)
+check("7 pace_tick starts a step 30 min after the last one", bq.pace_tick(NOW))
+bq._pace["thread"].join(10)
+check("7 the step ran in the background", calls == [1] and bq.pace_state().get("last_tick", 0) > NOW - 5)
+check("7 the next tick inside 30 min does nothing", bq.pace_tick(NOW + 60) is False and calls == [1])
+bq._pace.update(thread=None, last=0.0); fresh(5, last_tick=NOW - 10 * 60)
+check("7 after a restart the rhythm continues from state", bq.pace_tick(NOW) is False and calls == [1])
+settings(pace={"enabled": False}); bq._pace.update(thread=None, last=0.0)
+check("7 pacing off: no step", bq.pace_tick(NOW + 7200) is False and calls == [1])
+bq.DRY, bq._IS_RUNNER[0], bq.read_usage, bq.sweep_effort_grants = _real
+settings()
+p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "bqueue.py"), "pace", "--help"], capture_output=True, text=True, env=dict(os.environ, BQ_HOME=home))
+check("7 bqueue pace --dry / --step in the CLI", p.returncode == 0 and "--dry" in p.stdout and "--step" in p.stdout)
+p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "bqueue.py"), "pace"], capture_output=True, text=True, env=dict(os.environ, BQ_HOME=home))
+check("7 bqueue pace prints the bounds and lanes", p.returncode == 0 and "pace settings:" in p.stdout and "lanes now:" in p.stdout)
+repo_settings = json.load(open(os.path.join(ROOT, "settings.json")))
+check("7 the tracked settings.json keeps only the bounds and the switch", isinstance(repo_settings.get("pace"), dict)
+      and repo_settings["pace"].get("enabled") is True and repo_settings["pace"].get("min_slots") == 3 and repo_settings["pace"].get("max_slots") == 10
+      and "lanes" not in repo_settings["pace"])
+
+shutil.rmtree(home, ignore_errors=True); shutil.rmtree(wdir, ignore_errors=True)
+if fails:
+    print("FAIL:", *fails, sep="\n  "); sys.exit(1)
+print("test_usage_pacing: all probes pass")
