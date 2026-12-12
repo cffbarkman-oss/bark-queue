@@ -10,8 +10,9 @@ A scratch BQ_HOME (dry run). Probes:
  (4) priority order: fable_rank (P4 re-review 0, Fable money / fable_paths row 1, rest 2) and the real loop starting the
      fable_only row first in priority mode, file order in `all`; a dry run_agent keeps Fable for a fable_paths row and moves a
      plain Fable row to Opus; the sort makes no gh call (PR files from the cache only, not cached ranks 1), also in one real loop;
- (5) lane step: the burn is judged per running Claude agent (agents still running after a cut do not cut again), the running
-     count is a time-weighted average, no second cut inside one median item duration (costs/all.tsv, default 60 min), the
+ (5) lane step: the burn is judged per Claude-pool item holding a lane (items still running after a cut do not cut again;
+     lanes held while fewer agent calls run still raise behind the line; a Claude reviewer on an OpenCode or Haiku item does
+     not count), the lanes-held count is a time-weighted average, no second cut inside one median item duration (costs/all.tsv, default 60 min), the
      median itself, and the floor (pace.min_slots / pace_min_slots) and the 3-lane step."""
 import os, tempfile, importlib.util, json, shutil, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -41,7 +42,7 @@ def usage(week, reset_h, session=10, fable=None, fable_reset_h=None):
     return {"week": week, "session": session, "reset": NOW + reset_h * 3600,
             "fable": fable, "fable_reset": NOW + fable_reset_h * 3600 if fable_reset_h is not None else None}
 def fresh(lanes=None, samples=(), **extra):
-    """state/usage-pace.json; samples as (hours ago, week %) or (hours ago, week %, running agents)."""
+    """state/usage-pace.json; samples as (hours ago, week %) or (hours ago, week %, Claude lanes held)."""
     st = {"samples": [[NOW - s[0] * 3600, s[1], 10] + ([s[2]] if len(s) > 2 else []) for s in samples]}
     if lanes is not None: st["lanes"] = lanes
     st.update(extra); bq.pace_save(st)
@@ -244,13 +245,13 @@ check("5 the median is kept inside the bounds (at most 360)", bq.median_item_min
 ledger([30, 120, 150], scratch, age_days=30)
 check("5 rows older than 14 days do not count", bq.median_item_minutes(scratch, NOW) == 60)
 
-# per running agent. need = 80 / 100 h = 0.8 %/h; burn 1.25 %/h over 4 h (err 0.25): too fast
+# per Claude lane held. need = 80 / 100 h = 0.8 %/h; burn 1.25 %/h over 4 h (err 0.25): too fast
 fresh(6, [(4, 15, 9), (2, 17.5, 9)]); r = step(usage(20, 100), agents=9)
-check("5 per agent: 9 agents still running on 6 lanes after a cut -> no over-cut (6 stays 6)", r["lanes"] == 6 and "over 9.0 running agents" in r["why"])
+check("5 per lane held: 9 items still running on 6 lanes after a cut -> no over-cut (6 stays 6)", r["lanes"] == 6 and "over 9.0 Claude lanes held" in r["why"])
 fresh(6, [(4, 15), (2, 17.5)]); r = step(usage(20, 100))
 check("5 without an agent count: per lane as before (6 -> 4)", r["lanes"] == 4)
 fresh(8, [(4, 15, 4), (2, 17.5, 4)]); r = step(usage(20, 100), agents=4)
-check("5 per agent: 4 agents on 8 lanes -> target 3, at most 3 lanes per step (8 -> 5)", r["lanes"] == 5)
+check("5 per lane held: 4 items on 8 lanes -> target 3, at most 3 lanes per step (8 -> 5)", r["lanes"] == 5)
 check("5 a cut records last_cut", abs(float(bq.pace_state().get("last_cut", 0)) - NOW) < 1)
 settings(pace_min_slots=6)
 fresh(8, [(4, 15, 4), (2, 17.5, 4)]); r = step(usage(20, 100), agents=4)
@@ -282,13 +283,29 @@ r = cut_case(90)
 check("5 default wait 60 min: 90 min after a cut the next cut can happen", r["lanes"] < 8)
 fresh(4, [(5, 15, 4)], last_cut=NOW - 600); r = step(usage(20, 50), agents=4)
 check("5 the wait holds cuts only: a raise right after a cut still happens", r["lanes"] > 4)
-# the running count is a time-weighted average of what the loop saw since the last step
+# the count is a time-weighted average of what the loop saw since the last step
 bq._pace["acc"] = None
+check("5 lanes held: nothing noted yet -> no count (the step judges per lane)", bq.pace_take_agents(NOW) is None)
 bq.pace_note_agents(2, NOW); bq.pace_note_agents(4, NOW + 600)
-bq.CLAUDE_RUNNING["n"] = 4
-check("5 running agents: time-weighted average (2 for 10 min, 4 for 10 min -> 3)", abs(bq.pace_take_agents(NOW + 1200) - 3.0) < 1e-6)
-check("5 running agents: the average restarts after each step", abs(bq.pace_take_agents(NOW + 1800) - 4.0) < 1e-6)
-bq.CLAUDE_RUNNING["n"] = 0
+check("5 lanes held: time-weighted average (2 for 10 min, 4 for 10 min -> 3)", abs(bq.pace_take_agents(NOW + 1200) - 3.0) < 1e-6)
+check("5 lanes held: the average restarts after each step (last count kept)", abs(bq.pace_take_agents(NOW + 1800) - 4.0) < 1e-6)
+bq._pace["acc"] = None
+# review round 2: the count is the items holding a Claude lane (the lane cap's count), not the agent calls in progress.
+# 6 Claude items hold lanes (Opus and Fable; whether an agent call runs right now does not matter), one OpenCode money item
+# with an extra Opus reviewer and one Haiku item hold no Claude lane; a finished thread is not in workers
+held_rows = {f"c{i}": row(f"c{i}", "fable" if i % 2 else "opus", "x") for i in range(6)}
+held_rows.update(oc=row("oc", "hard", "packages/core/src/"), hk=row("hk", "haiku", "x"))
+check("5 lanes held: 6 Claude items counted, OpenCode (with its Opus reviewer) and Haiku items not",
+      bq.claude_lanes_held(dict.fromkeys(held_rows), held_rows) == 6)
+check("5 lanes held: an item no longer in running is not counted", bq.claude_lanes_held(dict.fromkeys(list(held_rows) + ["gone"]), held_rows) == 6)
+# behind the line (need 1.6 %/h, burn 1.0 over 5 h), 6 lanes held: raise to 9, however few agent calls run at the step
+bq.pace_note_agents(bq.claude_lanes_held(dict.fromkeys(held_rows), held_rows), NOW - 5 * 3600)
+fresh(6, [(5, 15, 6)]); r = step(usage(20, 50), agents=bq.pace_take_agents(NOW))
+check("5 lanes held but few agent calls, behind the line: still raises (6 -> 9)", r["lanes"] == 9 and "over 6.0 Claude lanes held" in r["why"])
+bq._pace["acc"] = None
+# ahead of the line (need 0.8, burn 1.25 over 4 h), 6 lanes held and 6 lanes: 6 x 0.8 / 1.25 = 3.84 -> 4 (as per lane)
+fresh(6, [(4, 15, 6), (2, 17.5, 6)]); r = step(usage(20, 100), agents=6)
+check("5 lanes held = lanes, ahead of the line: the same cut as per lane (6 -> 4)", r["lanes"] == 4)
 
 if fails:
     print("FAIL:"); [print("  " + f) for f in fails]; raise SystemExit(1)

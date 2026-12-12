@@ -355,8 +355,6 @@ def phase_text(tag, eff):
     return f"{phase_label(tag)} on {eff.get('model')} ({effective_effort(eff)}, {eff_pool(eff)} pool)" + \
            ({"fable": ", Fable-limit fallback", "fable-pace": ", Fable paced (M11)"}.get(eff.get("fallback"), ""))
 LAST_EFF = {}  # item id -> the runner entry its last agent call actually used (differs from the item's model during the Fable fallback)
-CLAUDE_RUNNING = {"n": 0}   # queue-38 (rf7-007): Claude-pool agent calls running right now; the pacer judges the burn per running agent
-def claude_running(): return CLAUDE_RUNNING["n"]
 RESUME_PROMPT = ("You were interrupted before you finished (a usage limit or a runner restart). Your instructions have not changed. "
                  "Run `git status` and `git diff` to see what is already in the worktree, then continue the task from where you stopped "
                  "and finish it. End with the same final line the original instructions ask for.")
@@ -424,13 +422,7 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
                     json.dump({"cmd": cmd, "env": env_extra, "cwd": wt, "effort_grant": " ".join(open(grant).read().split()[:3]) if grant else None}, f)
                 rc = dry_agent(id, role, json_out, attempt)
             elif runner["runner"] == "claude":
-                counted = eff_pool(eff) == "claude"   # Opus/Fable lanes, the ones the pacer moves (Haiku has its own pool)
-                if counted:
-                    with LOCK: CLAUDE_RUNNING["n"] += 1
-                try: rc = run_cmd(cmd, wt, json_out, use_token=True, id=id, stdin_text=nonce + "\n" if nonce else None)
-                finally:
-                    if counted:
-                        with LOCK: CLAUDE_RUNNING["n"] = max(0, CLAUDE_RUNNING["n"] - 1)
+                rc = run_cmd(cmd, wt, json_out, use_token=True, id=id, stdin_text=nonce + "\n" if nonce else None)
             else:
                 rc = run_cmd(cmd, wt, json_out, env_extra=env_extra, id=id)
         finally: drop_effort_grant(grant)   # the grant lives exactly as long as this agent call

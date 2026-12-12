@@ -14,9 +14,9 @@ disabled). This item does not change it. The files that replace this row's areas
 | Change | File |
 | --- | --- |
 | Hysteresis, `fable_reserve_item`, `fable_rank`, the reset read by `fable_pace_mode` | `bqlib/models.py` |
-| The pacing step: Fable bookkeeping, burn per running agent, cut wait, `median_item_minutes`, agent sampling | `bqlib/scheduler.py` |
-| The running Claude agent counter; run_agent keeps Fable for `fable_paths` rows too | `bqlib/agents.py` |
-| Fable-first order in the loop; the STATUS.md warning line | `bqlib/status.py` |
+| The pacing step: Fable bookkeeping, burn per Claude lane held, cut wait, `median_item_minutes`, `claude_lanes_held` | `bqlib/scheduler.py` |
+| run_agent keeps Fable for `fable_paths` rows too | `bqlib/agents.py` |
+| Fable-first order in the loop; the STATUS.md warning line; the loop passes the lanes-held count to `pace_tick` | `bqlib/status.py` |
 | Constants (`FABLE_LEAVE`, `FABLE_WARN_EVERY`, `PACE_CUT_WAIT_*`) | `bqlib/settings.py` |
 
 ## What changes
@@ -53,13 +53,17 @@ disabled). This item does not change it. The files that replace this row's areas
 
 **Lane step (rf7-007)**
 
-- The runner counts the Claude-pool agent calls that are running (Opus and Fable; Haiku has its own pool and is not
-  counted). Every loop adds that count to a time-weighted average.
-- Each step stores the average in its sample (a 4th field). The burn is judged per running agent:
-  `lanes = needed rate x average running agents / burn`. Agents that still run after a cut therefore no longer make the next
+- Every loop counts the Claude-pool items holding a lane (`claude_lanes_held`: the same count the loop checks against
+  `claude_slots`, Opus and Fable items only) and adds it to a time-weighted average. The count goes above the cap right
+  after a cut, while items started before it still run.
+- It counts items, not agent calls. An item holds its lane for its whole run, also between calls (a non-Claude second
+  review, a usage-limit pause, push and gates). A Claude reviewer on an OpenCode or Haiku item holds no Claude lane and is
+  not counted. (Review round 2: the first version counted agent calls in progress, which stopped raises behind the line.)
+- Each step stores the average in its sample (a 4th field). The burn is judged per lane held:
+  `lanes = needed rate x average lanes held / burn`. Items that still run after a cut therefore no longer make the next
   step cut again.
 - Samples without the count (older state, `bqueue pace --step` from the CLI) are judged per lane, as before.
-- When the burn is behind the line, the step never cuts, even if idle lanes put the per-agent target lower. When it is ahead,
+- When the burn is behind the line, the step never cuts, even if idle lanes put the per-lane-held target lower. When it is ahead,
   the step never raises.
 - **Cut wait:** after a cut, no further cut until one median item duration has passed. The median comes from
   `costs/all.tsv`: per item, the time from its first to its last cost row in the last 14 days.
@@ -86,5 +90,5 @@ disabled). This item does not change it. The files that replace this row's areas
 
 ## After the merge
 
-No settings change is needed. Restart the runner. Samples written before the upgrade have no agent count, so the steps judge
-per lane until at least half of the burn window has samples with a count. After that they judge per agent.
+No settings change is needed. Restart the runner. Samples written before the upgrade have no lanes-held count, so the steps judge
+per lane until at least half of the burn window has samples with a count. After that they judge per lane held.

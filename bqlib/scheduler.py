@@ -11,8 +11,8 @@ from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
 from bqlib.github import AGENT_ROOT, agent_repo_path, git, in_agent_root, last_open_prs, sh
 from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
     plan_counts, plan_total)
-from bqlib.models import fable_mode, fable_wait, opencode_ready, resolve_model
-from bqlib.agents import CLAUDE, claude_running, sweep_effort_grants
+from bqlib.models import fable_mode, fable_wait, item_provider, opencode_ready, resolve_model
+from bqlib.agents import CLAUDE, sweep_effort_grants
 
 _USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
 def usage_reset(text, now=None):
@@ -103,8 +103,9 @@ def pace_apply(u, now=None, dry=False, agents=None):
     """One pacing step on a /usage reading `u` (parse_usage). Updates state/usage-pace.json and returns it, with `why` and `changed`
     (dry=True: decides and returns, writes and logs nothing; `bqueue pace --dry`).
     The lane rule, the rounding error band and the last-day boost are those of hooks/pace.py (logs/pace.log keeps the line).
-    queue-38 (rf7-007): `agents` is the average number of Claude-pool agents that ran since the last step (pace_tick). The burn
-    is judged per running agent, so agents that still run after a cut do not make the next step cut again; samples without the
+    queue-38 (rf7-007): `agents` is the average number of Claude-pool items that held a lane since the last step (pace_tick,
+    claude_lanes_held): the same count as the lane cap, and above it right after a cut while the items started before it still
+    run. The burn is judged per item holding a lane, so those items do not make the next step cut again; samples without the
     count (older state, or no count given) judge it per lane as before. After a cut, no further cut until one median item
     duration (median_item_minutes) has passed. Floor (pace.min_slots / pace_min_slots), 3-lane step and 5-hour guard unchanged."""
     now = now or time.time(); c = pace_cfg()
@@ -135,7 +136,7 @@ def pace_apply(u, now=None, dry=False, agents=None):
         old = [x for x in samples if x[0] >= last and now - x[0] >= 3600]
         span_h = (now - old[0][0]) / 3600 if old else None
         rate = (u["week"] - old[0][1]) / span_h if old else None
-        # queue-38: Claude agents that really ran over the window, time-weighted (a sample's count covers the gap before it)
+        # queue-38: Claude-pool items that really held a lane over the window, time-weighted (a sample's count covers the gap before it)
         run_avg = None
         if old:
             seg = [(b[0] - a[0], b[3]) for a, b in zip(samples, samples[1:]) if a[0] >= old[0][0] and len(b) > 3 and b[3] is not None]
@@ -150,13 +151,13 @@ def pace_apply(u, now=None, dry=False, agents=None):
         session = u.get("session") or 0
         why = f"week {u['week']}%, 5h {u.get('session')}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + \
               (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)") + \
-              (f" over {run_avg:.1f} running agents" if run_avg is not None else "") + (" (new week: samples cleared)" if new_week else "") + \
+              (f" over {run_avg:.1f} Claude lanes held" if run_avg is not None else "") + (" (new week: samples cleared)" if new_week else "") + \
               (f"; T3 boost claude_slots: lanes set to {slots}" if seeded else "")
         if too_fast or too_slow:
-            # lanes = needed rate / burn per running agent; without a count, per lane as before (lanes x needed / burn)
+            # lanes = needed rate / burn per item holding a lane; without a count, per lane as before (lanes x needed / burn)
             per = max(run_avg, 1.0) if run_avg is not None else slots
             target = round(per * need / max(rate, 0.25))
-            # per agent, idle lanes can put the target on the wrong side: behind the line never cuts, ahead of it never raises
+            # per item held, idle lanes can put the target on the wrong side: behind the line never cuts, ahead of it never raises
             target = max(target, slots) if too_slow else min(target, slots)
             if target < slots: target = max(c["min_slots"], target, slots - PACE_STEP)
             else: target = min(c["max_slots"], slots + PACE_STEP, target)
@@ -192,24 +193,32 @@ def pace_apply(u, now=None, dry=False, agents=None):
     pace_log(line)
     return dict(st, why=line, changed=changed)
 _pace = {"thread": None, "last": 0.0, "acc": None, "unreadable_since": None}
+def claude_lanes_held(workers, running):
+    """queue-38 (rf7-007): Claude-pool items holding a lane now, counted as the loop counts pool_used["claude"] against the cap.
+    An item holds its lane for its whole run, also between agent calls (a non-Claude review, a limit pause, push and gates);
+    a Claude reviewer on an OpenCode or Haiku item holds no Claude lane and does not count."""
+    return sum(1 for i in workers if i in running and item_provider(running[i]) == "claude")
 def pace_note_agents(n, now=None):
-    """queue-38: add the running Claude agent count `n` to the time-weighted average since the last step (one call per loop)."""
+    """queue-38: add the Claude lanes-held count `n` to the time-weighted average since the last step (one call per loop)."""
     now = now or time.time(); a = _pace["acc"]
     if a is None: _pace["acc"] = [0.0, 0.0, now, n]; return
     dt = max(0.0, now - a[2]); a[0] += a[3] * dt; a[1] += dt; a[2] = now; a[3] = n
-def pace_take_agents(now=None):
-    """The average running Claude agents since the last step (the current count when no time has passed), and restart it."""
-    now = now or time.time(); pace_note_agents(claude_running(), now); a = _pace["acc"]
+def pace_take_agents(now=None, n=None):
+    """The average Claude lanes held since the last step (the current count when no time has passed), and restart it. `n`: the
+    count now (default: the last one noted). None when nothing was ever noted (the step then judges per lane)."""
+    now = now or time.time()
+    if n is None and _pace["acc"] is None: return None
+    pace_note_agents(_pace["acc"][3] if n is None else n, now); a = _pace["acc"]
     avg = a[0] / a[1] if a[1] > 0 else float(a[3])
     _pace["acc"] = [0.0, 0.0, now, a[3]]
     return avg
-def pace_tick(now=None):
+def pace_tick(now=None, held=None):
     """Called every runner loop: once per pace.minutes, read /usage and take one pacing step in the background (the /usage call can
     take up to 2 minutes). Only the runner process, never a dry run. True when a step started.
-    queue-38: every call also samples the running Claude agent count for the step's per-agent burn."""
+    queue-38: `held` (claude_lanes_held, from the loop) is sampled on every call for the step's burn per lane held."""
     now = now or time.time(); c = pace_cfg()
     if DRY or not c["enabled"] or not _IS_RUNNER[0]: return False
-    pace_note_agents(claude_running(), now)
+    if held is not None: pace_note_agents(held, now)
     if (_pace["thread"] and _pace["thread"].is_alive()): return False
     if not _pace["last"]:   # after a restart, keep the 30-minute rhythm from the last step in state
         try: _pace["last"] = float(pace_state().get("last_tick") or 0)

@@ -12,7 +12,7 @@ from bqlib.overlap import blocker_first, blocker_label, fan_ctx, fan_in, fan_in_
 from bqlib.models import fable_pace_mode, fable_rank, item_provider, opencode_usage_note, resolve_model, setstatus, sync_merge_label
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
 from bqlib.scheduler import (STALL_STATE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
-    host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, plan_status_tick,
+    host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
     prune_worktrees, requeue_interrupted, unknown_repo_reasons, write_heartbeat)
 
 def pace_status_note():
@@ -228,7 +228,7 @@ def _loop_once(workers, running):
         except Exception as e: log(f"trunk baseline start failed: {str(e)[:150]}")
         try: main_red_tick()   # queue-30 (t248): MAIN-RED log line per hour and its report once per failing main commit
         except Exception as e: log(f"main-red check failed: {str(e)[:150]}")
-        try: pace_tick()   # queue-21: usage pacing every pace.minutes, in the background
+        try: pace_tick(held=claude_lanes_held(workers, running))   # queue-21: usage pacing every pace.minutes, in the background
         except Exception as e: log(f"pace step start failed: {str(e)[:150]}")
         pending = [it for it in items if status(it["id"]) is None]
         if not pending and not workers:
