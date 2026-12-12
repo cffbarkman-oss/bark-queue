@@ -84,7 +84,7 @@ _real = {k: getattr(bq, k) for k in ("sh", "parse_tsv", "money_item", "pr_change
 bq.parse_tsv = lambda f: list(ITEMS)
 bq.money_item = lambda id, areas=None, head=None: MONEY[0]
 bq.pr_changed_files = lambda id, head=None: []
-bq.ci_unexpected_failures = lambda id, url, head: CI[0]
+bq.ci_unexpected_failures = lambda id, url, head, labels=None: CI[0]
 bq.m10_seat_on = lambda: False
 bq.ci_main_yml = lambda repo: YML["ci"]
 bq.DRY = False
@@ -176,7 +176,7 @@ check("2 trunk: a head out of draft already: no gh pr ready, its full run counts
       and not any(c[1:3] == ["pr", "ready"] for c in gh.calls) and bq.sget("p2d", "ci-full-at") == "any")
 gh2 = runs_on(FakeGH(labels=gh.labels, draft=False, checks=FULL_PASS), (run(104, -3600), FULL_JOBS)); w = sync("p2d", gh2)
 check("2 trunk: ... and goes ready-to-merge at 8/8", w == "ready-to-merge")
-bq.ci_unexpected_failures = lambda id, url, head: CI[0]
+bq.ci_unexpected_failures = lambda id, url, head, labels=None: CI[0]
 fresh("p2b", reviewed=H2); bq.sset("p2b", "owner-approved", "owner 2026-12-12 t999: merge")
 gh = FakeGH(); w = sync("p2b", gh)
 check("2 trunk: owner approval without a clean review on the head: no request", w == "in-progress" and bq.sget("p2b", "ci-full-sha") is None and gh.draft)
@@ -348,7 +348,7 @@ gh = FakeGH(checks=twin(6)); gh.run_heads = {"6": H2}; bq.sh = gh
 bq.ci_unexpected_failures("p6", URL, H1)
 check("3 never for a superseded head", not any(c[1:3] == ["run", "rerun"] for c in gh.calls) and "superseded" in (bq.sget("p6", "ci-rerun-6") or ""))
 check("3 the run head is read with gh run view, not gh api", any(c[1:3] == ["run", "view"] for c in gh.calls) and not any(c[1] == "api" and "/runs/6" in " ".join(c) for c in gh.calls))
-bq.sh = _real["sh"]; bq.ci_unexpected_failures = lambda id, url, head: CI[0]
+bq.sh = _real["sh"]; bq.ci_unexpected_failures = lambda id, url, head, labels=None: CI[0]
 
 # ---- (4a) a fix round batches every finding of every reviewer ----
 bq.DRY = True
@@ -503,6 +503,70 @@ check("6 queued runs are not viewed", not any(c[1:4] == ["run", "view", "3"] for
 p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "bqueue.py"), "ci-load", "--help"], capture_output=True, text=True, env=dict(os.environ, BQ_HOME=home))
 check("6 bqueue ci-load --hours --write in the CLI", p.returncode == 0 and "--hours" in p.stdout and "--write" in p.stdout)
 
+# ---- (t265) queue-30c: full-ci at PR creation (plan A, money / protected / gate areas) and superseded cancels ----
+def create_cmd(areas, repo="BLOOM"):
+    calls = []
+    def fsh(cmd, cwd=None, env=None, timeout=300, input=None):
+        calls.append([str(c) for c in cmd]); return R(0, "https://github.com/o/BLOOM/pull/9\n")
+    row = it("fc1", areas, repo); row["title"] = "t"; os.makedirs(bq.P("state", "fc1"), exist_ok=True)
+    bq.sh = fsh
+    try: bq.open_pr(row, "/nonexistent", "queue/fc1", "main", "opus")
+    finally: bq.sh = _real["sh"]
+    return calls[0]
+def labelled(c): return "--label" in c and c[c.index("--label") + 1] == "full-ci"
+YML["ci"] = PLANA_YML
+check("t265 plan A: a money area is created with full-ci", labelled(create_cmd("packages/execution/src/a.ts")) and "--draft" in create_cmd("packages/execution/src/a.ts"))
+check("t265 plan A: a workflow area is created with full-ci", labelled(create_cmd("docs/ci.md,.github/workflows/ci.yml")))
+check("t265 plan A: a gate script area is created with full-ci", labelled(create_cmd("scripts/check-commit-scope.mjs")))
+check("t265 plan A: the protected register is created with full-ci", labelled(create_cmd("docs/audit/protected-changes.md")))
+check("t265 plan A: a docs-only item is created without it (queue-30 asks after the light run)", not labelled(create_cmd("docs/recon/x.md")))
+check("t265 plan A: another repo gets no label", not labelled(create_cmd(".github/workflows/ci.yml", repo="r")))
+bq.SETTINGS["full_ci_at_creation"] = False
+check("t265 settings.full_ci_at_creation=false: no label", not labelled(create_cmd("packages/execution/src/a.ts")))
+bq.SETTINGS.pop("full_ci_at_creation")
+YML["ci"] = TRUNK_YML
+check("t265 trunk mode: no label at creation", not labelled(create_cmd("packages/execution/src/a.ts")))
+YML["ci"] = ""
+check("t265 manual mode: no label at creation", not labelled(create_cmd("packages/execution/src/a.ts")))
+YML["ci"] = PLANA_YML
+def ck2(n, b, run, wf="CI"): return {"name": n, "bucket": b, "workflow": wf, "link": f"https://github.com/o/BLOOM/actions/runs/{run}/job/1", "state": ""}
+def jobs_state(checks): bq.sh = FakeGH(checks=checks); r = bq.ci_jobs_state(URL, bq.CI_LIGHT_JOBS); bq.sh = _real["sh"]; return r
+both = lambda a, b: [ck2("build (22)", a, 1), ck2("gates (22)", a, 1), ck2("build (22)", b, 2), ck2("gates (22)", b, 2)]
+check("t265 ci_jobs_state: a cancel replaced by a passing run is pass", jobs_state(both("cancel", "pass")) == "pass")
+check("t265 ci_jobs_state: a cancel with a pending replacement is pending", jobs_state(both("cancel", "pending")) == "pending")
+check("t265 ci_jobs_state: a cancel whose replacement failed is the failure", jobs_state(both("cancel", "fail")) == ["build (22)", "gates (22)"])
+check("t265 ci_jobs_state: a lone cancel is a failure", jobs_state([ck2("build (22)", "pass", 2), ck2("gates (22)", "cancel", 1)]) == ["gates (22)"])
+check("t265 ci_jobs_state: a cancel of another workflow does not stand in", jobs_state([ck2("build (22)", "pass", 2), ck2("gates (22)", "cancel", 1), ck2("gates (22)", "pass", 2, wf="Other")]) == ["gates (22)"])
+
+check("t265 ci_jobs_state: an OLDER pass does not hide a newer cancel", jobs_state([ck2("build (22)", "cancel", 9), ck2("build (22)", "pass", 1), ck2("gates (22)", "pass", 9)]) == ["build (22)"])
+check("t265 ci_jobs_state: a skipped twin does not hide a cancel", jobs_state([ck2("build (22)", "cancel", 1), ck2("build (22)", "skipping", 9), ck2("gates (22)", "pass", 9)]) == ["build (22)"])
+# create fails with the label: retried once without it; a failing mode read never stops the PR
+def create_retry(areas, fail_label=True):
+    calls = []
+    def fsh(cmd, cwd=None, env=None, timeout=300, input=None):
+        calls.append([str(c) for c in cmd])
+        if fail_label and "--label" in cmd: return R(1, "", "could not add label: 'full-ci' not found")
+        return R(0, "https://github.com/o/BLOOM/pull/9\n")
+    row = it("fc1", areas); row["title"] = "t"; bq.sh = fsh
+    try: url = bq.open_pr(row, "/nonexistent", "queue/fc1", "main", "opus")
+    finally: bq.sh = _real["sh"]
+    return url, calls
+url, calls = create_retry("packages/execution/src/a.ts")
+check("t265 a create that fails with the label is retried once without it", url == "https://github.com/o/BLOOM/pull/9" and len(calls) == 2 and labelled(calls[0]) and not labelled(calls[1]))
+_wf = bq.wants_full_ci
+def _boom(it): raise RuntimeError("ci.yml unreadable")
+bq.wants_full_ci = _boom
+try: url, calls = create_retry("packages/execution/src/a.ts", fail_label=False)
+finally: bq.wants_full_ci = _wf
+check("t265 a failing full-ci decision opens the PR without the label", url == "https://github.com/o/BLOOM/pull/9" and len(calls) == 1 and not labelled(calls[0]))
+# L1: the cancelled light run behind a newer full run is not the run to read
+bq.sset("fc1", "ci-full-at", "any"); bq.sset("fc1", "pr", URL)
+gh = runs_on(FakeGH(), (run(2, 20, status="queued", concl=""), []), (run(1, 10, concl="cancelled"), [job(n, concl="cancelled") for n in bq.CI_FULL_JOBS]))
+bq.sh = gh; st = bq.ci_full_run_state("fc1", URL, H1); bq.sh = _real["sh"]
+check("t265 the newer full run still queued: pending, not the cancelled light run's failures", st == "pending")
+gh = runs_on(FakeGH(), (run(1, 10, concl="cancelled"), [job(n, concl="cancelled") for n in bq.CI_FULL_JOBS]))
+bq.sh = gh; st = bq.ci_full_run_state("fc1", URL, H1); bq.sh = _real["sh"]
+check("t265 a lone cancelled run is still read (the newest run counts)", isinstance(st, list) and len(st) == 8)
 shutil.rmtree(home, ignore_errors=True); shutil.rmtree(tmp, ignore_errors=True); shutil.rmtree(fakebin, ignore_errors=True)
 if fails:
     print("FAIL:", *fails, sep="\n  "); sys.exit(1)

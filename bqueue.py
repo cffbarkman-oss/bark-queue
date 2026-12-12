@@ -1570,6 +1570,17 @@ def push(it, wt, branch):
     sset(id, "run-base", sget(id, "pushed-sha"))   # queue-09: the next session of this run continues from this push
     return True
 _prn = [900]
+def wants_full_ci(it):
+    """t265 (queue-30c, plan A, BLOOM #144): a BLOOM PR whose declared areas are money code or a gate / protected path (the same
+    test as full_ci_item, from the areas only: no PR exists yet to list files from) is created with the full-ci label, so the
+    run is already the full 8/8 run and no label is added later, by the runner, over a light run it is waiting for (that cancels
+    it, t239). gh pr create --label still fires opened (light) and then labeled (full) in one group, so the opened run is cancelled
+    seconds later: cancel_superseded keeps that cancel from counting as a failure. Only while main's ci.yml is in plan-a mode (ci_mode) and settings.full_ci_at_creation is not false. The label does
+    not outlive the first head: ci_withdraw_before_push drops it before a fix push, and the usual queue-30 request follows a
+    clean review. Everything else keeps the queue-30 request after the light run."""
+    if not SETTINGS.get("full_ci_at_creation", True) or not ci_policy_repo(it) or ci_mode(it["repo"]) != "plan-a": return False
+    paths = [str(p) for p in list(SETTINGS.get("fable_paths") or []) + list(SETTINGS.get("full_ci_paths", CI_FULL_PATHS))]
+    return bool(p4_money_areas(it.get("areas")) or any_overlap(areas_of(it), paths))
 def open_pr(it, wt, branch, base, model_key):
     id = it["id"]
     body = (f"Draft PR from the Bark queue runner (`bqueue`), item `{id}`.\n\n- Model: {model_key}\n- Areas: {it['areas']}\n- Base: {base}\n"
@@ -1578,8 +1589,15 @@ def open_pr(it, wt, branch, base, model_key):
     if DRY:
         _prn[0] += 1; return f"https://example.invalid/{it['repo']}/pull/{_prn[0]}"
     bf = P("state", id, "pr-body.md"); open(bf, "w").write(body)
-    r = sh(["gh", "pr", "create", "-R", REPOS[it["repo"]]["slug"], "--draft", "--base", base, "--head", branch,
-            "--title", f"queue: {id} - {it['title'][:90]}", "--body-file", bf])
+    cmd = ["gh", "pr", "create", "-R", REPOS[it["repo"]]["slug"], "--draft", "--base", base, "--head", branch,
+           "--title", f"queue: {id} - {it['title'][:90]}", "--body-file", bf]
+    try: full = wants_full_ci(it)
+    except Exception as e: log(f"{id}: full-ci at creation not decided ({type(e).__name__}: {str(e)[:100]}); opening the PR without it"); full = False
+    if full: cmd += ["--label", "full-ci"]   # t265: money, protected and gate areas
+    r = sh(cmd)
+    if full and r.returncode != 0 and "already exists" not in (r.stderr or ""):
+        log(f"{id}: pr create with --label full-ci failed ({r.stderr.strip()[:160]}); retrying without the label (queue-30 adds it after the light run)")
+        r = sh(cmd[:-2])
     if r.returncode != 0:
         # the branch may already have an open PR (an adopted branch such as a fold item on #11/#12): use that PR
         e = sh(["gh", "pr", "list", "-R", REPOS[it["repo"]]["slug"], "--head", branch, "--state", "open", "--json", "url", "-q", ".[0].url"])
@@ -2384,7 +2402,23 @@ def unknown_red_lines(gate, text):
     lines = gate_error_lines(text)
     if not lines: return [f"{gate}: no error lines found in the log to compare with the trunk"]
     return [f"{gate}: new red line not on the trunk: {l[:160]}" for l in lines if l not in known]
-def ci_unexpected_failures(id, url, head):
+def check_run_id(c):
+    m = re.search(r"/actions/runs/(\d+)", c.get("link") or ""); return m.group(1) if m else ""
+def cancel_superseded(c, checks):
+    """t265: a cancelled check that a NEWER run of the same workflow replaced on the same head: another check of the same name
+    and workflow whose run id is higher (GitHub run ids grow with time) and whose result is pass or fail (a full-ci run replacing
+    the light run its label cancelled, or the run of a push that superseded a pending one). Not a twin: an older run, a skipped or
+    pending check, another workflow (rev-bq-pr17 B1: an older pass, or a light run's idle leg, must never hide a newer cancel or a
+    job that hit its time limit). A cancel with no such twin, or with no run id to tell the runs apart, is still a cancel. A
+    pending twin leaves the whole read inconclusive before this is asked (ci_unexpected_failures)."""
+    rid = check_run_id(c)
+    if c.get("bucket") != "cancel" or not rid: return False
+    for o in checks:
+        oid = check_run_id(o)
+        if (o is not c and o.get("name") == c.get("name") and o.get("workflow") == c.get("workflow") and o.get("bucket") in ("pass", "fail")
+                and oid and int(oid) > int(rid)): return True
+    return False
+def ci_unexpected_failures(id, url, head, labels=None):
     """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates) and the gates the
     owner waived for this item (owner_waived_gates).
     [] = CI fine; None = no conclusive result yet (no checks, one pending, a gh error, no head, or the later gates still being verified).
@@ -2396,10 +2430,10 @@ def ci_unexpected_failures(id, url, head):
     plain job failure (state FAILURE) that names it; a job with no gate name, a cancel, a timeout or a runner error is never waived."""
     if not head: return None   # queue-23: no head to read CI on is inconclusive, never green
     waived = owner_waived_gates(id)
-    key = f"ci-{head[:12]}" + waiver_tag(waived) + ci_full_tag(id, head)   # queue-30 t252 M1: a light-run answer never stands for the full run
+    key = f"ci-{head[:12]}" + waiver_tag(waived) + ci_full_tag(id, head) + ("-fci" if labels and "full-ci" in labels else "")   # t265: a label change drops the cached answer; queue-30 t252 M1: a light-run answer never stands for the full run
     cached = sget(id, key)
     if cached is not None: return [x for x in cached.split("|") if x]
-    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link,state"], timeout=60)
+    r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link,state,workflow"], timeout=60)
     if r.returncode not in (0, 8): return None   # 8 = some checks failed or pending; anything else is a gh error
     try: checks = json.loads(r.stdout)
     except Exception: return None
@@ -2422,6 +2456,7 @@ def ci_unexpected_failures(id, url, head):
     bad, masked, transient, jobs = [], [], False, []
     for c in checks:
         if c.get("bucket") == "cancel":
+            if cancel_superseded(c, checks): continue   # t265: replaced by a newer run of the same check on this head
             bad.append(f"{c['name']}: cancelled (re-run it)"); transient = True; continue
         if c.get("bucket") != "fail": continue
         link = c.get("link") or ""
@@ -2857,7 +2892,7 @@ def sync_merge_label(id, want=None):
     if want == "ready-to-merge":
         # queue-23 (owner t183u, 10 Dec 2026; bark-recon #67 was merged on this label while its gates jobs had failed at its head): CI on the
         # current head is read for every item, owner-approved or not. An approval waives review findings or the gates it names, never CI.
-        bad = ci_unexpected_failures(id, url, head)
+        bad = ci_unexpected_failures(id, url, head, have)
         if bad is None: want = "in-progress"
         elif bad:
             want = "needs-attention"
@@ -3029,7 +3064,8 @@ def ci_jobs_state(url, names):
     except Exception: return None
     wf = SETTINGS.get("ci_workflow_name", "CI"); bad, pending = [], False
     for n in names:
-        b = {c.get("bucket") for c in checks if c.get("name") == n and c.get("workflow") in (None, "", wf)}
+        cs = [c for c in checks if c.get("name") == n and c.get("workflow") in (None, "", wf)]
+        b = {c.get("bucket") for c in cs if not cancel_superseded(c, cs)}   # t265: a cancel replaced by a newer run of the same job is not a failure
         if "pending" in b: pending = True
         elif b & {"fail", "cancel"}: bad.append(n)
         elif "pass" not in b: pending = True
@@ -3075,7 +3111,8 @@ def ci_full_run_state(id, url, head, names=None):
     runs = [x for x in runs if x.get("workflowName") == wf and x.get("headSha", head) == head and x.get("conclusion") != "skipped"
             and (since is None or (_ci_ts(x.get("createdAt")) or 0) >= since)]
     runs.sort(key=lambda x: _ci_ts(x.get("createdAt")) or 0, reverse=True)
-    for x in runs[:6]:
+    for k, x in enumerate(runs[:6]):
+        if k and x.get("conclusion") == "cancelled": continue   # t265 L1: the light run a later run replaced (full-ci label at creation) is not the run to read
         v = sh(["gh", "run", "view", str(x.get("databaseId")), "-R", slug, "--json", "jobs,status,conclusion"], timeout=60)
         if v.returncode != 0: return None
         try: jobs = json.loads(v.stdout or "{}").get("jobs") or []
