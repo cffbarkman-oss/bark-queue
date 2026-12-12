@@ -46,6 +46,14 @@
     ]
   },
   "claude_slots": 5,
+  "pace": {
+    "enabled": true,
+    "min_slots": 3,
+    "max_slots": 10,
+    "minutes": 30,
+    "critical_xhigh": true,
+    "_note": "queue-21 (owner 9 Dec late Q5 A): the runner paces the Claude lanes to the weekly reset every 30 min and keeps the lane count in state/usage-pace.json; claude_slots is then only the starting value. enabled=false hands the lanes back to claude_slots (and boost). min_slots=max_slots pins the lanes. settings.pace_min_slots, if present, still raises the floor. critical_xhigh=false stops xhigh for CRITICAL items (boosts still grant it). docs/howto.d/queue-21-usage-pacing.md"
+  },
   "opencode_slots": 4,
   "max_load_per_cpu": 1.0,
   "overlap_ignore_files": {
