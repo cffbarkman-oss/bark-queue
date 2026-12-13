@@ -9,7 +9,7 @@ from bqlib.tsv import kind_of, parse_tsv, sync_md
 from bqlib.github import (CI_FULL_JOBS, _gh_budget, ci_job_really_ran, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
     merge_signal_for, open_prs, pr_info)
 from bqlib.overlap import blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first
-from bqlib.models import fable_pace_mode, fable_rank, item_provider, opencode_usage_note, resolve_model, setstatus, sync_merge_label
+from bqlib.models import fable_pace_mode, fable_rank, item_provider, label_owners, opencode_usage_note, resolve_model, setstatus, sync_merge_label
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
 from bqlib.scheduler import (STALL_STATE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
     host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
@@ -316,15 +316,7 @@ def _loop_once(workers, running):
                 time.sleep(2)
         if time.time() - _resync[0] > SETTINGS.get("label_resync_seconds", 600):
             _resync[0] = time.time()
-            owner_of = {}   # a PR shared by several items (fold-11 then fold-11b on #11): only the latest item labels it (audit 2026-12-09)
-            for it in items:
-                if sget(it["id"], "pr"): owner_of[sget(it["id"], "pr")] = it["id"]
-            for it in items:
-                i = it["id"]; u = sget(i, "pr")
-                if u and owner_of.get(u) == i and u not in _final_prs and status(i) in TERMINAL_OK and kind_of(it) != "research":
-                    try:
-                        if sync_merge_label(i) == "closed": _final_prs.add(u)
-                    except Exception as e: log(f"{i}: label resync failed: {str(e)[:150]}")
+            resync_labels(items)
         try: write_heartbeat(); check_stall(items, ready_free if not reason else [], held_by_host, reason)
         except Exception as e: log(f"stall check failed: {type(e).__name__}: {str(e)[:100]}")
         try: fan_lines = fan_in_status_lines(fan, alerts, items, running, prs_by_repo, fctx)
@@ -334,6 +326,19 @@ def _loop_once(workers, running):
         render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap), fan_lines, plan_line); sync_md()
         return False
 _resync = [0.0]
+def resync_labels(items):
+    """The periodic label resync (settings label_resync_seconds) of the ended rows. A PR shared by several items (fold-11 then
+    fold-11b on #11, audit 2026-12-09): only its label owner syncs it, the row that last worked on it (label_owners, queue-42;
+    before, the later row in file order). Returns the ids synced."""
+    owner_of = label_owners(items); done = []
+    for it in items:
+        i = it["id"]; u = sget(i, "pr")
+        if u and owner_of.get(u) == i and u not in _final_prs and status(i) in TERMINAL_OK and kind_of(it) != "research":
+            done.append(i)
+            try:
+                if sync_merge_label(i) == "closed": _final_prs.add(u)
+            except Exception as e: log(f"{i}: label resync failed: {str(e)[:150]}")
+    return done
 def read_costs(path=None):
     """Rows of costs/all.tsv as dicts (COST_COLS names; a row from before queue-03 has no effort/pool: the pool is read from the
     model then)."""
