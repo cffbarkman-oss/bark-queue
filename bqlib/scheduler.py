@@ -47,17 +47,46 @@ def pace_cwd():
     if foreign: raise RuntimeError(f"{d} holds project settings {foreign}; refusing to run claude there")
     tmp = os.path.join(d, "tmp"); os.makedirs(tmp, mode=0o700, exist_ok=True)
     return d, tmp
+# queue-21b: the /usage call runs on the runner user's own Claude account login (~/.claude), as hooks/pace.py's call does. With a
+# token in the environment (the agents' claude.env, which queue-21 loaded here) this CLI's /usage prints only the session cost
+# summary ("Estimated cost", "Total duration", "Usage: 0 input ..."), never the weekly percent, so every step was unreadable.
+# Only these variable names are dropped from the call's environment; their values are never read or logged.
+USAGE_TOKEN_VARS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+USAGE_CMD_TEXT = "claude --setting-sources user -p /usage (account login, no token)"
+def usage_cmd(): return [CLAUDE, "--setting-sources", "user", "-p", "/usage"]
+def usage_env(tmp, base=None):
+    """The /usage call's environment: the runner's own with TMPDIR set and USAGE_TOKEN_VARS removed (hooks/pace.py's environment)."""
+    e = {k: v for k, v in (os.environ if base is None else base).items() if k not in USAGE_TOKEN_VARS}
+    e["TMPDIR"] = tmp; return e
+def usage_excerpt(out, n=160):
+    """The first n characters of /usage output on one line, for a log line; any long token-like word is replaced by [...]."""
+    t = re.sub(r"\s+", " ", out or "").strip()
+    t = re.sub(r"sk-[A-Za-z0-9_-]+|[A-Za-z0-9_+/=-]{32,}", "[...]", t)
+    return t[:n] + ("..." if len(t) > n else "")
+def usage_unreadable(out, rc=0):
+    """Why parse_usage found no usable reading in `out` (the CLI's stdout + stderr, exit code rc): one line with what was read."""
+    week = re.search(r"Current week \(all models\):[^\n]*", out or "")
+    if not (out or "").strip(): return f"empty output (exit {rc})"
+    if week and not re.search(r"Current week \(all models\):\s*\d+% used", week.group(0)):
+        return f"the weekly line has no 'N% used': '{usage_excerpt(week.group(0))}'"
+    if week: return f"the weekly line has no reset time: '{usage_excerpt(week.group(0))}'"
+    if re.search(r"Estimated cost|Total duration", out):
+        return (f"only the session cost summary (exit {rc}), no 'Current week (all models)' line: '{usage_excerpt(out)}'; the CLI prints "
+                "this when it runs on a token or API key instead of the account login, or when that login has no plan usage")
+    return f"no 'Current week (all models): N% used' line (exit {rc}): '{usage_excerpt(out)}'"
 def read_usage(now=None):
-    """Run `claude --setting-sources user -p /usage` (user settings only, never a project's hooks) in pace_cwd. None on failure."""
+    """Run `claude --setting-sources user -p /usage` (user settings only, never a project's hooks) in pace_cwd, on the account login
+    (usage_env). The reading (parse_usage) when it has the weekly percent and its reset; otherwise {"error": why} (usage_unreadable,
+    or the folder or call failure), which pace_apply logs and treats as unreadable: the lanes stay as they are."""
     try: cwd, tmp = pace_cwd()
-    except Exception as e:
-        pace_log(f"pace: private working folder not usable ({e}); no claude run, no change"); return None
-    cmd = ["bash", "-c", 'set -a; [ -f "$HOME/.config/bark/claude.env" ] && . "$HOME/.config/bark/claude.env"; set +a; exec "$@"', "_",
-           CLAUDE, "--setting-sources", "user", "-p", "/usage"]   # the same token loading as an agent call (run_cmd use_token)
-    try: r = subprocess.run(cmd, cwd=cwd, env=dict(os.environ, TMPDIR=tmp), capture_output=True, text=True, timeout=120)
-    except Exception as e:
-        pace_log(f"pace: /usage call failed ({type(e).__name__}); no change"); return None
-    return parse_usage(r.stdout + r.stderr, now)
+    except Exception as e: return {"error": f"private working folder not usable ({e}); no claude run"}
+    try: r = subprocess.run(usage_cmd(), cwd=cwd, env=usage_env(tmp), capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired: return {"error": "the call timed out after 120 s"}
+    except Exception as e: return {"error": f"the call failed ({type(e).__name__}: {usage_excerpt(str(e), 120)})"}
+    out = (r.stdout or "") + (r.stderr or "")
+    u = parse_usage(out, now)
+    if u and u.get("reset"): return u
+    return {"error": usage_unreadable(out, r.returncode)}
 def median_item_minutes(path=None, now=None, days=14):
     """queue-38 (rf7-007): the median item duration in minutes, from costs/all.tsv: per item, the time from its first to its last
     cost row in the last `days` days (each row is written when an agent session ends, so the first session's own length is not
@@ -114,11 +143,14 @@ def pace_apply(u, now=None, dry=False, agents=None):
         if not u or not u.get("reset"):
             # queue-38: no state is written (as before); the runner remembers since when, and STATUS.md warns (fable_warning_line).
             # The Fable weekly reset still ends priority mode: fable_pace_mode reads the stored reset time.
+            # queue-21b: the one log line says what was read and why it gave no reading; a bad reading never moves the lanes.
+            reason = (u or {}).get("error") or ("no reading" if not u else f"the weekly line has no reset time (week {u.get('week')}%)")
+            kept = max(c["min_slots"], min(c["max_slots"], int(st.get("lanes") or SETTINGS.get("claude_slots", 3))))
             if not dry:
-                _pace["unreadable_since"] = _pace.get("unreadable_since") or now
-                pace_log("pace: /usage unreadable; no change")
-            return dict(st, why="unreadable", changed=False)
-        if not dry: _pace["unreadable_since"] = None
+                _pace["unreadable_since"] = _pace.get("unreadable_since") or now; _pace["unreadable_why"] = reason
+                pace_log(f"pace: /usage unreadable: {reason}; read: {USAGE_CMD_TEXT}; Claude lanes {kept} kept (no change)")
+            return dict(st, why="unreadable", reason=reason, changed=False)
+        if not dry: _pace["unreadable_since"] = None; _pace["unreadable_why"] = None
         samples = [s for s in st.get("samples", []) if isinstance(s, list) and len(s) >= 2 and now - s[0] < 6 * 3600]
         new_week = bool(samples and u["week"] < samples[-1][1] - 5) or \
                    bool(st.get("reset") and abs(float(st["reset"]) - u["reset"]) > 3600 and now >= float(st["reset"]) - 300)
@@ -192,7 +224,7 @@ def pace_apply(u, now=None, dry=False, agents=None):
         pace_save(st)
     pace_log(line)
     return dict(st, why=line, changed=changed)
-_pace = {"thread": None, "last": 0.0, "acc": None, "unreadable_since": None}
+_pace = {"thread": None, "last": 0.0, "acc": None, "unreadable_since": None, "unreadable_why": None}
 def claude_lanes_held(workers, running):
     """queue-38 (rf7-007): Claude-pool items holding a lane now, counted as the loop counts pool_used["claude"] against the cap.
     An item holds its lane for its whole run, also between agent calls (a non-Claude review, a limit pause, push and gates);
