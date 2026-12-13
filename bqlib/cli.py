@@ -9,7 +9,7 @@ from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, find_prompt, 
     write_rows)
 from bqlib.github import ensure_merge_labels, sh, unlabeled_prs
 from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
-from bqlib.models import fable_pace_mode, setstatus, sync_merge_label, validate_rows
+from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label, validate_rows
 from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config
 from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_usage
 from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note
@@ -241,7 +241,7 @@ def cmd_labels(a):
     """Create the merge-signal labels (if missing) and sync every queue item's PR label with its status."""
     ensure_merge_labels()
     items = parse_tsv(QUEUE_TSV)
-    owner_of = {sget(it["id"], "pr"): it["id"] for it in items if sget(it["id"], "pr")}   # shared PR: only the latest item labels it, as in the loop
+    owner_of = label_owners(items)   # shared PR: only the row that last worked on it labels it, as in the loop (queue-42)
     for it in items:
         id = it["id"]
         if not sget(id, "pr") or kind_of(it) == "research" or owner_of.get(sget(id, "pr")) != id: continue

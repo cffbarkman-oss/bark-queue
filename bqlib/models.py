@@ -506,12 +506,46 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
         log(f"{id}: later gates from '{nxt}' at {head[:8]}: {'all pass' if not out else out[:200]}")
     th = threading.Thread(target=work, daemon=True); _verify[id] = th; th.start()
     return None
+LABEL_TIME_FILES = ("start", "end")   # queue-42: written by run_item at the start and the end of each run of the row
+def label_key(id):
+    """queue-42: how recently the row worked on its PR, as a sortable pair (started, time). time is the newest mtime of
+    state/<id>/start and state/<id>/end (the files hold minutes only; the mtime orders two rows of the same minute). A row with
+    neither never started: (False, 0.0), older than any row that has. A status change alone (T3's setstatus, secret-clear, the
+    merged-PR step) writes neither, so it never makes a row the newest: it is not work on the PR."""
+    ts = []
+    for k in LABEL_TIME_FILES:
+        try: ts.append(os.path.getmtime(P("state", id, k)))
+        except OSError: pass
+    return (True, max(ts)) if ts else (False, 0.0)
+def label_owners(items):
+    """queue-42: {PR url: id of the row that owns its merge-signal label}, over the given queue rows. A PR named by one row: that
+    row (as before). A PR named by several (a continuation such as test-curve-01b-protected-row on BLOOM #104): the row that
+    most recently worked on it (label_key); a tie goes to the later row in file order. Before queue-42 the later row in file
+    order always won, so a continuation filed above its original lost the label to the original's done-blocked owner note at
+    every resync."""
+    best = {}
+    for n, it in enumerate(items):
+        url = sget(it["id"], "pr")
+        if not url: continue
+        key = label_key(it["id"]) + (n,)
+        if url not in best or key > best[url][0]: best[url] = (key, it["id"])
+    return {u: v[1] for u, v in best.items()}
+_NOT_OWNER_LOGGED = set()
 def sync_merge_label(id, want=None):
-    """Make the PR's merge-signal label (and draft state) match the item status. Never raises on gh errors; logs them."""
+    """Make the PR's merge-signal label (and draft state) match the item status. Never raises on gh errors; logs them.
+    queue-42: a row whose PR another queue row worked on more recently (label_owners, label_key) changes nothing and returns
+    None, so a status change of the older row cannot overwrite the label. On a tie of label_key (two rows that never started,
+    or the same mtime) the row syncs as before queue-42; only the resync and `bqueue labels` need one owner and take the later row."""
     if DRY: return None
     url = sget(id, "pr")
     if not url: return None
-    if any(x["id"] == id and kind_of(x) == "research" for x in parse_tsv(QUEUE_TSV)): return None  # research items never label a PR (bq1-015)
+    rows = parse_tsv(QUEUE_TSV)
+    owner_row = label_owners(rows).get(url)
+    if owner_row and owner_row != id and label_key(owner_row) > label_key(id):
+        if (id, owner_row) not in _NOT_OWNER_LOGGED:
+            _NOT_OWNER_LOGGED.add((id, owner_row)); log(f"{id}: merge-label: {owner_row} worked on {url} more recently and owns its label; label left alone (queue-42)")
+        return None
+    if any(x["id"] == id and kind_of(x) == "research" for x in rows): return None  # research items never label a PR (bq1-015)
     st = status(id) or "queued"
     note = sget(id, "note") or ""
     if not want and st in ("done", "done-blocked"):
