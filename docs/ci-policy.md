@@ -143,6 +143,13 @@ before the request:
   as pending, never as passes.
 - No such run yet (the minutes after the request), a run or job still going: `in-progress`. A failed, cancelled or
   skipped job, or one missing from a finished run: `needs-attention`.
+- A cancelled twin that ran nothing is not the run to read (queue-43, T3 t285). GitHub can create two runs on a head in
+  the same second and cancel one before any step starts (BLOOM #162-#169). The runs are sorted by `createdAt`, so the tie
+  kept gh's list order, and the empty twin was read when it came first. Now a cancelled run in which no step of any job
+  ran (no steps, or only skipped steps) is skipped when another run on the head with the same `createdAt` was not
+  cancelled, and that run is read as usual. A newer run is still the one read: its real failure, or a cancel after its
+  steps had started, still means `needs-attention`. A tie of empty cancelled runs only is read as before, and a light
+  run's idle legs never count as passes.
 - The CI cache key (`ci-<head>`) gets a `-full-<request time>` suffix once the head has a runner request, so the usual
   CI read after 8/8 is a fresh `gh pr checks` and not the light-run answer.
 

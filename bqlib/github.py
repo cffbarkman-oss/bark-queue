@@ -495,6 +495,12 @@ def ci_job_really_ran(j):
     succeeded. Fails closed: a job with no step list does not count."""
     return any(s.get("conclusion") == "success" and s.get("name") not in CI_SETUP_STEPS and not str(s.get("name", "")).startswith("Post ")
                for s in j.get("steps") or [])
+CI_STEP_IDLE = ("skipped", "", None)
+def ci_run_ran_nothing(jobs):
+    """queue-43: a run in which no step of any job ran: every job has no step list, or only steps that were skipped or never
+    got a conclusion. GitHub's own "Set up job" counts as a step that ran (the job had a runner). Fails safe: a run with no
+    jobs at all is not called empty here (it is a queued run or a label-only run, handled by the caller)."""
+    return bool(jobs) and not any(s.get("conclusion") not in CI_STEP_IDLE for j in jobs for s in (j.get("steps") or []))
 def ci_full_run_state(id, url, head, names=None):
     """t252 M1: the named jobs (default the 8 of CI_FULL_JOBS) of the full CI run the runner requested at `head`, read from the
     run itself (gh run list --commit, then gh run view --json jobs), never from gh pr checks (one check per name, and a light
@@ -503,7 +509,11 @@ def ci_full_run_state(id, url, head, names=None):
     head, used when the head was out of draft already and so ran full) whose jobs carry the names; label-only runs (bare job
     names, all skipped) do not count. "pass" when each job succeeded and really ran (ci_job_really_ran); "pending" while there
     is no such run yet (the window right after the request), it or a job is still going, or a job is only a light run's idle
-    leg; a list of the names that failed, were cancelled or skipped, or are missing from the finished run; None on a gh error."""
+    leg; a list of the names that failed, were cancelled or skipped, or are missing from the finished run; None on a gh error.
+    queue-43 (T3 t285): a cancelled run that ran no step (ci_run_ran_nothing) is skipped when another run on the head that was
+    not cancelled has the same createdAt: GitHub can start two runs in the same second and cancel one before it begins, and
+    the list order then decides nothing. A newer run is still the one read (its real failure or real cancel counts), and a
+    tie of empty cancelled runs only is read as before."""
     names = names or CI_FULL_JOBS
     m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/\d+", url or "")
     if not m or not head: return None
@@ -524,6 +534,10 @@ def ci_full_run_state(id, url, head, names=None):
         try: jobs = json.loads(v.stdout or "{}").get("jobs") or []
         except Exception: return None
         if not any(j.get("name") in names for j in jobs): continue   # a label-only run, or a queued run with no jobs yet
+        if x.get("conclusion") == "cancelled" and ci_run_ran_nothing(jobs):
+            t = _ci_ts(x.get("createdAt")) or 0
+            if any(o is not x and (_ci_ts(o.get("createdAt")) or 0) == t and o.get("conclusion") != "cancelled" for o in runs):
+                continue   # queue-43: the empty cancelled twin of a run created in the same second is not the run to read
         done = (x.get("status") or "") not in CI_RUNNING
         bad, pending = [], False
         for n in names:
