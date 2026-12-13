@@ -7,13 +7,15 @@ classifier (ci_light_eligible) also calls every changed file light. Runs without
 BQ_HOME; gh is a fake that serves `gh run list`, `gh run view` and `gh pr checks`. Cases (the item prompt's list):
  (a) legacy 8-job runs: the same answers as before (full 8/8, idle legs pending, ordinary read from gh pr checks);
  (b) two-tier full run, unit step-skipped: pass;            (c) two-tier full run, gates (24) step-skipped: not pass;
- (d) two-tier full run, unit failed or cancelled: failed;   (e) a run with a light job but no CI result: never pass;
- (f) light pass, runner agrees light: pass;                 (g) light pass, a scripts/ file in the PR: needs-attention;
- (h) light pass, file list unknown: needs-attention;        (i) heavy pass: pass;
+ (d) two-tier full run, unit failed or cancelled: failed;   (e) a run with a changes or light job but no CI result: never pass
+                                                                (light-shaped and heavy-shaped, going and finished);
+ (f) light pass, runner agrees light: pass;                 (g) light pass, a scripts/ file in the PR (also as the old
+                                                                path of a rename): needs-attention;
+ (h) light pass, file or rename list unknown: needs-attention; (i) heavy pass: pass;
  (j) CI result failed while build/gates passed: failed;     (k) mode detection with and without the marker, kept on a failed read;
  (l) queue-43 empty twin and queue-44b cancelled-newer on two-tier runs;
  (m) classifier: docs/foo.md light, docs/audit/x.md heavy, README.md light, docs/x.json heavy, .github/x.md heavy,
-     protected-changes heavy; the default list is pinned.
+     protected-changes heavy, a path that is not plain (space, non-ASCII) heavy like BLOOM's; the default lists are pinned.
 Plus: notes say "full (7 required, t296)" for a two-tier run, bqueue ci-load counts a two-tier full run as full, and the
 plan-a rules (who gets full-ci, label withdraw) hold in two-tier mode."""
 import os, sys, json, shutil, tempfile, datetime, importlib.util
@@ -75,10 +77,13 @@ def full(*pairs, since="any", id="t45"):
 def both(*pairs, **kw):
     a, _ = full(*pairs, **kw); b, _ = full(*reversed(pairs), **kw)
     return a if a == b else ("ORDER", a, b)
-FILES = {"files": ["docs/foo.md"]}
+FILES = {"files": ["docs/foo.md"], "old": []}
 bq.pr_changed_files = lambda id, head=None: None if FILES["files"] is None else list(FILES["files"])
-def ordinary(*pairs, checks=None, files=("docs/foo.md",), list_rc=0, id="t45o"):
+real_renamed_from = bq.pr_renamed_from
+bq.pr_renamed_from = lambda url, head: None if FILES["old"] is None else list(FILES["old"])
+def ordinary(*pairs, checks=None, files=("docs/foo.md",), list_rc=0, id="t45o", old=()):
     FILES["files"] = None if files is None else list(files)
+    FILES["old"] = None if old is None else list(old)
     gh = FakeGH(pairs, checks, list_rc); real = bq.sh; bq.sh = gh
     try: return bq.ci_ordinary_run_state(id, URL, H), gh
     finally: bq.sh = real
@@ -125,8 +130,18 @@ check("(d) two-tier CI result failed: failed", both((run(21, 0, "failure"), with
 
 # ---- (e) a light job without CI result: never pass ----
 NO_RESULT = [j for j in TT_LIGHT if j["name"] != "CI result"]
-check("(e) full read: light job, no CI result: legacy rules, not pass", both((run(30, 0), NO_RESULT)) == "pending")
-check("(e) full read: full-looking run with unit idle and no CI result: not pass", both((run(31, 0), [j for j in TT_FULL if j["name"] != "CI result"])) == "pending")
+NO_RESULT_HEAVY = [j for j in TT_HEAVY if j["name"] != "CI result"]
+NO_RESULT_FULL = [j for j in TT_FULL if j["name"] != "CI result"]
+check("(e) full read: light job, no CI result, finished: CI result missing, not pass", both((run(30, 0), NO_RESULT)) == ["CI result (not in run 30)"])
+check("(e) full read: full-looking run with unit idle and no CI result, finished: not pass", both((run(31, 0), NO_RESULT_FULL)) == ["CI result (not in run 31)"])
+check("(e) full read: a full run whose unit jobs really ran, no CI result yet, going: pending, never pass",
+      both((run(35, 0, "", "in_progress"), [job("changes"), skipjob("light")] + LEG_FULL)) == "pending")
+check("(e) full read: the same run finished: CI result missing, never pass",
+      both((run(36, 0), [job("changes"), skipjob("light")] + LEG_FULL)) == ["CI result (not in run 36)"])
+check("(e) ci_run_tier_incomplete: changes or light without CI result; never a legacy or a full two-tier run",
+      bq.ci_run_tier_incomplete(NO_RESULT) and bq.ci_run_tier_incomplete([job("changes")] + LEG_FULL)
+      and not bq.ci_run_tier_incomplete(LEG_FULL) and not bq.ci_run_tier_incomplete(TT_FULL) and not bq.ci_run_tier_incomplete([]))
+check("(e) ci_run_full_pass: a run with changes but no CI result is no pass", not bq.ci_run_full_pass([job("changes"), skipjob("light")] + LEG_FULL))
 st, gh = ordinary((run(32, 0), NO_RESULT), checks=PASS_CHECKS)
 check("(e) ordinary: light job, no CI result, finished, build/gates idle: needs-attention, never pass",
       isinstance(st, tuple) and st[0] == "attention" and "CI result" in st[1])
@@ -135,6 +150,16 @@ check("(e) ordinary: the same run still going (CI result not listed yet): pendin
 st, _ = ordinary((run(34, 0), [j if j["name"] not in bq.CI_LIGHT_JOBS else skipjob(j["name"]) for j in NO_RESULT]),
                  checks=[ck("build (22)", "skipping"), ck("gates (22)", "skipping"), ck("light", "pass")])
 check("(e) ordinary: build/gates skipped at job level, light passed, no CI result: not pass (the light job is not accepted)", st != "pass")
+st, gh = ordinary((run(37, 0, "", "in_progress"), NO_RESULT_HEAVY), checks=PASS_CHECKS)
+check("(e) ordinary: heavy two-tier run, build/gates (22) really passed, CI result not listed yet: pending, never pass",
+      st == "pending" and not any(c[1:3] == ["pr", "checks"] for c in gh.calls))
+st, gh = ordinary((run(38, 0), NO_RESULT_HEAVY), checks=PASS_CHECKS)
+check("(e) ordinary: the same heavy run finished without CI result: needs-attention, never pass",
+      isinstance(st, tuple) and st[0] == "attention" and "CI result" in st[1] and not any(c[1:3] == ["pr", "checks"] for c in gh.calls))
+st, _ = ordinary((run(39, 0), [job("changes")] + [job(n, steps=RAN if n in bq.CI_LIGHT_JOBS else IDLE) for n in LEG]), checks=PASS_CHECKS)
+check("(e) ordinary: a changes job (no light job listed) and no CI result: needs-attention, never pass", isinstance(st, tuple) and st[0] == "attention")
+check("(e) ordinary: a finished incomplete run is no earlier pass for queue-44b (the cancelled newer run is read)",
+      isinstance(ordinary((run(29, 600, "cancelled"), TT_CUT), (run(28, 0), NO_RESULT_HEAVY), checks=PASS_CHECKS)[0], list))
 
 # ---- (f)-(j) two-tier ordinary read ----
 st, gh = ordinary((run(40, 0), TT_LIGHT), files=["docs/foo.md", "README.md", "docs/guides/a.md"])
@@ -145,6 +170,11 @@ st, _ = ordinary((run(41, 0), TT_LIGHT), files=["docs/foo.md", "scripts/check-x.
 check("(g) light pass, a scripts/ file in the PR: needs-attention with the t296 note", st == ("attention", bq.CI_TIER_LIGHT_NOTE))
 check("(g) note text", bq.CI_TIER_LIGHT_NOTE == "light CI run on a PR the runner classifies heavy: push again or add full-ci (t296)")
 check("(g) light pass, a docs/audit/ file: needs-attention", ordinary((run(42, 0), TT_LIGHT), files=["docs/audit/x.md"])[0] == ("attention", bq.CI_TIER_LIGHT_NOTE))
+st, _ = ordinary((run(61, 0), TT_LIGHT), files=["docs/foo.md"], old=["scripts/check-foo.mjs"])
+check("(g) light pass, docs/foo.md renamed from scripts/check-foo.mjs: needs-attention (BLOOM --no-renames: heavy)", st == ("attention", bq.CI_TIER_LIGHT_NOTE))
+check("(g) light pass, a rename inside docs/: pass", ordinary((run(62, 0), TT_LIGHT), files=["docs/new.md"], old=["docs/old.md"])[0] == "pass")
+check("(h) light pass, renamed files unknown: needs-attention", ordinary((run(63, 0), TT_LIGHT), old=None)[0] == ("attention", bq.CI_TIER_LIGHT_NOTE))
+check("(i) heavy pass, renamed files unknown: pass (not read)", ordinary((run(64, 0), TT_HEAVY), old=None)[0] == "pass")
 check("(h) light pass, file list unknown: needs-attention", ordinary((run(43, 0), TT_LIGHT), files=None)[0] == ("attention", bq.CI_TIER_LIGHT_NOTE))
 check("(h) light pass, empty file list: needs-attention (stricter)", ordinary((run(44, 0), TT_LIGHT), files=[])[0] == ("attention", bq.CI_TIER_LIGHT_NOTE))
 st, gh = ordinary((run(45, 0), TT_HEAVY), files=["packages/a/src/x.ts"])
@@ -271,10 +301,17 @@ for f, want in [("docs/foo.md", True), ("README.md", True), ("CHANGELOG.md", Tru
                 ("programs/p/README.md", False), ("docs/audit/protected-changes.d/x.md", False), ("docs/protected-changes.md", False),
                 ("protected-changes.md", False), ("docs/audit/protected-changes.md", False), ("docs/Audit/x.md", False),
                 ("docs/x.MD", False), ("docs/x.md.txt", False), ("src/x.md", False), ("/docs/x.md", False), ("docs/../scripts/x.md", False),
-                ("", False), (None, False), ("docs\\x.md", False)]:
+                ("", False), (None, False), ("docs\\x.md", False), ("docs/a b.md", False), ("docs/caf\u00e9.md", False),
+                (" docs/x.md", False), ("docs/x.md ", False), ("docs/./x.md", False), ("./docs/x.md", False), ("docs//x.md", False),
+                ("docs/a_b-c.1.md", True), ("docs/" + "a/" * 2100 + "x.md", False)]:
     check(f"(m) ci_light_eligible({f!r}) is {want}", bq.ci_light_eligible(f) is want)
 check("(m) the default allowlist is pinned", bq.CI_LIGHT_PATHS == ["*.md", "docs/**/*.md"])
 check("(m) the exclusions are pinned", bq.CI_LIGHT_EXCLUDE == ["docs/audit/", "docs/review/", "docs/frontier/", ".github/", "scripts/", "packages/", "apps/", "programs/"])
+check("(m) BLOOM HEAVY_READ_DOCS mirror pinned (empty until T3 re-syncs it from ci-07's ci-tier.mjs)", bq.CI_LIGHT_HEAVY_READ_DOCS == [])
+bq.CI_LIGHT_HEAVY_READ_DOCS.extend(["docs/gate-read.md", "docs/walked/"])
+check("(m) a HEAVY_READ_DOCS file or folder is heavy", not bq.ci_light_eligible("docs/gate-read.md") and not bq.ci_light_eligible("docs/walked/a/b.md")
+      and bq.ci_light_eligible("docs/gate-read2.md") and bq.ci_light_eligible("docs/walkedx.md"))
+del bq.CI_LIGHT_HEAVY_READ_DOCS[:]
 check("(m) CI_FULL_PATHS still excluded", all(p in bq.CI_FULL_PATHS for p in [".github/", "scripts/check-*", "docs/audit/protected-changes*"]))
 bq.SETTINGS["fable_paths"] = ["docs/money/"]
 check("(m) a settings.fable_paths path is heavy", not bq.ci_light_eligible("docs/money/fees.md") and bq.ci_light_eligible("docs/other.md"))
@@ -283,6 +320,29 @@ check("(m) settings.ci_light_paths replaces the allowlist", bq.ci_light_eligible
 bq.SETTINGS["ci_light_paths"] = ["docs/audit/*.md", "scripts/*"]
 check("(m) ... but the exclusions still apply", not bq.ci_light_eligible("docs/audit/a.md") and not bq.ci_light_eligible("scripts/x.mjs"))
 bq.SETTINGS.pop("ci_light_paths"); bq.SETTINGS.pop("fable_paths")
+
+# ---- pr_renamed_from: the old paths from the full gh pr diff, at the reviewed head ----
+DIFF = ("diff --git a/scripts/check-foo.mjs b/docs/foo.md\nsimilarity index 90%\nrename from scripts/check-foo.mjs\nrename to docs/foo.md\n"
+        "--- a/scripts/check-foo.mjs\n+++ b/docs/foo.md\n@@ -1 +1 @@\n-rename from not/a/header.md\n+x\n"
+        "diff --git a/docs/a.md b/docs/a.md\n--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1 +1 @@\n-a\n+b\n")
+class DiffGH:
+    def __init__(s, diff_rc=0, head=H): s.diff_rc, s.head, s.calls = diff_rc, head, []
+    def __call__(s, cmd, **kw):
+        cmd = [str(c) for c in cmd]; s.calls.append(cmd)
+        if cmd[1:3] == ["pr", "diff"]: return R(s.diff_rc, DIFF if s.diff_rc == 0 else "", "" if s.diff_rc == 0 else "HTTP 502")
+        if cmd[1:3] == ["pr", "view"]: return R(0, json.dumps({"state": "OPEN", "isDraft": False, "labels": [], "headRefOid": s.head}))
+        return R(1, "", "unexpected gh call")
+def renamed(gh, url=URL, head=H):
+    real, dry = bq.sh, bq.DRY; bq.sh, bq.DRY = gh, False; bq._pr_renames_cache.clear()
+    try: return real_renamed_from(url, head)
+    finally: bq.sh, bq.DRY = real, dry
+g = DiffGH()
+check("pr_renamed_from: the rename from header only (not a body line)", renamed(g) == ["scripts/check-foo.mjs"])
+check("pr_renamed_from: reads the full diff, never --name-only", any(c[1:3] == ["pr", "diff"] and "--name-only" not in c for c in g.calls))
+check("pr_renamed_from: gh error: None", renamed(DiffGH(diff_rc=1)) is None)
+check("pr_renamed_from: GitHub not at the head after the read: None", renamed(DiffGH(head="f" * 40)) is None)
+check("pr_renamed_from: no head: None", renamed(DiffGH(), head="") is None)
+check("pr_renamed_from: dry run: []", real_renamed_from(URL, H) == [])
 
 # ---- status: bqueue ci-load counts a two-tier full run as full ----
 now = T0 + datetime.timedelta(hours=1)

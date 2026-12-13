@@ -260,6 +260,25 @@ def pr_changed_files(id, head=None):
             _pr_files_cache[(url, head)] = (time.time(), files); return list(files)
     log(f"P4: {url} is not at head {head[:12]} on GitHub yet; changed files unknown"); return None
 PR_HEAD_TRIES, PR_HEAD_WAIT = 3, 5   # GitHub usually shows a push within seconds
+_pr_renames_cache = {}     # (pr url, head) -> the old paths of renamed files; definite answers only
+PR_RENAME_FROM_RE = re.compile(r"^rename from (.+?)\r?$", re.M)   # git's extended header; a diff body line starts with " ", "+" or "-"
+def pr_renamed_from(url, head):
+    """queue-45 review: the old path of every file the PR renames, read from the full `gh pr diff` (its `rename from` headers):
+    `gh pr diff --name-only` (pr_changed_files) lists only the new path, while BLOOM ci-tier.mjs lists both (git diff
+    --no-renames), so a move out of scripts/ into docs/ is heavy there and must be heavy here too. [] when the PR renames
+    nothing (and in a dry run); None when unknown (gh error, timeout, no head, or GitHub not at `head` after the read).
+    A caller treats None as heavy. Cached per PR head."""
+    if not url or DRY: return []
+    if not head: return None
+    c = _pr_renames_cache.get((url, head))
+    if c is not None: return list(c)
+    try: r = sh(["gh", "pr", "diff", url, "--color", "never"], timeout=120)
+    except subprocess.TimeoutExpired: log(f"P4: gh pr diff timed out for {url}; renamed files unknown"); return None
+    if r.returncode != 0: log(f"P4: gh pr diff failed for {url}: {((r.stderr or '') + (r.stdout or '')).strip()[:160]}; renamed files unknown"); return None
+    old = [m.group(1) for m in PR_RENAME_FROM_RE.finditer(r.stdout or "")]
+    if _pr_head(url) != head: log(f"P4: {url} is not at head {head[:12]} on GitHub after the diff read; renamed files unknown"); return None
+    if len(_pr_renames_cache) > 256: _pr_renames_cache.clear()
+    _pr_renames_cache[(url, head)] = old; return list(old)
 def _pr_head(url):
     """The PR's head commit as GitHub reports it, or "" when unknown."""
     try: return str((pr_info(url) or {}).get("headRefOid") or "")
@@ -424,6 +443,8 @@ CI_RUNNING = ("queued", "in_progress", "waiting", "pending", "requested")
 CI_TIER_MARKER = "bark-ci-tiers: v1"   # in main's ci.yml: ci_mode "two-tier"
 CI_TIER_RESULT = "CI result"
 CI_TIER_LIGHT_JOB = "light"
+CI_TIER_CHANGES_JOB = "changes"
+CI_TIER_ONLY_JOBS = (CI_TIER_CHANGES_JOB, CI_TIER_LIGHT_JOB)   # two-tier jobs a legacy run never has: without CI result such a run is incomplete
 CI_TIER_FULL_JOBS = ["build (22)", "build (24)", "system (22)", "system (24)", "gates (22)", "gates (24)", CI_TIER_RESULT]
 CI_TIER_FULL_WORDS = "full (7 required, t296)"
 CI_TIER_LIGHT_NOTE = "light CI run on a PR the runner classifies heavy: push again or add full-ci (t296)"
@@ -432,6 +453,10 @@ CI_JOB_NOT_FAILED = ("success", "skipped")   # any other conclusion of a finishe
 # step with BLOOM scripts/ci-tier.mjs: the runner's list may only be stricter (a file the runner calls heavy is always safe).
 CI_LIGHT_PATHS = ["*.md", "docs/**/*.md"]
 CI_LIGHT_EXCLUDE = ["docs/audit/", "docs/review/", "docs/frontier/", ".github/", "scripts/", "packages/", "apps/", "programs/"]
+# BLOOM ci-tier.mjs HEAVY_READ_DOCS mirrored: Markdown files ("x.md") and folders ("docs/x/") a heavy-only gate reads, never light.
+# Empty because ci-07's list is still empty ("filled in below"); T3 re-syncs it from ci-tier.mjs before ci-07 merges.
+CI_LIGHT_HEAVY_READ_DOCS = []
+CI_LIGHT_PLAIN_RE = re.compile(r"[A-Za-z0-9._/-]+\Z")   # BLOOM ci-tier.mjs: plain paths only (git quotes or escapes anything unusual)
 def _ci_glob_re(g):
     """A path glob as a regex: `**/` any number of folders (also none), `*` and `?` never cross a `/`."""
     out, i = "", 0
@@ -453,14 +478,17 @@ def ci_light_eligible(path):
     """queue-45 (t296): may a changed file ride a light CI run? Only a Markdown file (*.md) under docs/ or at the repository root
     (settings.ci_light_paths, a list of globs, replaces that allowlist), never under docs/audit/, docs/review/, docs/frontier/,
     .github/, scripts/, packages/, apps/ or programs/, never a protected-changes file, never a path of CI_FULL_PATHS,
-    settings.full_ci_paths or settings.fable_paths. An odd path (absolute, .., backslash, empty) is never light. Fails closed."""
-    f = str(path or "").strip()
-    if not f or f.startswith("/") or "\\" in f or ".." in f.split("/") or "//" in f: return False
+    settings.full_ci_paths or settings.fable_paths, never a file or folder of CI_LIGHT_HEAVY_READ_DOCS (BLOOM HEAVY_READ_DOCS).
+    Like BLOOM's lightEligible, only a plain path of A-Z a-z 0-9 . _ / - up to 4096 characters can be light (a space or a
+    non-ASCII letter is heavy); an odd path (absolute, . or .., backslash, empty part) is never light. Fails closed."""
+    f = str(path or "")
+    if not f or len(f) > 4096 or not CI_LIGHT_PLAIN_RE.match(f) or f.startswith("/") or any(x in ("", ".", "..") for x in f.split("/")): return False
     allow = SETTINGS.get("ci_light_paths")
     allow = [str(g) for g in allow] if isinstance(allow, list) else CI_LIGHT_PATHS
     if not any(_ci_glob_re(g).match(f) for g in allow): return False
     low = f.lower()
     if "protected-changes" in low: return False
+    if any(f.startswith(e) if e.endswith("/") else f == e for e in CI_LIGHT_HEAVY_READ_DOCS): return False
     deny = CI_LIGHT_EXCLUDE + CI_FULL_PATHS + [str(p) for p in list(SETTINGS.get("full_ci_paths") or []) + list(SETTINGS.get("fable_paths") or [])]
     return not any(_ci_path_in(f, p) or _ci_path_in(low, p.lower()) for p in deny)
 MAIN_RED_FILE = P("MAIN-RED")
@@ -587,7 +615,9 @@ def ci_tier_failed_jobs(jobs, skip=()):
 def ci_run_full_pass(jobs, names=None):
     """queue-44b: every one of `names` (default ci_full_names: the 8, or the 7 of a two-tier run) is in the run, completed,
     successful and really ran (ci_job_really_ran), read as ci_full_run_state reads a job (the last job of that name).
-    queue-45: in a two-tier run no other job (a unit job) failed or was cancelled either."""
+    queue-45: in a two-tier run no other job (a unit job) failed or was cancelled either; a run with a changes or light job but
+    no CI result (ci_run_tier_incomplete) is never a pass under the default names."""
+    if not names and ci_run_tier_incomplete(jobs): return False
     names = ci_full_names(jobs, names)
     if not all(_ci_job_ok(_ci_last(jobs, n)) for n in names): return False
     return not (ci_run_two_tier(jobs) and ci_tier_failed_jobs(jobs, names))
@@ -704,6 +734,8 @@ def ci_full_run_state(id, url, head, names=None):
     _ci_layout_seen(id, head, jobs)
     need, tier = ci_full_names(jobs, names), ci_run_two_tier(jobs)
     done = (x.get("status") or "") not in CI_RUNNING
+    if not names and ci_run_tier_incomplete(jobs):   # queue-45 review: a two-tier run whose CI result is not listed yet (or missing)
+        return [f"{CI_TIER_RESULT} (not in run {x.get('databaseId')})"] if done else "pending"
     bad, pending = [], False
     for n in need:
         j = _ci_last(jobs, n)
@@ -735,23 +767,31 @@ def _ci_tier_ordinary(jobs):
     if all(_ci_job_ok(_ci_last(jobs, n)) for n in CI_LIGHT_JOBS): return "heavy"
     if _ci_job_ok(_ci_last(jobs, CI_TIER_LIGHT_JOB)): return "light"
     return ("attention", f"{CI_TIER_RESULT} passed, but neither build (22) + gates (22) nor light really ran: not accepted (t296)")
+def ci_run_tier_incomplete(jobs):
+    """queue-45 review: a run without `CI result` that has a `changes` or `light` job (CI_TIER_ONLY_JOBS) is a two-tier run whose
+    CI result is not listed yet, or missing. A legacy run never has those jobs. Never green (t296: pass only when CI result
+    succeeded and really ran)."""
+    return not ci_run_two_tier(jobs) and any(j.get("name") in CI_TIER_ONLY_JOBS for j in jobs or [])
 def _ci_ordinary_pass(jobs):
     """queue-44b's earlier pass for the ordinary read: a two-tier run read heavy or light; a legacy run with build (22) and
-    gates (22) succeeded and really ran."""
+    gates (22) succeeded and really ran (a run with a changes or light job but no CI result never: ci_run_tier_incomplete)."""
     if ci_run_two_tier(jobs): return _ci_tier_ordinary(jobs) in ("heavy", "light")
+    if ci_run_tier_incomplete(jobs): return False
     return all(_ci_job_ok(_ci_last(jobs, n)) for n in CI_LIGHT_JOBS)
 def ci_ordinary_run_state(id, url, head):
     """queue-45 (t296): the CI read of an ordinary (not full-ci) PR in plan-a or two-tier mode. The run: the newest CI run on
     `head` that is more than a label-only run, picked as the full read picks (_ci_pick_run: t265 L1, queue-43, queue-44b), read
     from its jobs (gh run list, gh run view), never from gh pr checks alone:
     - no such run yet: "pending" (fail closed);
+    - a run without `CI result` but with a `changes` or `light` job (ci_run_tier_incomplete: a two-tier run whose CI result is
+      not listed yet, or missing): "pending" while the run is going, else ("attention", note); never gh pr checks;
     - a run without `CI result` (legacy layout): the earlier read exactly, ci_jobs_state(build (22), gates (22)) from gh pr
       checks; only a build (22) or gates (22) of that run that reported success without running a step is never accepted
       (a two-tier run whose CI result is not listed yet, or missing; a legacy run never has one): "pending" while the run is
       going, else ("attention", note);
     - a two-tier run (_ci_tier_ordinary): the failed or cancelled names; "pending"; "pass" when heavy; when light, "pass" only
-      if the runner's own classifier agrees: every file of pr_changed_files at `head` is ci_light_eligible; an unknown or empty
-      list, or any file that is not, is ("attention", CI_TIER_LIGHT_NOTE).
+      if the runner's own classifier agrees: every file of pr_changed_files at `head`, and the old path of every renamed file
+      (pr_renamed_from), is ci_light_eligible; an unknown or empty list, or any file that is not, is ("attention", CI_TIER_LIGHT_NOTE).
     Returns "pass", "pending", a list of failed job names, ("attention", note), or None on a gh error."""
     got = _ci_head_runs(url, head, None)
     if got is None: return None
@@ -764,6 +804,10 @@ def ci_ordinary_run_state(id, url, head):
     if x is None: return "pending"   # no CI run on this head yet: never green without one
     _ci_layout_seen(id, head, jobs)
     done = (x.get("status") or "") not in CI_RUNNING
+    if ci_run_tier_incomplete(jobs):   # queue-45 review: a heavy two-tier run must not pass through gh pr checks before CI result runs
+        if not done: return "pending"
+        return ("attention", f"CI run {x.get('databaseId')} on {head[:8]} has a {' and '.join(n for n in CI_TIER_ONLY_JOBS if _ci_last(jobs, n))} "
+                             f"job but no {CI_TIER_RESULT} job: not accepted as green (t296)")
     if not ci_run_two_tier(jobs):
         idle = [n for n in CI_LIGHT_JOBS if (_ci_last(jobs, n) or {}).get("status") == "completed"
                 and _ci_last(jobs, n).get("conclusion") == "success" and not ci_job_really_ran(_ci_last(jobs, n))]
@@ -776,9 +820,10 @@ def ci_ordinary_run_state(id, url, head):
     if st == "heavy": return "pass"
     if st != "light": return st
     files = pr_changed_files(id, head)
-    heavy = [f for f in files or [] if not ci_light_eligible(f)]
-    if files and not heavy: return "pass"
-    why = "the changed files are unknown" if files is None else "no changed file is listed" if not files else f"{len(heavy)} file(s) are not light-eligible, e.g. {heavy[0][:80]}"
+    old = pr_renamed_from(url, head) if files else None   # queue-45 review: a renamed file's old path is changed too (BLOOM --no-renames)
+    heavy = [f for f in (files or []) + (old or []) if not ci_light_eligible(f)]
+    if files and old is not None and not heavy: return "pass"
+    why = "the changed files are unknown" if files is None else "the renamed files are unknown" if files and old is None else "no changed file is listed" if not files else f"{len(heavy)} file(s) are not light-eligible, e.g. {heavy[0][:80]}"
     gh_note(f"tier-light-{id}-{head[:12]}", f"{id}: light CI run {x.get('databaseId')} on {head[:8]} not accepted: {why} (queue-45, t296)", every=3600)
     return ("attention", CI_TIER_LIGHT_NOTE)
 _YML_PLAIN_Q = re.compile(r"""['"][\w.-]*['"]""")

@@ -382,6 +382,12 @@ same picker) and reads its jobs, never `gh pr checks` alone. `gh pr checks` cann
 real one.
 
 - **No CI run on the head yet:** pending (fail closed).
+- **Incomplete two-tier run** (no `CI result`, but a `changes` or `light` job, `ci_run_tier_incomplete`): a two-tier run
+  whose `CI result` is not listed yet, or is missing. Never green and never read from `gh pr checks`, even when
+  `build (22)` and `gates (22)` really ran (a heavy run before `CI result`): pending while the run goes, then
+  `needs-attention`. The full read treats it the same way (pending, then `CI result (not in run <id>)`), and it is never
+  queue-44b's earlier pass. A legacy run never has a `changes` or `light` job (BLOOM main's jobs are `build`, `unit`,
+  `system` and `gates`), so legacy reads do not change.
 - **Legacy run** (no `CI result`): exactly the earlier read, `build (22)` and `gates (22)` from `gh pr checks`. One
   addition, which no legacy run can trigger (a legacy build/gates job always really runs): a `build (22)` or
   `gates (22)` of that run that reported success without running a step is never accepted. That is a two-tier run whose
@@ -392,8 +398,12 @@ real one.
   - pending while `CI result`, `build (22)`, `gates (22)` or `light` is queued or running;
   - `pass` (heavy) when `CI result` succeeded and really ran, and `build (22)` and `gates (22)` both did;
   - `pass` (light) when `CI result` and `light` succeeded and really ran, **and** the runner's own classifier agrees:
-    every file of `pr_changed_files` at the reviewed head is `ci_light_eligible`;
-  - a light-only pass when the file list is unknown (gh error), empty, or has any file that is not eligible:
+    every file of `pr_changed_files` at the reviewed head is `ci_light_eligible`, and so is the old path of every renamed
+    file (`pr_renamed_from`: the `rename from` headers of the full `gh pr diff`, read only for a light pass, cached per
+    head). `gh pr diff --name-only` lists a renamed file under its new name only, while BLOOM lists both
+    (`git diff --no-renames`), so a move from `scripts/` into `docs/` is heavy for both;
+  - a light-only pass when the file list or the rename list is unknown (gh error, or GitHub not at the head), the file
+    list is empty, or any file is not eligible:
     `needs-attention`, "light CI run on a PR the runner classifies heavy: push again or add full-ci (t296)".
 
 ### The runner's classifier, kept in step with BLOOM
@@ -402,27 +412,32 @@ real one.
 (`CI_LIGHT_PATHS` = `*.md`, `docs/**/*.md`; `settings.ci_light_paths`, a list of globs, replaces this allowlist), **never**
 under `docs/audit/`, `docs/review/`, `docs/frontier/`, `.github/`, `scripts/`, `packages/`, `apps/` or `programs/`
 (`CI_LIGHT_EXCLUDE`), never a `protected-changes` file anywhere, and never a path of `CI_FULL_PATHS`,
-`settings.full_ci_paths` or `settings.fable_paths`. The exclusions apply under an override too. An absolute path, a `..`
-part, a backslash or an empty name is never light. `tests/test_ci_two_tier.py` (m) pins both lists.
+`settings.full_ci_paths` or `settings.fable_paths`, and never a file or folder of `CI_LIGHT_HEAVY_READ_DOCS` (BLOOM's
+`HEAVY_READ_DOCS`, below). The exclusions apply under an override too. Like BLOOM's `lightEligible`, only a plain path
+can be light: characters `A-Z a-z 0-9 . _ / -` only, at most 4096 of them (a space or a non-ASCII letter is heavy). An
+absolute path, a `.` or `..` part, a backslash or an empty name is never light. `tests/test_ci_two_tier.py` (m) pins
+the lists.
 
 **The two lists are kept in step.** BLOOM's `scripts/ci-tier.mjs` allowlist and this one must match, or the runner's may
 only be **stricter**. A file the runner calls heavy is always safe: a light run on it is never accepted. BLOOM also leaves
-out every Markdown file that a heavy-only gate reads. The runner does not copy that list; when BLOOM's run is heavy for
-such a file, the heavy rule applies anyway. Any change to BLOOM's allowlist needs the same or a stricter change here
-first.
+out every Markdown file that a heavy-only gate reads (`HEAVY_READ_DOCS` in `scripts/ci-tier.mjs`). The runner mirrors
+it as `CI_LIGHT_HEAVY_READ_DOCS` (exact files, and folders ending in `/`). It is empty today because ci-07's list is
+still empty; **T3 re-syncs it from `ci-tier.mjs` before ci-07 merges**, and until then the runner may be looser than
+BLOOM for those files only. Any change to BLOOM's allowlist needs the same or a stricter change here first.
 
 ### Fail-closed cases
 
 - No CI run on the head, or `gh run list` / `gh run view` failing: never green (pending, or the next sync tries again).
-- A run with a `light` job but no `CI result`: legacy rules apply, and the light job is never accepted.
+- A run with a `changes` or `light` job but no `CI result`: never green, heavy or light (pending, then
+  `needs-attention`).
 - `CI result` reported success without running a step, or neither heavy nor light really ran: `needs-attention`.
-- A light pass on an unknown, empty or partly heavy file list: `needs-attention`.
+- A light pass on an unknown, empty or partly heavy file list, or with an unknown rename list or a renamed file whose old
+  path is heavy: `needs-attention`.
 - A failed or cancelled unit job on a full-ci PR: the read fails even though unit is not required.
 
 ### Not verified live
 
 The job names, the `CI result` job and the step-skip behaviour come from the BLOOM item's prompt, not from a real
-two-tier run. Rename detection is a known gap: `gh pr diff --name-only` lists a renamed file under its new name only. A
-rename from `scripts/` to `docs/x.md` is therefore light for both classifiers if BLOOM's `git diff --name-only` also
-detects renames. T3 checks the first light runs by hand.
+two-tier run. That GitHub's diff (`gh pr diff`) carries git's `rename from` header for a renamed file is from git's diff
+format, not from a live read. T3 checks the first light runs by hand.
 
