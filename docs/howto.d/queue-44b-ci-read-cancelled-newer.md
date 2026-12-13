@@ -19,7 +19,9 @@ The run about to be read is skipped when both hold:
   any other conclusion counts as failed);
 - a run on the same head sha with a strictly earlier `createdAt`, inside the usual filter (created at or after
   `ci-full-at`, or any run when it is `any`; not skipped; among the six runs the read reaches), has all 8 jobs completed,
-  successful and really run (not a light run's idle legs).
+  successful and really run (not a light run's idle legs);
+- no cancelled run with a failed or timed-out job sits between the two: such a run would be skipped later (a cancelled
+  run below the newest is never read), so it ends the search and the newer cancelled run is read as before.
 
 The runs after it are then read as usual. Unchanged: a cancelled run with a failed job, or with no earlier pass, is read as
 before (`needs-attention`); a newer run that really failed, or is queued or in progress, is the one read; a pass on another

@@ -157,7 +157,8 @@ before the request:
   the cancelled run is skipped and the runs after it are read as usual. So cancelling a redundant run (for example a
   hand-started `workflow_dispatch` full run) on a head that already has a passing 8/8 run is safe for the runner: the PR
   keeps `ready-to-merge`. A cancelled run with a failed or timed-out job, or with no earlier pass, still means
-  `needs-attention`; a newer run that really failed, is queued or is still going is still the one read; a pass on another
+  `needs-attention`, also when it sits under a clean cancel (a cancelled run with a failed job between the newer cancel
+  and the pass ends the search); a newer run that really failed, is queued or is still going is still the one read; a pass on another
   head sha is never used; a same-second tie is not "earlier" (the queue-43 rule above decides it). Never cancel the only
   full run of a head that will be merged (`merge-pattern.md`).
 - The CI cache key (`ci-<head>`) gets a `-full-<request time>` suffix once the head has a runner request, so the usual

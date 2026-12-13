@@ -7,7 +7,8 @@ because ci_full_run_state read the newest run and a cancelled newest run counted
 that serves `gh run list` and `gh run view`. Probes:
  (a) newest run cancelled with no failed job (steps cut, none ran, or a mix with success and skipped), a strictly earlier
      run on the same head 8/8 pass: "pass", in both list orders;
- (b) the same with a failed or timed-out job in the cancelled run: the failed names, as before;
+ (b) the same with a failed or timed-out job in the cancelled run: the failed names, as before; a clean cancelled run
+     over a cancelled run with a failed or timed-out job over the pass: never "pass" (read as before, review round 1);
  (c) newest cancelled and no earlier pass (the earlier run failed, is a light run, is cancelled, or there is none): as before;
  (d) newest run queued or in progress over an earlier pass: "pending"; a real failure or a run still going between the
      cancelled run and the pass is the one read;
@@ -100,6 +101,15 @@ st = both((run(521, 600, "cancelled"), with_job(CUTJOBS, "system (22)", "timed_o
 check("(b) cancelled run with a timed-out job: still read (8 names)", cancelled8(st) and "system (22)" in st)
 st = both((run(522, 600, "cancelled"), with_job(FULL, "gates (22)", "startup_failure")), PASS)
 check("(b) any other conclusion fails closed: the job name", st == ["gates (22)"])
+# review fix (round 1): a cancelled run with a failed job under a clean cancel (t265 L1 skips it at k>0) is never stepped
+# over to reach the pass; the newer cancelled run is read as before (needs-attention), never "pass".
+for top in (CUTJOBS, EMPTY):
+    st = both((run(523, 900, "cancelled"), top), (run(524, 600, "cancelled"), BAD), PASS)
+    check(f"(b) clean cancel over a cancelled run with a failed job over the pass: not pass ({top[0]['steps'] and 'cut' or 'empty'})", cancelled8(st))
+st = both((run(525, 900, "cancelled"), CUTJOBS), (run(526, 600, "cancelled"), with_job(CUTJOBS, "system (22)", "timed_out")), PASS)
+check("(b) clean cancel over a cancelled run with a timed-out job over the pass: not pass", cancelled8(st))
+st = both((run(527, 900, "cancelled"), CUTJOBS), (run(528, 700, "cancelled"), EMPTY), (run(529, 600, "cancelled"), BAD), PASS)
+check("(b) two clean cancels over a cancelled failed run over the pass: not pass", cancelled8(st))
 
 # ---- (c) no earlier pass: as before ----
 check("(c) lone cancelled run: 8 cancelled names", cancelled8(both((run(530, 600, "cancelled"), CUTJOBS))))

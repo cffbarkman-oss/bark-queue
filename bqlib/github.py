@@ -533,7 +533,8 @@ def ci_full_run_state(id, url, head, names=None):
     (ci_run_full_pass): cancelling a redundant run on a head that already has a passing 8/8 run then leaves the PR as it was.
     The runs after it are read as usual, so a real failure or a run still going between the two is the one read. A
     cancelled run with a failed or timed-out job, or with no earlier pass, is read as before; a same-second tie is not
-    earlier (queue-43 decides it)."""
+    earlier (queue-43 decides it). A cancelled run with a failed or timed-out job further down (t265 L1 would skip it, so
+    it is never read) ends the search before any pass: the newer cancelled run is then read as before."""
     names = names or CI_FULL_JOBS
     m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/\d+", url or "")
     if not m or not head: return None
@@ -571,6 +572,10 @@ def ci_full_run_state(id, url, head, names=None):
             earlier = False
             for o in reach[k + 1:]:
                 to = _ci_ts(o.get("createdAt"))
+                if o.get("conclusion") == "cancelled":
+                    oj = run_jobs(o)
+                    if oj is None: return None
+                    if not ci_run_cancel_only(oj): break   # a cancelled run with a failed job (t265 L1 would hide it) ends the search: no skip
                 if to is None or to >= t: continue   # queue-44b: strictly earlier only; a same-second tie is queue-43's
                 oj = run_jobs(o)
                 if oj is None: return None
