@@ -608,6 +608,9 @@ check("t265 the newer full run still queued: pending, not the cancelled light ru
 gh = runs_on(FakeGH(), (run(1, 10, concl="cancelled"), [job(n, concl="cancelled") for n in bq.CI_FULL_JOBS]))
 bq.sh = gh; st = bq.ci_full_run_state("fc1", URL, H1); bq.sh = _real["sh"]
 check("t265 a lone cancelled run is still read (the newest run counts)", isinstance(st, list) and len(st) == 8)
+gh = runs_on(FakeGH(), (run(3, 20, concl="cancelled"), [job(n, concl="cancelled") for n in bq.CI_FULL_JOBS]), (run(1, 10), FULL_JOBS))
+bq.sh = gh; st = bq.ci_full_run_state("fc1", URL, H1); bq.sh = _real["sh"]
+check("queue-44b a newer run cancelled with no failed job over an earlier 8/8 pass: pass", st == "pass")
 
 # ---- t266: a PR head whose own ci.yml predates plan A: the full-ci label starts no run, so T3 dispatches ci.yml once ----
 OLD_YML = "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n"

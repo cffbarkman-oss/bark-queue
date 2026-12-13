@@ -7,8 +7,8 @@ cancelled twin when it came first. A scratch BQ_HOME; gh is a fake that serves `
  (1) the empty cancelled twin created in the same second as the full run: "pass" in both list orders, also with an empty
      step list or with steps that only got skipped, and with a label-only run on the head;
  (2) a newer run that really failed still gives its failed job names, also with an empty cancelled twin of its own;
- (3) a cancelled run that ran steps and is the newest real run still counts as cancelled (also when tied with a pass); an
-     empty cancelled run that is newer than the full run is still the run read (no tie);
+ (3) a cancelled run that ran steps, tied with a pass (same createdAt), still counts as cancelled; a newer cancelled run
+     with no failed job (steps cut, or none ran) over an earlier 8/8 pass is skipped since queue-44b: "pass";
  (4) a tie of empty cancelled runs only is read as before (8 cancelled names); the twin tied with a light run gives
      "pending", never "pass" (idle legs are not a full run).
 Against the trunk before queue-43 every probe with the twin listed first fails (it reads the twin: 8 cancelled names)."""
@@ -83,11 +83,11 @@ check("(2) newer real failure with an empty cancelled twin of its own: still the
 
 # ---- (3) a real cancel in the newest real run still counts ----
 st, _ = state((run(5, 20, "cancelled"), CUTJOBS), ok)
-check("(3) newest run cancelled after its steps started: 8 cancelled names", isinstance(st, list) and len(st) == 8)
+check("(3) newest run cancelled after its steps started, earlier 8/8 pass: pass (queue-44b)", st == "pass")
 st, _ = state((run(5, 0, "cancelled"), CUTJOBS), ok)
 check("(3) a cancelled run that ran steps, tied with the pass: still cancelled", isinstance(st, list) and len(st) == 8)
 st, _ = state((run(6, 20, "cancelled"), EMPTY), ok)
-check("(3) an empty cancelled run newer than the full run (no tie): still the run read", isinstance(st, list) and len(st) == 8)
+check("(3) an empty cancelled run newer than the full run (no tie), earlier 8/8 pass: pass (queue-44b)", st == "pass")
 
 # ---- (4) no false pass ----
 st, _ = state((run(7, 0, "cancelled"), EMPTY), (run(8, 0, "cancelled"), EMPTY))
