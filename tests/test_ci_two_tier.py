@@ -307,11 +307,21 @@ for f, want in [("docs/foo.md", True), ("README.md", True), ("CHANGELOG.md", Tru
     check(f"(m) ci_light_eligible({f!r}) is {want}", bq.ci_light_eligible(f) is want)
 check("(m) the default allowlist is pinned", bq.CI_LIGHT_PATHS == ["*.md", "docs/**/*.md"])
 check("(m) the exclusions are pinned", bq.CI_LIGHT_EXCLUDE == ["docs/audit/", "docs/review/", "docs/frontier/", ".github/", "scripts/", "packages/", "apps/", "programs/"])
-check("(m) BLOOM HEAVY_READ_DOCS mirror pinned (empty until T3 re-syncs it from ci-07's ci-tier.mjs)", bq.CI_LIGHT_HEAVY_READ_DOCS == [])
+check("(m) BLOOM HEAVY_READ_DOCS mirror pinned (ci-07 ci-tier.mjs, 13 Dec 2026)", bq.CI_LIGHT_HEAVY_READ_DOCS == [
+    "docs/api-changelog.md", "docs/api-launchpad.md", "docs/bark/recon-import/combined-gate-scope.md", "docs/embed-widget.md",
+    "docs/env.md", "docs/eval/", "docs/evidence/", "docs/fixtures/", "docs/frontier-todos.md", "docs/gates.md", "docs/lifecycle.md",
+    "docs/oracles/", "docs/package-index.md", "docs/recon/", "docs/research/bark-map.md", "docs/routes.md",
+    "docs/runbooks/alerts.md", "docs/serve.md", "docs/state-of-the-project.md"])
+for f, want in [("docs/routes.md", False), ("docs/serve.md", False), ("docs/recon/x.md", False), ("docs/eval/a.md", False),
+                ("docs/evidence/a/b.md", False), ("docs/env.md", False), ("docs/api-changelog.md", False),
+                ("docs/research/bark-map.md", False), ("docs/research/other.md", True), ("docs/routes2.md", True),
+                ("docs/reconx.md", True), ("docs/environment.md", True)]:
+    check(f"(m) HEAVY_READ_DOCS: ci_light_eligible({f!r}) is {want}", bq.ci_light_eligible(f) is want)
+_heavy_read_saved = list(bq.CI_LIGHT_HEAVY_READ_DOCS)
 bq.CI_LIGHT_HEAVY_READ_DOCS.extend(["docs/gate-read.md", "docs/walked/"])
 check("(m) a HEAVY_READ_DOCS file or folder is heavy", not bq.ci_light_eligible("docs/gate-read.md") and not bq.ci_light_eligible("docs/walked/a/b.md")
       and bq.ci_light_eligible("docs/gate-read2.md") and bq.ci_light_eligible("docs/walkedx.md"))
-del bq.CI_LIGHT_HEAVY_READ_DOCS[:]
+bq.CI_LIGHT_HEAVY_READ_DOCS[:] = _heavy_read_saved
 check("(m) CI_FULL_PATHS still excluded", all(p in bq.CI_FULL_PATHS for p in [".github/", "scripts/check-*", "docs/audit/protected-changes*"]))
 bq.SETTINGS["fable_paths"] = ["docs/money/"]
 check("(m) a settings.fable_paths path is heavy", not bq.ci_light_eligible("docs/money/fees.md") and bq.ci_light_eligible("docs/other.md"))

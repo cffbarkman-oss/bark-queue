@@ -421,9 +421,12 @@ the lists.
 **The two lists are kept in step.** BLOOM's `scripts/ci-tier.mjs` allowlist and this one must match, or the runner's may
 only be **stricter**. A file the runner calls heavy is always safe: a light run on it is never accepted. BLOOM also leaves
 out every Markdown file that a heavy-only gate reads (`HEAVY_READ_DOCS` in `scripts/ci-tier.mjs`). The runner mirrors
-it as `CI_LIGHT_HEAVY_READ_DOCS` (exact files, and folders ending in `/`). It is empty today because ci-07's list is
-still empty; **T3 re-syncs it from `ci-tier.mjs` before ci-07 merges**, and until then the runner may be looser than
-BLOOM for those files only. Any change to BLOOM's allowlist needs the same or a stricter change here first.
+it as `CI_LIGHT_HEAVY_READ_DOCS` (exact files, and folders ending in `/`), copied on 13 Dec 2026 from ci-07's draft
+`ci-tier.mjs` (the sorted union of its `HEAVY_GATE_DOCS`: 19 entries such as `docs/routes.md`, `docs/serve.md`,
+`docs/env.md`, `docs/recon/`, `docs/eval/` and `docs/evidence/`), so the runner is never looser than BLOOM. Extra
+entries here only make the runner stricter, so a later removal on the BLOOM side stays safe. **An addition to BLOOM's
+list, or any other change to BLOOM's allowlist, needs the same or a stricter change here first**; T3 checks the list
+once more against `ci-tier.mjs` before ci-07 merges.
 
 ### Fail-closed cases
 

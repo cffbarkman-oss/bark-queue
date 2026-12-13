@@ -454,8 +454,14 @@ CI_JOB_NOT_FAILED = ("success", "skipped")   # any other conclusion of a finishe
 CI_LIGHT_PATHS = ["*.md", "docs/**/*.md"]
 CI_LIGHT_EXCLUDE = ["docs/audit/", "docs/review/", "docs/frontier/", ".github/", "scripts/", "packages/", "apps/", "programs/"]
 # BLOOM ci-tier.mjs HEAVY_READ_DOCS mirrored: Markdown files ("x.md") and folders ("docs/x/") a heavy-only gate reads, never light.
-# Empty because ci-07's list is still empty ("filled in below"); T3 re-syncs it from ci-tier.mjs before ci-07 merges.
-CI_LIGHT_HEAVY_READ_DOCS = []
+# Copied from ci-07's draft ci-tier.mjs on 13 Dec 2026 (the sorted union of HEAVY_GATE_DOCS). Extra entries only make the
+# runner stricter, so a later BLOOM removal stays safe; a BLOOM addition needs the same entry here first.
+CI_LIGHT_HEAVY_READ_DOCS = [
+    "docs/api-changelog.md", "docs/api-launchpad.md", "docs/bark/recon-import/combined-gate-scope.md", "docs/embed-widget.md",
+    "docs/env.md", "docs/eval/", "docs/evidence/", "docs/fixtures/", "docs/frontier-todos.md", "docs/gates.md", "docs/lifecycle.md",
+    "docs/oracles/", "docs/package-index.md", "docs/recon/", "docs/research/bark-map.md", "docs/routes.md",
+    "docs/runbooks/alerts.md", "docs/serve.md", "docs/state-of-the-project.md",
+]
 CI_LIGHT_PLAIN_RE = re.compile(r"[A-Za-z0-9._/-]+\Z")   # BLOOM ci-tier.mjs: plain paths only (git quotes or escapes anything unusual)
 def _ci_glob_re(g):
     """A path glob as a regex: `**/` any number of folders (also none), `*` and `?` never cross a `/`."""
