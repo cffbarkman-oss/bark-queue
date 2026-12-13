@@ -6,7 +6,7 @@ from bqlib.common import DRY, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, STATE, STOPF
 from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, pace_state, relhome, reload_settings
 from bqlib.state import acquire_runner_lock, pause_until, sget, sset, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
-from bqlib.github import (CI_FULL_JOBS, _gh_budget, ci_job_really_ran, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
+from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
     merge_signal_for, open_prs, pr_info)
 from bqlib.overlap import blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first
 from bqlib.models import fable_pace_mode, fable_rank, item_provider, label_owners, opencode_usage_note, resolve_model, setstatus, sync_merge_label
@@ -54,6 +54,9 @@ def ci_load_report(runs, prs, jobs, now, hours, trunk="main", wf="CI"):
         j = jobs_of(r)
         if r.get("workflowName") != wf or not j: return False
         ran = [x for x in j if ci_job_really_ran(x)]   # fix1: a light run's idle legs report success with every step skipped
+        if ci_run_two_tier(j):   # queue-45 (t296): a two-tier full run: the 7 of CI_TIER_FULL_JOBS really ran (unit may skip its steps)
+            names = {x.get("name") for x in ran}
+            return all(n in names for n in CI_TIER_FULL_JOBS) or any(str(n or "").endswith("(24)") for n in names)
         return len(ran) >= len(CI_FULL_JOBS) or any(str(x.get("name", "")).endswith("(24)") for x in ran)
     L = [f"# CI load: last {hours} h (until {now.astimezone().strftime('%Y-%m-%d %H:%M %Z')})", "",
          f"- Runs: {len(win)} ({sum(1 for r in win if r.get('workflowName') == wf)} {wf}); label-only runs (every job skipped): {sum(1 for r in win if label_only(r))}"]

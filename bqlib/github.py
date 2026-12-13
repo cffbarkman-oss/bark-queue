@@ -403,7 +403,9 @@ def unlabeled_prs():
 # - picks the way to ask by origin/<trunk>'s .github/workflows/ci.yml (ci_mode): "plan-a" (it contains full-ci, t247): only a
 #   money, protected-region or gate PR gets the label full-ci and needs 8/8; every other PR needs build (22) and gates (22) green
 #   on the reviewed head. "trunk" (it contains the ready-to-merge trunk-mode rule, t240): the ready-to-merge label step is the
-#   request. "manual" (neither, or unreadable): state/<id>/ci-full-needed holds the head and one log line asks T3 to dispatch once;
+#   request. "two-tier" (it carries `bark-ci-tiers: v1`, queue-45, t296): plan A's rules, with the CI read of a two-tier run
+#   (a `CI result` job): 7 required jobs for full-ci, CI result plus build (22) + gates (22) or a double-classified light run
+#   otherwise (ci_full_run_state, ci_ordinary_run_state). "manual" (neither, or unreadable): state/<id>/ci-full-needed holds the head and one log line asks T3 to dispatch once;
 # - never cancels a workflow run (`gh run cancel`) and dispatches nothing (`gh workflow run`): sh() refuses both (gh_refused). One
 #   exception (queue-30e): ci_dispatch_full_once dispatches ci.yml once per head on a plan-A full-ci PR whose own ci.yml has no
 #   "labeled" trigger but has workflow_dispatch (gh_dispatch_ok: exactly `gh workflow run ci.yml -R <slug> --ref <PR branch>`);
@@ -415,6 +417,52 @@ CI_FULL_JOBS = ["build (22)", "build (24)", "unit (22)", "unit (24)", "system (2
 CI_LIGHT_JOBS = ["build (22)", "gates (22)"]
 CI_FULL_PATHS = [".github/", "scripts/check-*", "docs/audit/protected-changes*"]   # gate and protected-changes files (plus settings.fable_paths)
 CI_RUNNING = ("queued", "in_progress", "waiting", "pending", "requested")
+# ---------- two-tier CI (queue-45, T3 t296, 13 Dec 2026; BLOOM ci-07-two-tier-workflow) ----------
+# A run whose jobs include `CI result` is a two-tier run (per run, never per mode). Full-ci: these 7 must really run; unit (22)/(24)
+# may skip their steps (their npm test is inside gates' npm run check) but a failed or cancelled unit job still fails the read.
+# Ordinary: CI result plus build (22) + gates (22) (heavy), or plus light when the runner's own classifier also calls every file light.
+CI_TIER_MARKER = "bark-ci-tiers: v1"   # in main's ci.yml: ci_mode "two-tier"
+CI_TIER_RESULT = "CI result"
+CI_TIER_LIGHT_JOB = "light"
+CI_TIER_FULL_JOBS = ["build (22)", "build (24)", "system (22)", "system (24)", "gates (22)", "gates (24)", CI_TIER_RESULT]
+CI_TIER_FULL_WORDS = "full (7 required, t296)"
+CI_TIER_LIGHT_NOTE = "light CI run on a PR the runner classifies heavy: push again or add full-ci (t296)"
+CI_JOB_NOT_FAILED = ("success", "skipped")   # any other conclusion of a finished job (failure, cancelled, timed_out, ...) is a failure
+# ci_light_eligible: the default light allowlist (settings.ci_light_paths replaces it) and the exclusions that always apply. Kept in
+# step with BLOOM scripts/ci-tier.mjs: the runner's list may only be stricter (a file the runner calls heavy is always safe).
+CI_LIGHT_PATHS = ["*.md", "docs/**/*.md"]
+CI_LIGHT_EXCLUDE = ["docs/audit/", "docs/review/", "docs/frontier/", ".github/", "scripts/", "packages/", "apps/", "programs/"]
+def _ci_glob_re(g):
+    """A path glob as a regex: `**/` any number of folders (also none), `*` and `?` never cross a `/`."""
+    out, i = "", 0
+    while i < len(g):
+        if g.startswith("**/", i): out += "(?:[^/]+/)*"; i += 3
+        elif g.startswith("**", i): out += ".*"; i += 2
+        elif g[i] == "*": out += "[^/]*"; i += 1
+        elif g[i] == "?": out += "[^/]"; i += 1
+        else: out += re.escape(g[i]); i += 1
+    return re.compile(out + r"\Z")
+def _ci_path_in(f, p):
+    """f is in path p the way file_in_area reads an area (bqlib/overlap.py sits above this module): a glob matches with fnmatch
+    (its * crosses folders: wider, so stricter here) or, ending in /, as a folder prefix; a plain path is the file or a folder."""
+    if any(c in p for c in "*?["):
+        import fnmatch
+        return fnmatch.fnmatchcase(f, p) or (p.endswith("/") and f.startswith(re.split(r"[*?\[]", p, 1)[0].rstrip("/") + "/"))
+    p = p.rstrip("/"); return bool(p) and (f == p or f.startswith(p + "/"))
+def ci_light_eligible(path):
+    """queue-45 (t296): may a changed file ride a light CI run? Only a Markdown file (*.md) under docs/ or at the repository root
+    (settings.ci_light_paths, a list of globs, replaces that allowlist), never under docs/audit/, docs/review/, docs/frontier/,
+    .github/, scripts/, packages/, apps/ or programs/, never a protected-changes file, never a path of CI_FULL_PATHS,
+    settings.full_ci_paths or settings.fable_paths. An odd path (absolute, .., backslash, empty) is never light. Fails closed."""
+    f = str(path or "").strip()
+    if not f or f.startswith("/") or "\\" in f or ".." in f.split("/") or "//" in f: return False
+    allow = SETTINGS.get("ci_light_paths")
+    allow = [str(g) for g in allow] if isinstance(allow, list) else CI_LIGHT_PATHS
+    if not any(_ci_glob_re(g).match(f) for g in allow): return False
+    low = f.lower()
+    if "protected-changes" in low: return False
+    deny = CI_LIGHT_EXCLUDE + CI_FULL_PATHS + [str(p) for p in list(SETTINGS.get("full_ci_paths") or []) + list(SETTINGS.get("fable_paths") or [])]
+    return not any(_ci_path_in(f, p) or _ci_path_in(low, p.lower()) for p in deny)
 MAIN_RED_FILE = P("MAIN-RED")
 MAIN_RED_NOTE = "main is red (MAIN-RED): no ready-to-merge until main is green again; the label comes back by itself (t248)"
 def item_row(id): return next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
@@ -437,9 +485,12 @@ def ci_main_yml(repo):
         except subprocess.TimeoutExpired: text = None
     if text is not None: _CI_YML[repo] = (time.time(), text)
     return text
+CI_MODES = ("two-tier", "plan-a", "trunk", "manual")
+CI_LABEL_MODES = ("plan-a", "two-tier")   # the full-ci label is the request (t247); two-tier keeps every plan-a rule (t296)
 def _ci_mode_file(repo): return P("state", f"ci-mode-{re.sub(r'[^A-Za-z0-9_.-]', '_', str(repo))}")
 def ci_mode(repo):
-    """plan-a (t247 patch on main: ci.yml names full-ci), trunk (t240 patch: ci.yml names ready-to-merge), else manual.
+    """two-tier (queue-45, t296: ci.yml carries the marker line `bark-ci-tiers: v1`; every plan-a rule holds, only the CI read
+    changes), plan-a (t247 patch on main: ci.yml names full-ci), trunk (t240 patch: ci.yml names ready-to-merge), else manual.
     fix1: a failed read never downgrades the mode. The last mode read from a readable ci.yml is kept (in memory and in
     state/ci-mode-<repo>, so a runner restart keeps it); "unknown" only when no read ever worked. ci_policy_gate holds a PR
     the runner already requested at "unknown" (in-progress), so a light run can never stand in for the full run."""
@@ -449,10 +500,10 @@ def ci_mode(repo):
         if not last:
             try: last = open(_ci_mode_file(repo)).read().strip()
             except OSError: last = ""
-            if last in ("plan-a", "trunk", "manual"): _CI_MODE_LAST[repo] = last
+            if last in CI_MODES: _CI_MODE_LAST[repo] = last
             else: last = ""
         return last or "unknown"
-    mode = "plan-a" if "full-ci" in t else "trunk" if "ready-to-merge" in t else "manual"
+    mode = "two-tier" if CI_TIER_MARKER in t else "plan-a" if "full-ci" in t else "trunk" if "ready-to-merge" in t else "manual"
     if _CI_MODE_LAST.get(repo) != mode:
         _CI_MODE_LAST[repo] = mode
         try:
@@ -463,7 +514,9 @@ def ci_jobs_state(url, names):
     """The named jobs of the CI workflow (settings.ci_workflow_name, default CI) on the PR head, from gh pr checks: "pass" when
     each has a passing check, "pending" while one is queued or running or has not reported, a list of the names that failed or
     were cancelled, or None on a gh error. Only for the light jobs (build (22), gates (22)), which really run in a light run:
-    gh pr checks cannot tell a light run's step-skipped "success" from a real one, so 8/8 is read with ci_full_run_state."""
+    gh pr checks cannot tell a light run's step-skipped "success" from a real one, so 8/8 is read with ci_full_run_state.
+    queue-45: called by ci_ordinary_run_state only for a run without `CI result` (legacy layout); a two-tier run is read from
+    its jobs, since its build (22) and gates (22) skip their steps on a light PR."""
     r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,state,link,workflow"], timeout=60)
     if r.returncode not in (0, 8): return None
     try: checks = json.loads(r.stdout or "[]")
@@ -506,41 +559,57 @@ def ci_run_cancel_only(jobs):
     """queue-44b: a cancelled run in which no job failed: every job is success, cancelled, skipped or has no conclusion yet.
     Fails closed: failure, timed_out and any other conclusion (startup_failure, action_required, ...) count as failed."""
     return all(j.get("conclusion") in CI_CANCEL_ONLY for j in jobs)
-def ci_run_full_pass(jobs, names):
-    """queue-44b: every one of `names` is in the run, completed, successful and really ran (ci_job_really_ran), read as
-    ci_full_run_state reads a job (the last job of that name)."""
-    for n in names:
-        js = [j for j in jobs if j.get("name") == n]
-        if not js: return False
-        j = js[-1]
-        if j.get("status") != "completed" or j.get("conclusion") != "success" or not ci_job_really_ran(j): return False
-    return True
-def ci_full_run_state(id, url, head, names=None):
-    """t252 M1: the named jobs (default the 8 of CI_FULL_JOBS) of the full CI run the runner requested at `head`, read from the
-    run itself (gh run list --commit, then gh run view --json jobs), never from gh pr checks (one check per name, and a light
-    run's idle legs report success under the same names) and never from the light-run answer cached before the request.
-    The run: the newest CI run on `head` created at or after state/<id>/ci-full-at (the request time; "any" = every run on the
-    head, used when the head was out of draft already and so ran full) whose jobs carry the names; label-only runs (bare job
-    names, all skipped) do not count. "pass" when each job succeeded and really ran (ci_job_really_ran); "pending" while there
-    is no such run yet (the window right after the request), it or a job is still going, or a job is only a light run's idle
-    leg; a list of the names that failed, were cancelled or skipped, or are missing from the finished run; None on a gh error.
-    queue-43 (T3 t285): a cancelled run that ran no step (ci_run_ran_nothing) is skipped when another run on the head that was
-    not cancelled has the same createdAt: GitHub can start two runs in the same second and cancel one before it begins, and
-    the list order then decides nothing. A newer run is still the one read (its real failure or real cancel counts), and a
-    tie of empty cancelled runs only is read as before.
-    queue-44b (T3 t285): a cancelled run with no failed job (ci_run_cancel_only) is skipped when a run on the head with a
-    strictly earlier createdAt, inside the same filter and among the runs this read can reach, has every name passed
-    (ci_run_full_pass): cancelling a redundant run on a head that already has a passing 8/8 run then leaves the PR as it was.
-    The runs after it are read as usual, so a real failure or a run still going between the two is the one read. A
-    cancelled run with a failed or timed-out job, or with no earlier pass, is read as before; a same-second tie is not
-    earlier (queue-43 decides it). A cancelled run with a failed or timed-out job further down (t265 L1 would skip it, so
-    it is never read) ends the search before any pass: the newer cancelled run is then read as before."""
-    names = names or CI_FULL_JOBS
+def ci_run_two_tier(jobs):
+    """queue-45 (t296): a two-tier run is one whose jobs include a job named exactly `CI result`. Per run, never per mode, so the
+    BLOOM PR that brings the two-tier workflow is read right before main has it. Any other run is read exactly as before."""
+    return any(j.get("name") == CI_TIER_RESULT for j in jobs or [])
+def ci_full_names(jobs, names=None):
+    """The jobs a full read needs from this run: `names` when the caller gives them, else CI_TIER_FULL_JOBS (7) for a two-tier
+    run (ci_run_two_tier) and CI_FULL_JOBS (8) for any other run."""
+    return list(names) if names else list(CI_TIER_FULL_JOBS if ci_run_two_tier(jobs) else CI_FULL_JOBS)
+def _ci_last(jobs, n):
+    """The last job of name n in the run (a re-run job is listed again), or None."""
+    js = [j for j in jobs or [] if j.get("name") == n]
+    return js[-1] if js else None
+def _ci_job_ok(j):
+    """The job finished, succeeded and really ran (ci_job_really_ran)."""
+    return bool(j) and j.get("status") == "completed" and j.get("conclusion") == "success" and ci_job_really_ran(j)
+def ci_tier_failed_jobs(jobs, skip=()):
+    """queue-45: the finished jobs of a two-tier run, other than `skip`, whose conclusion is a failure (not CI_JOB_NOT_FAILED:
+    failure, cancelled, timed_out, startup_failure, ...), read on the last job of each name. A unit job is not required by the
+    full rule, but a failed or cancelled one still fails the read (t296)."""
+    out = []
+    for n in dict.fromkeys(j.get("name") for j in jobs or []):
+        if n in skip: continue
+        j = _ci_last(jobs, n)
+        if j.get("status") == "completed" and j.get("conclusion") not in CI_JOB_NOT_FAILED: out.append(n)
+    return out
+def ci_run_full_pass(jobs, names=None):
+    """queue-44b: every one of `names` (default ci_full_names: the 8, or the 7 of a two-tier run) is in the run, completed,
+    successful and really ran (ci_job_really_ran), read as ci_full_run_state reads a job (the last job of that name).
+    queue-45: in a two-tier run no other job (a unit job) failed or was cancelled either."""
+    names = ci_full_names(jobs, names)
+    if not all(_ci_job_ok(_ci_last(jobs, n)) for n in names): return False
+    return not (ci_run_two_tier(jobs) and ci_tier_failed_jobs(jobs, names))
+_CI_READ_LAYOUT = {}   # (id, head) -> "two-tier" or "legacy": the layout of the run the last CI read of that head read
+def _ci_layout_seen(id, head, jobs):
+    if len(_CI_READ_LAYOUT) > 512: _CI_READ_LAYOUT.clear()
+    _CI_READ_LAYOUT[(id, head)] = "two-tier" if ci_run_two_tier(jobs) else "legacy"
+def ci_read_layout(id, head):
+    """queue-45: "two-tier", "legacy", or None when no CI read of this head has read a run yet (in this process)."""
+    return _CI_READ_LAYOUT.get((id, head))
+def ci_full_words(id, head, mode=None):
+    """How notes and log lines name the full rule: CI_TIER_FULL_WORDS ("full (7 required, t296)") when the run last read at this
+    head was a two-tier run, or no run was read yet and the mode is two-tier; else "8/8" as before."""
+    lay = ci_read_layout(id, head)
+    return CI_TIER_FULL_WORDS if lay == "two-tier" or (lay is None and mode == "two-tier") else "8/8"
+def _ci_head_runs(url, head, since):
+    """The CI runs (settings.ci_workflow_name) on `head`, newest first (gh run list --commit), created at or after `since` (None:
+    every run on the head), runs that GitHub skipped (label-only) left out; and run_jobs(run): its jobs (gh run view --json jobs,
+    read once per run per call), None on a gh error. None when the URL is no github.com PR, there is no head, or on a gh error."""
     m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/\d+", url or "")
     if not m or not head: return None
     slug, wf = m.group(1), SETTINGS.get("ci_workflow_name", "CI")
-    at = sget(id, "ci-full-at") or ""; since = None if at in ("", "any") else _ci_ts(at)
-    if at not in ("", "any") and since is None: return None
     r = sh(["gh", "run", "list", "-R", slug, "--commit", head, "--limit", "50", "--json", "databaseId,createdAt,status,conclusion,workflowName,headSha,event"], timeout=60)
     if r.returncode != 0: return None
     try: runs = json.loads(r.stdout or "[]")
@@ -548,9 +617,9 @@ def ci_full_run_state(id, url, head, names=None):
     runs = [x for x in runs if x.get("workflowName") == wf and x.get("headSha", head) == head and x.get("conclusion") != "skipped"
             and (since is None or (_ci_ts(x.get("createdAt")) or 0) >= since)]
     runs.sort(key=lambda x: _ci_ts(x.get("createdAt")) or 0, reverse=True)
-    reach, seen = runs[:6], {}
+    seen = {}
     def run_jobs(x):
-        """The jobs of run x (gh run view, read once per call of ci_full_run_state), or None on a gh error."""
+        """The jobs of run x (gh run view, read once per call of the CI read), or None on a gh error."""
         rid = str(x.get("databaseId"))
         if rid not in seen:
             v = sh(["gh", "run", "view", rid, "-R", slug, "--json", "jobs,status,conclusion"], timeout=60)
@@ -558,11 +627,35 @@ def ci_full_run_state(id, url, head, names=None):
             try: seen[rid] = json.loads(v.stdout or "{}").get("jobs") or []
             except Exception: return None
         return seen[rid]
+    return runs, run_jobs
+def ci_run_has_jobs(jobs, names):
+    """Whether a run is more than a label-only run or a queued run with no jobs yet: a legacy run has a job of one of `names`
+    (a label-only run has bare names: build, unit, ...); queue-45: a two-tier run needs such a job that GitHub did not skip
+    at job level (its label-only run lists light and CI result under their own names, all skipped)."""
+    if not ci_run_two_tier(jobs): return any(j.get("name") in names for j in jobs)
+    return any(j.get("name") in names and j.get("conclusion") != "skipped" for j in jobs)
+def _ci_pick_run(runs, run_jobs, names_of, passed):
+    """The run a CI read reads, among the 6 newest of `runs` (newest first): (run, jobs); (None, None) when there is none; None on
+    a gh error. names_of(jobs): the job names that make a run more than a label-only run or a queued run with no jobs yet;
+    passed(jobs): the earlier pass of queue-44b. Both follow the run's own layout (queue-45: legacy 8 jobs, or two-tier).
+    t265 L1: a cancelled run that is not the newest is not read.
+    queue-43 (T3 t285): a cancelled run that ran no step (ci_run_ran_nothing) is skipped when another run on the head that was
+    not cancelled has the same createdAt: GitHub can start two runs in the same second and cancel one before it begins, and
+    the list order then decides nothing. A newer run is still the one read (its real failure or real cancel counts), and a
+    tie of empty cancelled runs only is read as before.
+    queue-44b (T3 t285): a cancelled run with no failed job (ci_run_cancel_only) is skipped when a run on the head with a
+    strictly earlier createdAt, inside the same filter and among the runs this read can reach, passed (`passed`): cancelling
+    a redundant run on a head that already has a passing run then leaves the PR as it was. The runs after it are read as
+    usual, so a real failure or a run still going between the two is the one read. A cancelled run with a failed or
+    timed-out job, or with no earlier pass, is read as before; a same-second tie is not earlier (queue-43 decides it). A
+    cancelled run with a failed or timed-out job further down (t265 L1 would skip it, so it is never read) ends the search
+    before any pass: the newer cancelled run is then read as before."""
+    reach = runs[:6]
     for k, x in enumerate(reach):
         if k and x.get("conclusion") == "cancelled": continue   # t265 L1: the light run a later run replaced (full-ci label at creation) is not the run to read
         jobs = run_jobs(x)
         if jobs is None: return None
-        if not any(j.get("name") in names for j in jobs): continue   # a label-only run, or a queued run with no jobs yet
+        if not ci_run_has_jobs(jobs, names_of(jobs)): continue   # a label-only run, or a queued run with no jobs yet
         if x.get("conclusion") == "cancelled" and ci_run_ran_nothing(jobs):
             t = _ci_ts(x.get("createdAt")) or 0
             if any(o is not x and (_ci_ts(o.get("createdAt")) or 0) == t and o.get("conclusion") != "cancelled" for o in runs):
@@ -579,23 +672,115 @@ def ci_full_run_state(id, url, head, names=None):
                 if to is None or to >= t: continue   # queue-44b: strictly earlier only; a same-second tie is queue-43's
                 oj = run_jobs(o)
                 if oj is None: return None
-                if ci_run_full_pass(oj, names): earlier = True; break
-            if earlier: continue   # queue-44b: a redundant run cancelled on a head that already passed 8/8 is not the run to read
-        done = (x.get("status") or "") not in CI_RUNNING
-        bad, pending = [], False
-        for n in names:
-            js = [j for j in jobs if j.get("name") == n]
-            if not js:
-                if done: bad.append(f"{n} (not in run {x.get('databaseId')})")
-                else: pending = True
-                continue
-            j = js[-1]
-            if j.get("status") != "completed": pending = True
-            elif j.get("conclusion") == "success":
-                if not ci_job_really_ran(j): pending = True   # a light run's idle leg: the full run is still to come
-            else: bad.append(n)
-        return bad or ("pending" if pending else "pass")
-    return "pending"
+                if passed(oj): earlier = True; break
+            if earlier: continue   # queue-44b: a redundant run cancelled on a head that already passed is not the run to read
+        return x, jobs
+    return None, None
+def ci_full_run_state(id, url, head, names=None):
+    """t252 M1: the named jobs of the full CI run the runner requested at `head`, read from the run itself (gh run list --commit,
+    then gh run view --json jobs), never from gh pr checks (one check per name, and a light run's idle legs report success under
+    the same names) and never from the light-run answer cached before the request. The names: `names` when given, else per run
+    (queue-45, t296, ci_full_names): the 8 of CI_FULL_JOBS, or for a two-tier run (a `CI result` job, ci_run_two_tier) the 7 of
+    CI_TIER_FULL_JOBS; unit (22)/(24) of a two-tier run may skip their steps, but a failed or cancelled job of that run that is
+    not one of the 7 (ci_tier_failed_jobs) is still a failure, and one still going keeps the read pending.
+    The run: the newest CI run on `head` created at or after state/<id>/ci-full-at (the request time; "any" = every run on the
+    head, used when the head was out of draft already and so ran full) whose jobs carry the names; label-only runs (bare job
+    names, all skipped) do not count; the queue-43 empty twin and the queue-44b redundant cancelled run are passed over
+    (_ci_pick_run, on the run's own layout). "pass" when each job succeeded and really ran (ci_job_really_ran); "pending"
+    while there is no such run yet (the window right after the request), it or a job is still going, or a job is only a
+    light run's idle leg; a list of the names that failed, were cancelled or skipped, or are missing from the finished run;
+    None on a gh error."""
+    if not re.match(r"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+", url or "") or not head: return None
+    at = sget(id, "ci-full-at") or ""; since = None if at in ("", "any") else _ci_ts(at)
+    if at not in ("", "any") and since is None: return None
+    got = _ci_head_runs(url, head, since)
+    if got is None: return None
+    runs, run_jobs = got
+    pick = _ci_pick_run(runs, run_jobs, lambda js: [n for n in ci_full_names(js, names) if n != CI_TIER_RESULT],
+                        lambda js: ci_run_full_pass(js, names))
+    if pick is None: return None
+    x, jobs = pick
+    if x is None: return "pending"
+    _ci_layout_seen(id, head, jobs)
+    need, tier = ci_full_names(jobs, names), ci_run_two_tier(jobs)
+    done = (x.get("status") or "") not in CI_RUNNING
+    bad, pending = [], False
+    for n in need:
+        j = _ci_last(jobs, n)
+        if j is None:
+            if done: bad.append(f"{n} (not in run {x.get('databaseId')})")
+            else: pending = True
+            continue
+        if j.get("status") != "completed": pending = True
+        elif j.get("conclusion") == "success":
+            if not ci_job_really_ran(j): pending = True   # a light run's idle leg: the full run is still to come
+        else: bad.append(n)
+    if tier:   # queue-45: the jobs the 7 do not need (unit, changes, light) must not fail; one still going keeps it pending
+        bad += ci_tier_failed_jobs(jobs, need)
+        if any(j.get("name") not in need and j.get("status") != "completed" for j in jobs): pending = True
+    return bad or ("pending" if pending else "pass")
+def _ci_tier_ordinary(jobs):
+    """queue-45 (t296): a two-tier run read for an ordinary PR, from its jobs: the names of finished jobs that failed or were
+    cancelled (a skipped CI result too); "pending" while CI result, build (22), gates (22) or light is still going; "heavy"
+    when CI result, build (22) and gates (22) succeeded and really ran; "light" when CI result and light did; else
+    ("attention", note)."""
+    bad = ci_tier_failed_jobs(jobs)
+    r = _ci_last(jobs, CI_TIER_RESULT)
+    if r is None: return ("attention", f"no {CI_TIER_RESULT} job in the run (t296)")
+    if r.get("status") == "completed" and r.get("conclusion") == "skipped": bad.append(f"{CI_TIER_RESULT} (skipped)")
+    if bad: return bad
+    if any(j is not None and j.get("status") != "completed" for j in (_ci_last(jobs, n) for n in [CI_TIER_RESULT] + CI_LIGHT_JOBS + [CI_TIER_LIGHT_JOB])):
+        return "pending"
+    if not _ci_job_ok(r): return ("attention", f"{CI_TIER_RESULT} reported success without running a step: not accepted (t296)")
+    if all(_ci_job_ok(_ci_last(jobs, n)) for n in CI_LIGHT_JOBS): return "heavy"
+    if _ci_job_ok(_ci_last(jobs, CI_TIER_LIGHT_JOB)): return "light"
+    return ("attention", f"{CI_TIER_RESULT} passed, but neither build (22) + gates (22) nor light really ran: not accepted (t296)")
+def _ci_ordinary_pass(jobs):
+    """queue-44b's earlier pass for the ordinary read: a two-tier run read heavy or light; a legacy run with build (22) and
+    gates (22) succeeded and really ran."""
+    if ci_run_two_tier(jobs): return _ci_tier_ordinary(jobs) in ("heavy", "light")
+    return all(_ci_job_ok(_ci_last(jobs, n)) for n in CI_LIGHT_JOBS)
+def ci_ordinary_run_state(id, url, head):
+    """queue-45 (t296): the CI read of an ordinary (not full-ci) PR in plan-a or two-tier mode. The run: the newest CI run on
+    `head` that is more than a label-only run, picked as the full read picks (_ci_pick_run: t265 L1, queue-43, queue-44b), read
+    from its jobs (gh run list, gh run view), never from gh pr checks alone:
+    - no such run yet: "pending" (fail closed);
+    - a run without `CI result` (legacy layout): the earlier read exactly, ci_jobs_state(build (22), gates (22)) from gh pr
+      checks; only a build (22) or gates (22) of that run that reported success without running a step is never accepted
+      (a two-tier run whose CI result is not listed yet, or missing; a legacy run never has one): "pending" while the run is
+      going, else ("attention", note);
+    - a two-tier run (_ci_tier_ordinary): the failed or cancelled names; "pending"; "pass" when heavy; when light, "pass" only
+      if the runner's own classifier agrees: every file of pr_changed_files at `head` is ci_light_eligible; an unknown or empty
+      list, or any file that is not, is ("attention", CI_TIER_LIGHT_NOTE).
+    Returns "pass", "pending", a list of failed job names, ("attention", note), or None on a gh error."""
+    got = _ci_head_runs(url, head, None)
+    if got is None: return None
+    runs, run_jobs = got
+    def names_of(js):
+        return [n for n in ci_full_names(js) if n != CI_TIER_RESULT] + ([CI_TIER_LIGHT_JOB] if ci_run_two_tier(js) else [])
+    pick = _ci_pick_run(runs, run_jobs, names_of, _ci_ordinary_pass)
+    if pick is None: return None
+    x, jobs = pick
+    if x is None: return "pending"   # no CI run on this head yet: never green without one
+    _ci_layout_seen(id, head, jobs)
+    done = (x.get("status") or "") not in CI_RUNNING
+    if not ci_run_two_tier(jobs):
+        idle = [n for n in CI_LIGHT_JOBS if (_ci_last(jobs, n) or {}).get("status") == "completed"
+                and _ci_last(jobs, n).get("conclusion") == "success" and not ci_job_really_ran(_ci_last(jobs, n))]
+        if idle:
+            if not done: return "pending"
+            return ("attention", f"CI run {x.get('databaseId')} on {head[:8]} has no {CI_TIER_RESULT} job and its {' and '.join(idle)} "
+                                 f"skipped every step: not accepted as green (t296)")
+        return ci_jobs_state(url, CI_LIGHT_JOBS)
+    st = _ci_tier_ordinary(jobs)
+    if st == "heavy": return "pass"
+    if st != "light": return st
+    files = pr_changed_files(id, head)
+    heavy = [f for f in files or [] if not ci_light_eligible(f)]
+    if files and not heavy: return "pass"
+    why = "the changed files are unknown" if files is None else "no changed file is listed" if not files else f"{len(heavy)} file(s) are not light-eligible, e.g. {heavy[0][:80]}"
+    gh_note(f"tier-light-{id}-{head[:12]}", f"{id}: light CI run {x.get('databaseId')} on {head[:8]} not accepted: {why} (queue-45, t296)", every=3600)
+    return ("attention", CI_TIER_LIGHT_NOTE)
 _YML_PLAIN_Q = re.compile(r"""['"][\w.-]*['"]""")
 def _yml_clean(t):
     """The ci.yml text with CR removed, every quoted string that is not a plain word blanked to "" (a quoted value can then never
@@ -743,18 +928,20 @@ def ci_dispatch_note(head, branch, started=False, at=None, kind=None, detail="")
     why = f"the runner's one dispatch failed ({detail})" if kind == "failed" else f"the runner cannot dispatch ({detail})" if kind == "impossible" else ""
     return (f"{pre}; {why + '; ' if why else ''}T3: dispatch ci.yml ONCE on the PR branch ({b}) after the label time, unless a CI run on the head newer than that "
             f"exists (if a dispatch is impossible: merge main into the branch); ready-to-merge follows 8/8 of that run (t266, queue-30e)")
-def ci_full_gate(id, url, head, why):
-    """ready-to-merge only at 8/8 of the requested full run (ci_full_run_state); in-progress while it is pending. A head whose own
-    ci.yml predates plan A (ci-full-dispatch-needed): no run since the label time -> the runner's one dispatch (queue-30e)."""
+def ci_full_gate(id, url, head, why, mode=None):
+    """ready-to-merge only at 8/8 of the requested full run (ci_full_run_state; a two-tier run: the 7 of CI_TIER_FULL_JOBS,
+    queue-45); in-progress while it is pending. A head whose own ci.yml predates plan A (ci-full-dispatch-needed): no run since
+    the label time -> the runner's one dispatch (queue-30e). The notes name the rule with ci_full_words (`mode`: ci_mode)."""
     st = ci_full_run_state(id, url, head)
+    words = ci_full_words(id, head, mode)
     if st == "pass": return "ready-to-merge", None
-    if isinstance(st, list): return "needs-attention", f"full CI on {head[:8]} is not 8/8: {', '.join(st)} failed or cancelled ({why})"
+    if isinstance(st, list): return "needs-attention", f"full CI on {head[:8]} is not {words}: {', '.join(st)} failed or cancelled ({why})"
     if st == "pending" and sget(id, "ci-full-dispatch-needed") == head:
         at = sget(id, "ci-full-at")
         if ci_run_since(url, head, at): return "in-progress", ci_dispatch_note(head, sget(id, "ci-full-dispatch-branch"), True, at=at)
         kind, detail = ci_dispatch_full_once(id, url, head)
         return "in-progress", ci_dispatch_note(head, sget(id, "ci-full-dispatch-branch"), at=at, kind=kind, detail=detail)
-    return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started ({why}, t252 M1)"
+    return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for {words} from the run the request started ({why}, t252 M1)"
 def main_red(): return os.path.exists(MAIN_RED_FILE)
 _MAIN_RED = {"logged": 0.0}
 def main_red_note_sync(id):
@@ -774,19 +961,20 @@ def ci_request_block_note(id, head, mode):
     else: why = "the reviews are not clean on this head"
     who = "owner-approved" if owner_ok(id) else "cleared by T3" if sget(id, "cleared") else ""
     if not who: return f"full CI not requested: {why} (queue-30)"
-    step = (f"add the full-ci label by hand once the light run on {head[:8]} has finished; the label then waits for 8/8 of that run" if mode == "plan-a"
+    step = (f"add the full-ci label by hand once the light run on {head[:8]} has finished; the label then waits for {ci_full_words(id, head, mode)} of that run" if mode in CI_LABEL_MODES
             else f"write the full head SHA ({head[:8]}...) into state/{id}/ci-full-sha and the UTC time (or any, if the PR is already out of draft) into state/{id}/ci-full-at, then take the PR out of draft; the label then waits for 8/8 of that run")
     return (f"{who} (kept), but the runner asks full CI only on a clean review of the exact head: {why}. "
             f"An approval never stands in for CI (queue-23). T3: {step} (queue-30, docs/ci-policy.md)")
 def ci_runner_requested(id, head):
-    """A full-CI request the runner itself made at `head` (trunk or plan-a: ci-full-sha with ci-full-at). A manual-mode record
+    """A full-CI request the runner itself made at `head` (trunk, plan-a or two-tier: ci-full-sha with ci-full-at). A manual-mode record
     (ci-full-sha and ci-full-needed, no ci-full-at: the runner started nothing) is not one, so when the trunk-mode or plan-A
     patch lands, a PR whose reviews were clean before the switch gets its request at the same head (fix round 2)."""
     return bool(head) and sget(id, "ci-full-sha") == head and bool(sget(id, "ci-full-at"))
 def ci_withdraw_before_push(id, it):
     """Before the runner pushes a new head to a PR that carries a full-CI request, the request is withdrawn first, so the push runs
     the light layout and the new head gets its own request once its reviews are clean (one full run per reviewed head):
-    plan-a: the full-ci label is removed; trunk: ready-to-merge is removed and the PR goes back to draft. Neither is a CI trigger."""
+    plan-a and two-tier: the full-ci label is removed; trunk: ready-to-merge is removed and the PR goes back to draft. Neither is
+    a CI trigger."""
     url = sget(id, "pr")
     if not url or not ci_policy_repo(it): return
     mode = ci_mode(it["repo"])
@@ -796,7 +984,7 @@ def ci_withdraw_before_push(id, it):
     if not info or info.get("state") != "OPEN": return
     have = {l["name"] for l in info.get("labels", [])}
     # fix1: mode unknown (main's ci.yml unreadable) with a runner request on record: withdraw both ways (neither is a CI trigger)
-    want_drop = ["full-ci"] if mode == "plan-a" else ["ready-to-merge"] if mode == "trunk" else ["full-ci", "ready-to-merge"]
+    want_drop = ["full-ci"] if mode in CI_LABEL_MODES else ["ready-to-merge"] if mode == "trunk" else ["full-ci", "ready-to-merge"]
     drop = [l for l in want_drop if l in have]
     if drop:
         r = sh(["gh", "pr", "edit", url] + [x for l in drop for x in ("--remove-label", l)], timeout=60)

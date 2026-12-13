@@ -7,8 +7,8 @@ from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REP
     pace_boost_until, pace_cfg, pace_state, scrub)
 from bqlib.state import pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
 from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
-from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_LIGHT_JOBS, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
-    cancel_superseded, ci_full_gate, ci_full_tag, ci_jobs_state, ci_mode, ci_policy_repo, ci_request_block_note, ci_request_ok,
+from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
+    cancel_superseded, ci_full_gate, ci_full_tag, ci_full_words, ci_mode, ci_ordinary_run_state, ci_read_layout, ci_policy_repo, ci_request_block_note, ci_request_ok,
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
     later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, _pr_files_cache, pr_info,
     rerun_failed_once, sandbox_cmd, sh, stop_unit, unknown_red_lines, waiver_tag)
@@ -148,10 +148,10 @@ def wants_full_ci(it):
     test as full_ci_item, from the areas only: no PR exists yet to list files from) is created with the full-ci label, so the
     run is already the full 8/8 run and no label is added later, by the runner, over a light run it is waiting for (that cancels
     it, t239). gh pr create --label still fires opened (light) and then labeled (full) in one group, so the opened run is cancelled
-    seconds later: cancel_superseded keeps that cancel from counting as a failure. Only while main's ci.yml is in plan-a mode (ci_mode) and settings.full_ci_at_creation is not false. The label does
+    seconds later: cancel_superseded keeps that cancel from counting as a failure. Only while main's ci.yml is in plan-a or two-tier mode (ci_mode, queue-45) and settings.full_ci_at_creation is not false. The label does
     not outlive the first head: ci_withdraw_before_push drops it before a fix push, and the usual queue-30 request follows a
     clean review. Everything else keeps the queue-30 request after the light run."""
-    if not SETTINGS.get("full_ci_at_creation", True) or not ci_policy_repo(it) or ci_mode(it["repo"]) != "plan-a": return False
+    if not SETTINGS.get("full_ci_at_creation", True) or not ci_policy_repo(it) or ci_mode(it["repo"]) not in CI_LABEL_MODES: return False
     paths = [str(p) for p in list(SETTINGS.get("fable_paths") or []) + list(SETTINGS.get("full_ci_paths", CI_FULL_PATHS))]
     return bool(p4_money_areas(it.get("areas")) or any_overlap(areas_of(it), paths))
 def open_pr(it, wt, branch, base, model_key):
@@ -738,14 +738,18 @@ def ci_policy_gate(id, it, url, head, have):
     if mode == "trunk":
         # before the request: the light CI read decides, then the label step makes the request (out of draft) and holds in-progress;
         # after it: 8/8 from the run that leaving draft started (t252 M1), never the light-run answer
-        if done: return ci_full_gate(id, url, head, "trunk mode")
+        if done: return ci_full_gate(id, url, head, "trunk mode", mode)
         if not ci_request_ok(id, head): return "in-progress", ci_request_block_note(id, head, mode)
         return "ready-to-merge", None
-    # plan-a
+    # plan-a, and two-tier (queue-45, t296): the same rules; only the CI read of a two-tier run differs (per run, not per mode)
     if not full_ci_item(id, it, head):
-        st = ci_jobs_state(url, CI_LIGHT_JOBS)
+        st = ci_ordinary_run_state(id, url, head)
         if st == "pass": return "ready-to-merge", None
-        if isinstance(st, list): return "needs-attention", f"CI on {head[:8]} failed: {', '.join(st)} (an ordinary PR needs build (22) and gates (22) green on the reviewed head, t247)"
+        if isinstance(st, tuple): return "needs-attention", f"CI on {head[:8]}: {st[1]}"
+        if isinstance(st, list):
+            rule = ("an ordinary PR needs CI result plus build (22) and gates (22), or light on a PR the runner also classifies light, green on the reviewed head, t296"
+                    if ci_read_layout(id, head) == "two-tier" else "an ordinary PR needs build (22) and gates (22) green on the reviewed head, t247")
+            return "needs-attention", f"CI on {head[:8]} failed: {', '.join(st)} ({rule})"
         return "in-progress", None
     if "full-ci" not in have:
         if done: return "in-progress", f"full-ci was requested once on {head[:8]} and the label is gone; not requested twice (T3 looks; queue-30)"
@@ -757,7 +761,7 @@ def ci_policy_gate(id, it, url, head, have):
         r = sh(["gh", "pr", "edit", url, "--add-label", "full-ci"], timeout=60)
         if r.returncode != 0: log(f"{id}: full-ci label failed on {url}: {r.stderr.strip()[:200]}"); return "in-progress", None
         sset(id, "ci-full-sha", head); sset(id, "ci-full-at", at); sdel(id, "ci-full-needed")
-        log(f"{id}: full-ci label added on {url} at head {head[:8]} (money, protected or gate PR, reviews clean on this head); ready-to-merge waits for 8/8 (t247)")
+        log(f"{id}: full-ci label added on {url} at head {head[:8]} (money, protected or gate PR, reviews clean on this head); ready-to-merge waits for {ci_full_words(id, head, mode)} (t247)")
         if not ci_head_label_trigger(it["repo"], url, head):
             # t266: the label cannot start a run on this head. queue-30e: the runner dispatches ci.yml once on the PR branch after the
             # label time (ci_full_gate -> ci_dispatch_full_once), unless a run exists; when it cannot, the note asks T3
@@ -768,14 +772,14 @@ def ci_policy_gate(id, it, url, head, have):
             sset(id, "ci-full-dispatch-branch", br)
             log(f"{id}: the ci.yml at {head[:8]} predates plan A: the full-ci label starts no run; the runner dispatches ci.yml once on "
                 f"{br or 'the PR branch'} after the label time ({at}) unless a CI run on the head exists by then (t266, queue-30e)")
-            return ci_full_gate(id, url, head, "t247")
-        return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started (t247, t252 M1)"
+            return ci_full_gate(id, url, head, "t247", mode)
+        return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for {ci_full_words(id, head, mode)} from the run the request started (t247, t252 M1)"
     if not done:
         # the label came from an earlier head: the push of this head already ran the full layout; nothing to request. Any CI run on
         # the head counts: ci_full_run_state takes the newest whose jobs really ran, so a light run's idle legs never count
         sset(id, "ci-full-sha", head); sset(id, "ci-full-at", "any"); sdel(id, "ci-full-needed")
         log(f"{id}: {url} carries full-ci from an earlier head; the full run of {head[:8]} needs no new request (queue-30)")
-    return ci_full_gate(id, url, head, "t247")
+    return ci_full_gate(id, url, head, "t247", mode)
 
 # ---------- CLI ----------
 def validate_rows(rows, existing_ids, src_dir, strict=True):
