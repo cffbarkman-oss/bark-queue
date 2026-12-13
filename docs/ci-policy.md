@@ -1,7 +1,7 @@
 # CI load policy (queue-30)
 
 Sources: T3 decisions t239, t240, t247 and t248 of 12 Dec 2026 (DECISIONS.md). Code: the "CI load policy" section of
-`bqueue.py`. Probes: `tests/test_ci_policy.py`.
+`bqlib/github.py` (with `ci_policy_gate` in `bqlib/models.py`). Probes: `tests/test_ci_policy.py`.
 
 BLOOM has 2 self-hosted runners. In the 6 hours before 03:10 on 12 Dec it had 55 workflow runs (21 CI), 9 CI runs queued
 (the oldest 7 h), 3 heads with a dispatched full run next to the PR run, 5 superseded PR heads and 6 cancelled runs. Each
@@ -72,7 +72,8 @@ requested PR `ready-to-merge` (t252 M1). Only when no read has ever worked is th
 - before a push, a request on record is withdrawn both ways: `full-ci` and `ready-to-merge` are removed and the PR goes back
   to draft. None of these is a CI trigger.
 
-The runner never calls `gh workflow run` in any mode.
+The runner never calls `gh workflow run` in any mode, with one exception: under plan A, one dispatch of `ci.yml` per head on a
+full-ci PR whose own ci.yml has no `labeled` trigger (queue-30e, below).
 
 A request record is tied to its mode. In plan-a and trunk mode, only a request the runner made itself counts
 (`ci-full-sha` together with `ci-full-at`). A manual-mode record (`ci-full-sha` and `ci-full-needed`, no `ci-full-at`:
@@ -177,12 +178,19 @@ passed in another. Before rerunning, the runner reads the run's head with `gh ru
 
 ## Never cancel (task 5, t239)
 
-The runner never cancels a workflow run and never dispatches one. `sh()` refuses these without running gh:
+The runner never cancels a workflow run. Apart from the one queue-30e dispatch below, it never dispatches one either. `sh()`
+refuses these without running gh:
 
 - `gh run cancel` and `gh workflow run`, also behind `-R` or `--repo`;
 - `gh api` calls on `/actions/runs/<id>/cancel`, `/force-cancel` and `/actions/workflows/<wf>/dispatches`.
 
-The refusal is logged. "Bark workflow verification" is never cancelled by the runner, like every other workflow.
+The refusal is logged. The only exception (queue-30e) needs two things together: the caller passes `sh(..., ci_dispatch=True)`,
+which only `ci_dispatch_full_once` does, and the command is exactly `gh workflow run ci.yml -R <owner/repo> --ref <branch>`
+(`gh_dispatch_ok`). The branch must be a plain name: not `main`, `master`, `trunk`, `integration*` or the trunk of any repo
+in `repos.json`, with no `refs/` prefix, leading dash or `..`. Inputs (`-f`), another workflow, a missing `--ref`, a `-R`
+before the subcommand, `gh api .../dispatches` and every cancel form stay refused, with or without the flag. An allowed
+dispatch is logged (`allowed: gh workflow run ci.yml ...`). Agents still cannot dispatch: their `gh` shim refuses
+`gh workflow run` (queue-08). "Bark workflow verification" is never cancelled by the runner, like every other workflow.
 
 ## `bqueue ci-load` (task 6)
 
@@ -234,9 +242,70 @@ no run to read). When the runner adds the label it now reads ci.yml at the PR he
 FETCH_HEAD, git cat-file, git show; read-only). When that file has no "labeled" trigger it still adds the label, writes
 state/<id>/ci-full-dispatch-needed (the head) and ci-full-dispatch-branch, and says in the note and one log line that T3 must
 dispatch ci.yml ONCE on the PR branch (gh workflow run ci.yml --ref <branch>) after the label time, unless a CI run on the head
-newer than that exists (the runner never dispatches). Once such a run exists the note says it is queued or running. A
+newer than that exists (the runner never dispatches). **Superseded by queue-30e:** the runner now makes that dispatch itself. Once such a run exists the note says it is queued or running. A
 dispatched run is a full run of that head; the same 8/8 read (ci_full_run_state takes any event) then moves the PR to
 ready-to-merge (a red job: needs-attention). An unknown answer (no fetch, no object, no file) keeps the old behaviour and logs
 one line. The check runs when the label is added: a PR labelled before this change (or whose first check was unknown) is not
 re-checked; T3 dispatches by hand for it. The label itself has no effect on a head with the old ci.yml; it matters only for a
 head that later gets plan A's ci.yml. Probes: tests/test_ci_policy.py, "t266".
+
+## queue-30e (T3, 12 Dec 2026 17:40): the runner dispatches the full run itself
+
+queue-30d made T3 a manual step: on 12 Dec T3 dispatched ci.yml by hand for #141, #125 and #120. Of the two ways in the item, the
+runner now takes way **(a)**: one dispatch of ci.yml on the PR branch. Way (b), merging main into the branch, moves the PR head.
+The clean reviews (`reviewed-sha`) and the CI of the old head would no longer apply, so the item would need a new review round.
+The merge can also conflict, and it needs a push from the runner. (a) keeps the head and its reviews. The cost is a narrow,
+logged exception to the queue-30 refusal (see "Never cancel" above).
+
+**When.** `ci_full_gate`, on each label sync of a plan-A full-ci PR with `state/<id>/ci-full-dispatch-needed` equal to the head
+(set by the queue-30d label step when the head's own ci.yml has no `labeled` trigger), calls `ci_dispatch_full_once`. It
+dispatches only when all of these hold:
+
+- the record is for this head, and `state/<id>/ci-full-dispatched` is not this head (**at most one dispatch per head**);
+- the time is past `ci-full-at` + 60 s (the slack it was taken with) + `settings.ci_dispatch_delay_s` (default 120 s). The
+  label step itself never dispatches; the first dispatch comes at a later label sync (`label_resync_seconds`, 600 s). If the
+  parser misread a plan-A file, the run the label did start is listed by then and the dispatch is skipped;
+- the head's ci.yml (read with the queue-30d read-only git, kept in memory per head) still has no `labeled` trigger and has
+  `workflow_dispatch`;
+- this is the runner process (`bqueue labels` from a shell never dispatches);
+- `gh pr view` says the PR head is still this commit, the branch is in the same repository (not a fork), and the branch is
+  not the repo's trunk and passes `gh_dispatch_ok`;
+- `ci_run_since` finds no CI run on the head created at or after `ci-full-at` (checked first in `ci_full_gate`, and again
+  last, right before the call). A hand dispatch by T3 or a label-started run therefore means no runner dispatch.
+
+`ci-full-dispatched` (the head) is written **before** the gh call, and the outcome goes into `ci-full-dispatch-result`
+(`ok <UTC time>` or `failed: <reason>`). A failed or timed-out dispatch is never retried, because a timed-out call may still
+have started the run. The note then asks T3. MAIN-RED holds the PR before this step, so nothing is dispatched while main
+is red. Nothing is ever cancelled.
+
+**The run.** A dispatch of the old ci.yml is a full run of the head. The unchanged `ci_full_run_state` reads any event on the
+head created after `ci-full-at`. At 8/8 of jobs that really ran the PR goes `ready-to-merge`; a red job means
+`needs-attention`.
+
+**Notes** (each prints `ci-full-at`, review L2):
+
+| State | Note says |
+|---|---|
+| before the dispatch time | the runner dispatches ci.yml once on `<branch>` after `<time>`, unless a run exists |
+| dispatched, run not listed yet | the runner dispatched ci.yml once on `<branch>` at `<time>` |
+| a run exists | the dispatched run is queued or running |
+| ci.yml has no `workflow_dispatch` (review L5) | no run can be started at this head; T3: merge main into the branch (a normal merge commit; the new head needs a new review round) |
+| dispatch failed or impossible (ci.yml unreadable, fork, trunk, head moved, `gh pr view` failed) | the reason, and the queue-30d request to T3 to dispatch once by hand, or merge main into the branch if a dispatch is impossible |
+
+A PR that queue-30d labelled before this change, still with no run since its label time, gets the one dispatch at its next
+label sync. #141, #125 and #120 were read at 8/8 from T3's hand-dispatched runs, so a run exists on their heads and they get
+none.
+
+**Review lows of #20.** L1: the early return of the head check (no repo path or URL) now logs the same "unknown" line. L2:
+the note prints `ci-full-at`. L3: the parser reads only the top-level `on:` block. Quoted keys and items, `'on':`, blank
+lines between list items, a scalar `types: labeled` and an inline `on: {pull_request: {...}}` count. A quoted value that is
+not a plain word is blanked first, so `branches: ['types: [labeled]']` no longer counts, and neither does a
+`pull_request:` key outside `on:`. L4 (the extra `gh run list` per sync) is unchanged. L5: no `workflow_dispatch` gives the
+"merge main" note. L6: a `gh pr view` timeout at the label step leaves the branch empty and raises nothing; the note says
+"see the PR". At dispatch time the next sync tries again.
+
+**Not verified live.** GitHub's answer to the dispatch and the event of the dispatched run come from gh's documentation and
+the hand dispatches of 12 Dec (t268), not from a run the runner made. If GitHub accepts a dispatch but never lists a run, the
+note stays at "dispatched, run not listed yet" until T3 looks. `gh workflow run --ref <branch>` runs the branch tip at
+dispatch time. The head is checked just before the call; a push in the seconds between would give a run on the new commit,
+which the read of the old head ignores. Probes: tests/test_ci_policy.py, "30e" and the queue-30e lines of (5).

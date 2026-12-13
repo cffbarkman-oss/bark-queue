@@ -2,7 +2,7 @@
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import zlib, os, json, re, time, subprocess, datetime, signal, glob
-from bqlib.common import DRY, ETHERSCAN_ENV, HOME, P, QUEUE_TSV, now_s
+from bqlib.common import DRY, ETHERSCAN_ENV, HOME, P, QUEUE_TSV, _IS_RUNNER, now_s
 from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, log, relhome, scrub
 from bqlib.state import report_dir, sdel, sdir, secret_hit_files, secret_sweep, sget, sset, status
 from bqlib.tsv import parse_tsv
@@ -76,10 +76,28 @@ def gh_refused(cmd):
         words.append(w)
     if words[:2] in (["run", "cancel"], ["workflow", "run"]): return True
     return words[:1] == ["api"] and any(re.search(r"/actions/(?:runs/\d+/(?:force-)?cancel|workflows/[^/\s]+/dispatches)\b", w) for w in words)
-def sh(cmd, cwd=None, env=None, timeout=300, input=None):
+# queue-30e (T3, 12 Dec 2026 17:40): the one dispatch the runner may send, and only from ci_dispatch_full_once (its sh call sets ci_dispatch):
+# exactly `gh workflow run ci.yml -R <owner/repo> --ref <PR branch>`, never on a trunk or integration branch. Every other dispatch
+# form (another workflow, inputs, no --ref, gh api .../dispatches) and every cancel stays refused, from every caller.
+CI_DISPATCH_WORDS = "workflow run ci.yml".split()
+CI_DISPATCH_DENY = ("main", "master", "trunk", "integration")
+def gh_dispatch_ok(cmd):
+    """queue-30e: True only for the exact shape above with a plain PR branch name (not a trunk of any repo in repos.json, not
+    main/master/trunk/integration*, no refs/ prefix, no leading dash, no ..)."""
+    c = [str(x) for x in (cmd or [])]
+    if len(c) != 8 or c[0] != "gh" or c[1:4] != CI_DISPATCH_WORDS or c[4] != "-R" or c[6] != "--ref": return False
+    slug, br = c[5], c[7]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug): return False
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", br) or ".." in br or br.startswith("refs/") or br.endswith("/"): return False
+    trunks = set(CI_DISPATCH_DENY) | {str((r or {}).get("trunk") or "main") for r in REPOS.values()}
+    return br not in trunks and not br.startswith("integration")
+def sh(cmd, cwd=None, env=None, timeout=300, input=None, ci_dispatch=False):
     if gh_refused(cmd):
-        log(f"refused: {' '.join(map(str, cmd))[:160]} (queue-30: the runner never cancels or dispatches a workflow run)")
-        return subprocess.CompletedProcess(cmd, 1, "", "refused by the queue-30 CI policy: the runner never cancels or dispatches a workflow run")
+        if ci_dispatch and gh_dispatch_ok(cmd):
+            log(f"allowed: {' '.join(map(str, cmd))[:200]} (queue-30e: the runner's one ci.yml dispatch on a PR branch)")
+        else:
+            log(f"refused: {' '.join(map(str, cmd))[:160]} (queue-30: the runner never cancels a workflow run and dispatches only ci.yml on a PR branch, queue-30e)")
+            return subprocess.CompletedProcess(cmd, 1, "", "refused by the queue-30 CI policy: the runner never cancels or dispatches a workflow run (queue-30e: only its own ci.yml dispatch on a PR branch)")
     if len(cmd) > 2 and cmd[0] == "git" and cmd[1] == "-C" and in_agent_root(cmd[2]):
         cmd = agent_git_cmd(cmd[1:]); cwd = "/"; env = None   # git on an agent worktree runs as bark-agent (B1)
     return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
@@ -386,7 +404,9 @@ def unlabeled_prs():
 #   money, protected-region or gate PR gets the label full-ci and needs 8/8; every other PR needs build (22) and gates (22) green
 #   on the reviewed head. "trunk" (it contains the ready-to-merge trunk-mode rule, t240): the ready-to-merge label step is the
 #   request. "manual" (neither, or unreadable): state/<id>/ci-full-needed holds the head and one log line asks T3 to dispatch once;
-# - never dispatches (`gh workflow run`) and never cancels (`gh run cancel`) a workflow run: sh() refuses both (gh_refused);
+# - never cancels a workflow run (`gh run cancel`) and dispatches nothing (`gh workflow run`): sh() refuses both (gh_refused). One
+#   exception (queue-30e): ci_dispatch_full_once dispatches ci.yml once per head on a plan-A full-ci PR whose own ci.yml has no
+#   "labeled" trigger but has workflow_dispatch (gh_dispatch_ok: exactly `gh workflow run ci.yml -R <slug> --ref <PR branch>`);
 # - re-runs failed jobs only for a run on the current PR head, once per run (rerun_failed_once);
 # - holds a push that only merges the trunk while a full run is in progress on the current head, unless the PR is DIRTY;
 # - while MAIN-RED exists (hooks/main-watch.sh, t248) gives no PR ready-to-merge and asks for no full CI.
@@ -519,23 +539,53 @@ def ci_full_run_state(id, url, head, names=None):
             else: bad.append(n)
         return bad or ("pending" if pending else "pass")
     return "pending"
+_YML_PLAIN_Q = re.compile(r"""['"][\w.-]*['"]""")
+def _yml_clean(t):
+    """The ci.yml text with CR removed, every quoted string that is not a plain word blanked to "" (a quoted value can then never
+    look like a key, review L3), and comments stripped."""
+    out = []
+    for ln in (t or "").replace("\r", "").split("\n"):
+        ln = re.sub(r"""'[^'\n]*'|"[^"\n]*\"""", lambda q: q.group(0) if _YML_PLAIN_Q.fullmatch(q.group(0)) else '""', ln)
+        out.append(re.sub(r"(^|\s)#.*$", "", ln))
+    return "\n".join(out) + "\n"
+def _yml_on_block(t):
+    """The top-level on: (also 'on': / "on":) block of a cleaned ci.yml: the rest of its line and the indented lines under it,
+    or None. Keys elsewhere in the file (a pull_request: under jobs, review L3) are outside it."""
+    m = re.search(r"""^(?:on|'on'|"on")[ ]*:([^\n]*)\n((?:[ ]+[^\n]*\n|[ ]*\n)*)""", t, re.M)
+    return (m.group(1), m.group(2)) if m else None
+_YML_WORD = r"""['"]?[\w-]+['"]?"""
 def ci_yml_runs_on_label(t):
     """t266: whether a ci.yml starts a run when a label is added to a pull request: its pull_request trigger has a types list with
     "labeled" (plan A, #144). A PR branch cut before #144 carries the old ci.yml (pull_request, no types): the label starts nothing.
-    Comments are stripped; the block is the lines indented deeper than the pull_request key."""
-    t = "\n".join(re.sub(r"(^|\s)#.*$", "", ln) for ln in ((t or "").replace("\r", "") + "\n").split("\n"))
-    m = re.search(r"^([ ]+)pull_request:([^\n]*)\n((?:\1[ ]+[^\n]*\n|[ ]*\n)*)", t, re.M)
-    if not m: return False
-    for tm in re.finditer(r"\btypes:[ ]*(\[[^\]]*\]|(?:\n?[ ]*-[ ]*[\w-]+[ ]*)+)", m.group(2) + "\n" + m.group(3)):
-        if re.search(r"\blabeled\b", tm.group(1)): return True
+    Comments are stripped; the block is the lines indented deeper than the pull_request key, inside the top-level on: block.
+    queue-30e (review L3): quoted items and keys, blank lines between list items, a scalar `types: labeled` and the inline
+    `on: {pull_request: {types: [...]}}` count; a `types:` text inside a quoted value never does."""
+    on = _yml_on_block(_yml_clean(t))
+    if not on: return False
+    segs = []
+    im = re.search(r"""(?:^|[{,])[ ]*['"]?pull_request['"]?[ ]*:[ ]*(\{[^{}]*\})""", on[0])
+    if im: segs.append(im.group(1))
+    for m in re.finditer(r"""^([ ]+)['"]?pull_request['"]?[ ]*:([^\n]*)\n((?:\1[ ]+[^\n]*\n|[ ]*\n)*)""", on[1], re.M):
+        segs.append(m.group(2) + "\n" + m.group(3))
+    for seg in segs:
+        for tm in re.finditer(r"""(?:^|[{,])[ ]*['"]?types['"]?[ ]*:[ ]*(\[[^\]]*\]|(?:\n(?:[ ]*\n)*[ ]*-[ ]*""" + _YML_WORD + r"""[ ]*)+|""" + _YML_WORD + ")",
+                              seg, re.M):
+            if re.search(r"(?<![\w-])labeled(?![\w-])", tm.group(1)): return True
     return False
-def ci_head_label_trigger(repo, url, head):
-    """t266: does the ci.yml AT THE PR HEAD run on a label? GitHub reads a pull_request workflow's triggers from the PR's own files,
-    not from main, so a head that predates plan A never starts the full run the label asks for (12 Dec 16:41: #141, #125, #120 held
-    in-progress with no run). True when unknown (no fetch, no object, no file): the old behaviour, with one log line. Read-only git:
-    the fetch writes objects only (no FETCH_HEAD, no ref), so it cannot race ci_main_yml's fetch."""
+def ci_yml_has_dispatch(t):
+    """queue-30e (review L5): whether a ci.yml can be dispatched: workflow_dispatch in its top-level on: block (a key, or an item
+    of `on: [push, workflow_dispatch]`, or `on: workflow_dispatch`). A wrong True only costs a failed dispatch: GitHub refuses it
+    and the note asks T3, as for any failed dispatch."""
+    on = _yml_on_block(_yml_clean(t))
+    return bool(on) and bool(re.search(r"""(?<![\w-])['"]?workflow_dispatch['"]?(?![\w-])""", on[0] + "\n" + on[1]))
+_HEAD_YML = {}
+def ci_head_yml(repo, url, head):
+    """queue-30e: (text, "") of .github/workflows/ci.yml AT the PR head, or (None, why) when it cannot be read. Read-only git in
+    the runner's checkout: the fetch writes objects only (no FETCH_HEAD, no ref), so it cannot race ci_main_yml's fetch. A
+    commit's file never changes, so a read is kept in memory per (repo, head); a failed read is not, the next call tries again."""
+    if (repo, head) in _HEAD_YML: return _HEAD_YML[(repo, head)], ""
     m = re.match(r"https://github\.com/[^/\s]+/[^/\s]+/pull/(\d+)", url or ""); path = (REPOS.get(repo) or {}).get("path")
-    if not m or not head or not path or not os.path.isdir(path): return True
+    if not m or not head or not path or not os.path.isdir(path): return None, "no repo path or URL"
     why = ""
     try:
         f = sh(["git", "-C", path, "fetch", "-q", "--no-write-fetch-head", "origin", f"pull/{m.group(1)}/head"], timeout=120)
@@ -544,9 +594,19 @@ def ci_head_label_trigger(repo, url, head):
         else:
             y = sh(["git", "-C", path, "show", f"{head}:.github/workflows/ci.yml"], timeout=60)
             if y.returncode != 0: why = "no ci.yml at the head"
-            else: return ci_yml_runs_on_label(y.stdout)
+            else:
+                if len(_HEAD_YML) > 64: _HEAD_YML.clear()
+                _HEAD_YML[(repo, head)] = y.stdout; return y.stdout, ""
     except subprocess.TimeoutExpired: why = "git timed out"
-    log(f"{repo}: ci.yml at {head[:8]}: label-trigger check unknown ({why}); treating the full-ci label as effective (t266)")
+    return None, why
+def ci_head_label_trigger(repo, url, head):
+    """t266: does the ci.yml AT THE PR HEAD run on a label? GitHub reads a pull_request workflow's triggers from the PR's own files,
+    not from main, so a head that predates plan A never starts the full run the label asks for (12 Dec 16:41: #141, #125, #120 held
+    in-progress with no run). True when unknown (no repo path or URL, no fetch, no object, no file): the old behaviour, with one
+    log line every time (queue-30e, review L1: the early return logs too)."""
+    t, why = ci_head_yml(repo, url, head)
+    if t is not None: return ci_yml_runs_on_label(t)
+    log(f"{repo}: ci.yml at {(head or '')[:8] or '?'}: label-trigger check unknown ({why}); treating the full-ci label as effective (t266)")
     return True
 def ci_run_since(url, head, at):
     """t266: a CI run on the head created at or after the request time (a dispatch, or a label-started run), any status."""
@@ -557,17 +617,86 @@ def ci_run_since(url, head, at):
     try: runs = json.loads(r.stdout or "[]")
     except Exception: return False
     return any(x.get("workflowName") == SETTINGS.get("ci_workflow_name", "CI") and x.get("conclusion") != "skipped" and (_ci_ts(x.get("createdAt")) or 0) >= since for x in runs)
-def ci_dispatch_note(head, branch, started=False):
-    if started: return f"full CI requested at {head[:8]}: the dispatched run is queued or running; ready-to-merge follows its 8/8 (t266)"
-    return (f"full CI requested at {head[:8]}, but this head's own ci.yml predates plan A, so the full-ci label starts no run; "
-            f"T3: dispatch ci.yml ONCE on the PR branch ({branch or 'see the PR'}) after the label time, unless a CI run on the head newer than that exists; ready-to-merge follows 8/8 of that run (t266)")
+def _utc(ts): return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def ci_dispatch_after(at):
+    """queue-30e: the earliest time the runner dispatches: the label time (ci-full-at is taken CI_REQUEST_SLACK_S before the label
+    call) plus settings.ci_dispatch_delay_s (120 s), so a run the label did start (a ci.yml the parser misread) is listed by then and
+    ci_run_since skips the dispatch. None when ci-full-at is not a time."""
+    since = _ci_ts(at) if at not in (None, "", "any") else None
+    return None if since is None else since + CI_REQUEST_SLACK_S + int(SETTINGS.get("ci_dispatch_delay_s", 120))
+def ci_dispatch_full_once(id, url, head, repo=None):
+    """queue-30e (T3, 12 Dec 2026 17:40, way (a)): the runner's one dispatch of ci.yml on the PR branch, for a plan-A full-ci PR whose
+    head carries a ci.yml with no "labeled" trigger (state/<id>/ci-full-dispatch-needed == head). At most once per head: the head is
+    written to state/<id>/ci-full-dispatched BEFORE the gh call, so a failure or a timeout (the run may still have started) is never
+    retried; T3 looks. Only from the runner process, only after the label time (ci_dispatch_after), only when the head's ci.yml has
+    workflow_dispatch, only when no CI run on the head newer than the label time exists (ci_run_since), only on the PR's own branch
+    (same repository, its tip still `head`, not a trunk). Never cancels anything. Returns (kind, detail) for the note:
+    "dispatched" (now or earlier at this head; detail = the time), "failed" (detail = gh's reason), "started" (a run exists: no
+    dispatch), "wait" (detail = the earliest time), "impossible" (detail = why) or "no-dispatch" (the ci.yml has no workflow_dispatch)."""
+    if sget(id, "ci-full-dispatch-needed") != head: return "impossible", "no dispatch is recorded as needed at this head"
+    if sget(id, "ci-full-dispatched") == head:
+        res = sget(id, "ci-full-dispatch-result") or ""
+        return ("dispatched", res[3:]) if res.startswith("ok ") else ("failed", res.replace("failed: ", "", 1) or "no result recorded")
+    at = sget(id, "ci-full-at"); after = ci_dispatch_after(at)
+    if after is None: return "impossible", f"the label time (state/{id}/ci-full-at) is {at or 'missing'}"
+    if time.time() < after: return "wait", _utc(after)
+    repo = repo or (item_row(id) or {}).get("repo")
+    t, why = ci_head_yml(repo, url, head)
+    if t is None: return "impossible", f"the head's ci.yml is unreadable ({why})"
+    if ci_yml_runs_on_label(t): return "impossible", "the head's ci.yml runs on the label after all (T3 looks)"
+    if not ci_yml_has_dispatch(t): return "no-dispatch", ""
+    if not _IS_RUNNER[0]: return "wait", "the runner's next label sync (only the runner process dispatches)"
+    m = re.match(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/\d+", url or "")
+    if not m: return "impossible", "the PR URL is not a github.com pull request"
+    try: v = sh(["gh", "pr", "view", url, "--json", "headRefName,headRefOid,isCrossRepository"], timeout=60)
+    except subprocess.TimeoutExpired: return "impossible", "gh pr view timed out (the next label sync tries again)"
+    try: pv = json.loads(v.stdout or "{}") if v.returncode == 0 else None
+    except Exception: pv = None
+    if not isinstance(pv, dict): return "impossible", "gh pr view failed (the next label sync tries again)"
+    br = str(pv.get("headRefName") or ""); trunk = (REPOS.get(repo) or {}).get("trunk") or "main"
+    if br: sset(id, "ci-full-dispatch-branch", br)
+    if pv.get("headRefOid") != head: return "impossible", f"the PR head moved to {str(pv.get('headRefOid') or '?')[:8]}"
+    if pv.get("isCrossRepository") is not False: return "impossible", "the PR branch is not in the same repository (or gh did not say)"
+    if not br or br == trunk: return "impossible", f"the PR branch is {br or 'unknown'}; the runner never dispatches on the trunk"
+    cmd = ["gh"] + CI_DISPATCH_WORDS + ["-R", m.group(1), "--ref", br]
+    if not gh_dispatch_ok(cmd): return "impossible", f"the branch name {br} is not one the runner may dispatch on"
+    if ci_run_since(url, head, at): return "started", ""
+    sset(id, "ci-full-dispatched", head); sset(id, "ci-full-dispatch-result", "failed: the gh call did not return")
+    try:
+        r = sh(cmd, timeout=60, ci_dispatch=True)
+        ok, err = r.returncode == 0, (r.stderr or r.stdout or "").strip()[:160]
+    except subprocess.TimeoutExpired: ok, err = False, "gh workflow run timed out (the run may still have started)"
+    when = _utc(time.time())
+    sset(id, "ci-full-dispatch-result", f"ok {when}" if ok else f"failed: {err or 'gh returned an error'}")
+    log(f"{id}: dispatched ci.yml once on {br} (head {head[:8]}; its ci.yml predates plan A; label {at}): "
+        + ("ok" if ok else f"failed: {err}; T3 dispatches by hand") + " (queue-30e)")
+    return ("dispatched", when) if ok else ("failed", err or "gh returned an error")
+def ci_dispatch_note(head, branch, started=False, at=None, kind=None, detail=""):
+    """The item note while a plan-A full-ci PR whose head ci.yml predates plan A waits for its full run. The label time
+    (state/<id>/ci-full-at) is printed (queue-30e, review L2)."""
+    lt = f" (label time, state ci-full-at: {at})" if at else ""
+    if started or kind == "started": return f"full CI requested at {head[:8]}{lt}: the dispatched run is queued or running; ready-to-merge follows its 8/8 (t266)"
+    pre = f"full CI requested at {head[:8]}{lt}, but this head's own ci.yml predates plan A, so the full-ci label starts no run"
+    b = branch or "see the PR"
+    if kind == "dispatched": return f"{pre}; the runner dispatched ci.yml once on {b} at {detail}; the run is not listed yet; ready-to-merge follows its 8/8 (queue-30e)"
+    if kind == "wait": return f"{pre}; the runner dispatches ci.yml once on {b} after {detail}, unless a CI run on the head newer than the label time exists; ready-to-merge follows 8/8 of that run (queue-30e)"
+    if kind == "no-dispatch":
+        return (f"{pre}, and it has no workflow_dispatch either, so no full run can be started at this head; T3: merge main into the branch "
+                f"({b}; a normal merge commit, never a rebase) so the head gets plan A's ci.yml; the new head needs a new review round (queue-30e)")
+    why = f"the runner's one dispatch failed ({detail})" if kind == "failed" else f"the runner cannot dispatch ({detail})" if kind == "impossible" else ""
+    return (f"{pre}; {why + '; ' if why else ''}T3: dispatch ci.yml ONCE on the PR branch ({b}) after the label time, unless a CI run on the head newer than that "
+            f"exists (if a dispatch is impossible: merge main into the branch); ready-to-merge follows 8/8 of that run (t266, queue-30e)")
 def ci_full_gate(id, url, head, why):
-    """ready-to-merge only at 8/8 of the requested full run (ci_full_run_state); in-progress while it is pending."""
+    """ready-to-merge only at 8/8 of the requested full run (ci_full_run_state); in-progress while it is pending. A head whose own
+    ci.yml predates plan A (ci-full-dispatch-needed): no run since the label time -> the runner's one dispatch (queue-30e)."""
     st = ci_full_run_state(id, url, head)
     if st == "pass": return "ready-to-merge", None
     if isinstance(st, list): return "needs-attention", f"full CI on {head[:8]} is not 8/8: {', '.join(st)} failed or cancelled ({why})"
     if st == "pending" and sget(id, "ci-full-dispatch-needed") == head:
-        return "in-progress", ci_dispatch_note(head, sget(id, "ci-full-dispatch-branch"), ci_run_since(url, head, sget(id, "ci-full-at")))
+        at = sget(id, "ci-full-at")
+        if ci_run_since(url, head, at): return "in-progress", ci_dispatch_note(head, sget(id, "ci-full-dispatch-branch"), True, at=at)
+        kind, detail = ci_dispatch_full_once(id, url, head)
+        return "in-progress", ci_dispatch_note(head, sget(id, "ci-full-dispatch-branch"), at=at, kind=kind, detail=detail)
     return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for 8/8 from the run the request started ({why}, t252 M1)"
 def main_red(): return os.path.exists(MAIN_RED_FILE)
 _MAIN_RED = {"logged": 0.0}
