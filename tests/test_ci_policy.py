@@ -13,7 +13,12 @@ draft state; git runs for real in throwaway repos. Probes:
  (3) failed jobs are re-run only for a run on the current PR head, at most once per run, never for a superseded head;
  (4) a fix round batches every finding of every reviewer in one prompt; a push that only merges main waits while a full run is in
      progress on the head, unless the PR is DIRTY;
- (5) the runner never cancels or dispatches a workflow run: sh() refuses it without running gh;
+ (5) the runner never cancels or dispatches a workflow run: sh() refuses it without running gh; queue-30e: the one exception
+     is sh(..., ci_dispatch=True) with exactly `gh workflow run ci.yml -R <slug> --ref <PR branch>`, never a trunk;
+ (30e) a plan-A full-ci PR whose head ci.yml has no "labeled" trigger: the runner dispatches ci.yml once per head after the label
+     time unless a run exists; never twice, never on main or a fork, never without workflow_dispatch (the note asks T3: merge
+     main into the branch); a failed dispatch is not retried; the dispatched run is read at 8/8 by the unchanged
+     ci_full_run_state; the #20 review lows L1, L2, L3, L5 and L6;
  (6) bqueue ci-load: runs per hour, queued / in progress, duplicates, superseded heads, average queue wait, full-ci per merged PR,
      --write, and no gh api;
  (t248) MAIN-RED: no ready-to-merge and no full-ci request while it exists, one log line per hour, the report with the failing
@@ -51,14 +56,19 @@ class FakeGH:
     def __init__(s, head=H1, labels=(), draft=True, checks=(), merge_state="CLEAN"):
         s.head, s.labels, s.draft, s.checks, s.merge_state = head, set(labels), draft, list(checks), merge_state
         s.calls, s.run_heads, s.runs, s.files, s.run_jobs = [], {}, [], [], {}
-    def __call__(s, cmd, cwd=None, env=None, timeout=300, input=None):
+        s.branch, s.cross, s.dispatch_rc, s.dispatched, s.view_timeout = "queue/the-branch", False, 0, [], False
+    def __call__(s, cmd, cwd=None, env=None, timeout=300, input=None, ci_dispatch=False):
         cmd = [str(c) for c in cmd]
         if cmd[0] != "gh": return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
         s.calls.append(cmd); a = cmd[1:3]
-        if a == ["pr", "view"] and ".headRefName" in cmd: return R(0, "queue/the-branch\n")
+        if a == ["workflow", "run"]:   # queue-30e: the real sh() decides with gh_dispatch_ok; the fake records what was sent and how
+            s.dispatched.append((cmd, ci_dispatch, bq.gh_dispatch_ok(cmd)))
+            return R(s.dispatch_rc, "", "" if s.dispatch_rc == 0 else "HTTP 422: Workflow does not have 'workflow_dispatch' trigger")
+        if a == ["pr", "view"] and s.view_timeout and ("headRefName" in " ".join(cmd)): raise subprocess.TimeoutExpired(cmd, timeout)
+        if a == ["pr", "view"] and ".headRefName" in cmd: return R(0, s.branch + "\n")
         if a == ["pr", "view"]:
             return R(0, json.dumps({"state": "OPEN", "isDraft": s.draft, "labels": [{"name": l} for l in sorted(s.labels)],
-                                    "headRefOid": s.head, "mergeStateStatus": s.merge_state}))
+                                    "headRefOid": s.head, "mergeStateStatus": s.merge_state, "headRefName": s.branch, "isCrossRepository": s.cross}))
         if a == ["pr", "edit"]:
             for i, w in enumerate(cmd):
                 if w == "--add-label": s.labels.add(cmd[i + 1])
@@ -410,6 +420,27 @@ try:
         r = bq.sh(cmd)
         check(f"5 refused: {' '.join(cmd)}", r.returncode != 0 and "never cancels" in r.stderr)
     check("5 refused commands never reached gh", not os.path.exists(marker))
+    # queue-30e: the one exception needs the runner's own flag AND the exact shape; every other dispatch and cancel form stays refused
+    OK_CMD = ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM", "--ref", "queue/x-2026-12-12"]
+    r = bq.sh(OK_CMD)
+    check("5 queue-30e: the exact dispatch shape without ci_dispatch=True is refused", r.returncode != 0 and "never cancels" in r.stderr)
+    for cmd in (["gh", "run", "cancel", "5"], ["gh", "-R", "o/BLOOM", "run", "cancel", "5"], ["gh", "run", "--repo", "o/BLOOM", "cancel", "5"],
+                ["gh", "workflow", "run", "ci.yml", "--ref", "x"], ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM", "--ref", "main"],
+                ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM", "--ref", "master"], ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM", "--ref", "trunk"],
+                ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM", "--ref", "integration/bloom"], ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM", "--ref", "refs/heads/main"],
+                ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM", "--ref", "-x"], ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM", "--ref", "a/../main"],
+                ["gh", "workflow", "run", "perf.yml", "-R", "o/BLOOM", "--ref", "queue/x"], ["gh", "workflow", "run", "CI", "-R", "o/BLOOM", "--ref", "queue/x"],
+                ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM", "--ref", "queue/x", "-f", "a=b"], ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM"],
+                ["gh", "-R", "o/BLOOM", "workflow", "run", "ci.yml", "--ref", "queue/x"], ["gh", "workflow", "run", "ci.yml", "--repo", "o/BLOOM", "--ref", "queue/x"],
+                ["gh", "api", "-X", "POST", "repos/o/BLOOM/actions/workflows/ci.yml/dispatches", "-f", "ref=queue/x"],
+                ["gh", "api", "-X", "POST", "repos/o/BLOOM/actions/runs/5/cancel"], ["gh", "api", "--method", "POST", "repos/o/BLOOM/actions/runs/5/force-cancel"]):
+        r = bq.sh(cmd, ci_dispatch=True)
+        check(f"5 queue-30e: refused even with ci_dispatch=True: {' '.join(cmd)}", r.returncode != 0 and "never cancels" in r.stderr)
+    check("5 refused commands never reached gh (queue-30e forms too)", not os.path.exists(marker))
+    r = bq.sh(OK_CMD, ci_dispatch=True)
+    check("5 queue-30e: the exact shape with ci_dispatch=True reaches gh, logged", r.returncode == 0 and os.path.exists(marker)
+          and "workflow run ci.yml -R o/BLOOM --ref queue/x-2026-12-12" in open(marker).read() and "allowed: gh workflow run ci.yml" in runlog())
+    os.remove(marker)
     r = bq.sh(["gh", "run", "rerun", "5", "--failed"])
     check("5 rerun still allowed", r.returncode == 0 and os.path.exists(marker))
 finally: os.environ["PATH"] = _path
@@ -418,6 +449,12 @@ _bqfiles = [os.path.join(ROOT, "bqueue.py")] + sorted(glob.glob(os.path.join(ROO
 src = "\n".join(open(p, encoding="utf-8").read() for p in _bqfiles)
 check("5 the runner source read is bqueue.py and bqlib/*.py (the sh refusal is in it)", len(_bqfiles) > 2 and '["run", "cancel"]' in src)
 check("5 no cancel or dispatch call in the runner source", '"run", "cancel"' not in src.replace('["run", "cancel"]', "") and '"workflow", "run"' not in src.replace('["workflow", "run"]', ""))
+# queue-30e: the one dispatch: its words are written once (CI_DISPATCH_WORDS), sent by exactly one sh(..., ci_dispatch=True) call,
+# and that call is inside ci_dispatch_full_once
+check("5 queue-30e: one dispatch shape, one ci_dispatch=True call, inside ci_dispatch_full_once",
+      src.count('"workflow run ci.yml"') == 1 and src.count("ci_dispatch=True") == 1
+      and "ci_dispatch=True" in src.split("def ci_dispatch_full_once", 1)[1].split("\ndef ", 1)[0]
+      and src.count("CI_DISPATCH_WORDS") == 3)
 
 # ---- (t248) MAIN-RED ----
 os.makedirs(bloom)
@@ -581,6 +618,7 @@ check("t266 ci.yml parse: types without labeled, and a labeled elsewhere, do not
       and not bq.ci_yml_runs_on_label("") and not bq.ci_yml_runs_on_label(None))
 _rp = bq.REPOS["BLOOM"].get("path"); bq.REPOS["BLOOM"]["path"] = home
 def fake_git(old, head=H1, fetch_rc=0, show_rc=0):
+    bq._HEAD_YML.clear()   # queue-30e: a read is kept per (repo, head); each fake is a new checkout
     def f(cmd, cwd=None, env=None, timeout=300, input=None):
         cmd = [str(c) for c in cmd]; k = cmd[3] if cmd[:2] == ["git", "-C"] else ""
         if k == "fetch": return R(fetch_rc)
@@ -632,6 +670,148 @@ try:
     check("t266 plan-A ci.yml head: the old request path, no dispatch note", w == "in-progress" and "full-ci" in gh.labels
           and bq.sget("p7", "ci-full-dispatch-needed") is None and "dispatch" not in (bq.sget("p7", "note") or ""))
 finally: bq.ci_head_label_trigger = _hl
+
+# ---- queue-30e: the runner dispatches ci.yml once per head (way (a)) instead of asking T3 ----
+NODISP_YML = "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n"
+check("30e parse (review L3): a quoted value holding 'types: [labeled]' never counts",
+      not bq.ci_yml_runs_on_label("on:\n  pull_request:\n    branches: ['types: [labeled]']\n")
+      and not bq.ci_yml_runs_on_label("on:\n  pull_request:\n    branches: [main, 'types: [labeled]']\n")
+      and not bq.ci_yml_runs_on_label('on:\n  pull_request:\n    branches: ["x, types: [labeled]"]\n'))
+check("30e parse (review L3): quoted items, a blank line between items, a scalar, a quoted key, a quoted on, an inline on map",
+      bq.ci_yml_runs_on_label("on:\n  pull_request:\n    types:\n      - 'opened'\n      - 'labeled'\n")
+      and bq.ci_yml_runs_on_label("on:\n  pull_request:\n    types:\n      - opened\n\n      - labeled\n")
+      and bq.ci_yml_runs_on_label("on:\n  pull_request:\n    types: labeled\n")
+      and bq.ci_yml_runs_on_label("on:\n  'pull_request':\n    types: [labeled]\n")
+      and bq.ci_yml_runs_on_label("'on':\n  pull_request:\n    types: [\"labeled\"]\n")
+      and bq.ci_yml_runs_on_label("on: {pull_request: {types: [opened, labeled]}}\n"))
+check("30e parse (review L3): an earlier indented pull_request key outside on: is not the trigger",
+      bq.ci_yml_runs_on_label("env:\n  pull_request: x\non:\n  pull_request:\n    types: [labeled]\n")
+      and not bq.ci_yml_runs_on_label("env:\n  pull_request:\n    types: [labeled]\non:\n  pull_request:\n")
+      and not bq.ci_yml_runs_on_label("jobs:\n  a:\n    pull_request:\n      types: [labeled]\n"))
+check("30e parse (review L3): unlabeled, a types key of another event, pull_request_target do not count",
+      not bq.ci_yml_runs_on_label("on:\n  pull_request:\n    types: [unlabeled]\n")
+      and not bq.ci_yml_runs_on_label("on:\n  pull_request_target:\n    types: [labeled]\n  pull_request:\n"))
+check("30e parse (review L5): workflow_dispatch as a key, a flow item, a scalar; not in a comment or outside on:",
+      bq.ci_yml_has_dispatch(OLD_YML) and bq.ci_yml_has_dispatch("on: [push, workflow_dispatch]\n") and bq.ci_yml_has_dispatch("on: workflow_dispatch\n")
+      and bq.ci_yml_has_dispatch("'on':\n  'workflow_dispatch':\n") and bq.ci_yml_has_dispatch(PLANA_YML.replace("# full-ci", "  workflow_dispatch:\n# full-ci"))
+      and not bq.ci_yml_has_dispatch(NODISP_YML) and not bq.ci_yml_has_dispatch(NODISP_YML + "  # workflow_dispatch:\n")
+      and not bq.ci_yml_has_dispatch(NODISP_YML + "jobs:\n  workflow_dispatch:\n") and not bq.ci_yml_has_dispatch("") and not bq.ci_yml_has_dispatch(None))
+bq.ci_head_label_trigger("BLOOM", "https://example.invalid/x", H1)
+check("30e review L1: the early return of the head check logs one unknown line", "label-trigger check unknown (no repo path or URL)" in runlog())
+
+HY = {"t": OLD_YML}; _hy = bq.ci_head_yml; _runner0 = bq._IS_RUNNER[0]
+bq.ci_head_label_trigger = lambda repo, url, head: False
+bq.ci_head_yml = lambda repo, url, head: (HY["t"], "") if HY["t"] is not None else (None, "fetch failed")
+bq._IS_RUNNER[0] = True
+DISP = ["gh", "workflow", "run", "ci.yml", "-R", "o/BLOOM", "--ref", "queue/the-branch"]
+def labelled(id, **kw):
+    fresh(id); gh = runs_on(FakeGH(checks=LIGHT_PASS), LIGHT_RUN)
+    for k, v in kw.items(): setattr(gh, k, v)
+    return gh, sync(id, gh)
+def past(id, sec=-600): bq.sset(id, "ci-full-at", at(sec))
+def again(id, gh, *pairs, checks=LIGHT_PASS, **kw):
+    g2 = runs_on(FakeGH(labels=gh.labels, checks=checks), LIGHT_RUN, *pairs)
+    for k, v in kw.items(): setattr(g2, k, v)
+    return g2, sync(id, g2)
+def note(id): return bq.sget(id, "note") or ""
+def drun(rid, created, **kw): r = run(rid, created, **kw); r["event"] = "workflow_dispatch"; return r
+try:
+    gh, w = labelled("q1")
+    fa = bq.sget("q1", "ci-full-at")
+    check("30e not before the label time: the label step itself sends no dispatch; the note names the branch, the time and ci-full-at (review L2)",
+          w == "in-progress" and "full-ci" in gh.labels and not gh.dispatched and bq.sget("q1", "ci-full-dispatched") is None
+          and "the runner dispatches ci.yml once on queue/the-branch after" in note("q1") and fa in note("q1"))
+    bq.sset("q1", "ci-full-at", at(3600)); g2, w = again("q1", gh)
+    check("30e not before the label time: a label time in the future sends nothing", w == "in-progress" and not g2.dispatched)
+    past("q1"); g2, w = again("q1", gh)
+    check("30e after the label time with no run on the head: exactly one dispatch, the exact shape, the runner's flag, logged",
+          w == "in-progress" and len(g2.dispatched) == 1 and g2.dispatched[0] == (DISP, True, True)
+          and bq.sget("q1", "ci-full-dispatched") == H1 and (bq.sget("q1", "ci-full-dispatch-result") or "").startswith("ok ")
+          and "dispatched ci.yml once on queue/the-branch" in note("q1") and "dispatched ci.yml once on queue/the-branch (head aaaaaaaa" in runlog())
+    g3, w = again("q1", gh)
+    check("30e not twice: the next loop with no run listed yet sends no second dispatch", w == "in-progress" and not g3.dispatched
+          and "the runner dispatched ci.yml once" in note("q1"))
+    g4, w = again("q1", gh, (drun(320, -60, status="queued", concl=""), []))
+    check("30e the dispatched run queued: the note says so, no dispatch", w == "in-progress" and not g4.dispatched and "dispatched run is queued or running" in note("q1"))
+    g5, w = again("q1", gh, (drun(321, -60), FULL_JOBS), checks=LIGHT_PASS + FULL_PASS)
+    check("30e the dispatched run (workflow_dispatch) at 8/8: the unchanged ci_full_run_state reads it, ready-to-merge", w == "ready-to-merge" and not g5.dispatched)
+    bq.sh = runs_on(FakeGH(), LIGHT_RUN, (drun(321, -60), FULL_JOBS)); st = bq.ci_full_run_state("q1", URL, H1); bq.sh = _real["sh"]
+    check("30e ci_full_run_state reads the dispatched run as pass (8/8 of jobs that really ran)", st == "pass")
+    # a new head gets its own one dispatch (the record is tied to the head)
+    bq.sset("q1", "reviewed-sha", H2); bq.sdel("q1", "ready-sha"); gh6 = runs_on(FakeGH(head=H2, checks=LIGHT_PASS), LIGHT_RUN)
+    w = sync("q1", gh6); past("q1"); g7 = runs_on(FakeGH(head=H2, labels=gh6.labels, checks=LIGHT_PASS), LIGHT_RUN); w2 = sync("q1", g7)
+    check("30e once per head: a new reviewed head gets its own one dispatch", w == "in-progress" and not gh6.dispatched and len(g7.dispatched) == 1
+          and bq.sget("q1", "ci-full-dispatched") == H2)
+
+    gh, w = labelled("q2"); past("q2")
+    g2, w = again("q2", gh, (run(330, -300, status="queued", concl=""), []))
+    check("30e skipped when a run on the head newer than the label time exists (T3's own dispatch, a label run)", w == "in-progress" and not g2.dispatched
+          and bq.sget("q2", "ci-full-dispatched") is None and "queued or running" in note("q2"))
+    bq.sh = runs_on(FakeGH(), LIGHT_RUN, (run(331, -300, status="queued", concl=""), [])); k = bq.ci_dispatch_full_once("q2", URL, H1); d = bq.sh.dispatched; bq.sh = _real["sh"]
+    check("30e the dispatch step itself checks for a run last and skips", k == ("started", "") and not d)
+    g3, w = again("q2", gh, (run(332, -3000, status="queued", concl=""), []))
+    check("30e a run older than the label time does not count: the one dispatch is sent", len(g3.dispatched) == 1)
+
+    for br in ("main", "master", "integration/bloom", "refs/heads/main"):
+        gh, w = labelled("q3", branch=br); past("q3"); g2, w = again("q3", gh, branch=br)
+        check(f"30e refused for {br}: nothing sent, the note keeps asking T3 and says 'merge main into the branch'",
+              w == "in-progress" and not g2.dispatched and bq.sget("q3", "ci-full-dispatched") is None
+              and "the runner cannot dispatch" in note("q3") and "T3: dispatch ci.yml ONCE" in note("q3") and "merge main into the branch" in note("q3"))
+    gh, w = labelled("q3"); past("q3"); g2, w = again("q3", gh, cross=True)
+    check("30e refused for a branch in another repository (fork)", not g2.dispatched and "not in the same repository" in note("q3"))
+    bq.sh = FakeGH(head=H2); k = bq.ci_dispatch_full_once("q3", URL, H1); d = bq.sh.dispatched; bq.sh = _real["sh"]
+    check("30e refused when the PR head moved since the check", k[0] == "impossible" and "head moved" in k[1] and not d)
+    bq._IS_RUNNER[0] = False; g2, w = again("q3", gh); bq._IS_RUNNER[0] = True
+    check("30e only the runner process dispatches (bqueue labels does not)", not g2.dispatched and bq.sget("q3", "ci-full-dispatched") is None)
+
+    HY["t"] = NODISP_YML; gh, w = labelled("q4"); past("q4"); g2, w = again("q4", gh)
+    check("30e review L5: no workflow_dispatch on the branch: nothing sent, the note asks T3 to merge main into the branch",
+          w == "in-progress" and not g2.dispatched and "no workflow_dispatch" in note("q4") and "merge main into the branch" in note("q4") and "queue/the-branch" in note("q4"))
+    HY["t"] = None; gh, w = labelled("q4b"); past("q4b"); g2, w = again("q4b", gh)
+    check("30e the head's ci.yml unreadable at dispatch time: nothing sent, the note asks T3", not g2.dispatched and "unreadable (fetch failed)" in note("q4b")
+          and "T3: dispatch ci.yml ONCE" in note("q4b"))
+    HY["t"] = OLD_YML
+
+    gh, w = labelled("q5"); past("q5"); g2, w = again("q5", gh, dispatch_rc=1)
+    check("30e a failed dispatch: recorded for the head, the note keeps asking T3 with gh's reason",
+          len(g2.dispatched) == 1 and bq.sget("q5", "ci-full-dispatched") == H1 and "the runner's one dispatch failed (HTTP 422" in note("q5") and "T3: dispatch ci.yml ONCE" in note("q5"))
+    g3, w = again("q5", gh)
+    check("30e a failed dispatch is never retried", not g3.dispatched and "the runner's one dispatch failed" in note("q5"))
+    class SlowDispatch(FakeGH):
+        def __call__(s, cmd, cwd=None, env=None, timeout=300, input=None, ci_dispatch=False):
+            if [str(c) for c in cmd][1:3] == ["workflow", "run"]: s.dispatched.append(cmd); raise subprocess.TimeoutExpired(cmd, timeout)
+            return FakeGH.__call__(s, cmd, cwd, env, timeout, input, ci_dispatch)
+    gh, w = labelled("q6"); past("q6"); g2 = runs_on(SlowDispatch(labels=gh.labels, checks=LIGHT_PASS), LIGHT_RUN); w = sync("q6", g2)
+    g3, w3 = again("q6", gh)
+    check("30e a dispatch that times out: recorded, not retried, the note asks T3 (the run may still have started)",
+          len(g2.dispatched) == 1 and not g3.dispatched and "may still have started" in note("q6"))
+
+    gh, w = labelled("q7", view_timeout=True)
+    check("30e review L6: gh pr view timing out at the label step raises nothing; the note says 'see the PR'",
+          w == "in-progress" and bq.sget("q7", "ci-full-dispatch-needed") == H1 and bq.sget("q7", "ci-full-dispatch-branch") == "" and "see the PR" in note("q7"))
+    past("q7"); g2, w = again("q7", gh, view_timeout=True)
+    check("30e review L6: gh pr view timing out at the dispatch: nothing sent, retried on the next sync", not g2.dispatched and "gh pr view timed out" in note("q7")
+          and bq.sget("q7", "ci-full-dispatched") is None)
+    g3, w = again("q7", gh)
+    check("30e review L6: the next sync reads the branch and sends the one dispatch", len(g3.dispatched) == 1 and g3.dispatched[0][0] == DISP
+          and bq.sget("q7", "ci-full-dispatch-branch") == "queue/the-branch")
+
+    gh, w = labelled("q8"); past("q8"); bq.sset("q8", "ci-full-dispatch-needed", H2); g2, w = again("q8", gh)
+    check("30e no dispatch when the dispatch-needed record is for another head", not g2.dispatched)
+    fresh("q9"); bq.ci_head_label_trigger = lambda repo, url, head: True; gh = runs_on(FakeGH(checks=LIGHT_PASS), LIGHT_RUN); w = sync("q9", gh)
+    past("q9"); g2, w = again("q9", gh)
+    check("30e a head whose ci.yml runs on the label: never a dispatch", not gh.dispatched and not g2.dispatched and bq.sget("q9", "ci-full-dispatch-needed") is None)
+    bq.ci_head_label_trigger = lambda repo, url, head: False
+    fresh("q10"); bq.sset("q10", "ci-full-sha", H1); bq.sset("q10", "ci-full-at", at(-900)); bq.sset("q10", "ci-full-dispatch-needed", H1)
+    g2 = runs_on(FakeGH(labels={"full-ci"}, checks=LIGHT_PASS), LIGHT_RUN); w = sync("q10", g2)
+    check("30e a PR held by queue-30d before this change (dispatch-needed on record, no run) gets the one dispatch", len(g2.dispatched) == 1 and w == "in-progress")
+    open(bq.P("MAIN-RED"), "w").write("CI " + "c" * 40 + " failure https://github.com/o/BLOOM/actions/runs/1\n")
+    fresh("q11"); bq.sset("q11", "ci-full-sha", H1); bq.sset("q11", "ci-full-at", at(-900)); bq.sset("q11", "ci-full-dispatch-needed", H1)
+    g2 = runs_on(FakeGH(labels={"full-ci"}, checks=LIGHT_PASS), LIGHT_RUN); w = sync("q11", g2); os.remove(bq.P("MAIN-RED"))
+    check("30e no dispatch while main is red (MAIN-RED)", not g2.dispatched and w == "in-progress")
+    check("30e never a cancel", not any(c[1:3] == ["run", "cancel"] or (c[1:2] == ["api"] and "cancel" in " ".join(c)) for c in g2.calls + g3.calls))
+finally:
+    bq.ci_head_label_trigger = _hl; bq.ci_head_yml = _hy; bq._IS_RUNNER[0] = _runner0
 MONEY[0] = False
 
 shutil.rmtree(home, ignore_errors=True); shutil.rmtree(tmp, ignore_errors=True); shutil.rmtree(fakebin, ignore_errors=True)
