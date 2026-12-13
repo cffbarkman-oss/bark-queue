@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""RETIRED by queue-21 (12 Dec 2026): the queue runner paces the Claude lanes itself (bqueue.py pace_tick / pace_apply, state in
-state/usage-pace.json, bounds in settings.pace). T3 disables bark-pace.timer after the queue-21 merge; do not run this next to
-the runner (both would pace). Kept only as the record of the interim rule; see docs/howto.d/queue-21-usage-pacing.md.
+"""To be RETIRED by queue-21 / queue-21b (12 Dec 2026): the queue runner paces the Claude lanes itself (bqlib/scheduler.py pace_tick /
+pace_apply, state in state/usage-pace.json, bounds in settings.pace). Until queue-21b the runner could not read /usage (it loaded
+the agents' token, and on a token /usage prints only a cost summary), so T3 keeps bark-pace.timer running (t271). queue-21b makes
+the runner's call the one below (no token, the account login); T3 disables the timer once the runner logs a readable step. Kept
+afterwards only as the record of the interim rule; see docs/howto.d/queue-21-usage-pacing.md.
 
 Claude allowance pacing (owner pick Q5 A, 9 Dec 2026 late; lanes direction 9 Dec ~16:50).
 

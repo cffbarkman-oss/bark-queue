@@ -19,8 +19,11 @@ A scratch BQ_HOME (dry run). Probes:
      not enough), refuses grants that are expired, symlinked, in a writable folder or owned by someone else, and never passes the
      nonce on to Claude; the runner side ignores the environment too;
  (7) Fable mode (M11) from state, T3's hand override, the stale `_by: pace` value ignored; /usage parsing; pace_tick rhythm;
-     `bqueue pace` in the CLI."""
-import os, sys, tempfile, importlib.util, json, shutil, subprocess, time, getpass, stat, glob
+     `bqueue pace` in the CLI;
+ (8) queue-21b: the installed CLI's summary-only /usage text (on a token) gives no reading and a reason that says what was
+     read, the weekly text still parses; read_usage makes hooks/pace.py's call (no claude.env, no token variables, the private
+     folder); a bad reading keeps the lanes and logs one line with the reason; a good reading paces as before."""
+import os, sys, tempfile, importlib.util, json, shutil, subprocess, time, getpass, stat, glob, types
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqpace-")
 for d in ("state", "prompts", "logs"): os.makedirs(os.path.join(home, d))
@@ -368,6 +371,93 @@ repo_settings = json.load(open(os.path.join(ROOT, "settings.json")))
 check("7 the tracked settings.json keeps only the bounds and the switch", isinstance(repo_settings.get("pace"), dict)
       and repo_settings["pace"].get("enabled") is True and repo_settings["pace"].get("min_slots") == 3 and repo_settings["pace"].get("max_slots") == 10
       and "lanes" not in repo_settings["pace"])
+
+# ---- (8) queue-21b: the /usage source, and a bad reading ----
+sched = sys.modules["bqlib.scheduler"]
+# the installed CLI's /usage when it runs on a token from the environment (seen 12 Dec 2026): the cost summary only
+SUMMARY = ("Estimated cost:        $0.0000\nTotal duration (API):  0s\nTotal duration (wall): 0s\n"
+           "Total code changes:    0 lines added, 0 lines removed\nUsage:                 0 input, 0 output, 0 cache read, 0 cache write\n")
+# the same CLI on the account login (what hooks/pace.py reads): the weekly percent with its reset
+WEEKLY = ("Current session: 22% used · resets 9pm (Europe/Stockholm)\n"
+          "Current week (all models): 20% used · resets Dec 17, 7am (Europe/Stockholm)\n"
+          "Current week (Fable): 31% used · resets Dec 17, 7am (Europe/Stockholm)\n")
+check("8 summary-only text: no reading", bq.parse_usage(SUMMARY, NOW) is None)
+why = bq.usage_unreadable(SUMMARY, 0)
+check("8 summary-only text: the reason names the summary, the missing line and what was read",
+      "session cost summary" in why and "Current week (all models)" in why and "Estimated cost" in why and "token or API key" in why)
+u = bq.parse_usage(WEEKLY, NOW)
+check("8 the weekly text still parses (week, 5-hour window, Fable, reset)", u and u["week"] == 20 and u["session"] == 22 and u["fable"] == 31 and u["reset"])
+check("8 empty output: says so with the exit code", bq.usage_unreadable("", 1) == "empty output (exit 1)")
+check("8 weekly line without a reset time: says so", "no reset time" in bq.usage_unreadable("Current week (all models): 20% used\n"))
+check("8 an unknown text: names the missing line and quotes what was read",
+      "no 'Current week (all models): N% used' line (exit 1)" in bq.usage_unreadable("Not logged in · Please run /login", 1)
+      and "Please run /login" in bq.usage_unreadable("Not logged in · Please run /login", 1))
+check("8 the quoted excerpt hides a long token-like word", "sk-" not in bq.usage_excerpt("Invalid key sk-ant-abc123 " + "Q" * 40)
+      and "Q" * 32 not in bq.usage_excerpt("x " + "Q" * 40) and len(bq.usage_excerpt("y" * 10 + " " + "word " * 100)) <= 163)
+
+# read_usage runs the call hooks/pace.py runs: user settings only, the private folder, no claude.env, no token variables
+class _R:
+    def __init__(self, out, rc=0, err=""): self.stdout, self.returncode, self.stderr = out, rc, err
+calls = []
+def fake_run(out, rc=0, exc=None):
+    def run(cmd, **kw):
+        calls.append((cmd, kw))
+        if exc: raise exc
+        return _R(out, rc)
+    return types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)
+_sub = sched.subprocess
+FAKE_VARS = {k: "unused-test-value" for k in bq.USAGE_TOKEN_VARS}
+os.environ.update(FAKE_VARS)
+try:
+    sched.subprocess = fake_run(WEEKLY)
+    u = bq.read_usage(NOW)
+    cmd, kw = calls[-1]
+    check("8 read_usage: the claude call itself, no shell that loads claude.env", cmd == [bq.CLAUDE, "--setting-sources", "user", "-p", "/usage"]
+          and not any("claude.env" in str(a) or a == "bash" for a in cmd))
+    check("8 read_usage: no token variable in the call's environment (the account login is used)",
+          not any(k in kw["env"] for k in bq.USAGE_TOKEN_VARS) and kw["env"].get("PATH") == os.environ.get("PATH"))
+    check("8 read_usage: private folder and its own TMPDIR (bq6-001)", kw["cwd"] == bq.P("state", "pace-cwd") and kw["env"]["TMPDIR"] == bq.P("state", "pace-cwd", "tmp"))
+    check("8 read_usage: a good reading is returned as parsed", u and u["week"] == 20 and u["reset"] and "error" not in u)
+    check("8 the source check: no claude.env in the /usage call", "claude.env" not in open(sched.__file__, encoding="utf-8").read().split("def read_usage")[1].split("def median_item_minutes")[0])
+    sched.subprocess = fake_run(SUMMARY)
+    u = bq.read_usage(NOW)
+    check("8 read_usage on the summary-only text: an error with the reason, no reading", u and "reset" not in u and "session cost summary" in u["error"])
+    sched.subprocess = fake_run("", exc=subprocess.TimeoutExpired("claude", 120))
+    check("8 read_usage: a timeout is an error with the reason", "timed out" in bq.read_usage(NOW)["error"])
+    sched.subprocess = fake_run("Current week (all models): 20% used\n")
+    check("8 read_usage: the weekly line without a reset is an error, not a reading", "no reset time" in bq.read_usage(NOW)["error"])
+finally:
+    sched.subprocess = _sub
+    for k in FAKE_VARS: os.environ.pop(k, None)
+
+# a bad reading keeps the lanes and logs one line with the reason; a good reading paces as before
+PACE_LOG = os.path.join(home, "logs", "pace.log")
+def pace_lines(): return open(PACE_LOG, encoding="utf-8").read().splitlines() if os.path.exists(PACE_LOG) else []
+settings(); fresh(6, [(4, 15)])
+before = json.dumps(bq.pace_state(), sort_keys=True); n0 = len(pace_lines())
+bq.DRY = False
+try:
+    sched.subprocess = fake_run(SUMMARY)
+    r = step(bq.read_usage(NOW))
+    new_lines = pace_lines()[n0:]
+    check("8 bad reading: lanes kept, no state written", r["lanes"] == 6 and not r["changed"] and r["why"] == "unreadable"
+          and json.dumps(bq.pace_state(), sort_keys=True) == before)
+    check("8 bad reading: exactly one log line, with what was read and why", len(new_lines) == 1 and "pace: /usage unreadable: only the session cost summary" in new_lines[0]
+          and "read: claude --setting-sources user -p /usage" in new_lines[0] and "Claude lanes 6 kept (no change)" in new_lines[0])
+    check("8 bad reading: the reason is in the step result and the runner's memory", "session cost summary" in r["reason"] and "session cost summary" in (bq._pace["unreadable_why"] or ""))
+    r = step({"week": 20, "session": 10, "reset": None, "fable": None, "fable_reset": None})
+    check("8 a reading without its reset never moves the lanes", r["lanes"] == 6 and "no reset time" in r["reason"] and pace_lines()[-1].endswith("Claude lanes 6 kept (no change)"))
+    r = step(None)
+    check("8 no reading at all: logged as such, lanes kept", r["why"] == "unreadable" and "unreadable: no reading;" in pace_lines()[-1])
+    sched.subprocess = fake_run(WEEKLY)
+    r = step(bq.read_usage(NOW))   # the weekly text read through read_usage: a normal step on its parsed week and reset
+    st = bq.pace_state()
+    check("8 good reading after bad ones: a normal step, the reason cleared", r["why"].startswith("pace: week 20%") and bq._pace["unreadable_why"] is None
+          and bq._pace["unreadable_since"] is None and len(st["samples"]) == 2)
+    fresh(6, [(4, 15)]); r = step(usage(20, 100))
+    check("8 a good reading paces as before (6 -> 4)", r["lanes"] == 4 and r["changed"] and "Claude lanes 6 -> 4" in pace_lines()[-1])
+finally:
+    sched.subprocess = _sub; bq.DRY = True
 
 shutil.rmtree(home, ignore_errors=True); shutil.rmtree(wdir, ignore_errors=True)
 if fails:
