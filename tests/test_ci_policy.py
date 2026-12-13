@@ -266,13 +266,16 @@ check("2 manual -> trunk: ... and ready-to-merge at 8/8", w == "ready-to-merge")
 
 # ---- (2b) plan A: full-ci for money / protected PRs, light jobs for the rest ----
 YML["ci"] = PLANA_YML
-fresh("p3")   # ordinary docs PR
-gh = FakeGH(checks=[ck("build (22)", "pass"), ck("gates (22)", "pending")]); w = sync("p3", gh)
+fresh("p3")   # ordinary docs PR. queue-45: the read first looks at the newest CI run on the head (a legacy light run here, no CI
+# result job), then reads build (22) + gates (22) from gh pr checks exactly as before
+gh = runs_on(FakeGH(checks=[ck("build (22)", "pass"), ck("gates (22)", "pending")]), LIGHT_RUN); w = sync("p3", gh)
 check("2 plan A ordinary: waits for gates (22)", w == "in-progress" and "full-ci" not in gh.labels)
-gh = FakeGH(checks=LIGHT_PASS); w = sync("p3", gh)
+gh = runs_on(FakeGH(checks=LIGHT_PASS), LIGHT_RUN); w = sync("p3", gh)
 check("2 plan A ordinary: build (22) + gates (22) green is enough, no full-ci", w == "ready-to-merge" and "full-ci" not in gh.labels and bq.sget("p3", "ci-full-sha") is None)
-gh = FakeGH(checks=[ck("build (22)", "pass"), ck("gates (22)", "fail")]); w = sync("p3", gh)
+gh = runs_on(FakeGH(checks=[ck("build (22)", "pass"), ck("gates (22)", "fail")]), LIGHT_RUN); w = sync("p3", gh)
 check("2 plan A ordinary: red gates (22) needs attention", w == "needs-attention")
+gh = FakeGH(checks=LIGHT_PASS); w = sync("p3", gh)
+check("2 plan A ordinary queue-45: no CI run on the head at all: in-progress (fail closed), even with passing checks", w == "in-progress")
 fresh("p4"); MONEY[0] = True
 gh = runs_on(FakeGH(checks=LIGHT_PASS), LIGHT_RUN); w = sync("p4", gh)
 check("2 plan A money: full-ci added once the reviews are clean", "full-ci" in gh.labels and bq.sget("p4", "ci-full-sha") == H1

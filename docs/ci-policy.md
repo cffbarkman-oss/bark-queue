@@ -50,7 +50,7 @@ saw another commit, a fix round is pending, or the item is not `done`). The note
   follows at 8/8 of that run.
 - **manual:** nothing to do for the request. T3 dispatches ci.yml once by hand, as for every PR in manual mode.
 
-## How it is requested: three modes
+## How it is requested: three modes (plus two-tier, t296)
 
 The mode comes from origin/main's `.github/workflows/ci.yml` in the runner's BLOOM checkout. The runner reads it with
 `git show` of the local `origin/main` ref, at most every `ci_yml_refresh_s` (600 s). It fetches first, but that is best
@@ -58,6 +58,7 @@ effort: if the fetch fails or times out, `git show` still runs on the last fetch
 
 | `ci.yml` on main contains | Mode | Request |
 |---|---|---|
+| the marker line `bark-ci-tiers: v1` (BLOOM ci-07, t296; checked first) | two-tier | as plan-a; only the CI read differs ("Two-tier CI (t296)" below) |
 | `full-ci` (t247 plan A delta patch) | plan-a | the `full-ci` label, only for money, protected or gate PRs |
 | `ready-to-merge` (t240 trunk-mode patch) | trunk | the runner's `ready-to-merge` step itself |
 | neither | manual | `state/<id>/ci-full-needed` with the head and one log line: T3 dispatches once by hand |
@@ -327,3 +328,119 @@ the hand dispatches of 12 Dec (t268), not from a run the runner made. If GitHub 
 note stays at "dispatched, run not listed yet" until T3 looks. `gh workflow run --ref <branch>` runs the branch tip at
 dispatch time. The head is checked just before the call; a push in the seconds between would give a run on the new commit,
 which the read of the old head ignores. Probes: tests/test_ci_policy.py, "30e" and the queue-30e lines of (5).
+
+## Two-tier CI (t296)
+
+Sources: T3 t296 (13 Dec 2026, under Charlie's t227u "fix the CI load"), research option O3
+(`migration/CI-COMBINED-RESEARCH-20261210.md`), item queue-45. Code: `bqlib/github.py` (`ci_run_two_tier`,
+`ci_full_names`, `ci_full_run_state`, `ci_ordinary_run_state`, `ci_light_eligible`, `ci_mode`), `bqlib/models.py`
+(`ci_policy_gate`), `bqlib/status.py` (`ci_load_report`). Probes: `tests/test_ci_two_tier.py` (cases (a)-(m)), plus
+two-tier probes in `tests/test_ci_cancelled_twin.py` and `tests/test_ci_cancelled_newer.py`.
+
+**Deployment order.** This runner change goes live **before** the BLOOM workflow (`ci-07-two-tier-workflow`) merges. A run
+without a `CI result` job is therefore read exactly as before (8/8, the light build/gates rule, queue-43 and queue-44b).
+
+### Layouts and mode
+
+BLOOM's two-tier `ci.yml` has a `changes` job that classifies a PR `light` (only light-eligible files), `heavy` (anything
+else) or `full` (push to main, schedule, workflow_dispatch, or the `full-ci` label); any doubt gives heavy or full. A
+`light` job runs the fast gates on a light PR (build and gates then skip their steps). `unit (22)`/`unit (24)` only work on
+schedule and workflow_dispatch (their `npm test` is inside `gates`' `npm run check`), so on PRs and main pushes they skip
+every step and report success. A final `CI result` job (`if: always()`, needs every job) fails unless the tier's
+required jobs succeeded.
+
+- **Layout, per run.** A CI run is a *two-tier run* when its jobs (`gh run view --json jobs`) include a job named exactly
+  `CI result`. The check is per run, not per mode, so the BLOOM PR that brings the workflow is read right before main
+  has it. Any other run is a *legacy run* and is read as before.
+- **Mode.** `ci_mode` returns `two-tier` when origin/main's `ci.yml` contains `bark-ci-tiers: v1` (checked before the
+  plan-a test). It is kept and never downgraded like the other modes (fix1: memory and `state/ci-mode-<repo>`). In
+  `two-tier` mode every plan-A rule stays: who gets `full-ci` (money, `fable_paths`, `CI_FULL_PATHS`), full-ci at
+  creation (t265), waiting for the first run to finish before adding the label (t239), once per head, the withdraw
+  before a push, MAIN-RED, and the queue-30e dispatch rule. Only the CI read below changes.
+
+### Full-ci PR on a two-tier run: 7 required jobs
+
+`CI_TIER_FULL_JOBS` = `build (22)`, `build (24)`, `system (22)`, `system (24)`, `gates (22)`, `gates (24)`, `CI result`.
+
+- `pass` only when one run on the head (created at or after `ci-full-at`, or any run when it is `any`; label-only skipped
+  runs never count) has each of the 7 completed, successful and really run (`ci_job_really_ran`).
+- `unit (22)`/`unit (24)` are not required and may skip their steps. A unit job that failed, was cancelled or timed out
+  (any finished job outside the 7 whose conclusion is not success or skipped) still fails the read; one still going keeps
+  it pending.
+- One of the 7 that skipped its steps (a heavy or light run) is pending, as an idle leg was before: the full run is
+  still to come. A failed, cancelled or skipped one, or one missing from the finished run, is named.
+- The queue-43 empty-twin and queue-44b cancelled-newer rules work unchanged. They are one shared run picker
+  (`_ci_pick_run`) that reads each run on its own layout: a two-tier earlier pass means the 7 passed and no unit job
+  failed. A two-tier run that is more than a label-only run needs a named job that GitHub did not skip at job level.
+- Notes and log lines say **"full (7 required, t296)"** instead of "8/8" when the run read was a two-tier run, or when
+  no run was read yet and the mode is `two-tier`.
+
+### Ordinary PR on a two-tier run: heavy, or light classified twice
+
+The ordinary read (`ci_ordinary_run_state`) takes the newest CI run on the head that is more than a label-only run (the
+same picker) and reads its jobs, never `gh pr checks` alone. `gh pr checks` cannot tell a step-skipped success from a
+real one.
+
+- **No CI run on the head yet:** pending (fail closed).
+- **Incomplete two-tier run** (no `CI result`, but a `changes` or `light` job, `ci_run_tier_incomplete`): a two-tier run
+  whose `CI result` is not listed yet, or is missing. Never green and never read from `gh pr checks`, even when
+  `build (22)` and `gates (22)` really ran (a heavy run before `CI result`): pending while the run goes, then
+  `needs-attention`. The full read treats it the same way (pending, then `CI result (not in run <id>)`), and it is never
+  queue-44b's earlier pass. A legacy run never has a `changes` or `light` job (BLOOM main's jobs are `build`, `unit`,
+  `system` and `gates`), so legacy reads do not change.
+- **Legacy run** (no `CI result`): exactly the earlier read, `build (22)` and `gates (22)` from `gh pr checks`. One
+  addition, which no legacy run can trigger (a legacy build/gates job always really runs): a `build (22)` or
+  `gates (22)` of that run that reported success without running a step is never accepted. That is a two-tier run whose
+  `CI result` is not listed yet (pending while the run goes) or missing (`needs-attention`).
+- **Two-tier run:**
+  - any finished job that failed or was cancelled (also `CI result`, and a skipped `CI result`): its name,
+    `needs-attention`;
+  - pending while `CI result`, `build (22)`, `gates (22)` or `light` is queued or running;
+  - `pass` (heavy) when `CI result` succeeded and really ran, and `build (22)` and `gates (22)` both did;
+  - `pass` (light) when `CI result` and `light` succeeded and really ran, **and** the runner's own classifier agrees:
+    every file of `pr_changed_files` at the reviewed head is `ci_light_eligible`, and so is the old path of every renamed
+    file (`pr_renamed_from`: the `rename from` headers of the full `gh pr diff`, read only for a light pass, cached per
+    head). `gh pr diff --name-only` lists a renamed file under its new name only, while BLOOM lists both
+    (`git diff --no-renames`), so a move from `scripts/` into `docs/` is heavy for both;
+  - a light-only pass when the file list or the rename list is unknown (gh error, or GitHub not at the head), the file
+    list is empty, or any file is not eligible:
+    `needs-attention`, "light CI run on a PR the runner classifies heavy: push again or add full-ci (t296)".
+
+### The runner's classifier, kept in step with BLOOM
+
+`ci_light_eligible(path)`: Markdown files (`*.md`, lower case) under `docs/` or at the repository root
+(`CI_LIGHT_PATHS` = `*.md`, `docs/**/*.md`; `settings.ci_light_paths`, a list of globs, replaces this allowlist), **never**
+under `docs/audit/`, `docs/review/`, `docs/frontier/`, `.github/`, `scripts/`, `packages/`, `apps/` or `programs/`
+(`CI_LIGHT_EXCLUDE`), never a `protected-changes` file anywhere, and never a path of `CI_FULL_PATHS`,
+`settings.full_ci_paths` or `settings.fable_paths`, and never a file or folder of `CI_LIGHT_HEAVY_READ_DOCS` (BLOOM's
+`HEAVY_READ_DOCS`, below). The exclusions apply under an override too. Like BLOOM's `lightEligible`, only a plain path
+can be light: characters `A-Z a-z 0-9 . _ / -` only, at most 4096 of them (a space or a non-ASCII letter is heavy). An
+absolute path, a `.` or `..` part, a backslash or an empty name is never light. `tests/test_ci_two_tier.py` (m) pins
+the lists.
+
+**The two lists are kept in step.** BLOOM's `scripts/ci-tier.mjs` allowlist and this one must match, or the runner's may
+only be **stricter**. A file the runner calls heavy is always safe: a light run on it is never accepted. BLOOM also leaves
+out every Markdown file that a heavy-only gate reads (`HEAVY_READ_DOCS` in `scripts/ci-tier.mjs`). The runner mirrors
+it as `CI_LIGHT_HEAVY_READ_DOCS` (exact files, and folders ending in `/`), copied on 13 Dec 2026 from ci-07's draft
+`ci-tier.mjs` (the sorted union of its `HEAVY_GATE_DOCS`: 19 entries such as `docs/routes.md`, `docs/serve.md`,
+`docs/env.md`, `docs/recon/`, `docs/eval/` and `docs/evidence/`), so the runner is never looser than BLOOM. Extra
+entries here only make the runner stricter, so a later removal on the BLOOM side stays safe. **An addition to BLOOM's
+list, or any other change to BLOOM's allowlist, needs the same or a stricter change here first**; T3 checks the list
+once more against `ci-tier.mjs` before ci-07 merges.
+
+### Fail-closed cases
+
+- No CI run on the head, or `gh run list` / `gh run view` failing: never green (pending, or the next sync tries again).
+- A run with a `changes` or `light` job but no `CI result`: never green, heavy or light (pending, then
+  `needs-attention`).
+- `CI result` reported success without running a step, or neither heavy nor light really ran: `needs-attention`.
+- A light pass on an unknown, empty or partly heavy file list, or with an unknown rename list or a renamed file whose old
+  path is heavy: `needs-attention`.
+- A failed or cancelled unit job on a full-ci PR: the read fails even though unit is not required.
+
+### Not verified live
+
+The job names, the `CI result` job and the step-skip behaviour come from the BLOOM item's prompt, not from a real
+two-tier run. That GitHub's diff (`gh pr diff`) carries git's `rename from` header for a renamed file is from git's diff
+format, not from a live read. T3 checks the first light runs by hand.
+

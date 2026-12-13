@@ -16,7 +16,8 @@ that serves `gh run list` and `gh run view`. Probes:
  (f) ci-full-at set and the earlier pass created before it: not used; created after it: used;
  (g) both list orders throughout;
  (h) the queue-43 same-second cases give the same answers, also the cancelled-with-steps run tied with the pass (stays
-     cancelled when listed first).
+     cancelled when listed first);
+ (t296) queue-45: the same rule on two-tier runs, each run read on its own layout (tests/test_ci_two_tier.py (l)).
 Against the trunk before queue-44b every (a) probe fails (8 cancelled names)."""
 import os, sys, json, shutil, tempfile, datetime, importlib.util
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -153,6 +154,13 @@ check("(h) a tie of empty cancelled runs only: 8 names", cancelled8(both((run(59
 check("(h) the twin tied with a light run: pending, never pass", both(twin, (run(594, 0), LIGHT)) == "pending")
 check("(h) a newer real failure with its own empty twin: the failed name",
       both((run(595, 20, "cancelled"), EMPTY), (run(596, 20, "failure"), BAD), PASS, twin) == ["unit (22)"])
+
+# ---- queue-45 (t296): the same rule on two-tier runs (a `CI result` job; 7 required, unit may skip its steps) ----
+TT = [job("changes")] + [job(n, steps=IDLE if n.startswith("unit") else RAN) for n in N] + [job("CI result")]
+TT_CUT = [job(j["name"], "cancelled", CUT) for j in TT]
+check("(t296) newer two-tier run cancelled with no failed job over an earlier two-tier full pass: pass", both((run(600, 600, "cancelled"), TT_CUT), (run(601, 0), TT)) == "pass")
+check("(t296) the earlier two-tier run had a failed unit job: no earlier pass",
+      isinstance(both((run(602, 600, "cancelled"), TT_CUT), (run(603, 0, "failure"), with_job(TT, "unit (22)", "failure"))), list))
 
 # ---- helpers ----
 check("ci_run_cancel_only: cancelled/skipped/success/none", bq.ci_run_cancel_only(MIXED) and bq.ci_run_cancel_only(EMPTY))

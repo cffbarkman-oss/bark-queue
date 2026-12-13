@@ -10,7 +10,8 @@ cancelled twin when it came first. A scratch BQ_HOME; gh is a fake that serves `
  (3) a cancelled run that ran steps, tied with a pass (same createdAt), still counts as cancelled; a newer cancelled run
      with no failed job (steps cut, or none ran) over an earlier 8/8 pass is skipped since queue-44b: "pass";
  (4) a tie of empty cancelled runs only is read as before (8 cancelled names); the twin tied with a light run gives
-     "pending", never "pass" (idle legs are not a full run).
+     "pending", never "pass" (idle legs are not a full run);
+ (t296) queue-45: the same twin rule on a two-tier run (CI result job, 7 required jobs, tests/test_ci_two_tier.py (l)).
 Against the trunk before queue-43 every probe with the twin listed first fails (it reads the twin: 8 cancelled names)."""
 import os, sys, json, shutil, tempfile, datetime, importlib.util
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -97,6 +98,14 @@ check("(4) the twin tied with a light run: pending, never pass", st == "pending"
 st, _ = state(twin, (run(11, 0, "", "in_progress"), [dict(job(n), status="in_progress", conclusion="") for n in bq.CI_FULL_JOBS]))
 check("(4) the twin tied with a full run still going: pending", st == "pending")
 check("ci_run_ran_nothing: no jobs is not called empty", not bq.ci_run_ran_nothing([]))
+
+# ---- queue-45 (t296): the same rule on a two-tier run (a `CI result` job; 7 required, unit may skip its steps) ----
+TT = [job("changes")] + [job(n, steps=IDLE if n.startswith("unit") else RAN) for n in bq.CI_FULL_JOBS] + [job("CI result")]
+TT_EMPTY = [job(j["name"], "cancelled", []) for j in TT]
+st, _ = state((run(12, 0, "cancelled"), TT_EMPTY), (run(13, 0), TT))
+check("(t296) empty cancelled twin of a two-tier full run, twin listed first: pass", st == "pass")
+st, _ = state((run(14, 0, "cancelled"), TT_EMPTY), (run(15, 0, "cancelled"), TT_EMPTY))
+check("(t296) a tie of empty cancelled two-tier runs only: read as before (cancelled names)", isinstance(st, list) and "CI result" in st)
 
 shutil.rmtree(home, ignore_errors=True)
 if fails:
