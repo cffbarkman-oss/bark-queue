@@ -150,6 +150,16 @@ before the request:
   cancelled, and that run is read as usual. A newer run is still the one read: its real failure, or a cancel after its
   steps had started, still means `needs-attention`. A tie of empty cancelled runs only is read as before, and a light
   run's idle legs never count as passes.
+- A newer run cancelled without a failure does not undo an earlier pass (queue-44b, T3 t285). When the run about to be
+  read is cancelled and none of its jobs failed or timed out (every job is success, cancelled, skipped or has no
+  conclusion), and a run on the same head with a strictly earlier `createdAt` (same filter: created at or after
+  `ci-full-at`, not skipped, one of the six runs the read reaches) has all 8 jobs completed, successful and really run,
+  the cancelled run is skipped and the runs after it are read as usual. So cancelling a redundant run (for example a
+  hand-started `workflow_dispatch` full run) on a head that already has a passing 8/8 run is safe for the runner: the PR
+  keeps `ready-to-merge`. A cancelled run with a failed or timed-out job, or with no earlier pass, still means
+  `needs-attention`; a newer run that really failed, is queued or is still going is still the one read; a pass on another
+  head sha is never used; a same-second tie is not "earlier" (the queue-43 rule above decides it). Never cancel the only
+  full run of a head that will be merged (`merge-pattern.md`).
 - The CI cache key (`ci-<head>`) gets a `-full-<request time>` suffix once the head has a runner request, so the usual
   CI read after 8/8 is a fresh `gh pr checks` and not the light-run answer.
 
