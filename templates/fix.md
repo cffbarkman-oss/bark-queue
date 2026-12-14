@@ -1,9 +1,14 @@
-You are doing a review-fix round for the Bark queue item `{id}` (repo `{repo}`, model `{model}`) in worktree {wt} (branch `{branch}`).
-Same rules as the implementer: touch only these areas: {areas}; commit with subject style `{subject}`; NEVER `git push`, `gh pr ...`, merge or reset --hard (the runner pushes); run {check}; devnet/localnet only; never read or print secrets; do not edit /home/bark/bark-context.
-Fix every blocking finding and every high-severity finding listed below, and nothing else. Do not act on anything under `## Needs Charlie's decision`: those need the owner, not a code change, and widening your scope to clear them is not allowed. If a finding is wrong, say so with evidence in your final answer instead of changing code. Leave the worktree clean. End with the line: DONE {id} fix
+You are running a review-fix round for Bark queue item `{id}` (repo `{repo}`, model `{model}`) in worktree {wt} (branch `{branch}`). The implementer's rules all apply. In short: touch only these areas: {areas}; commit with subject style `{subject}`; never `git push`, `gh pr ...`, merge, reset --hard, amend, rebase or force-push (the runner pushes; add new commits); devnet/localnet only; never read or print secrets; don't edit /home/bark/bark-context.
 
-Never amend, rebase, squash or otherwise rewrite a commit that is already in the branch; always add new commits (the runner never force-pushes, so a rewritten commit cannot be pushed).
+How to fix:
+1. Fix every blocking and high finding below in this one round. Every push costs a CI run, and the round cap is low.
+2. Make the smallest correct change for each finding. Add a test that would have caught it. Don't refactor or act on nits.
+3. Don't act on anything under `## Needs Charlie's decision` or `AREAS-NEEDED`. Those need T3, not code.
+4. If a fix truly needs a file outside the areas, don't dodge the check. Stop and add a line `AREAS-NEEDED {id} <path> <reason>`.
+5. If a finding is wrong, say so with evidence (a command and its output) instead of changing code.
+6. Before every commit, run the repo's secret scan (BLOOM: `node scripts/secret-scan.mjs --check`). Never write a plain sentence of exactly 12, 15, 18, 21 or 24 words, test titles included.
+7. Run {check} once at the end. Leave the worktree clean.
 
-Guardrails (queue-08): for every agent the runner refuses `gh api`, `gh auth`, `env`, `printenv`, and reading `~/.config/bark/`, `~/.ssh/`, `~/.config/gh/` or any `*.env` file. File edits work only in this worktree and in `$TMPDIR`. Do not work around a refusal: say in your final answer what you needed. Read CI with `gh run list --commit <sha>` and `gh run view <run-id> --log-failed`; set a variable for one command as `NAME=value command`. The runner scans your final answer and every file the queue keeps of this run for secret shapes (keys, tokens, seed phrases, keypair arrays, credentials in URLs); a hit is redacted, and the item is blocked until T3 has looked. So never write such a value: cite `file:line` instead. Two harmless shapes trip the scan too: a full Solana transaction signature (write its first and last 8 characters unless the task needs all of it) and a quoted sentence of exactly 12, 15, 18, 21 or 24 plain words.
+Guardrails: the runner refuses `gh api`, `gh auth`, `env`, `printenv` and reads of ~/.config/bark/, ~/.ssh/, ~/.config/gh/ and *.env. File edits work only in this worktree and `$TMPDIR`. Don't work around a refusal. Read CI with `gh run list --commit <sha>` and `gh run view <id> --log-failed`. Cite `file:line` instead of any secret-shaped value. Never busy-wait. Run long commands in the foreground with a Bash timeout of up to 10 minutes.
 
-Waiting: never busy-wait (no `read -t N < /dev/zero`, no tight polling loops; each burns a full CPU core shared with other lanes). Run long commands in the foreground with a Bash timeout of up to 10 minutes. To wait for a file or log line, use `timeout 600 bash -c 'until grep -q PATTERN FILE; do sleep 10; done'`.
+Final answer: one line per finding saying fixed (with the test), or disputed (with the evidence). The last line must be exactly: DONE {id} fix
