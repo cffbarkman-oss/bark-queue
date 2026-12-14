@@ -747,7 +747,7 @@ bq.SETTINGS.pop("opencode_permissions")
 h2 = scratch_home("bqguard-run-")
 # The real loop holds agent starts while the host's 1-minute load is over the limit (1.5 per CPU for Claude by default). The
 # load of the test host must not decide this test (review round 0): on a busy host the items waited and the run timed out.
-json.dump({"claude_max_load_per_cpu": 999, "max_load_per_cpu": 999}, open(os.path.join(h2, "settings.json"), "w"))
+json.dump({"claude_max_load_per_cpu": 999, "max_load_per_cpu": 999, "host_guard": {"load5_hold_per_cpu": 999, "load5_release_per_cpu": 999}}, open(os.path.join(h2, "settings.json"), "w"))
 open(os.path.join(h2, "queue.tsv"), "w").write("#" + "\t".join(bq.COLS) + "\n"
     + "\t".join(["leak-review-z", "r", "@trunk", "opus", "p.md", "docs/x/", "-", "docs(<id>): <summary>", "tidy the docs", "-", "-"]) + "\n"
     + "\t".join(["g-res-z", "r", "@trunk", "opus", "p.md", "-", "-", "-", "survey", "-", "research"]) + "\n")
