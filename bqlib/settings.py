@@ -23,7 +23,13 @@ DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds":
             "plan_max_fan_in": 3, "dir_area_reasons": {}, "merge_first_min": 2, "plan_check_minutes": 60, "plan_gate_add": "refuse",
             "log_rotate_mb": 20, "log_keep": 5,   # queue-09: logs/runner.log rotates at 20 MB, 5 old files kept
             "worktree_keep": [],   # queue-09: item-id globs whose worktrees prune_worktrees never removes ("*" = none removed)
-            "bloom_imported": False}   # true once bark-recon is imported into BLOOM main: BLOOM rows then need gate-11 subjects (import-04 F2)
+            "bloom_imported": False,   # true once bark-recon is imported into BLOOM main: BLOOM rows then need gate-11 subjects (import-04 F2)
+            # queue-49 (T3 t319, 14 Dec 2026): {repo: [exact file paths]} that join every non-research item row of that repo in
+            # state/commit-scope-areas.tsv (gate 11), never it["areas"]: overlap, fan-in and the planning gate ignore them. BLOOM's
+            # are the registers scripts/index.mjs and scripts/counts.mjs regenerate. settings.json "implicit_areas" replaces this
+            # whole map ({} = none); entries that are not exact files (directories, globs) are dropped (bqlib/tsv.py implicit_areas).
+            "implicit_areas": {"BLOOM": ["README.md", "docs/package-index.md", "docs/architecture.md", "docs/state-of-the-project.md",
+                                         "docs/research/bark-map.md", "docs/review/attack-surface.md"]}}
 def env_settings():
     """Overrides from the environment (tests and one-off runs); they win over settings.json on every reload."""
     o = {}

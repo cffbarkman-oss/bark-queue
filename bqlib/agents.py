@@ -6,7 +6,8 @@ from bqlib.common import DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, REVIEWS, TE
 from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, boost_effort, log, plain_under_home, relhome, scrub, ss_redact
 from bqlib.state import (LOCK, fix_rounds_used, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
     set_pause, sget, sset, status)
-from bqlib.tsv import GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, kind_of, scope_areas, sync_md
+from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, scope_areas,
+    sync_md)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
     is_dirty, kill_group, merge_main_hold, post_agent_text, sandbox_cmd, sh, stop_unit)
 from bqlib.overlap import base_of
@@ -697,6 +698,8 @@ def build_prompts(it, base, wt, branch, runner):
             item_prompt = (f"Runner note: this row's commit subject `{subj}` fails gate 11, which BLOOM main runs since the import. "
                            "It needs T3 to set a fix(review-<id>), review(<id>) or ci(<id>) subject on the queue row; "
                            "report this in your final answer.\n\n" + item_prompt)
+    imp = item_implicit_areas(it)   # queue-49: above the subject and t226 notes, below the queue-31 notes (those stay first)
+    if imp: item_prompt = implicit_areas_note(it, imp) + "\n\n" + item_prompt
     frags = item_fragments(it) if kind_of(it) != "research" else []
     notes = fragment_prompt_notes(it, raw_prompt, frags, base)
     if notes: item_prompt = "\n".join(notes) + "\n\n" + item_prompt   # queue-31: first, so it wins over "add a row to <shared>"
@@ -707,6 +710,30 @@ def build_prompts(it, base, wt, branch, runner):
     review = tpl("review.md", **kw)
     if frags: review += "\n\n" + "\n".join(fragment_review_notes(base, frags))
     return item_prompt, tpl("implement.md", **kw), review, tpl("fix.md", **dict(kw, areas=fix_areas(it, frags, kw["areas"]))), tpl("research.md", **kw)
+# queue-49 (T3 t319): the generator commands that write a repo's implicit areas, for the prompt note
+IMPLICIT_AREAS_HOW = {"BLOOM": "`node scripts/index.mjs`, `node scripts/counts.mjs`"}
+def implicit_areas_note(it, paths):
+    """queue-49: the one runner note the implement, fix and review prompts carry (in the item prompt) for an item whose repo has
+    implicit areas: gate 11 allows these generated paths for the item, but only as unedited generator output in a commit of its own."""
+    how = IMPLICIT_AREAS_HOW.get(it.get("repo")) or "the repo's own generator scripts"
+    return (f"Runner note (queue-49): besides the areas named for this item, gate 11 allows these generated paths: {', '.join(paths)}. "
+            f"They are in scope only as unedited generator output ({how}), committed in their own commit with nothing else in it; "
+            "run the generator only when the repo's checks ask for regenerated output. Never edit them by hand. The reviewer treats any "
+            "hand edit to them, or any change to them the generator would not make, as blocking.")
+AREAS_NEEDED_RE = re.compile(r"^[ \t>*`-]*AREAS-NEEDED[ \t]+(\S+)[ \t]+(\S+)[ \t]*(.*?)[ \t`]*$", re.M)
+def areas_needed_note(id, text, limit=300):
+    """queue-49: the no-changes note for an implement run that stopped early with `AREAS-NEEDED <id> <path> <reason>` lines
+    (templates v2): 'areas needed: <path> (<reason>); ...', at most `limit` characters. Only lines for this item's id count;
+    "" when there is none. The note only reports: the runner never widens an item's areas by itself."""
+    parts = []
+    for rid, path, reason in AREAS_NEEDED_RE.findall(text or ""):
+        if rid.strip("`") != id: continue
+        path = path.strip("`"); reason = " ".join(reason.split())
+        part = f"{path} ({reason})" if reason else path
+        if part not in parts: parts.append(part)
+    if not parts: return ""
+    note = scrub("areas needed: " + "; ".join(parts))
+    return note if len(note) <= limit else note[:limit - 3].rstrip() + "..."
 def fix_areas(it, frags, areas):
     """queue-31 review round 2: an open PR may already have changed a mapped shared file it declares (before the mapping went
     live). Its review flags that as must-fix, so the fix prompt keeps the declared shared file in scope, only to undo that change."""
@@ -893,7 +920,7 @@ def _run_item(it):
     if resume: impl_t_full = impl_t + "\n\n" + resume_note + "\n\n" + item_prompt
     else: impl_t_full = impl_t + "\n\n---\n\n# ITEM PROMPT\n\n" + item_prompt
     # implement (skip if a previous run already left commits and a PR exists)
-    pr = sget(id, "pr")
+    pr = sget(id, "pr"); text = ""
     if not (pr and commits_ahead(wt, base)):
         setstatus(id, "implementing"); log(f"{id}: implement with {runner['key']}")
         ok, text = run_agent(id, "implement", runner, wt, impl_t_full, "implement", resume_note)
@@ -902,7 +929,9 @@ def _run_item(it):
             setstatus(id, "failed", f"implement failed: {text[:160]}"); return
     n = commits_ahead(wt, base)
     if n == 0:
-        setstatus(id, "no-changes" if not is_dirty(wt) else "failed", "no commits made" + ("; uncommitted changes left in " + wt if is_dirty(wt) else "")); return
+        if not is_dirty(wt):   # queue-49: an early stop for areas outside the item's scope reads as such for T3
+            setstatus(id, "no-changes", areas_needed_note(id, text) or "no commits made"); return
+        setstatus(id, "failed", "no commits made; uncommitted changes left in " + wt); return
     if is_dirty(wt): sset(id, "warn", "worktree had uncommitted tracked changes after implement; only commits are pushed")
     if not push(it, wt, branch):
         setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed"); return

@@ -124,6 +124,55 @@ def scope_areas(it):
 def kind_of(it):
     k = (it.get("kind") or "-").strip().lower()
     return "research" if k in ("research", "audit") else "code"
+
+# ---------- implicit areas (queue-49, T3 t319, 14 Dec 2026) ----------
+# BLOOM's index and counts gates ask an item to commit regenerated registers (README.md, docs/package-index.md, ...), but BLOOM's
+# gate 11 allows them only for runner commits, so those items stopped for an owner decision. settings.implicit_areas = {repo:
+# [exact paths]} (default in bqlib/settings.py DEFAULT_SETTINGS) joins every non-research item row of that repo in the gate-11
+# areas file; build_prompts tells the agents they are generator output only. They never join it["areas"], areas_of() or
+# scope_areas(), so overlap, fan-in and the planning gate never serialise items on README.md.
+IMPLICIT_GLOB_RE = re.compile(r"[*?\[\]{}]")
+def _exact_path(p):
+    """An exact repo-relative file path: no directory (trailing /), glob, .. segment, absolute path, comma, tab or newline."""
+    if not isinstance(p, str): return ""
+    p = _norm_area(p.strip())
+    if (not p or p in (".", "-") or p.endswith("/") or p.startswith("/") or IMPLICIT_GLOB_RE.search(p)
+            or any(c in p for c in ",\t\n\r") or ".." in p.split("/") or "" in p.split("/")): return ""
+    return p
+def _git_blob(root, ref, path):
+    """True: path is a file (blob) at ref in the checkout root; False: missing or not a file (a directory); None: git cannot answer."""
+    if not root or not os.path.isdir(root): return None
+    try:
+        r = subprocess.run(["git", "-C", root, "cat-file", "-t", f"{ref}:{path}"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError): return None
+    if r.returncode == 0: return r.stdout.strip() == "blob"
+    return False if re.search(r"does not exist|not a valid object name|invalid object name", r.stderr or "", re.I) else None
+def trunk_has_file(repo, path, now=None):
+    """Whether path is a file on origin/<trunk> of the repo checkout (repos.json), cached like trunk_has. Unknown counts as False."""
+    r = REPOS.get(repo) or {}
+    root, ref = r.get("path"), "origin/" + (r.get("trunk") or "main")
+    key = ("blob", root, ref, path); now = time.time() if now is None else now
+    hit = _FRAG_CACHE.get(key)
+    if hit and now - hit[0] < (FRAGMENT_TTL if hit[1] is not None else FRAGMENT_ERR_TTL): return bool(hit[1])
+    ans = _git_blob(root, ref, path)
+    _FRAG_CACHE[key] = (now, ans)
+    return bool(ans)
+def implicit_areas(repo):
+    """The repo's implicit areas: settings.implicit_areas[repo] (the built-in default unless settings.json replaces the map; a
+    value that is not a JSON object counts as {}), exact file paths only, each once, in order. [] for a repo with none.
+    A path is kept only while it is a file on the repo's origin/<trunk> (trunk_has_file): never a directory, and an unreadable
+    checkout gives [] (items then stop with AREAS-NEEDED as before, never a wider scope)."""
+    cfg = SETTINGS.get("implicit_areas")
+    paths = cfg.get(repo) if isinstance(cfg, dict) and repo else None
+    out = []
+    for p in paths if isinstance(paths, list) else []:
+        q = _exact_path(p)
+        if q and q not in out and trunk_has_file(repo, q): out.append(q)
+    return out
+def item_implicit_areas(it):
+    """implicit_areas() of the row's repo for a code row; [] for a research row (it commits no registers)."""
+    return implicit_areas(it.get("repo")) if kind_of(it) != "research" else []
 def deps_of(it): return [a.strip() for a in it["depends"].split(",") if a.strip() and a.strip() != "-"]
 # Only the production runner home publishes the CI copy: a test or dry run with its own BQ_HOME must never overwrite it
 # (audit 9 Dec 2026 13:30: the probe tests rewrote the live file three times; the runner restored it as "tampering").
@@ -139,6 +188,9 @@ def write_areas_file():
             # queue-31: while a fragment mapping is active, the item's own fragment is in scope too (never another item's; for a row
             # that adopts a queue/<id>-<date> branch, the fragment of that branch's PR, which is the PR the row continues)
             extra += [f for _s, f, _m in item_fragments(it) if f not in it["areas"].split(",") and f not in extra]
+            # queue-49: the repo's generated registers, last, for every code row of that repo (this file only, never it["areas"])
+            declared = {_norm_area(a.strip()) for a in it["areas"].split(",")}
+            extra += [p for p in item_implicit_areas(it) if p not in declared and p not in extra]
             return ",".join([a for a in it["areas"].split(",") if a and a != "-"] + extra) or it["areas"]
         rows = ["#id\tareas"] + [f"{it['id']}\t{areas_row(it)}" for it in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)]
         known = {r.split("\t", 1)[0] for r in rows}
