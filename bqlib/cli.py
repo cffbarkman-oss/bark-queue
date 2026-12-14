@@ -1,13 +1,14 @@
 """bqlib/cli.py: argparse and the cmd_* functions.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, sys, json, time, subprocess, shutil, datetime, fcntl, argparse, getpass
+import os, re, sys, json, time, subprocess, shutil, datetime, fcntl, argparse, getpass
 from bqlib.common import DRY, HELD_TSV, HOME, P, PAUSEFILE, PROMPTS, QUEUE_TSV, STATE, STOPFILE, TERMINAL, now_s
 from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, pace_lanes, pace_state, relhome
-from bqlib.state import pause_until, report_dir, sget, status
+from bqlib.state import pause_until, report_dir, sget, sset, status
 from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, find_prompt, kind_of, parse_tsv, retry_item, rewrite_subjects, sync_md,
     write_rows)
-from bqlib.github import ensure_merge_labels, sh, unlabeled_prs
+from bqlib.github import (AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, ci_run_full_pass, ci_run_two_tier,
+    ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
 from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
 from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label, validate_rows
 from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config
@@ -282,6 +283,83 @@ def cmd_opencode_config(a):
     if why: sys.exit(f"OpenCode permission configuration not in place: {why}")
     print(os.path.join(os.path.dirname(os.path.abspath(a.wt).rstrip("/")), OPENCODE_CONFIG))
 
+# ---------- queue-46 (T3, DECISIONS "CI cuts round 2", 13 Dec 2026, t228u): `bqueue dispatch-full`, the guarded hand dispatch ----------
+# T3 dispatches full CI by hand only through this command. It refuses (exit 2, one line why) when a CI run on the PR head already
+# passes the full rule (legacy 8/8 or two-tier full, ci_run_full_pass), when a CI run on the head is queued or in progress, or while
+# MAIN-RED exists for a PR that is not a main fix (--main-fix). Every gh error refuses (fail closed). Otherwise it sends exactly
+# `gh workflow run ci.yml -R <slug> --ref <PR branch>` through sh with its ci_dispatch flag, so gh_dispatch_ok's rules hold. It never
+# cancels a run and never calls gh api or gh auth. Meant for bqlib/dispatch.py; kept here because a new module also needs
+# bqlib/__init__.py (ORDER) and tests/test_modules.py, which queue-46's areas do not list. tests/test_ci_policy.py check 5 still
+# pins one ci_dispatch call inside ci_dispatch_full_once; it needs updating for this second sender (outside queue-46's areas).
+def dispatch_full_decision(repo, pr, main_fix=False):
+    """The decision of `bqueue dispatch-full <repo> <pr>`, read-only: a dict with ok (bool), why (one line) and, as far as it got,
+    slug, url, head, branch, cmd (the dispatch command, when ok). Reads the PR (gh pr view) and the CI runs on its head
+    (_ci_head_runs: gh run list --commit, gh run view --json jobs). Each run on the head counts, not only the newest one the gate
+    reads: a passing full run anywhere on the head means a new full run repeats work (t285)."""
+    d = {"ok": False, "why": "", "slug": None, "url": None, "head": None, "branch": None, "cmd": None}
+    def no(why): d["why"] = why; return d
+    if getpass.getuser() == AGENT_USER: return no(f"run as {AGENT_USER}: agents never dispatch a workflow (queue-30e, queue-46)")
+    r = REPOS.get(repo)
+    if not r or not r.get("slug"): return no(f"unknown repo {repo} (repos.json)")
+    slug = d["slug"] = r["slug"]; trunk = r.get("trunk") or "main"
+    if main_red() and not main_fix:
+        return no(f"main is red (MAIN-RED): no full CI for a PR that is not a main fix; give --main-fix if {slug}#{pr} fixes main (t248)")
+    try: v = sh(["gh", "pr", "view", str(pr), "-R", slug, "--json", "number,url,state,headRefName,headRefOid,isCrossRepository"], timeout=60)
+    except subprocess.TimeoutExpired: return no(f"gh pr view {slug}#{pr} timed out: refused (fail closed)")
+    try: pv = json.loads(v.stdout or "{}") if v.returncode == 0 else None
+    except Exception: pv = None
+    if not isinstance(pv, dict):
+        return no(f"gh pr view {slug}#{pr} failed ({(v.stderr or v.stdout or 'no output').strip()[:120]}): refused (fail closed)")
+    head, br = str(pv.get("headRefOid") or ""), str(pv.get("headRefName") or "")
+    url = d["url"] = str(pv.get("url") or f"https://github.com/{slug}/pull/{pr}"); d["head"], d["branch"] = head, br
+    if pv.get("state") != "OPEN": return no(f"{slug}#{pr} is {pv.get('state') or 'in an unknown state'}, not open")
+    if not re.fullmatch(r"[0-9a-f]{40}", head): return no(f"{slug}#{pr}: gh gave no head commit: refused (fail closed)")
+    if pv.get("isCrossRepository") is not False: return no(f"{slug}#{pr}: the PR branch is not in {slug} (or gh did not say)")
+    cmd = ["gh"] + CI_DISPATCH_WORDS + ["-R", slug, "--ref", br]
+    if not br or br == trunk or not gh_dispatch_ok(cmd): return no(f"{slug}#{pr}: the branch {br or '(none)'} is not one ci.yml may be dispatched on (queue-30e)")
+    try: got = _ci_head_runs(url, head, None)
+    except subprocess.TimeoutExpired: got = None
+    if got is None: return no(f"gh run list on {head[:8]} failed: refused (fail closed)")
+    runs, run_jobs = got
+    going = [x for x in runs if (x.get("status") or "") in CI_RUNNING]
+    if going:
+        x = going[0]
+        return no(f"CI run {x.get('databaseId')} on {head[:8]} is {x.get('status')}: wait for it ({len(going)} run(s) queued or in progress)")
+    for x in runs:
+        try: jobs = run_jobs(x)
+        except subprocess.TimeoutExpired: jobs = None
+        if jobs is None: return no(f"gh run view {x.get('databaseId')} failed: refused (fail closed)")
+        if ci_run_full_pass(jobs):
+            words = CI_TIER_FULL_WORDS if ci_run_two_tier(jobs) else "8/8"
+            return no(f"CI run {x.get('databaseId')} on {head[:8]} already passed full ({words}): a new full run repeats it (t285)")
+    d.update(ok=True, cmd=cmd, why=f"no CI run on {head[:8]} passed full and none is queued or in progress ({len(runs)} run(s) read)")
+    return d
+def dispatch_full_item(url):
+    """The queue item a PR belongs to (state/<id>/pr), the row that owns its label when several share it (queue-42), or None."""
+    want = (url or "").rstrip("/")
+    for u, id in label_owners(parse_tsv(QUEUE_TSV)).items():
+        if (u or "").rstrip("/") == want: return id
+    return None
+def cmd_dispatch_full(a):
+    """`bqueue dispatch-full <repo> <pr> [--reason ...] [--main-fix] [--dry-run]` (queue-46). Exit 2 refused, 1 the gh call failed, 0
+    dispatched (or, with --dry-run or BQ_DRY=1, would dispatch: nothing is sent)."""
+    d = dispatch_full_decision(a.repo, a.pr, main_fix=a.main_fix)
+    if not d["ok"]: print(f"refused: {d['why']}"); sys.exit(2)
+    if a.dry_run or DRY: print(f"dry run, nothing sent; would run: {' '.join(d['cmd'])} ({d['why']})"); return 0
+    reason = " ".join(str(a.reason or "").split()) or "(no reason given)"
+    try:
+        r = sh(d["cmd"], timeout=60, ci_dispatch=True)
+        ok, err = r.returncode == 0, (r.stderr or r.stdout or "").strip()[:160]
+        res = "ok" if ok else f"failed: {err or 'gh returned an error'}"
+    except subprocess.TimeoutExpired: ok, res = False, "timed out (the run may still have started)"
+    id = dispatch_full_item(d["url"]); when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if id and (ok or res.startswith("timed out")): sset(id, f"dispatch-{d['head'][:12]}", f"{when}\t{reason}\t{res}")
+    log(f"dispatch-full: {d['slug']}#{a.pr} ({d['branch']}, head {d['head'][:8]}){' item ' + id if id else ''}: ci.yml dispatched by hand: {res}; "
+        f"reason: {reason}{'; --main-fix' if a.main_fix else ''} (queue-46)")
+    if not ok: print(f"failed: {res}"); sys.exit(1)
+    print(f"dispatched ci.yml on {d['branch']} (head {d['head'][:8]})" + (f"; recorded in state/{id}/dispatch-{d['head'][:12]}" if id else ""))
+    return 0
+
 def main():
     ap = argparse.ArgumentParser(prog="bqueue"); sp = ap.add_subparsers(dest="c", required=True)
     s = sp.add_parser("add"); s.add_argument("tsv"); s.add_argument("--hold", action="store_true")
@@ -303,6 +381,10 @@ def main():
     s.add_argument("--hours", type=float, default=6); s.add_argument("--repo", default="BLOOM"); s.add_argument("--write", action="store_true", help="also write reports/<date>/ci-load.md")
     s.add_argument("--limit", type=int, default=400, help="runs read from gh run list"); s.add_argument("--max-views", type=int, default=150, help="gh run view calls for job times")
     s.set_defaults(f=cmd_ci_load)
+    s = sp.add_parser("dispatch-full", help="T3's only way to dispatch full CI by hand (queue-46): refused when a run on the head passed full or is still going, or MAIN-RED")
+    s.add_argument("repo"); s.add_argument("pr", type=int); s.add_argument("--reason", default="", help="why (written to runner.log and state/<id>/dispatch-<head12>)")
+    s.add_argument("--main-fix", action="store_true", help="the PR fixes main: allowed while MAIN-RED exists")
+    s.add_argument("--dry-run", action="store_true", help="print the decision only; dispatch nothing"); s.set_defaults(f=cmd_dispatch_full)
     sp.add_parser("health").set_defaults(f=cmd_health)
     s = sp.add_parser("pace", help="usage pacer (queue-21): bounds, lanes, last-day boost; --dry prints the next step, --step takes it")
     s.add_argument("--dry", action="store_true"); s.add_argument("--step", action="store_true"); s.set_defaults(f=cmd_pace)
