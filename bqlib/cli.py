@@ -7,8 +7,8 @@ from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, pac
 from bqlib.state import pause_until, report_dir, sget, sset, status
 from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, find_prompt, kind_of, parse_tsv, retry_item, rewrite_subjects, sync_md,
     write_rows)
-from bqlib.github import (AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, ci_run_full_pass, ci_run_two_tier,
-    ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
+from bqlib.github import (AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, _ci_ts, ci_full_run_state, ci_run_full_pass,
+    ci_run_two_tier, ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
 from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
 from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label, validate_rows
 from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config
@@ -288,15 +288,24 @@ def cmd_opencode_config(a):
 # passes the full rule (legacy 8/8 or two-tier full, ci_run_full_pass), when a CI run on the head is queued or in progress, or while
 # MAIN-RED exists for a PR that is not a main fix (--main-fix). Every gh error refuses (fail closed). Otherwise it sends exactly
 # `gh workflow run ci.yml -R <slug> --ref <PR branch>` through sh with its ci_dispatch flag, so gh_dispatch_ok's rules hold. It never
-# cancels a run and never calls gh api or gh auth. Meant for bqlib/dispatch.py; kept here because a new module also needs
-# bqlib/__init__.py (ORDER) and tests/test_modules.py, which queue-46's areas do not list. tests/test_ci_policy.py check 5 still
-# pins one ci_dispatch call inside ci_dispatch_full_once; it needs updating for this second sender (outside queue-46's areas).
+# cancels a run and never calls gh api or gh auth. Home: bqlib/cli.py, not a new bqlib/dispatch.py (T3 t313, 14 Dec 2026, as both
+# round-0 reviewers recommended; a new module would also need bqlib/__init__.py ORDER and tests/test_modules.py).
+# tests/test_ci_policy.py check 5 allows exactly two dispatch senders (sh with the ci_dispatch flag): ci_dispatch_full_once (the
+# runner, queue-30e) and cmd_dispatch_full (this command) (queue-46b, T3 t313).
+# queue-46b (round-0 medium): when the PR's queue item has state/<id>/ci-full-at, the merge gate (ci_full_run_state) reads only the
+# newest qualifying run since that time. A passing full run the gate does not read then refuses nothing (else the gate waits
+# forever and every new full run is refused); the guard refuses only when the gate itself reads "pass". And a dispatch recorded
+# in state/<id>/dispatch-<head12> less than DISPATCH_REPEAT_S ago, with no CI run on the head listed since, refuses a repeat.
+DISPATCH_REPEAT_S = 600
 def dispatch_full_decision(repo, pr, main_fix=False):
     """The decision of `bqueue dispatch-full <repo> <pr>`, read-only: a dict with ok (bool), why (one line) and, as far as it got,
     slug, url, head, branch, cmd (the dispatch command, when ok). Reads the PR (gh pr view) and the CI runs on its head
     (_ci_head_runs: gh run list --commit, gh run view --json jobs). Each run on the head counts, not only the newest one the gate
-    reads: a passing full run anywhere on the head means a new full run repeats work (t285)."""
-    d = {"ok": False, "why": "", "slug": None, "url": None, "head": None, "branch": None, "cmd": None}
+    reads: a passing full run anywhere on the head means a new full run repeats work (t285). Except (queue-46b) when the PR's queue
+    item has state/<id>/ci-full-at: then only the merge gate's own read (ci_full_run_state) reading "pass" refuses, so the gate
+    can never wait on a full run the guard refuses. A recorded dispatch under DISPATCH_REPEAT_S old with no run listed since
+    refuses a repeat."""
+    d = {"ok": False, "why": "", "slug": None, "url": None, "head": None, "branch": None, "cmd": None, "item": None}
     def no(why): d["why"] = why; return d
     if getpass.getuser() == AGENT_USER: return no(f"run as {AGENT_USER}: agents never dispatch a workflow (queue-30e, queue-46)")
     r = REPOS.get(repo)
@@ -321,6 +330,15 @@ def dispatch_full_decision(repo, pr, main_fix=False):
     except subprocess.TimeoutExpired: got = None
     if got is None: return no(f"gh run list on {head[:8]} failed: refused (fail closed)")
     runs, run_jobs = got
+    id = d["item"] = dispatch_full_item(url)
+    if id:   # queue-46b: a dispatch a moment ago that GitHub does not list yet is not repeated
+        rec = (sget(id, f"dispatch-{head[:12]}") or "").split("\t")
+        t = _ci_ts(rec[0]) if rec and rec[0] else None
+        res = rec[2] if len(rec) > 2 else ""
+        if t is not None and (res == "ok" or res.startswith("timed out")) and time.time() - t < DISPATCH_REPEAT_S \
+                and not any((_ci_ts(x.get("createdAt")) or 0) >= t - 60 for x in runs):
+            return no(f"ci.yml was dispatched on {head[:8]} {int(time.time() - t)} s ago (state/{id}/dispatch-{head[:12]}) and GitHub lists "
+                      f"no CI run since: wait for it (queue-46b)")
     going = [x for x in runs if (x.get("status") or "") in CI_RUNNING]
     if going:
         x = going[0]
@@ -331,7 +349,20 @@ def dispatch_full_decision(repo, pr, main_fix=False):
         if jobs is None: return no(f"gh run view {x.get('databaseId')} failed: refused (fail closed)")
         if ci_run_full_pass(jobs):
             words = CI_TIER_FULL_WORDS if ci_run_two_tier(jobs) else "8/8"
-            return no(f"CI run {x.get('databaseId')} on {head[:8]} already passed full ({words}): a new full run repeats it (t285)")
+            at = sget(id, "ci-full-at") if id else None
+            if not at:
+                return no(f"CI run {x.get('databaseId')} on {head[:8]} already passed full ({words}): a new full run repeats it (t285)")
+            # queue-46b: the item's merge gate reads only the newest qualifying run since ci-full-at; ask it
+            try: gate = ci_full_run_state(id, url, head)
+            except subprocess.TimeoutExpired: gate = None
+            if gate is None: return no(f"the merge gate's CI read of {head[:8]} (item {id}) failed: refused (fail closed)")
+            if gate == "pass":
+                return no(f"CI run {x.get('databaseId')} on {head[:8]} already passed full ({words}) and the merge gate of item {id} reads "
+                          f"a pass: a new full run repeats it (t285)")
+            d.update(ok=True, cmd=cmd, why=f"CI run {x.get('databaseId')} on {head[:8]} passed full ({words}), but the merge gate of item {id} "
+                     f"(ci-full-at {at}) does not read it ({gate if isinstance(gate, str) else 'failed: ' + ', '.join(gate)}): a new full run "
+                     f"is allowed (queue-46b)")
+            return d
     d.update(ok=True, cmd=cmd, why=f"no CI run on {head[:8]} passed full and none is queued or in progress ({len(runs)} run(s) read)")
     return d
 def dispatch_full_item(url):
@@ -352,7 +383,7 @@ def cmd_dispatch_full(a):
         ok, err = r.returncode == 0, (r.stderr or r.stdout or "").strip()[:160]
         res = "ok" if ok else f"failed: {err or 'gh returned an error'}"
     except subprocess.TimeoutExpired: ok, res = False, "timed out (the run may still have started)"
-    id = dispatch_full_item(d["url"]); when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    id = d.get("item"); when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if id and (ok or res.startswith("timed out")): sset(id, f"dispatch-{d['head'][:12]}", f"{when}\t{reason}\t{res}")
     log(f"dispatch-full: {d['slug']}#{a.pr} ({d['branch']}, head {d['head'][:8]}){' item ' + id if id else ''}: ci.yml dispatched by hand: {res}; "
         f"reason: {reason}{'; --main-fix' if a.main_fix else ''} (queue-46)")

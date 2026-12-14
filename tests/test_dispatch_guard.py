@@ -8,7 +8,9 @@ only a light run passed (two-tier light, legacy light with idle legs) -> allow; 
 -> refuse (with it -> allow); gh error (pr view, run list, run view, a timeout) -> refuse (fail closed); --dry-run (and BQ_DRY)
 never dispatches. Plus: a passing run older than a failed one still refuses; closed, cross-repository or trunk-branch PRs refuse;
 run as the agent user refuses; the one gh call is exactly the queue-30e shape with ci_dispatch=True; a failed dispatch exits 1 and
-records nothing; the state file and the runner.log line; never gh api, gh auth or gh run cancel."""
+records nothing; the state file and the runner.log line; never gh api, gh auth or gh run cancel.
+queue-46b (T3 t313): with state/<id>/ci-full-at only the merge gate's own read (ci_full_run_state) of "pass" refuses, so the gate
+never waits on a full run the guard refuses; a recorded dispatch under 10 minutes old with no CI run listed since refuses a repeat."""
 import os, sys, io, json, shutil, tempfile, datetime, argparse, subprocess, contextlib, importlib.util
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqdisp-")
@@ -184,6 +186,45 @@ clean(); bq.sset(ID, "pr", "https://github.com/o/BLOOM/pull/999")
 gh = FakeGH([(run(25, 0), TT_LIGHT)]); rc, out = go(gh); allowed("a PR of no queue item", gh, rc, out)
 check("a PR of no queue item: no state file", not os.path.exists(STATE_FILE))
 bq.sset(ID, "pr", URL)
+
+# ---- queue-46b (round-0 medium): with state/<id>/ci-full-at, only the merge gate's own read of "pass" refuses ----
+CFA = os.path.join(home, "state", ID, "ci-full-at")
+clean(); bq.sset(ID, "ci-full-at", at(30))
+gh = FakeGH([(run(30, 60), LEG_LIGHT), (run(31, 0), LEG_FULL)]); rc, out = go(gh)
+allowed("ci-full-at after a passing full run, newer light run: the gate reads pending, so allowed", gh, rc, out)
+clean(); bq.sset(ID, "ci-full-at", at(30)); real = bq.sh; bq.sh = FakeGH([(run(30, 60), LEG_LIGHT), (run(31, 0), LEG_FULL)])
+try: dd = bq.dispatch_full_decision("BLOOM", 46)
+finally: bq.sh = real
+check(f"ci-full-at after the pass: the decision says the gate does not read run 31 ({dd['why']!r})",
+      dd["ok"] and dd["item"] == ID and "CI run 31" in dd["why"] and "does not read it (pending)" in dd["why"])
+clean(); bq.sset(ID, "ci-full-at", at(30)); gh = FakeGH([(run(32, 0), LEG_FULL)]); rc, out = go(gh)
+allowed("ci-full-at after the only passing full run: the gate sees no run yet, so allowed", gh, rc, out)
+clean(); bq.sset(ID, "ci-full-at", "any"); gh = FakeGH([(run(33, 60), TT_LIGHT), (run(34, 0), TT_FULL)]); rc, out = go(gh)
+allowed("ci-full-at any, a light run newer than a two-tier full pass: the gate reads the light run, so allowed", gh, rc, out)
+clean(); bq.sset(ID, "ci-full-at", at(-30)); gh = FakeGH([(run(35, 0), LEG_FULL)]); rc, out = go(gh)
+refused("ci-full-at before a passing full run the gate reads", gh, rc, out, "merge gate of item x-46 reads a pass")
+clean(); bq.sset(ID, "ci-full-at", "any"); gh = FakeGH([(run(36, 0), TT_FULL)]); rc, out = go(gh)
+refused("ci-full-at any, the newest run passed two-tier full", gh, rc, out, "reads a pass")
+clean(); bq.sset(ID, "ci-full-at", at(-30)); gh = FakeGH([(run(37, 60, "failure"), LEG_FAILED), (run(38, 0), LEG_FULL)]); rc, out = go(gh)
+allowed("ci-full-at before both, a failed full run newer than a pass: the gate reads the failure, so allowed", gh, rc, out)
+clean(); bq.sset(ID, "ci-full-at", "not a time"); gh = FakeGH([(run(39, 0), LEG_FULL)]); rc, out = go(gh)
+refused("ci-full-at unreadable: the gate read fails", gh, rc, out, "fail closed")
+os.remove(CFA)
+clean(); gh = FakeGH([(run(40, 60), LEG_LIGHT), (run(41, 0), LEG_FULL)]); rc, out = go(gh)
+refused("no ci-full-at: any passing full run on the head still refuses", gh, rc, out, "CI run 41")
+
+# ---- queue-46b (round-0 low): a recorded dispatch a moment ago with no run listed since refuses a repeat ----
+clean(); gh = FakeGH([(run(42, -900), TT_LIGHT)]); rc, out = go(gh); allowed("first dispatch", gh, rc, out)
+gh = FakeGH([(run(42, -900), TT_LIGHT)]); rc, out = go(gh)
+check(f"repeat seconds later, no new run listed: exit 2 ({rc}, {out!r})", rc == 2 and "dispatched on" in out and "wait for it" in out)
+check("repeat: no second dispatch", not gh.dispatched)
+gh = FakeGH([(run(43, 5), TT_LIGHT), (run(42, -900), TT_LIGHT)]); rc, out = go(gh)
+allowed("repeat after GitHub lists a new (finished, light) run since the dispatch", gh, rc, out)
+clean(); bq.sset(ID, f"dispatch-{H[:12]}", f"{at(-1200)}\told\tok"); gh = FakeGH([(run(44, -1300), TT_LIGHT)]); rc, out = go(gh)
+allowed("a recorded dispatch older than the repeat window", gh, rc, out)
+clean(); bq.sset(ID, f"dispatch-{H[:12]}", f"{at(-10)}\tx\tfailed: HTTP 422"); gh = FakeGH([]); rc, out = go(gh)
+allowed("a recorded failed dispatch does not hold a repeat", gh, rc, out)
+clean()
 
 # ---- never gh api, gh auth or a cancel; the real sh still refuses the dispatch without ci_dispatch ----
 src = open(os.path.join(ROOT, "bqlib", "cli.py"), encoding="utf-8").read()

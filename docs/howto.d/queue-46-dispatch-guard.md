@@ -36,7 +36,14 @@ would dispatch, nothing sent).
    the head, not only the newest one the gate reads. A passing full run means a new full run would repeat it, even after a later
    light run or a later failed run. To retry a failed run on the same head, use `gh run rerun <id> --failed` (the runner already
    does this once per run, `rerun_failed_once`).
-6. Any gh error or timeout means refused (fail closed).
+   **Exception (queue-46b, round-0 medium):** when the PR's queue item has `state/<id>/ci-full-at`, the merge gate
+   (`ci_full_run_state`) reads only the newest qualifying run created since that time. Then a passing full run refuses only if
+   the gate itself reads `pass`. If the gate reads `pending` or a failure (the pass is older than `ci-full-at`, or a newer light
+   or failed run is the one it reads), the dispatch is allowed and the reason says so. Without this the gate would wait forever
+   and the guard would refuse every new full run. If the gate's read fails, the command refuses (fail closed).
+6. A dispatch recorded in `state/<id>/dispatch-<head12>` (result `ok` or `timed out`) less than 10 minutes ago, with no CI run on
+   the head created since (60 s clock slack), refuses a repeat: GitHub has not listed the new run yet (queue-46b, round-0 low).
+7. Any gh error or timeout means refused (fail closed).
 
 Allowed (exit 0): only a light run (two-tier light or heavy, or legacy build (22) + gates (22) with idle legs) passed, the full
 run failed or was cancelled, or there is no CI run on the head yet.
@@ -54,14 +61,15 @@ run failed or was cancelled, or there is no CI run on the head yet.
 
 ## Notes for T3
 
-- The item prompt asked for a new module `bqlib/dispatch.py`. A new module also needs `bqlib/__init__.py` (`ORDER`) and
-  `tests/test_modules.py` (its module list). Neither is in queue-46's areas, so the code sits in `bqlib/cli.py` (the top layer,
-  which may import from `bqlib/github.py`). Moving it is mechanical: move the three functions, add `dispatch` between `status`
-  and `cli` in both lists, and import `cmd_dispatch_full` in `cli.py`.
-- **Open: `tests/test_ci_policy.py` check 5 fails with this change** (and so does its wrapper in `tests/test_bqueue.py`). The
-  check pins exactly one `ci_dispatch=True` call in the runner source, inside `ci_dispatch_full_once`, and `CI_DISPATCH_WORDS`
-  written 3 times. queue-46 adds a second sender on purpose (`cmd_dispatch_full`), so the check needs updating in that file:
-  allow 2 calls, one inside `ci_dispatch_full_once` and one inside `cmd_dispatch_full`, and 5 `CI_DISPATCH_WORDS`. That file is
-  outside queue-46's areas, so this item does not change it.
+- **Home of the code (T3 t313, 14 Dec 2026):** the item prompt asked for a new module `bqlib/dispatch.py`. T3 accepted
+  `bqlib/cli.py` as the home, as both round-0 reviewers recommended: a new module would also need `bqlib/__init__.py` (`ORDER`)
+  and `tests/test_modules.py`. Moving it later is mechanical: move the three functions, add `dispatch` between `status` and
+  `cli` in both lists, and import `cmd_dispatch_full` in `cli.py`.
+- **`tests/test_ci_policy.py` check 5 (T3 t313, queue-46b):** the check now allows exactly two dispatch senders, each one
+  `sh(..., ci_dispatch=...)` call with the flag set: one inside `ci_dispatch_full_once` (the runner, queue-30e) and one inside
+  `cmd_dispatch_full` (this command). It still requires the dispatch words written once (`CI_DISPATCH_WORDS`, now named 5 times
+  in the runner source). A third sender anywhere fails the check.
 - The guard only works if hand dispatches go through it. A bare `gh workflow run` from T3's shell is not checked.
+- Two calls at the very same moment are not locked against each other; the repeat window (step 6) covers a second call after
+  the first one finished.
 - Rollback: stop using the command. Nothing in the runner calls it.
