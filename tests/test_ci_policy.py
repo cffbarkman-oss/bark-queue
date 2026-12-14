@@ -452,12 +452,17 @@ _bqfiles = [os.path.join(ROOT, "bqueue.py")] + sorted(glob.glob(os.path.join(ROO
 src = "\n".join(open(p, encoding="utf-8").read() for p in _bqfiles)
 check("5 the runner source read is bqueue.py and bqlib/*.py (the sh refusal is in it)", len(_bqfiles) > 2 and '["run", "cancel"]' in src)
 check("5 no cancel or dispatch call in the runner source", '"run", "cancel"' not in src.replace('["run", "cancel"]', "") and '"workflow", "run"' not in src.replace('["workflow", "run"]', ""))
-# queue-30e: the one dispatch: its words are written once (CI_DISPATCH_WORDS), sent by exactly one sh(..., ci_dispatch=True) call,
-# and that call is inside ci_dispatch_full_once
-check("5 queue-30e: one dispatch shape, one ci_dispatch=True call, inside ci_dispatch_full_once",
-      src.count('"workflow run ci.yml"') == 1 and src.count("ci_dispatch=True") == 1
-      and "ci_dispatch=True" in src.split("def ci_dispatch_full_once", 1)[1].split("\ndef ", 1)[0]
-      and src.count("CI_DISPATCH_WORDS") == 3)
+# queue-30e: the one dispatch shape: its words are written once (CI_DISPATCH_WORDS). queue-46b (T3 t313, 14 Dec 2026): exactly two
+# senders, each one sh(..., ci_dispatch=True) call: ci_dispatch_full_once (the runner, queue-30e) and cmd_dispatch_full (T3's
+# guarded hand dispatch, queue-46). A third sender anywhere fails this check.
+def _fn_body(name):
+    parts = src.split(f"def {name}(", 1)
+    return parts[1].split("\ndef ", 1)[0] if len(parts) == 2 else ""
+check("5 queue-30e/queue-46b: one dispatch shape, two ci_dispatch=True calls, one in ci_dispatch_full_once, one in cmd_dispatch_full",
+      src.count('"workflow run ci.yml"') == 1 and src.count("ci_dispatch=True") == 2
+      and _fn_body("ci_dispatch_full_once").count("ci_dispatch=True") == 1
+      and _fn_body("cmd_dispatch_full").count("ci_dispatch=True") == 1
+      and src.count("CI_DISPATCH_WORDS") == 5)
 
 # ---- (t248) MAIN-RED ----
 os.makedirs(bloom)
