@@ -22,6 +22,7 @@ bq = importlib.util.module_from_spec(spec); spec.loader.exec_module(bq)
 bq.REPOS.clear(); bq.REPOS["r"] = {"trunk": "main", "slug": "o/r", "path": "/nonexistent"}
 bq.resolve_model = lambda m: {"runner": "claude", "model": "opus", "key": "opus"}
 bq.load_per_cpu = lambda: 0.0          # the shared server's load must not hold the probe's starts
+bq.host_hold_reason = lambda pool, now=None: None   # nor the host guard v2 (load5, PSI, busy%)
 bq._swept[0] = time.time()             # no tmp sweep from a probe
 fails = []
 def check(name, cond):

@@ -290,9 +290,15 @@ def load_per_cpu():
 # "server load" instead of "depends on X"), and its reason text carried the number (a new log line per item per poll: 25k lines).
 # v2 measures real utilisation (/proc/stat busy%) and real CPU pressure (PSI), holds only items that are otherwise ready, uses
 # hysteresis, always lets one start through every trickle_minutes (throttle, never block) and only blocks hard on low memory.
+# queue-47 (T3 t302, 13 Dec 2026): PSI alone missed an overloaded host (load 34-39 on 16 vCPU, pressure avg60 ~66% < 85%), so the
+# claude pool (haiku shares it) is also held while the 5-minute load is above load5_hold_per_cpu x nproc, and released only once it
+# is at or below load5_release_per_cpu x nproc AND the PSI/busy release holds. The 5-minute figure (not the 1-minute one the old
+# guard used) rides out short test bursts. The opencode pool keeps its PSI/busy-only guard unless opencode_load5_hold_per_cpu is set.
 HOST_DEFAULTS = {"enabled": True,
                  "claude_psi_hold": 85.0, "claude_psi_release": 60.0, "claude_busy_hold": 97.0, "claude_busy_release": 90.0,
                  "opencode_psi_hold": 65.0, "opencode_psi_release": 40.0, "opencode_busy_hold": 95.0, "opencode_busy_release": 85.0,
+                 "load5_hold_per_cpu": 1.5, "load5_release_per_cpu": 1.2,
+                 "opencode_load5_hold_per_cpu": None, "opencode_load5_release_per_cpu": None,
                  "mem_hold_mb": 2500, "mem_release_mb": 4000, "mem_hard_mb": 1200, "io_full_hold": 30.0,
                  "trickle_minutes": 4, "stall_alert_minutes": 30}
 def host_cfg():
@@ -321,6 +327,7 @@ def host_sample(now=None):
     now = now or time.time(); h = {"t": now}
     try: h["load1"], h["load5"], _ = os.getloadavg()
     except Exception: pass
+    h["nproc"] = os.cpu_count() or 1
     try:
         idle, total = _cpu_times(); prev = _HOST["cpu"]; _HOST["cpu"] = (idle, total, now)
         if prev and total > prev[1] and now - prev[2] >= 1:
@@ -351,12 +358,29 @@ def host_update(h=None, cfg=None):
         if _HOST["hold"][key] != on:
             _HOST["hold"][key] = on; _HOST["since"][key] = now
             log(f"host guard: {key} starts {'held' if on else 'released'} ({why})")
+    load5, nproc = h.get("load5"), h.get("nproc") or os.cpu_count() or 1
     for pool in ("claude", "opencode"):
         hold, rel = cfg[f"{pool}_psi_hold"], cfg[f"{pool}_psi_release"]; bh, br = cfg[f"{pool}_busy_hold"], cfg[f"{pool}_busy_release"]
         cur = _HOST["hold"][pool]
-        if psi60 is None or busy is None: flip(pool, False, "no pressure data"); continue
-        if not cur and psi60 >= hold and busy >= bh: flip(pool, True, f"CPU saturated: pressure {psi60:.0f}%, busy {busy:.0f}%")
-        elif cur and (psi10 is not None and psi10 <= rel or busy <= br): flip(pool, False, f"CPU headroom back: pressure {psi10}%, busy {busy:.0f}%")
+        # queue-47 load hold: an extra OR on the hold, an extra AND on the release; off for a pool without thresholds or without load5
+        lh, lr = cfg.get(f"{pool}_load5_hold_per_cpu"), cfg.get(f"{pool}_load5_release_per_cpu")
+        if pool == "claude": lh, lr = cfg.get("load5_hold_per_cpu"), cfg.get("load5_release_per_cpu")
+        if lr is None: lr = lh
+        load_on = load5 is not None and lh is not None
+        load_high = load_on and load5 > lh * nproc
+        load_ok = not load_on or load5 <= lr * nproc
+        load_txt = f"load5 {load5:.1f} on {nproc} CPUs" if load5 is not None else ""
+        if psi60 is None or busy is None:
+            if not load_on: flip(pool, False, "no pressure data"); continue
+            if not cur and load_high: flip(pool, True, f"load high: {load_txt}, no pressure data")
+            elif cur and load_ok: flip(pool, False, f"load back down: {load_txt}, no pressure data")
+            continue
+        cpu_sat = psi60 >= hold and busy >= bh
+        cpu_ok = psi10 is not None and psi10 <= rel or busy <= br
+        if not cur and cpu_sat: flip(pool, True, f"CPU saturated: pressure {psi60:.0f}%, busy {busy:.0f}%")
+        elif not cur and load_high: flip(pool, True, f"load high: {load_txt} (pressure {psi60:.0f}%, busy {busy:.0f}%)")
+        elif cur and cpu_ok and load_ok:
+            flip(pool, False, f"CPU headroom back: pressure {psi10}%, busy {busy:.0f}%" + (f", {load_txt}" if load_on else ""))
     avail = h.get("mem_avail_mb")
     if avail is not None:
         cur = _HOST["hold"]["mem"]
@@ -373,7 +397,7 @@ def host_hold_reason(pool, now=None):
     if (snap.get("mem_avail_mb") or 10**9) < cfg["mem_hard_mb"]: return "host memory critically low: new starts stopped until memory frees up"
     if not (hd.get(p) or hd["mem"]): return None
     if now - _HOST["trickle"].get(p, 0) >= cfg["trickle_minutes"] * 60: return None
-    return "host busy (CPU, memory or disk pressure): starts throttled to one every few minutes until it eases"
+    return "host busy (CPU, load, memory or disk pressure): starts throttled to one every few minutes until it eases"
 def host_note_start(pool, now=None):
     p = "claude" if pool in ("claude", "haiku") else pool
     _HOST["trickle"][p] = now or time.time()   # recorded for every start, so a hold that begins right after one still spaces the next
