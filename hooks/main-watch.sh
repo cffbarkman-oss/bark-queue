@@ -50,6 +50,7 @@ if [ "$state" = RED ]; then
     full=$(gh run view "$rid" -R $REPO --json headSha -q .headSha 2>/dev/null)
     case "$full" in "$(echo "$badlines" | awk '{print $2}')"*)
       if echo "$full" | grep -qE '^[0-9a-f]{40}$'; then
+        candidate=1
         v=$(head -1 "$Q/registers-stale/$full.verdict" 2>/dev/null)
         if [ -z "$v" ]; then
           setsid nohup timeout 1800 "$Q/hooks/registers-stale.sh" "$rid" "$full" >/dev/null 2>&1 < /dev/null &
@@ -71,7 +72,9 @@ if [ "$state" = STALE ]; then
   { echo "BLOOM main has only stale aggregate registers (queue-51): T3 opens the ci(docs-registers-refresh) PR (~/bin/t3-registers-refresh.sh)."; echo "since=$since"; echo "$v"; echo "$badlines"; } > $STALE.tmp && mv $STALE.tmp $STALE
   if [ -e "$FLAG" ]; then echo "$(date '+%F %T %Z') removed MAIN-RED: the red is stale registers only (queue-51)" >> $LOG; rm -f "$FLAG"; fi
 elif [ "$state" = RED ]; then
-  [ -n "${timed_out:-}" ] || rm -f "$STALE"   # a timed-out staleness keeps its since=, so the 6 h bound never restarts
+  # REGISTERS-STALE (and its since=) is kept while the red is still one CI failure whose verdict is not "not": a timed-out
+  # staleness, or a new main sha whose verification has not finished. So the 6 h bound never restarts on a new merge.
+  case "$v" in not*) rm -f "$STALE";; *) [ -n "${candidate:-}" ] || rm -f "$STALE";; esac
   if [ ! -e "$FLAG" ]; then echo "$(date '+%F %T %Z') MAIN RED: $(echo "$res" | sed -n 2p)" >> $LOG; fi
   { echo "BLOOM main is RED since $(date '+%F %T %Z'). P0 fix-forward: no merges until green (T3 t248)."; echo "$res" | tail -n +2; } > $FLAG.tmp && mv $FLAG.tmp $FLAG
 elif [ "$state" = GREEN ]; then
