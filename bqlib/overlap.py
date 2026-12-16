@@ -5,8 +5,8 @@ import os, sys, json, re, time, fnmatch, datetime, getpass
 from bqlib.common import HELD_TSV, P, PROMPTS, QUEUE_MD, QUEUE_TSV, TERMINAL, TERMINAL_OK
 from bqlib.settings import REPOS, SETTINGS, log, relhome
 from bqlib.state import sget, status
-from bqlib.tsv import areas_of, deps_of, find_prompt, kind_of, overlap_areas, parse_tsv
-from bqlib.github import _gh_budget, fixture, merge_signal_for, open_prs, pr_merged, sh
+from bqlib.tsv import areas_of, deps_of, find_prompt, kind_of, overlap_areas, parse_tsv, supersedes_of
+from bqlib.github import _gh_budget, fixture, gh_sched, merge_signal_for, open_prs, pr_merged, sh
 
 # ---------- areas / overlap ----------
 def is_glob(a): return any(c in a for c in "*?[")
@@ -45,10 +45,107 @@ def item_key(id):
     return sget(id, "pr") or "item:" + id
 def dep_blocks(it):
     """The item's unmet dependencies, in item_reason's order: yields (dep id, blocker key, reason). item_reason takes the first."""
+    for d, key, why, _via in dep_waits(it): yield d, key, why
+
+# ---------- dependencies follow a merged recreate or continuation (queue-53, T3 16 Dec 2026 13:40) ----------
+# A dependency used to wait until its own PR merged. When that PR was closed unmerged because the work landed through a recreate
+# or continuation item (#183-#186 -> #263-#267, #157 -> #176, #233 -> #274, #190 -> #268), its dependents waited for ever.
+# Now dependency d is also met when d has ended (a terminal status), GitHub says d's PR is CLOSED, and a successor s is done
+# (TERMINAL_OK) with a MERGED PR. s succeeds d when settings.superseded_by[d] == s, or when s's row is in d's repo and its title
+# names d's PR (bqlib/tsv.py supersedes_of). A closed successor is followed the same way, at most SUCCESSOR_MAX_DEPTH hops,
+# never through an item twice. Every unknown answer (gh failure, timeout, budget, an unparsable URL) waits, as pr_merged does.
+SUCCESSOR_MAX_DEPTH = 5
+PR_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/(\d+)/?$")
+PR_STATES = ("OPEN", "CLOSED", "MERGED")
+_pr_state = {}            # url -> (asked at, state or None); kept pr_merged_ttl_seconds like pr_merged's not-merged answers
+_successor_logged = set() # (dependent, dependency): the "met through merged successor" line is logged once per process
+def pr_ref_of(url):
+    """(owner/repo, number) of a github.com pull request URL; None for anything else."""
+    m = PR_URL_RE.match(url or "")
+    return (m.group(1), int(m.group(2))) if m else None
+def pr_state(url):
+    """'OPEN', 'CLOSED' or 'MERGED' as GitHub says now; None when unknown (gh failure, timeout, the poll's gh budget used up, an
+    answer that is none of the three). Fixture runs read fixture states. Answers are kept pr_merged_ttl_seconds (120 s); a
+    budget refusal is not kept, so the next poll asks."""
+    fx = fixture()
+    if fx is not None:
+        st = (fx.get("states") or {}).get(url)
+        return st if st in PR_STATES else None
+    hit = _pr_state.get(url)
+    if hit and time.time() - hit[0] < int(SETTINGS.get("pr_merged_ttl_seconds", 120)): return hit[1]
+    r = gh_sched(["gh", "pr", "view", url, "--json", "state", "--jq", ".state"])
+    if r is None: return None
+    st = r.stdout.strip() if r.returncode == 0 else ""
+    st = st if st in PR_STATES else None
+    _pr_state[url] = (time.time(), st)
+    return st
+def superseded_by():
+    """settings.superseded_by as {dependency id: successor id}: only string pairs count, anything else is ignored."""
+    cfg = SETTINGS.get("superseded_by")
+    return {k: v.strip() for k, v in cfg.items() if isinstance(k, str) and isinstance(v, str) and v.strip()} if isinstance(cfg, dict) else {}
+def repo_of_slug(slug):
+    """The repos.json name whose slug is owner/repo (GitHub names ignore case), or None."""
+    return next((n for n, r in REPOS.items() if isinstance(r, dict) and str(r.get("slug") or "").casefold() == slug.casefold()), None)
+def successor_ids(d, url, rows, seen):
+    """The items that succeed d, whose PR url was closed: settings.superseded_by[d] first, then every row of d's repo whose title
+    names url's PR (a "Continuation on <repo> #N" only when <repo> is that repo), in file order, each once, none in seen."""
+    out = []
+    s = superseded_by().get(d)
+    if s: out.append(s)
+    ref = pr_ref_of(url)
+    repo = repo_of_slug(ref[0]) if ref else None
+    if repo:
+        names = {repo.casefold(), ref[0].casefold(), ref[0].split("/", 1)[1].casefold()}
+        for x in rows:
+            if x.get("repo") != repo or x["id"] in out: continue
+            if any(n == ref[1] and (r is None or r.casefold() in names) for r, n in supersedes_of(x)): out.append(x["id"])
+    return [s for s in out if s not in seen]
+def _num(url):
+    ref = pr_ref_of(url)
+    return f"#{ref[1]}" if ref else (url or "?")
+def follow_successors(d, url, rows, seen, depth=1):
+    """d's PR url is closed unmerged. ("met", s, s's PR, via) for the first successor that is done with a merged PR (a closed
+    successor is followed to its own successors, up to SUCCESSOR_MAX_DEPTH hops in all); else ("wait", s, why, via) for the
+    first successor found; None when d has none. via: the closed successors passed on the way to s. seen: the items already on
+    the path (the dependent, d, earlier hops), so any cycle stops there."""
+    first = None
+    for s in successor_ids(d, url, rows, seen):
+        st, su = status(s), sget(s, "pr")
+        if st in TERMINAL_OK and su and pr_merged(su): return ("met", s, su, [])
+        if st not in TERMINAL_OK: why = f"successor {s} not done"
+        elif not su: why = f"successor {s} done without a PR"
+        else: why = f"successor {s} {_num(su)} not merged yet"
+        hop = None
+        if st in TERMINAL and su and depth < SUCCESSOR_MAX_DEPTH and successor_ids(s, su, rows, seen | {s}) and pr_state(su) == "CLOSED":
+            hop = follow_successors(s, su, rows, seen | {s}, depth + 1)
+            if hop: hop = (hop[0], hop[1], hop[2], [s] + hop[3])
+            if hop and hop[0] == "met": return hop
+        first = first or hop or ("wait", s, why, [])
+    return first
+def dep_waits(it):
+    """dep_blocks with the successor each wait names: yields (dep id, blocker key, reason, successor id or None). A dependency
+    whose closed PR has a waiting successor is held by that successor (its PR, or item:<id> before it has one), and the reason
+    names it first so STATUS.md's 120-character note shows it; with no successor, the reason and key stay exactly as they
+    were before."""
+    rows = None
     for d in deps_of(it):
-        if status(d) not in TERMINAL_OK: yield d, item_key(d), f"depends on {d} (not done)"; continue
-        u = sget(d, "pr")
-        if u and not pr_merged(u): yield d, u, f"depends on {d}: PR not merged yet"
+        st, u = status(d), sget(d, "pr")
+        if st in TERMINAL_OK and (not u or pr_merged(u)): continue
+        old = (d, item_key(d), f"depends on {d} (not done)", None) if st not in TERMINAL_OK else (d, u, f"depends on {d}: PR not merged yet", None)
+        if st not in TERMINAL or not u: yield old; continue
+        if rows is None: rows = parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)
+        seen = {it.get("id"), d}
+        # GitHub is asked about d's PR only when it has a successor at all, so a dependency without one costs no extra gh call
+        if not successor_ids(d, u, rows, seen) or pr_state(u) != "CLOSED": yield old; continue
+        r = follow_successors(d, u, rows, seen)
+        if r is None: yield old; continue
+        if r[0] == "met":
+            if (it.get("id"), d) not in _successor_logged:
+                _successor_logged.add((it.get("id"), d))
+                log(f"{it.get('id')}: dependency {d} met through merged successor {r[1]} ({_num(r[2])})")
+            continue
+        via = f"via {', '.join(r[3])}; " if r[3] else ""
+        yield d, item_key(r[1]), f"depends on {d}: {r[2]} ({via}{_num(u)} closed unmerged)", r[1]
 def overlap_blocks(it, running, prs, claims=None):
     """Everything the item's areas collide with, in the order item_reason has always checked it: open PRs, then running items (O1
     before plain overlap), then manual claims in QUEUE.md. Yields (blocker key, reason), at most one per PR, running item or claim.
@@ -342,7 +439,10 @@ def plan_check(items, running, prs_by_repo, n=None, fan=None, ctx=None, prompt_p
     seen = {k for k, _v, _w in hubs}
     hubs += [h for h in plan_snapshot_hubs(unknown, n) if h[0] not in seen]
     code = [x for x in queued if kind_of(x) != "research" and x["repo"] in REPOS]
-    runnable = [x for x in code if not any(True for _ in dep_blocks(x))]
+    waits = {x["id"]: list(dep_waits(x)) for x in queued}   # read once: the same answers for runnable, chains and successors
+    runnable = [x for x in code if not waits[x["id"]]]
+    # queue-53: dependencies that wait for an unmerged recreate or continuation, shown as notes and never as a violation
+    successors = [(x["id"], d, why) for x in queued for d, _k, why, via in waits[x["id"]] if via]
     overlaps = []
     for i, a in enumerate(runnable):
         for b in runnable[i + 1:]:
@@ -352,7 +452,7 @@ def plan_check(items, running, prs_by_repo, n=None, fan=None, ctx=None, prompt_p
     dirs = [(x["id"], ar) for x in code for ar in areas_of(x) if ar.endswith("/") and not dir_area_reason(x["id"], ar)]
     chains, ids = [], {x["id"] for x in items} | {x["id"] for x in parse_tsv(HELD_TSV)}
     for x in queued:
-        open_deps = [d for d, _k, _w in dep_blocks(x)]
+        open_deps = [d for d, _k, _w, _v in waits[x["id"]]]
         for d, (where, ln, line) in sorted(shared_file_depends(x, open_deps, pp(x), ids).items()):
             chains.append((x["id"], d, relhome(where) if where != "title" else "title", ln, line))
     if focus is not None:
@@ -361,8 +461,9 @@ def plan_check(items, running, prs_by_repo, n=None, fan=None, ctx=None, prompt_p
         overlaps = [o for o in overlaps if o[0] in f or o[1] in f]
         dirs = [d for d in dirs if d[0] in f]
         chains = [c for c in chains if c[0] in f]
+        successors = [s for s in successors if s[0] in f]
     return {"n": n, "hubs": hubs, "overlaps": overlaps, "dirs": dirs, "chains": chains, "unknown": unknown,
-            "queued": len(queued), "runnable": len(runnable)}
+            "queued": len(queued), "runnable": len(runnable), "successors": successors}
 def plan_total(r): return len(r["hubs"]) + len(r["overlaps"]) + len(r["dirs"]) + len(r["chains"])
 def plan_counts(r):
     return (f"{len(r['hubs'])} blocker(s) holding more than {r['n']}, {len(r['overlaps'])} runnable overlap pair(s), "
@@ -374,6 +475,8 @@ def plan_table(r):
     if r["unknown"]:
         L.append(f"note: open-PR list unknown for {', '.join(r['unknown'])}: PR overlaps there are not counted live; PR blockers "
                  "from the runner's last count (state/fan-in.json) are listed instead")
+    # queue-53: "note:" lines are information only; plan_gate leaves them out of an add or release refusal
+    L += [f"note: {id} waits for a successor: {why}" for id, _d, why in r.get("successors") or []]
     L += ["", f"## a. blockers holding more than {r['n']} queued items: {len(r['hubs'])}"]
     if r["hubs"]: L.append("blocker\tcount\theld")
     for k, ids, note in r["hubs"]:
@@ -392,7 +495,8 @@ def plan_json(r):
             "hubs": [{"blocker": k, "label": blocker_label(k), "count": len(ids), "held": ids, "note": note} for k, ids, note in r["hubs"]],
             "overlaps": [{"a": a, "b": b, "area_a": x, "area_b": y} for a, b, x, y in r["overlaps"]],
             "dirs": [{"id": i, "area": ar} for i, ar in r["dirs"]],
-            "chains": [{"id": i, "depends": d, "where": w, "line_no": ln, "line": line} for i, d, w, ln, line in r["chains"]]}
+            "chains": [{"id": i, "depends": d, "where": w, "line_no": ln, "line": line} for i, d, w, ln, line in r["chains"]],
+            "successor_waits": [{"id": i, "depends": d, "reason": why} for i, d, why in r.get("successors") or []]}
 def plan_prs(items, offline=False, repos=None):
     """Open-PR lists for plan-check: the repos of queued items (or `repos`). offline: none read (all unknown), and no gh call is
     made for merge states either (the gh budget is set to 0, so an unread merge counts as not merged, as in the loop)."""
