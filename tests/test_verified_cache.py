@@ -11,9 +11,11 @@ A scratch BQ_HOME, a local origin and clone, and a fake sandbox step (vc_run_ste
  (7) a newer head of the item cancels the older run; the review note waits for a running check and names the folder;
  (8) the watch starts the check once a commit settles during an agent run; `bqueue verified` reports done/running/none;
  (9) disabled: no note, no thread, no prompt line (the old flow); prune keeps the newest 200; vc_run_step's unit, cancel, timeout;
- (10) review fix round 1: same tree with other commits (amended subject, add-then-revert, the push re-commit) and a moved
-      origin/<trunk> are new keys with no reuse; a stale running status is none; the runner-start sweep; the watch checks a
-      resumed agent's own head."""
+ (10) review fix round 1: same tree with other commits (amended subject, add-then-revert, the push re-commit) are new keys
+      with no reuse; a stale running status is none; the runner-start sweep; the watch checks a resumed agent's own head;
+ (11) review fix round 2: one check per head across origin/<trunk> moves: a moved tip neither cancels, repeats nor discards the
+      head's check; the helper, the review note and a later reviewer read it, naming its base; a base older than the fork point,
+      off origin/<trunk>, or for another node is never reused."""
 import os, sys, tempfile, importlib.util, json, shutil, stat, subprocess, threading, time, io, contextlib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqverified-")
@@ -231,7 +233,8 @@ note = bq.vc_review_note(it, WT, "main", HC); MODE["hold"] = None
 DC = bq.vc_dir("vr", ic["key"])
 check("review note waits for the running check and names its folder", bq.vc_ready("vr", ic["key"]) and f"`{DC}`" in note
       and ic["tree"] in note and HC in note and TIP in note and "Runner note (queue-51)" in note
-      and f"`git rev-parse HEAD` prints `{HC}`" in note and f"`git rev-parse origin/main` prints `{TIP}`" in note)
+      and f"`git rev-parse HEAD` prints `{HC}`" in note and "git rev-parse origin/main" not in note
+      and f"BARK_BASE_REF={TIP} BARK_COMMIT_SCOPE_BASE={TIP}" in note and f"/{TIP}/done" in note)
 check("review note keeps targeted tests and the fail-closed rule", "Targeted tests are still yours" in note and "run the full check yourself" in note)
 check("review note: no phase file left behind", bq.sget("vc-a", "phase") is None)
 MODE["hold"] = threading.Event(); commit("ended\n"); ie = inputs(); STEPS.clear(); bq.vc_start("vc-a", ie)
@@ -266,7 +269,7 @@ code, line = CLI.verified_lookup("vc-a", WT)
 check("verified: done with the folder", code == 0 and line.startswith(f"done {bq.vc_dir('vr', inputs()['key'])} check exit code 0"))
 commit("unchecked\n"); code, line = CLI.verified_lookup("vc-a", WT)
 check("verified: a new head without a check is none", code == 1 and "has no check for this commit yet" in line)
-check("verified: names the full commit and the origin/main base", g(WT, "rev-parse", "HEAD") in line and f"base origin/main = {TIP}" in line)
+check("verified: names the full commit and the origin/main base", g(WT, "rev-parse", "HEAD") in line and f"BARK_COMMIT_SCOPE_BASE={TIP} = origin/main when the check started" in line)
 iu = inputs(); bq.vc_set_status("vr", iu["key"], "running", item="vc-a", head=iu["head"])
 code, line = CLI.verified_lookup("vc-a", WT)
 check("verified: a running check is code 3", code == 3 and line.startswith("running "))
@@ -388,7 +391,10 @@ TIP2 = g(WT, "rev-parse", "origin/main"); im = inputs()
 check("origin/main moved: same commit, new base, new key with no result", TIP2 != TIP and im["head"] == new and im["base"] == TIP2
       and im["key"] != ip["key"] and not bq.vc_ready("vr", im["key"]))
 code, line = CLI.verified_lookup("vc-a", WT)
-check("origin/main moved: verified does not hand out the old base's result", code == 1 and bq.vc_dir("vr", ip["key"]) not in line)
+check("origin/main moved (review fix round 2): verified still hands out the head's result, pinned to the old tip, and names both tips",
+      code == 0 and line.startswith(f"done {bq.vc_dir('vr', ip['key'])} ") and f"BARK_COMMIT_SCOPE_BASE={TIP} " in line and f"now {TIP2[:12]}" in line)
+STEPS.clear()
+check("origin/main moved: the kick does not check this head a second time", bq.vc_kick(it, WT, "main", "push") and STEPS == [] and not bq.vc_ready("vr", im["key"]))
 STEPS.clear(); run_once(im)
 check("origin/main moved: the new run is pinned to the new tip", STEPS and all(s[3] == (TIP2, TIP2) for s in STEPS) and bq.vc_ready("vr", im["key"]))
 # a status from a runner that died
@@ -424,20 +430,81 @@ check("watch: the head the reviewers read is not checked again at the start of a
 g(WT, "reset", "-q", "--hard", "origin/main")
 with bq.vc_watch(it, WT, "main"): time.sleep(3)
 check("watch: a fresh implement on the trunk tip starts nothing", STEPS == [])
-# the same head while origin/main moves: the running check finishes instead of restarting at every fetch
+# the same head while origin/main moves: the running check finishes, and is the head's check (review fix round 2)
+def wait_check(n0=0, k=200):
+    for _ in range(k):
+        if sum(1 for s in STEPS if s[1] == "npm run check") > n0: return True
+        time.sleep(0.05)
+    return False
+def move_main(text):
+    open(os.path.join(ORG, "f"), "w").write(text + "\n"); g(ORG, "commit", "-q", "-am", text); g(WT, "fetch", "-q", "origin")
+    return g(WT, "rev-parse", "origin/main")
 g(WT, "checkout", "-q", "-B", "queue/vc-a", H12); MODE["hold"] = threading.Event(); STEPS.clear(); bq.sset("vc-a", "reviewed-sha", "0" * 40)
 with bq.vc_watch(it, WT, "main"):
-    for _ in range(200):
-        if any(s[1] == "npm run check" for s in STEPS): break
-        time.sleep(0.05)
-    open(os.path.join(ORG, "f"), "w").write("main four\n"); g(ORG, "commit", "-q", "-am", "main four"); g(WT, "fetch", "-q", "origin")
-    time.sleep(3)
-    first_runs = sum(1 for s in STEPS if s[1] == "npm run check"); MODE["hold"].set()
-    i13 = inputs(); ok = wait_ready(i13["key"], 200)
+    wait_check()
+    TIP4 = move_main("main four"); time.sleep(3)
+    first_runs = sum(1 for s in STEPS if s[1] == "npm run check")
+    code, line = CLI.verified_lookup("vc-a", WT)
+    check("helper: origin/main moved during the runner's check: the head's check is still running (not none yet)",
+          code == 3 and line.startswith(f"running {bq.vc_dir('vr', i12['key'])} ") and f"now {TIP4[:12]}" in line)
+    MODE["hold"].set(); wait_ready(i12["key"], 200); time.sleep(3)
+    i13 = inputs()
 MODE["hold"] = None
 check("watch: a fetch of origin/main does not cancel the running check of the same head",
       first_runs == 1 and (bq.vc_status("vr", i12["key"]) or {}).get("state") == "published")
-check("watch: once it finished, the head is checked at the new tip", ok and i13["base"] == g(WT, "rev-parse", "origin/main") and i13["key"] != i12["key"])
+check("watch: once it finished, the head is not checked again at the new tip (one check per head only)",
+      sum(1 for s in STEPS if s[1] == "npm run check") == 1 and i13["base"] == TIP4 and i13["key"] != i12["key"] and not bq.vc_ready("vr", i13["key"]))
+code, line = CLI.verified_lookup("vc-a", WT)
+check("helper: after the move the head's published check is done", code == 0 and line.startswith(f"done {bq.vc_dir('vr', i12['key'])} "))
+
+# (11) review fix round 2: the review round reads the head's one check across origin/main moves
+F = bq.vc_find
+# (a) a check started before the review keeps running when the tip moves at review start, and the note reads it
+H14 = commit("fourteen\n"); i14 = inputs(); MODE["hold"] = threading.Event(); STEPS.clear()
+bq.vc_kick(it, WT, "main", "implement"); wait_check()
+TIP5 = move_main("main five"); box = {}
+rt = threading.Thread(target=lambda: box.update(note=bq.vc_review_note(it, WT, "main", H14))); rt.start(); time.sleep(1)
+check("review start after a move: the running check of this head is not superseded", AG._vc["threads"][i14["key"]].is_alive()
+      and (bq.vc_status("vr", i14["key"]) or {}).get("state") == "running" and sum(1 for s in STEPS if s[1] == "npm run check") == 1)
+MODE["hold"].set(); rt.join(30); MODE["hold"] = None
+D14 = bq.vc_dir("vr", i14["key"])
+check("review start after a move: the note names the head's own check and its base", f"`{D14}`" in box.get("note", "") and f"`{i14['base']}`" in box["note"]
+      and i14["base"] != TIP5 and sum(1 for s in STEPS if s[1] == "npm run check") == 1)
+# (b) reviewer 2 after another move: the same folder, no new check
+TIP6 = move_main("main six"); STEPS.clear()
+check("a later reviewer after another move gets the same note and nothing new runs", bq.vc_review_note(it, WT, "main", H14) == box["note"] and STEPS == [])
+check("vc_start with the worktree: the head's published check at an older tip is done", bq.vc_start("vc-a", inputs(), WT) == "done" and STEPS == [])
+# (c) the tip moves during the review wait: the note is still given
+H15 = commit("fifteen\n"); i15 = inputs(); MODE["hold"] = threading.Event(); STEPS.clear(); box = {}
+rt = threading.Thread(target=lambda: box.update(note=bq.vc_review_note(it, WT, "main", H15))); rt.start(); wait_check()
+move_main("main seven"); MODE["hold"].set(); rt.join(30); MODE["hold"] = None
+check("a move during the review wait: the note is still given for the check that ran", f"`{bq.vc_dir('vr', i15['key'])}`" in box.get("note", "")
+      and sum(1 for s in STEPS if s[1] == "npm run check") == 1)
+code, line = CLI.verified_lookup("vc-a", WT)
+check("the implementer's helper after the move: done with that check", code == 0 and line.startswith(f"done {bq.vc_dir('vr', i15['key'])} "))
+# (d) a base older than the head's fork point, or not on origin/main, is never the head's result
+g(WT, "checkout", "-q", "-B", "queue/vc-b", "origin/main"); H16 = commit("on the new tip\n"); i16 = inputs()
+for name, b in (("older than the fork point", TIP5), ("not on origin/main", H15)):
+    k = bq.vc_key("vr", H16, i16["tree"], b, 22, i16["command"], i16["version"])
+    bq.vc_publish("vr", k, {"check.txt": "x\n", "exit-code": "0\n"}, {"key": k})
+    bq.vc_set_status("vr", k, "published", item="vc-a", head=H16, tree=i16["tree"], base=b, node=22)
+    check(f"fork point: a published check pinned to a base {name} is not reused", bq.vc_ready("vr", k) and F(i16, WT) is None
+          and CLI.verified_lookup("vc-a", WT)[0] == 1)
+    shutil.rmtree(bq.vc_dir("vr", k)); os.remove(bq.vc_status_path("vr", k))
+k = bq.vc_key("vr", H16, i16["tree"], i16["base"], 23, i16["command"], i16["version"])
+bq.vc_publish("vr", k, {"check.txt": "x\n", "exit-code": "0\n"}, {"key": k})
+bq.vc_set_status("vr", k, "published", item="vc-a", head=H16, tree=i16["tree"], base=i16["base"], node=23)
+check("another node's published check of the head is not reused", F(i16, WT) is None)
+bq.vc_set_status("vr", "3" * 64, "published", item="vc-a", head=H16, tree=i16["tree"], base=i16["base"], node=22)
+check("a status file whose name is not the key of its fields is ignored", F(i16, WT) is None)
+os.remove(bq.vc_status_path("vr", "3" * 64))
+FORK16 = i16["base"]; move_main("main eight"); i16b = inputs(); k = bq.vc_key("vr", H16, i16["tree"], FORK16, 22, i16["command"], i16["version"])
+bq.vc_publish("vr", k, {"check.txt": "x\n", "exit-code": "0\n"}, {"key": k})
+bq.vc_set_status("vr", k, "published", item="vc-a", head=H16, tree=i16["tree"], base=FORK16, node=22)
+f16 = F(i16b, WT)
+check("fork point: a check pinned exactly to the fork point, behind the moved tip, is reused (control)",
+      i16b["base"] != FORK16 and f16 and f16["state"] == "done" and f16["key"] == k and f16["base"] == FORK16)
+g(WT, "checkout", "-q", "queue/vc-a")
 
 shutil.rmtree(T, ignore_errors=True); shutil.rmtree(home, ignore_errors=True)
 print("FAIL: " + ", ".join(fails) if fails else "all probes passed"); sys.exit(1 if fails else 0)

@@ -11,7 +11,7 @@ from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING,
     ci_run_two_tier, ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
 from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
 from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label, validate_rows
-from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_inputs, vc_pending, vc_ready, vc_status
+from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_find, vc_inputs
 from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_usage
 from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note
 
@@ -393,31 +393,35 @@ def cmd_dispatch_full(a):
 
 def verified_lookup(id, wt=None):
     """queue-51: (code, line) for item `id`'s worktree as it is now. 0 `done <folder>` (the runner's published check of exactly this
-    clean commit, origin/<trunk> base, node and command); 3 `running`/`queued` (the runner's check for it has not finished; a
-    `running` record older than the check time-out is left from a runner that died and counts as none); 1 `none: <why>` (no
-    usable result: run the full check yourself). Read-only: computes the key the way the runner does and writes nothing, so it
-    also works inside the agent sandbox, where state/ is hidden (the worktree then defaults to the item's own under /srv)."""
+    clean commit, node and command); 3 `running`/`queued` (the runner's check of it has not finished; a `running` record older than
+    the check time-out is left from a runner that died and counts as none); 1 `none: <why>` (no usable result: run the full check
+    yourself). Review fix round 2: the check is the head's whatever origin/<trunk> tip it was pinned to when it started (vc_find:
+    still on origin/<trunk> and not older than the fork point), so a moved tip does not turn a running or published check into
+    `none`; the line names that base. Read-only: computes the inputs the way the runner does and writes nothing, so it also works
+    inside the agent sandbox, where state/ is hidden (the worktree then defaults to the item's own under /srv)."""
     it = next((x for x in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV) if x["id"] == id), None)
     if not it: return 1, f"none: unknown item {id}"
     repo = REPOS.get(it["repo"])
     if not repo: return 1, f"none: unknown repo {it['repo']}"
     trunk = (repo.get("trunk") or "main") if it.get("base") in ("@trunk", "-", "", None) else it["base"]
-    wt = wt or sget(id, "wt-started") or f"{AGENT_ROOT}/wt/bq-{id}"
+    wt = os.path.abspath(wt or sget(id, "wt-started") or f"{AGENT_ROOT}/wt/bq-{id}")
     c = vc_cfg()
-    inp, why = vc_inputs(it["repo"], os.path.abspath(wt), trunk, c)
+    inp, why = vc_inputs(it["repo"], wt, trunk, c)
     if not inp: return 1, f"none: {why}; run the full check yourself"
-    d = vc_dir(inp["repo"], inp["key"], c["root"])
-    tail = (f"(commit {inp['head']}, tree {inp['tree'][:12]}, base origin/{inp['trunk']} = {inp['base']}, node {inp['node']}, "
-            f"key {inp['key'][:12]}; holds while HEAD and origin/{inp['trunk']} still print these)")
-    if vc_ready(inp["repo"], inp["key"], c["root"]):
+    f = vc_find(inp, wt, c)
+    key, base, s = (f["key"], f["base"], f["status"]) if f else (inp["key"], inp["base"], {})
+    d = vc_dir(inp["repo"], key, c["root"])
+    now = "" if base == inp["base"] else f", now {inp['base'][:12]}"
+    tail = (f"(commit {inp['head']}, tree {inp['tree'][:12]}, base BARK_BASE_REF=BARK_COMMIT_SCOPE_BASE={base} = origin/{inp['trunk']} "
+            f"when the check started{now}, node {inp['node']}, key {key[:12]}; holds while HEAD prints this commit and the tree is clean)")
+    if f and f["state"] == "done":
         try: rc = open(os.path.join(d, "exit-code"), encoding="utf-8").read().strip()
         except OSError: rc = "?"
         return 0, f"done {d} check exit code {rc}: read check.txt, exit-code and gate-summary.json there {tail}"
-    s = vc_status(inp["repo"], inp["key"], c["root"]) or {}
-    if vc_pending(s, c): return 3, f"{s['state']} {d} since {s.get('at', '?')} {tail}"
-    if s.get("state") in ("queued", "running"):
+    if f and f["state"] == "pending": return 3, f"{s['state']} {d} since {s.get('at', '?')} {tail}"
+    if f and f["state"] == "stale":
         return 1, f"none: the runner's {s['state']} record from {s.get('at', '?')} is stale (its runner is gone); run the full check yourself {tail}"
-    if s.get("state") in ("not-published", "superseded", "published"):
+    if f and f["state"] == "ended":
         return 1, f"none: the runner's check for this commit ended without a usable result ({s.get('why') or s.get('state')}); run the full check yourself {tail}"
     return 1, f"none: the runner has no check for this commit yet {tail}"
 def cmd_verified(a):
