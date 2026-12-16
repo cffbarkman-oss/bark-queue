@@ -11,7 +11,7 @@ from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING,
     ci_run_two_tier, ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
 from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
 from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label, validate_rows
-from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_inputs, vc_ready, vc_status
+from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_inputs, vc_pending, vc_ready, vc_status
 from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_usage
 from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note
 
@@ -393,7 +393,8 @@ def cmd_dispatch_full(a):
 
 def verified_lookup(id, wt=None):
     """queue-51: (code, line) for item `id`'s worktree as it is now. 0 `done <folder>` (the runner's published check of exactly this
-    clean tree, base, node and command); 3 `running`/`queued` (the runner's check for it has not finished); 1 `none: <why>` (no
+    clean commit, origin/<trunk> base, node and command); 3 `running`/`queued` (the runner's check for it has not finished; a
+    `running` record older than the check time-out is left from a runner that died and counts as none); 1 `none: <why>` (no
     usable result: run the full check yourself). Read-only: computes the key the way the runner does and writes nothing, so it
     also works inside the agent sandbox, where state/ is hidden (the worktree then defaults to the item's own under /srv)."""
     it = next((x for x in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV) if x["id"] == id), None)
@@ -406,16 +407,19 @@ def verified_lookup(id, wt=None):
     inp, why = vc_inputs(it["repo"], os.path.abspath(wt), trunk, c)
     if not inp: return 1, f"none: {why}; run the full check yourself"
     d = vc_dir(inp["repo"], inp["key"], c["root"])
-    tail = f"(tree {inp['tree'][:12]}, commit {inp['head'][:12]}, base {inp['base'][:12]}, node {inp['node']}, key {inp['key'][:12]})"
+    tail = (f"(commit {inp['head']}, tree {inp['tree'][:12]}, base origin/{inp['trunk']} = {inp['base']}, node {inp['node']}, "
+            f"key {inp['key'][:12]}; holds while HEAD and origin/{inp['trunk']} still print these)")
     if vc_ready(inp["repo"], inp["key"], c["root"]):
         try: rc = open(os.path.join(d, "exit-code"), encoding="utf-8").read().strip()
         except OSError: rc = "?"
         return 0, f"done {d} check exit code {rc}: read check.txt, exit-code and gate-summary.json there {tail}"
     s = vc_status(inp["repo"], inp["key"], c["root"]) or {}
-    if s.get("state") in ("queued", "running"): return 3, f"{s['state']} {d} since {s.get('at', '?')} {tail}"
+    if vc_pending(s, c): return 3, f"{s['state']} {d} since {s.get('at', '?')} {tail}"
+    if s.get("state") in ("queued", "running"):
+        return 1, f"none: the runner's {s['state']} record from {s.get('at', '?')} is stale (its runner is gone); run the full check yourself {tail}"
     if s.get("state") in ("not-published", "superseded", "published"):
-        return 1, f"none: the runner's check for this tree ended without a usable result ({s.get('why') or s.get('state')}); run the full check yourself {tail}"
-    return 1, f"none: the runner has no check for this tree yet {tail}"
+        return 1, f"none: the runner's check for this commit ended without a usable result ({s.get('why') or s.get('state')}); run the full check yourself {tail}"
+    return 1, f"none: the runner has no check for this commit yet {tail}"
 def cmd_verified(a):
     """`bqueue verified <id> [--wt PATH] [--wait S]`: prints the status and folder of the runner's check for the item's current
     HEAD (verified_lookup). --wait S: while it is queued or running, and for up to settle_s + two polls when the runner has not
@@ -423,7 +427,7 @@ def cmd_verified(a):
     end = time.time() + max(0, a.wait); c = vc_cfg(); grace = time.time() + c["settle_s"] + 2 * c["poll_s"] + 30
     while True:
         code, line = verified_lookup(a.id, a.wt)
-        pending = code == 1 and "has no check for this tree yet" in line and time.time() < grace
+        pending = code == 1 and "has no check for this commit yet" in line and time.time() < grace
         if not (code == 3 or pending) or time.time() >= end: break
         time.sleep(min(20, max(1, end - time.time())))
     print(line); sys.exit(code)

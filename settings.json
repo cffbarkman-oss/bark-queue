@@ -215,7 +215,7 @@
     "enabled": true,
     "version": 1,
     "keep": 200,
-    "_note": "queue-51 (T3 t321, load t320): the runner runs the full check once per (repo, tree, fork-point base, node major, command, version) in the bqv sandbox and publishes it read-only under /srv/bark-queue/verified/<repo>/<key>/; reviewers get a runner line naming the folder, implement and fix rounds read it with `bqueue verified <id>`. enabled=false is the old flow (every agent runs the check itself). Bump version to invalidate every result. keep = newest result folders per repo. docs/howto.d/queue-51-verified-tree-cache.md"
+    "_note": "queue-51 (T3 t321, load t320): the runner runs the full check once per (repo, commit, tree, origin/<trunk> tip as base, node major, command, version) in the bqv sandbox and publishes it read-only under /srv/bark-queue/verified/<repo>/<key>/; reviewers get a runner line naming the folder, implement and fix rounds read it with `bqueue verified <id>`. enabled=false is the old flow (every agent runs the check itself). Bump version to invalidate every result. keep = newest result folders per repo. docs/howto.d/queue-51-verified-tree-cache.md"
   },
   "fragment_areas": {
     "BLOOM": [

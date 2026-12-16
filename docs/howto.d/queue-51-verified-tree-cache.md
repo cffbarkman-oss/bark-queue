@@ -6,9 +6,15 @@ Now the runner runs it once per key and every agent reads that one result.
 
 ## What the runner does
 
-- **Key** = sha256 of (repo, `git rev-parse HEAD^{tree}`, base, node major, command, `settings.verified_cache.version`).
-  - *base* is the branch's fork point, `git merge-base HEAD origin/<trunk>`. Every step runs with `BARK_BASE_REF` and
-    `BARK_COMMIT_SCOPE_BASE` set to it, as the trunk baseline pins its SHA (queue-10b).
+- **Key** = sha256 of (repo, `git rev-parse HEAD`, `git rev-parse HEAD^{tree}`, base, node major, command,
+  `settings.verified_cache.version`).
+  - The *commit* is part of the key, not only the tree, because some gates read history. BLOOM gate 11 (`commit scope`) reads
+    each commit's subject, trailers and files from base to HEAD, and the secret scan reads every commit's blobs. A subject-only
+    amend, an add-then-revert pair, or the runner's own re-commit in `push()` keeps the tree but is a new key with no result.
+  - *base* is the SHA `refs/remotes/origin/<trunk>` points at when the key is computed. That is what an unpinned
+    `npm run check` resolves `origin/main` to at that moment, and what CI pins (`BARK_COMMIT_SCOPE_BASE` = the PR base tip).
+    Every step runs with `BARK_BASE_REF` and `BARK_COMMIT_SCOPE_BASE` set to that SHA, as the trunk baseline pins its SHA
+    (queue-10b), so a fetch by another lane during the run cannot move it.
   - *node major* is the major version of the node the sandbox runs (`/usr/local/bin`, `/usr/bin`). The run prints `node --version`
     first and publishes nothing if the major differs.
   - *command* is `install && build && check` (BLOOM: `npm ci --no-audit --no-fund && npm run build && npm run check`). That is a
@@ -22,6 +28,8 @@ Now the runner runs it once per key and every agent reads that one result.
   - A reader counts a folder only if it has `done` and every folder from the root down, and every file in it, is owned by the
     runner's user and closed to writes by others. A symlink or a group-writable entry is never a result.
   - `status/<key>.json` says `queued`, `running`, `published`, `not-published` (with the reason) or `superseded`.
+  - On runner start, after the leftover `bqv-verify-*` units are stopped, every `queued` or `running` status is removed
+    (`vc_sweep_stale`): that run is gone. A `running` status older than `timeout_s` + 900 s is never reported as running.
 - **Publish rules** are the baseline's. After the run, the worktree must still be at the commit and tree, with no tracked change
   and no untracked file that is not ignored. Secret-shaped output (ss_redact) is withheld and never retried. A failed install or
   build, a time-out (`verified_cache.timeout_s`, default `later_gates_timeout_s` 5400 s), a node mismatch or a missing or
@@ -29,7 +37,12 @@ Now the runner runs it once per key and every agent reads that one result.
 - **When it runs**:
   - During an implement or fix agent run, a watch (every `poll_s`, 20 s; `git --no-optional-locks status`, so it never takes the
     agent's index lock) starts the check once the worktree is clean at a new commit and HEAD has not moved for `settle_s` (60 s).
-  - After the agent run ends, the runner starts it again if needed (`vc_kick`; a no-op when the result is done or running).
+    - A run that resumes on the agent's own commit (after a runner restart) checks that head too. A fresh implement (HEAD is the
+      trunk tip) and a fresh fix round (HEAD is the head the reviewers just read, `reviewed-sha`) do not.
+    - If only `origin/<trunk>` moves while the same head's check runs, the watch lets it finish, then checks the head at the
+      new tip. It does not restart at every fetch.
+  - After the agent run ends, and again after the push, the runner starts it if needed (`vc_kick`; a no-op when the result is
+    done or running). The second kick covers `push()` re-committing the tree as a new commit.
   - A newer head of the same item cancels the older run, whose unit stops within seconds. An item that ends cancels its run.
   - At most `max_running` (4) checks run at once, and the same key runs at most `max_attempts` (2) times per runner process.
   - Only agent worktrees (`/srv/bark-work`) of a repo in `verified_cache.repos` (default BLOOM only) get a runner check.
@@ -40,8 +53,9 @@ Now the runner runs it once per key and every agent reads that one result.
   (the phase shows `runner check (queue-51) ... waiting`). If the check is published, every reviewer of the round gets one runner
   line (`Runner note (queue-51)`) after the review template. That line names the folder and its inputs and says to read
   `check.txt`, `exit-code` and `gate-summary.json` instead of re-running the branch's full check.
-  - The line holds only while `git status --porcelain` is empty and `HEAD^{tree}` is the key's tree. Otherwise the reviewer runs
-    the check itself (fail closed).
+  - The line holds only while `git status --porcelain` is empty, `git rev-parse HEAD` prints the key's commit and
+    `git rev-parse origin/<trunk>` prints the key's base. Otherwise the reviewer runs the check itself (fail closed). The same
+    rule applies to the trunk baseline in review.md point 4: a folder for another SHA means falling back.
   - Targeted tests and the trunk side (queue-10 baseline) are unchanged.
   - The review template is not edited, and the queue-48 sentence stays as queue-48 owns it. With no published result there is
     no line, and the template's old rule applies.
@@ -71,14 +85,20 @@ Old status files of pruned keys go after two time-outs. Only 64-hex folder names
 
 ## Identical verdicts
 
-No gate, command or blocking rule changes. The cached run is the repo's own full check on exactly the tree, base and node the key
-names. The cache answers only for that key: a different tree, base, node, command or version is a different key with no result.
-A dirty tree has no key.
+No gate, command or blocking rule changes. The cached run is the repo's own full check on exactly the commit, base and node the
+key names. The cache answers only for that key: a different commit (even with the same tree), base, node, command or version is
+a different key with no result. A dirty tree has no key.
 
-One choice to note: the base is the fork point, not whatever `origin/main` the shared clone points at when someone runs the
-check. That ref moves whenever any item fetches, so an unpinned run compares against a moving target. The fork point is stable
-for the branch, and it matches what CI tests: the PR merged onto its base, so main's newer changes are not counted as changes of
-the branch. The base is printed in `check.txt` and in the reviewer line.
+The base is the tip of `origin/<trunk>` when the key is computed, the same SHA an unpinned run in that worktree resolves at that
+moment. It is not the fork point. Pinning the fork point would change what some BLOOM gates accept. For example, `counts.mjs`
+accepts generated register parts that match the merge base *or* the base tip, and the OpenAPI and secret-scan gates compare
+against `resolveBaseRef()` (review fix round 1). The base is printed in `check.txt`, in `bqueue verified` and in the reviewer line.
+
+What it costs: the shared agent clone's `origin/main` moves whenever any lane fetches a newer trunk. Its reflog for 15-16 Dec shows
+a move every 20 min (median of the last 39 moves), and a BLOOM check takes about 28 min. A review round whose `origin/main` moved after the
+runner's check started gets no runner line, and its reviewers run the full check themselves (today's flow). If the trunk tip
+moves before the review starts, the runner checks the head again at the new tip before the review. Reuse across the implementer,
+both reviewers and a fix round's own final check is unchanged.
 
 ## Measured (success metric)
 
@@ -89,9 +109,10 @@ branch check itself, and each head was made by an implement or fix round whose p
 | | full checks on branch heads | per head | per item |
 |---|---|---|---|
 | before (implementer/fix + reviewers) | 166 + 183 = 349 | 2.10 | 2.66 |
-| after (one runner check per head) | 166 | 1.00 | 1.27 |
+| after (one runner check per head; expected, not yet measured) | 166 | 1.00 | 1.27 |
 
-That is 183 fewer full checks (52%) for those items. This counts only the floor: an implementer that ran the check more than once,
+That is up to 183 fewer full checks (52%) for those items. The *after* row is the design target: a round whose `origin/main`
+moved during the runner's check falls back (see above), and the live count after deploy is the real figure. This counts only the floor: an implementer that ran the check more than once,
 or a reviewer that re-ran it after a failure, adds to *before* only. The trunk side is not counted (queue-10/queue-50 cover it).
 
 Each check costs this much on this box. The 20 trunk-baseline runs of 14-15 Dec
@@ -101,13 +122,13 @@ check wall time over 2.5 days. CPU seconds per check were not measured: `/usr/bi
 BLOOM full check run only to measure it would add the very load this item removes.
 
 The runner's own overhead per active lane, measured here under `nice -n 10` on BLOOM's checkout (7159 tracked files, median of 5,
-load5 3.6 at the time): `git --no-optional-locks status` 0.036 s wall / 0.054 s CPU; the two `rev-parse` calls and `merge-base`
-together 0.058 s / 0.058 s; `node --version` 0.005 s. That is about 0.12 s CPU every 20 s while an implement or fix agent runs.
+load5 3.6 at the time): `git --no-optional-locks status` 0.036 s wall / 0.054 s CPU; the `rev-parse` calls (measured with
+`merge-base` in place of the third, which round 1 replaced by a cheaper `rev-parse`) together 0.058 s / 0.058 s; `node --version` 0.005 s. That is about 0.12 s CPU every 20 s while an implement or fix agent runs.
 
 After deploy (Done-when: one live BLOOM item shows exactly one full check per head):
 
 ```sh
-# one 'published' line per head (tree) the runner checked, and which reviewers read it
+# one 'published' line per head (commit) the runner checked, and which reviewers read it
 grep -E '<id>: runner check \(queue-51\)' ~/code/bark-queue/logs/runner.log
 # reviews that did not name the result folder (the runner line asks them to; none while a result was published)
 grep -L '/srv/bark-queue/verified/BLOOM/' ~/code/bark-queue/reviews/<id>.round*.md

@@ -1,16 +1,19 @@
-"""queue-51-verified-tree-cache (T3 t321): one runner-owned full check per (repo, tree, base, node, command, version).
+"""queue-51-verified-tree-cache (T3 t321): one runner-owned full check per (repo, commit, tree, base, node, command, version).
 Run: python3 -I tests/test_verified_cache.py
 
 A scratch BQ_HOME, a local origin and clone, and a fake sandbox step (vc_run_step) stand in for BLOOM and the bqv unit. Probes:
- (1) the key changes with repo, tree, base, node, command and version, and refuses malformed inputs;
- (2) inputs: a clean tree gives the fork point as base; a dirty or untracked file gives no inputs (no reuse);
- (3) end to end: one run per key, steps pinned to the fork point, files then `done`, modes 0755/0644, status published;
+ (1) the key changes with repo, commit, tree, base, node, command and version, and refuses malformed inputs;
+ (2) inputs: a clean tree gives origin/<trunk>'s tip as base; a dirty or untracked file gives no inputs (no reuse);
+ (3) end to end: one run per key, steps pinned to that tip, files then `done`, modes 0755/0644, status published;
  (4) no reuse across tree, node, command or version; the same key is never run twice;
  (5) publish guard: tracked or untracked change, HEAD moved, secret output, node mismatch, failed setup, timeout, no summary;
  (6) trust: a group-writable file, a symlink, a foreign owner or a missing `done` is never a result;
  (7) a newer head of the item cancels the older run; the review note waits for a running check and names the folder;
  (8) the watch starts the check once a commit settles during an agent run; `bqueue verified` reports done/running/none;
- (9) disabled: no note, no thread, no prompt line (the old flow); prune keeps the newest 200; vc_run_step's unit, cancel, timeout."""
+ (9) disabled: no note, no thread, no prompt line (the old flow); prune keeps the newest 200; vc_run_step's unit, cancel, timeout;
+ (10) review fix round 1: same tree with other commits (amended subject, add-then-revert, the push re-commit) and a moved
+      origin/<trunk> are new keys with no reuse; a stale running status is none; the runner-start sweep; the watch checks a
+      resumed agent's own head."""
 import os, sys, tempfile, importlib.util, json, shutil, stat, subprocess, threading, time, io, contextlib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqverified-")
@@ -91,24 +94,26 @@ def run_once(inp, id="vc-a"):
 def inputs(wt=WT): return bq.vc_inputs("vr", wt, "main")[0]
 
 # (1) the key
-C = bq.vc_command(bq.vc_cfg()["repos"]["vr"]); A, B = "a" * 40, "b" * 40
-k0 = bq.vc_key("vr", A, B, 22, C, "1")
-check("key is a sha256 and stable", bq.VC_KEY_RE.fullmatch(k0) and k0 == bq.vc_key("vr", A, B, 22, C, "1"))
-for what, k in (("repo", bq.vc_key("vs", A, B, 22, C, "1")), ("tree", bq.vc_key("vr", "c" * 40, B, 22, C, "1")),
-                ("base", bq.vc_key("vr", A, "c" * 40, 22, C, "1")), ("node", bq.vc_key("vr", A, B, 24, C, "1")),
-                ("command", bq.vc_key("vr", A, B, 22, C + " --x", "1")), ("version", bq.vc_key("vr", A, B, 22, C, "2"))):
+C = bq.vc_command(bq.vc_cfg()["repos"]["vr"]); A, B, M = "a" * 40, "b" * 40, "d" * 40
+k0 = bq.vc_key("vr", M, A, B, 22, C, "1")
+check("key is a sha256 and stable", bq.VC_KEY_RE.fullmatch(k0) and k0 == bq.vc_key("vr", M, A, B, 22, C, "1"))
+for what, k in (("repo", bq.vc_key("vs", M, A, B, 22, C, "1")), ("commit", bq.vc_key("vr", "e" * 40, A, B, 22, C, "1")),
+                ("tree", bq.vc_key("vr", M, "c" * 40, B, 22, C, "1")),
+                ("base", bq.vc_key("vr", M, A, "c" * 40, 22, C, "1")), ("node", bq.vc_key("vr", M, A, B, 24, C, "1")),
+                ("command", bq.vc_key("vr", M, A, B, 22, C + " --x", "1")), ("version", bq.vc_key("vr", M, A, B, 22, C, "2"))):
     check(f"key changes with the {what}", k != k0)
-for bad in (("v r", A, B, 22, C, "1"), ("vr", "abc", B, 22, C, "1"), ("vr", A, "origin/main", 22, C, "1"), ("vr", A, B, "x", C, "1"), ("vr", A, B, 22, " ", "1")):
+for bad in (("v r", M, A, B, 22, C, "1"), ("vr", "HEAD", A, B, 22, C, "1"), ("vr", M, "abc", B, 22, C, "1"), ("vr", M, A, "origin/main", 22, C, "1"),
+            ("vr", M, A, B, "x", C, "1"), ("vr", M, A, B, 22, " ", "1")):
     try: bq.vc_key(*bad); ok = False
     except ValueError: ok = True
-    check(f"key refuses malformed inputs {bad[:4]}", ok)
+    check(f"key refuses malformed inputs {bad[:5]}", ok)
 check("command is install && build && check", C == "npm ci && npm run build && npm run check")
 
 # (2) inputs
-i1 = inputs()
-check("inputs: HEAD, tree and the fork point (not origin/main's tip)", i1 and i1["head"] == H1 and i1["tree"] == g(WT, "rev-parse", "HEAD^{tree}")
-      and i1["base"] == FORK and i1["base"] != g(WT, "rev-parse", "origin/main"))
-check("inputs: the key is vc_key of those inputs", i1["key"] == bq.vc_key("vr", i1["tree"], FORK, 22, C, "1"))
+i1 = inputs(); TIP = g(WT, "rev-parse", "origin/main")
+check("inputs: HEAD, tree and origin/main's tip (what an unpinned run resolves; not the fork point)", i1 and i1["head"] == H1
+      and i1["tree"] == g(WT, "rev-parse", "HEAD^{tree}") and i1["base"] == TIP and TIP != FORK)
+check("inputs: the key is vc_key of those inputs", i1["key"] == bq.vc_key("vr", H1, i1["tree"], TIP, 22, C, "1"))
 os.makedirs(os.path.join(WT, "dist"), exist_ok=True); open(os.path.join(WT, "dist", "x.js"), "w").write("built\n")
 check("inputs: ignored build output does not make the tree dirty", inputs() and inputs()["key"] == i1["key"])
 open(os.path.join(WT, "g"), "w").write("edited\n")
@@ -131,7 +136,7 @@ D1 = bq.vc_dir("vr", i1["key"])
 check("first start runs the check", r == "started" and bq.vc_ready("vr", i1["key"]))
 check("steps: node, install, build, check, summary", [s[1] for s in STEPS] == ["node --version", "npm ci", "npm run build", "npm run check", "cat -- dist/gate-summary.json"])
 check("every step ran at the key's commit", all(s[2] == H1 for s in STEPS))
-check("every step pinned both bases to the fork point", all(s[3] == (FORK, FORK) for s in STEPS))
+check("every step pinned both bases to origin/main's tip", all(s[3] == (TIP, TIP) for s in STEPS))
 check("unit id is verify-<id>", all(s[0] == "vc-a" for s in STEPS))
 check("files are written first and done last", [n for n, _ in order][-1] == "done" and not any(had for n, had in order)
       and sorted(n for n, _ in order[:-1]) == ["check.txt", "exit-code", "gate-summary.json", "inputs.json"])
@@ -139,8 +144,8 @@ check("published folder is 0755 and its files 0644", stat.S_IMODE(os.stat(D1).st
       and all(stat.S_IMODE(os.stat(os.path.join(D1, f)).st_mode) == 0o644 for f in os.listdir(D1))
       and stat.S_IMODE(os.stat(VROOT).st_mode) == 0o755 and stat.S_IMODE(os.stat(os.path.join(VROOT, "vr")).st_mode) == 0o755)
 meta = json.load(open(os.path.join(D1, "inputs.json")))
-check("inputs.json records tree, base, node, command, key", meta["tree"] == i1["tree"] and meta["base"] == FORK and meta["node"] == 22
-      and meta["command"] == C and meta["key"] == i1["key"] and meta["env"] == {"BARK_BASE_REF": FORK, "BARK_COMMIT_SCOPE_BASE": FORK})
+check("inputs.json records commit, tree, base, node, command, key", meta["head"] == H1 and meta["tree"] == i1["tree"] and meta["base"] == TIP
+      and meta["node"] == 22 and meta["command"] == C and meta["key"] == i1["key"] and meta["env"] == {"BARK_BASE_REF": TIP, "BARK_COMMIT_SCOPE_BASE": TIP})
 check("check.txt keeps the output and exit code", "ok   lockfile integrity" in open(os.path.join(D1, "check.txt")).read()
       and open(os.path.join(D1, "exit-code")).read() == "0\n" and json.load(open(os.path.join(D1, "gate-summary.json")))["status"] == "passed")
 check("status file says published", (bq.vc_status("vr", i1["key"]) or {}).get("state") == "published")
@@ -225,7 +230,8 @@ threading.Timer(0.5, MODE["hold"].set).start()
 note = bq.vc_review_note(it, WT, "main", HC); MODE["hold"] = None
 DC = bq.vc_dir("vr", ic["key"])
 check("review note waits for the running check and names its folder", bq.vc_ready("vr", ic["key"]) and f"`{DC}`" in note
-      and ic["tree"] in note and FORK in note and "Runner note (queue-51)" in note)
+      and ic["tree"] in note and HC in note and TIP in note and "Runner note (queue-51)" in note
+      and f"`git rev-parse HEAD` prints `{HC}`" in note and f"`git rev-parse origin/main` prints `{TIP}`" in note)
 check("review note keeps targeted tests and the fail-closed rule", "Targeted tests are still yours" in note and "run the full check yourself" in note)
 check("review note: no phase file left behind", bq.sget("vc-a", "phase") is None)
 MODE["hold"] = threading.Event(); commit("ended\n"); ie = inputs(); STEPS.clear(); bq.vc_start("vc-a", ie)
@@ -259,7 +265,8 @@ open(os.path.join(home, "queue.tsv"), "w").write("\t".join(bq.COLS) + "\n" + "\t
 code, line = CLI.verified_lookup("vc-a", WT)
 check("verified: done with the folder", code == 0 and line.startswith(f"done {bq.vc_dir('vr', inputs()['key'])} check exit code 0"))
 commit("unchecked\n"); code, line = CLI.verified_lookup("vc-a", WT)
-check("verified: a new head without a check is none", code == 1 and "has no check for this tree yet" in line)
+check("verified: a new head without a check is none", code == 1 and "has no check for this commit yet" in line)
+check("verified: names the full commit and the origin/main base", g(WT, "rev-parse", "HEAD") in line and f"base origin/main = {TIP}" in line)
 iu = inputs(); bq.vc_set_status("vr", iu["key"], "running", item="vc-a", head=iu["head"])
 code, line = CLI.verified_lookup("vc-a", WT)
 check("verified: a running check is code 3", code == 3 and line.startswith("running "))
@@ -339,11 +346,98 @@ body = src.split("def _run_item(it):", 1)[1].split("\ndef ", 1)[0]
 check("run_item: implement runs inside vc_watch", 'with vc_watch(it, wt, base):   # queue-51: the runner\'s check starts once the agent\'s commit settles\n            ok, text = run_agent(id, "implement"' in body)
 check("run_item: fix runs inside vc_watch", 'with vc_watch(it, wt, base):\n            ok, ftext = run_agent(id, "fix"' in body)
 check("run_item: a kick after implement and after each fix", 'vc_kick(it, wt, base, "implement")' in body and 'vc_kick(it, wt, base, f"fix round {rnd+1}")' in body)
+check("run_item: a kick again after each push (a re-committed tree is a new commit)",
+      'or "push failed"); return\n    vc_kick(it, wt, base, "push")' in body
+      and 'or "push failed after fix"); return\n        vc_kick(it, wt, base, f"push after fix round {rnd+1}")' in body)
+check("runner start sweeps stale status", "vc_sweep_stale()" in src.split("def kill_leftover_agents():", 1)[1].split("\ndef ", 1)[0])
 check("run_item: an ended item cancels its check", "vc_cancel(id)" in src.split("def run_item(it):", 1)[1].split("\ndef ", 1)[0])
 check("run_item: reviewers get the note of their round", "vnote = vc_review_note(it, wt, base, rsha)" in body and 'rev_t + ("\\n\\n" + vnote if vnote else "")' in body)
 check("the review and implement templates are not edited", "queue-51" not in open(os.path.join(ROOT, "templates", "review.md")).read()
       and "queue-51" not in open(os.path.join(ROOT, "templates", "implement.md")).read())
 check("settings.json turns the cache on with version 1", json.load(open(os.path.join(ROOT, "settings.json")))["verified_cache"]["enabled"] is True)
+
+# (10) review fix round 1: commits, not only trees; origin/<trunk>'s tip; stale status; the resumed agent's own head
+def wait_ready(key, n=200):
+    for _ in range(n):
+        if bq.vc_ready("vr", key): return True
+        time.sleep(0.05)
+    return bq.vc_ready("vr", key)
+H10 = commit("ten\n", "subject one"); i10 = inputs(); run_once(i10)
+check("amend: the original commit is published", bq.vc_ready("vr", i10["key"]))
+g(WT, "commit", "-q", "--amend", "-m", "subject two"); ia10 = inputs()
+check("amend: a subject-only amend keeps the tree but is a new key with no result (gate 11 reads subjects)",
+      ia10["tree"] == i10["tree"] and ia10["head"] != H10 and ia10["key"] != i10["key"] and not bq.vc_ready("vr", ia10["key"]))
+code, line = CLI.verified_lookup("vc-a", WT)
+check("amend: verified says none for the amended commit", code == 1 and "no check for this commit yet" in line)
+check("amend: the review note for the amended head is not the old folder", bq.vc_dir("vr", i10["key"]) not in bq.vc_review_note(it, WT, "main", ia10["head"]))
+i0 = inputs(); run_once(i0)
+open(os.path.join(WT, "s"), "w").write("added outside the areas\n"); g(WT, "add", "s"); g(WT, "commit", "-q", "-m", "add s")
+g(WT, "rm", "-q", "s"); g(WT, "commit", "-q", "-m", "revert s"); ir = inputs()
+check("add then revert: the same tree again is a new key with no result (history scans read both commits)",
+      ir["tree"] == i0["tree"] and ir["key"] != i0["key"] and not bq.vc_ready("vr", ir["key"]))
+run_once(ir); rem = g(WT, "rev-parse", "HEAD")
+new = subprocess.run(["git", "-C", WT, "commit-tree", ir["tree"], "-p", rem, "-m", "re-committed"], capture_output=True, text=True, check=True).stdout.strip()
+g(WT, "reset", "-q", "--soft", new); ip = inputs(); STEPS.clear()
+check("push re-commit: the runner's new commit of the same tree is a new key with no result",
+      ip["tree"] == ir["tree"] and ip["head"] == new and ip["key"] != ir["key"] and not bq.vc_ready("vr", ip["key"]))
+kp = bq.vc_kick(it, WT, "main", "push")
+check("push re-commit: the kick after the push checks the new commit", kp and kp["key"] == ip["key"] and wait_ready(ip["key"])
+      and STEPS and all(s[2] == new for s in STEPS))
+open(os.path.join(ORG, "f"), "w").write("main three\n"); g(ORG, "commit", "-q", "-am", "main three"); g(WT, "fetch", "-q", "origin")
+TIP2 = g(WT, "rev-parse", "origin/main"); im = inputs()
+check("origin/main moved: same commit, new base, new key with no result", TIP2 != TIP and im["head"] == new and im["base"] == TIP2
+      and im["key"] != ip["key"] and not bq.vc_ready("vr", im["key"]))
+code, line = CLI.verified_lookup("vc-a", WT)
+check("origin/main moved: verified does not hand out the old base's result", code == 1 and bq.vc_dir("vr", ip["key"]) not in line)
+STEPS.clear(); run_once(im)
+check("origin/main moved: the new run is pinned to the new tip", STEPS and all(s[3] == (TIP2, TIP2) for s in STEPS) and bq.vc_ready("vr", im["key"]))
+# a status from a runner that died
+H11 = commit("stale\n"); i11 = inputs()
+def put_status(key, state, age_s):
+    at = (AG.datetime.datetime.now().astimezone() - AG.datetime.timedelta(seconds=age_s)).isoformat(timespec="seconds")
+    bq.vc_set_status("vr", key, state, item="vc-a", head=H11)
+    sp = bq.vc_status_path("vr", key); d = json.load(open(sp)); d["at"] = at; AG._tb_write(os.path.dirname(sp), key + ".json", json.dumps(d))
+TO = bq.vc_cfg()["timeout_s"]
+put_status(i11["key"], "running", TO + 1000); code, line = CLI.verified_lookup("vc-a", WT)
+check("stale: a running status older than the time-out is none, not running", code == 1 and "stale" in line)
+put_status(i11["key"], "running", 60); code, line = CLI.verified_lookup("vc-a", WT)
+check("stale: a fresh running status is still running", code == 3)
+put_status(i11["key"], "queued", TO + 1000)
+check("stale: a queued status counts as pending until the runner-start sweep", CLI.verified_lookup("vc-a", WT)[0] == 3)
+kq, kr = "1" * 64, "2" * 64
+bq.vc_set_status("vr", kq, "queued"); bq.vc_set_status("vr", kr, "running")
+gone = bq.vc_sweep_stale(VROOT)
+check("sweep: queued and running status files of the previous runner are removed", sorted(gone) == sorted([i11["key"], kq, kr])
+      and bq.vc_status("vr", kq) is None and bq.vc_status("vr", i11["key"]) is None)
+check("sweep: published and not-published status files stay", (bq.vc_status("vr", im["key"]) or {}).get("state") == "published"
+      and (bq.vc_status("vr", iw["key"]) or {}).get("state") == "not-published")
+code, line = CLI.verified_lookup("vc-a", WT)
+check("sweep: verified then waits for the watch (no check yet), not for a dead run", code == 1 and "no check for this commit yet" in line)
+# the resumed agent's watch checks the head it starts on; a fresh fix round does not re-check the head the reviewers read
+STEPS.clear(); bq.sset("vc-a", "reviewed-sha", "0" * 40)
+with bq.vc_watch(it, WT, "main"):
+    ok = wait_ready(i11["key"], 100)
+check("watch: a resumed agent's own unchecked head gets its check without a new commit", ok and STEPS and all(s[2] == H11 for s in STEPS))
+H12 = commit("reviewed\n"); i12 = inputs(); bq.sset("vc-a", "reviewed-sha", H12); STEPS.clear()
+with bq.vc_watch(it, WT, "main"): time.sleep(3)
+check("watch: the head the reviewers read is not checked again at the start of a fix round", STEPS == [] and not bq.vc_ready("vr", i12["key"]))
+g(WT, "reset", "-q", "--hard", "origin/main")
+with bq.vc_watch(it, WT, "main"): time.sleep(3)
+check("watch: a fresh implement on the trunk tip starts nothing", STEPS == [])
+# the same head while origin/main moves: the running check finishes instead of restarting at every fetch
+g(WT, "checkout", "-q", "-B", "queue/vc-a", H12); MODE["hold"] = threading.Event(); STEPS.clear(); bq.sset("vc-a", "reviewed-sha", "0" * 40)
+with bq.vc_watch(it, WT, "main"):
+    for _ in range(200):
+        if any(s[1] == "npm run check" for s in STEPS): break
+        time.sleep(0.05)
+    open(os.path.join(ORG, "f"), "w").write("main four\n"); g(ORG, "commit", "-q", "-am", "main four"); g(WT, "fetch", "-q", "origin")
+    time.sleep(3)
+    first_runs = sum(1 for s in STEPS if s[1] == "npm run check"); MODE["hold"].set()
+    i13 = inputs(); ok = wait_ready(i13["key"], 200)
+MODE["hold"] = None
+check("watch: a fetch of origin/main does not cancel the running check of the same head",
+      first_runs == 1 and (bq.vc_status("vr", i12["key"]) or {}).get("state") == "published")
+check("watch: once it finished, the head is checked at the new tip", ok and i13["base"] == g(WT, "rev-parse", "origin/main") and i13["key"] != i12["key"])
 
 shutil.rmtree(T, ignore_errors=True); shutil.rmtree(home, ignore_errors=True)
 print("FAIL: " + ", ".join(fails) if fails else "all probes passed"); sys.exit(1 if fails else 0)

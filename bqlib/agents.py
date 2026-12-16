@@ -159,6 +159,8 @@ def kill_leftover_agents():
             unit = line.split()[0] if line.split() else ""
             if unit.endswith(".service"):
                 log(f"stopping the sandboxed agent left by the previous runner ({unit}); its item resumes"); stop_unit(unit)
+        try: vc_sweep_stale()   # queue-51: the bqv-verify-* units are stopped above; their queued/running status is not live
+        except Exception as e: log(f"verified cache: stale status sweep failed: {type(e).__name__}: {str(e)[:120]}")
     for f in glob.glob(P("state", "*", "agent.pid")):
         try:
             pid = int(open(f).read().strip())
@@ -937,9 +939,10 @@ def _run_item(it):
             setstatus(id, "no-changes", areas_needed_note(id, text) or "no commits made"); return
         setstatus(id, "failed", "no commits made; uncommitted changes left in " + wt); return
     if is_dirty(wt): sset(id, "warn", "worktree had uncommitted tracked changes after implement; only commits are pushed")
-    vc_kick(it, wt, base, "implement")   # queue-51: one runner check per committed tree, read by the reviewers
+    vc_kick(it, wt, base, "implement")   # queue-51: one runner check per commit, read by the reviewers
     if not push(it, wt, branch):
         setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed"); return
+    vc_kick(it, wt, base, "push")   # queue-51: a no-op unless push() re-committed the tree as a new commit (that commit gets its own check)
     pr = sget(id, "pr") or open_pr(it, wt, branch, base, runner["key"])
     if not pr: setstatus(id, "failed", "draft PR creation failed"); return
     sset(id, "pr", pr); sync_md(); log(f"{id}: draft PR {pr}")
@@ -1056,6 +1059,7 @@ def _run_item(it):
         vc_kick(it, wt, base, f"fix round {rnd+1}")
         if not push(it, wt, branch):
             setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed after fix"); return
+        vc_kick(it, wt, base, f"push after fix round {rnd+1}")   # queue-51: as after implement
         sset(id, "review-round", rnd + 1); sdel(id, "fix-pending.json")   # round first: a restart in between re-reviews, it does not re-fix
     setstatus(id, "done-blocked", f"review still blocking after {rounds} fix rounds (blocking={verdict[0]} high={verdict[1]} owner-decision={verdict[2]}); PR left draft")
 
@@ -1264,9 +1268,12 @@ def trunk_baseline_tick(now=None):
 # the end, each reviewer, each fix round. The runner now runs it once per key, in the bark-agent sandbox (unit bqv-verify-<id>, a
 # fresh detached worktree in the unit's private tmp, like the trunk baseline), and publishes the result read-only for agents under
 # <root>/<repo>/<key>/: check.txt, gate-summary.json, exit-code, inputs.json, and `done` written last.
-#   key = sha256 of (repo, HEAD^{tree}, base, node major, command, settings verified_cache.version)
-# base is the branch's fork point (git merge-base HEAD origin/<trunk>), exported as BARK_BASE_REF and BARK_COMMIT_SCOPE_BASE for
-# every step; command is install && build && check (a fresh `npm ci` and `npm run build` each time, as CI does before the check).
+#   key = sha256 of (repo, HEAD commit, HEAD^{tree}, base, node major, command, settings verified_cache.version)
+# The commit is in the key because gates read history, not only the tree (BLOOM gate 11 commit scope reads each commit's subject,
+# trailers and files; the secret scan reads every commit's blobs): same tree, other commits = another key (review fix round 1).
+# base is the SHA refs/remotes/origin/<trunk> points at when the key is computed: what an unpinned run resolves origin/main to at
+# that moment, and what CI pins (the PR base tip). It is exported as BARK_BASE_REF and BARK_COMMIT_SCOPE_BASE for every step;
+# command is install && build && check (a fresh `npm ci` and `npm run build` each time, as CI does before the check).
 # A folder without `done`, or one that is not owned by the runner and closed to writes by others, is never a result. Publish
 # rules are the baseline's: the worktree must still be the commit and clean after the run, and secret-shaped output is withheld.
 # Status of a key that is queued, running or was not published: <root>/<repo>/status/<key>.json (runner-written, 0644).
@@ -1303,13 +1310,13 @@ def vc_cfg():
 def vc_command(rc):
     """The whole command one key stands for: install && build && check (each step also runs on its own, pinned to the base)."""
     return f"{rc['install']} && {rc['build']} && {rc['check']}"
-def vc_key(repo, tree, base, node, command, version):
+def vc_key(repo, commit, tree, base, node, command, version):
     """sha256 over the inputs that decide the check's verdict. Refuses anything malformed (no key, no reuse)."""
     import hashlib
-    if not (TB_REPO_RE.fullmatch(str(repo)) and TB_SHA_RE.fullmatch(str(tree)) and TB_SHA_RE.fullmatch(str(base))
+    if not (TB_REPO_RE.fullmatch(str(repo)) and TB_SHA_RE.fullmatch(str(commit)) and TB_SHA_RE.fullmatch(str(tree)) and TB_SHA_RE.fullmatch(str(base))
             and re.fullmatch(r"\d{1,3}", str(node)) and isinstance(command, str) and command.strip()):
-        raise ValueError(f"bad verified-cache key inputs {repo!r} {tree!r} {base!r} {node!r}")
-    blob = json.dumps({"repo": repo, "tree": tree, "base": base, "node": int(node), "command": command, "version": str(version)},
+        raise ValueError(f"bad verified-cache key inputs {repo!r} {commit!r} {tree!r} {base!r} {node!r}")
+    blob = json.dumps({"repo": repo, "commit": commit, "tree": tree, "base": base, "node": int(node), "command": command, "version": str(version)},
                       sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()
 def vc_dir(repo, key, root=None):
@@ -1342,7 +1349,8 @@ def _vc_git(wt, *a):
 def vc_inputs(repo, wt, trunk, cfg=None):
     """(inputs, "") for the worktree's current HEAD, or (None, why). No inputs, so no reuse, for: the cache off or the repo not
     configured; untracked files that are not ignored or uncommitted changes (a dirty tree is never the commit); a HEAD, tree or
-    fork point that cannot be read; an unknown node version. `--no-optional-locks`: never takes the index lock an agent may need."""
+    origin/<trunk> that cannot be read; an unknown node version. `--no-optional-locks`: never takes the index lock an agent may
+    need. base = the SHA refs/remotes/origin/<trunk> points at now (what an unpinned run resolves the base to), not the fork point."""
     cfg = cfg or vc_cfg()
     if not cfg["enabled"]: return None, "settings verified_cache.enabled is false"
     rc = cfg["repos"].get(repo)
@@ -1354,14 +1362,14 @@ def vc_inputs(repo, wt, trunk, cfg=None):
     if st.stdout.strip(): return None, "the worktree has uncommitted or untracked files"
     head = _vc_git(wt, "rev-parse", "--verify", "-q", "HEAD^{commit}").stdout.strip()
     tree = _vc_git(wt, "rev-parse", "--verify", "-q", "HEAD^{tree}").stdout.strip()
-    base = _vc_git(wt, "merge-base", "HEAD", f"refs/remotes/origin/{trunk}").stdout.strip()
+    base = _vc_git(wt, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{trunk}^{{commit}}").stdout.strip()
     if not (TB_SHA_RE.fullmatch(head) and TB_SHA_RE.fullmatch(tree)): return None, "HEAD not readable"
-    if not TB_SHA_RE.fullmatch(base): return None, f"no fork point with origin/{trunk}"
+    if not TB_SHA_RE.fullmatch(base): return None, f"origin/{trunk} not readable"
     node = vc_node_major(cfg)
     if node is None: return None, "node version not readable"
     command = vc_command(rc)
     return {"repo": repo, "trunk": trunk, "head": head, "tree": tree, "base": base, "node": node, "command": command,
-            "version": cfg["version"], "key": vc_key(repo, tree, base, node, command, cfg["version"])}, ""
+            "version": cfg["version"], "key": vc_key(repo, head, tree, base, node, command, cfg["version"])}, ""
 def vc_owner_uid():
     """The runner's user: the owner of the queue home (bark live; the test user in tests). Only its files count as results."""
     try: return os.stat(HOME).st_uid
@@ -1450,6 +1458,35 @@ def vc_prune(repo, root=None, keep=None):
             if time.time() - os.lstat(os.path.join(sdir_, n)).st_mtime > 2 * c["timeout_s"]: os.unlink(os.path.join(sdir_, n))
         except OSError: pass
     return gone
+VC_STALE_MARGIN_S = 900
+def vc_pending(s, cfg=None):
+    """True when status record s says a check is queued or running and it can still be live: a `running` record older than the
+    check time-out plus a margin is left from a runner that died (a live run always ends with a final status by then)."""
+    if not isinstance(s, dict) or s.get("state") not in ("queued", "running"): return False
+    if s["state"] == "queued": return True   # a dead runner's queued records are removed at runner start (vc_sweep_stale)
+    try: at = datetime.datetime.fromisoformat(str(s.get("at"))).timestamp()
+    except ValueError: return False
+    return time.time() - at <= (cfg or vc_cfg())["timeout_s"] + VC_STALE_MARGIN_S
+def vc_sweep_stale(root=None):
+    """On runner start (kill_leftover_agents has stopped every bqv-verify-* unit): a `queued` or `running` status left by the
+    previous runner is removed, so `bqueue verified` no longer reports it as running; the key then has no check, and the resumed
+    agent's watch or the review round starts it again. Only 64-hex names in a trusted status folder. Returns the removed keys."""
+    c = vc_cfg(); root = root or c["root"]; gone = []
+    try: repos = [r for r in os.listdir(root) if TB_REPO_RE.fullmatch(r)] if os.path.isdir(root) and not os.path.islink(root) else []
+    except OSError: repos = []
+    for repo in repos:
+        sdir_ = os.path.join(root, repo, "status")
+        if not os.path.isdir(sdir_) or not vc_trusted(sdir_, root, entries=False): continue
+        mine = []
+        for n in os.listdir(sdir_):
+            k = n[:-5] if n.endswith(".json") else ""
+            if not VC_KEY_RE.fullmatch(k): continue
+            if (vc_status(repo, k, root) or {}).get("state") in ("queued", "running"):
+                try: os.unlink(os.path.join(sdir_, n)); mine.append(k)
+                except OSError: pass
+        if mine: log(f"verified cache {repo}: removed {len(mine)} queued/running status file(s) left by the previous runner (queue-51)")
+        gone += mine
+    return gone
 def vc_worktree(id):
     """In the unit's own private tmp (bark-agent, 700; bound as /tmp only into bqv-verify-<id>), like the baseline's: no agent
     sandbox can change the tree under the run."""
@@ -1474,7 +1511,7 @@ def vc_run_step(id, wt, cmd, timeout, cancel=None):
     return p.returncode if p.returncode is not None else 1, box.get("o") or "", box.get("e") or ""
 def vc_output(inp, rc, out, err):
     return (f"# bark-queue verified tree (queue-51): {inp['repo']} tree {inp['tree']} (commit {inp['head']})\n# command: {inp['command']}\n"
-            f"# base: BARK_BASE_REF={inp['base']} BARK_COMMIT_SCOPE_BASE={inp['base']} (fork point with origin/{inp['trunk']})\n"
+            f"# base: BARK_BASE_REF={inp['base']} BARK_COMMIT_SCOPE_BASE={inp['base']} (origin/{inp['trunk']} when the key was computed)\n"
             f"# node major: {inp['node']}\n# exit code: {rc}\n"
             f"# --- stdout ---\n{out}{'' if not out or out.endswith(chr(10)) else chr(10)}# --- stderr ---\n{err}")
 def vc_compute(id, inp, cancel=None):
@@ -1622,27 +1659,37 @@ class vc_watch:
         return False
     def _loop(self):
         start = _vc_git(self.wt, "rev-parse", "HEAD").stdout.strip(); seen = since = None; started = None
+        # review fix round 1: a run that starts on the agent's own commit (a resumed implement or fix after a runner restart, whose
+        # check the restart stopped) checks that head too once it settles; the trunk tip (a fresh implement) and the head the
+        # reviewers just read (a fresh fix round) are skipped, since the agent is about to commit on top of them
+        ahead = _vc_git(self.wt, "rev-list", "--count", f"refs/remotes/origin/{self.trunk}..{start}").stdout.strip() if start else ""
+        skip = None if ahead.isdigit() and int(ahead) > 0 and start != (sget(self.it["id"], "reviewed-sha") or "") else start
+        started_head = None
         while not self.stop.wait(vc_cfg()["poll_s"]):
             try:
                 inp, _ = vc_inputs(self.it["repo"], self.wt, self.trunk)
-                if not inp or inp["head"] == start: seen = None; continue
-                if inp["key"] != seen: seen, since = inp["key"], time.time(); continue
-                if started != seen and time.time() - since >= vc_cfg()["settle_s"]:
-                    started = seen; res = vc_start(self.it["id"], inp)
-                    log(f"{self.it['id']}: runner check (queue-51) during the agent run at {inp['head'][:8]}: {res} (key {inp['key'][:12]})")
+                if not inp or inp["head"] == skip: seen = None; continue
+                if inp["head"] != seen: seen, since = inp["head"], time.time(); continue   # settle on the head, not the key
+                if inp["key"] == started or time.time() - since < vc_cfg()["settle_s"]: continue
+                # the same head with only origin/<trunk> moved (another lane fetched): the running check finishes first instead of
+                # being restarted at every fetch; a finished one is followed by a check at the new base, which is what reads use
+                cur = _vc["by_item"].get(self.it["id"])
+                if started_head == inp["head"] and cur and cur[1].is_alive(): continue
+                started, started_head = inp["key"], inp["head"]; res = vc_start(self.it["id"], inp)
+                log(f"{self.it['id']}: runner check (queue-51) during the agent run at {inp['head'][:8]}: {res} (key {inp['key'][:12]})")
             except Exception as e: log(f"{self.it['id']}: runner check watch: {type(e).__name__}: {str(e)[:150]}")
 def vc_note(inp, d):
-    return (f"Runner note (queue-51): the runner has already run this repo's full check once on exactly this tree, in its own sandbox: "
-            f"`{d}` (`done` exists). Inputs: tree `{inp['tree']}` (commit `{inp['head']}`), base BARK_BASE_REF=BARK_COMMIT_SCOPE_BASE="
-            f"`{inp['base']}` (the branch's fork point with origin/{inp['trunk']}), node {inp['node']}, command `{inp['command']}` in a fresh "
+    return (f"Runner note (queue-51): the runner has already run this repo's full check once on exactly this commit, in its own sandbox: "
+            f"`{d}` (`done` exists). Inputs: commit `{inp['head']}` (tree `{inp['tree']}`), base BARK_BASE_REF=BARK_COMMIT_SCOPE_BASE="
+            f"`{inp['base']}` (origin/{inp['trunk']} when the check started), node {inp['node']}, command `{inp['command']}` in a fresh "
             "detached worktree. For this branch's full check, read `check.txt`, `exit-code` and `gate-summary.json` in that folder instead "
             "of running it again, and name the folder in your review; this replaces only the branch-side full check. It holds only while "
-            f"`git status --porcelain` in the worktree prints nothing and `git rev-parse HEAD^{{tree}}` prints `{inp['tree']}`: otherwise, or "
-            "when the folder cannot be read, run the full check yourself. Targeted tests are still yours to run, and the trunk side of point 4 "
-            "is unchanged.")
+            f"`git status --porcelain` in the worktree prints nothing, `git rev-parse HEAD` prints `{inp['head']}` and "
+            f"`git rev-parse origin/{inp['trunk']}` prints `{inp['base']}`: otherwise, or when the folder cannot be read, run the full "
+            "check yourself. Targeted tests are still yours to run, and the trunk side of point 4 is unchanged.")
 def vc_review_note(it, wt, trunk, rsha):
     """The runner line for the review prompt of the round at head rsha: the result folder when the runner's check for exactly this
-    clean tree is published (it waits for a check that is queued or running), else "" (the reviewers run the check themselves)."""
+    clean commit and the current origin/<trunk> is published (it waits for a check that is queued or running), else "" (the reviewers run the check themselves)."""
     if not vc_applies(it, wt): return ""
     id = it["id"]; c = vc_cfg()
     inp, why = vc_inputs(it["repo"], wt, trunk)
@@ -1665,7 +1712,7 @@ def vc_agent_note(it, wt):
     if not vc_applies(it, wt): return ""
     c = vc_cfg()
     q = f"python3 {HOME}/bqueue.py verified {it['id']} --wt {wt}"
-    return (f"Runner note (queue-51): the runner runs this repo's full check (`{vc_command(c['repos'][it['repo']])}`) once per committed tree "
+    return (f"Runner note (queue-51): the runner runs this repo's full check (`{vc_command(c['repos'][it['repo']])}`) once per commit "
             f"in its own sandbox, starting when your worktree is clean and HEAD has not moved for {c['settle_s']} s. For your final full "
             f"check, commit everything first, then run `{q} --wait 540` (Bash timeout 600000; run it again while it prints `running`). "
             "`done <folder>`: that folder's `check.txt`, `exit-code` and `gate-summary.json` are the full check of your HEAD; read them "
