@@ -36,9 +36,19 @@ The rules apply to PRs of the repos in `settings.ci_policy_repos` (default `["BL
     PATH, LANG, TZ, `CI=1` and a throwaway HOME, so the queue's gh config and tokens are not in its environment. This is
     not a sandbox: BLOOM code still runs as the queue user. `npm test` runs on the host's single Node version (CI's gates
     use 22 and 24).
+  - **Precomputed proof** (queue-52, T3 16 Dec 2026 under Charlie's delegation): main-watch starts the local proof early,
+    as `registers-stale.sh --prove T`. It does so only when CI on origin/main's tip T is still queued or running, T has no
+    `.proof` or `.verdict`, no registers-stale run holds the lock, and T's first-parent diff touches `docs/registers.d/`.
+    The proof runs the same steps under the same environment, budget, time-outs and lock, and writes
+    `registers-stale/T.proof`. After CI fails, the verification still runs `hooks/regstale.py` first and still checks that
+    T is on origin/main. It takes stale-only from the proof only if line 1 is `proof-ok T script=<sha256 of the running
+    registers-stale.sh> changed=<a non-empty subset of the five aggregates>` and line 2's `took` (+2 s) fits in its
+    remaining budget. Any other proof runs the full local proof (`proof-not`, `proof-current`, another sha or hash, or
+    unreadable). main-watch starts nothing and logs nothing while the lock is held.
 
   No verdict yet, any other failure, or staleness older than 6 hours is `MAIN-RED` as before. See
-  docs/howto.d/queue-51-registers-stale.md and docs/howto.d/queue-51b-registers-stale-selftest.md.
+  docs/howto.d/queue-51-registers-stale.md, docs/howto.d/queue-51b-registers-stale-selftest.md and
+  docs/howto.d/queue-52-regstale-precompute.md.
 - While `MAIN-RED` exists the runner gives no BLOOM PR `ready-to-merge`. The label is `in-progress` and the item note is
   "main is red". The runner also asks for no full CI (no `full-ci` label, no trunk-mode request, no `ci-full-needed`),
   and `runner.log` gets one line per hour.
