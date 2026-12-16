@@ -5,7 +5,7 @@ import os, sys, json, re, time, fnmatch, datetime, getpass
 from bqlib.common import HELD_TSV, P, PROMPTS, QUEUE_MD, QUEUE_TSV, TERMINAL, TERMINAL_OK
 from bqlib.settings import REPOS, SETTINGS, log, relhome
 from bqlib.state import sget, status
-from bqlib.tsv import areas_of, deps_of, find_prompt, kind_of, parse_tsv
+from bqlib.tsv import areas_of, deps_of, find_prompt, kind_of, overlap_areas, parse_tsv
 from bqlib.github import _gh_budget, fixture, merge_signal_for, open_prs, pr_merged, sh
 
 # ---------- areas / overlap ----------
@@ -54,7 +54,7 @@ def overlap_blocks(it, running, prs, claims=None):
     before plain overlap), then manual claims in QUEUE.md. Yields (blocker key, reason), at most one per PR, running item or claim.
     item_reason stops at the first; the fan-in count (queue-26) takes all. The rules are the ones from before queue-26: ignore
     lists, PRs on other bases, skipped files, O1 (never_parallel_files) and the one-way fold rule. Nothing here is loosened."""
-    id = it["id"]; A = areas_of(it)
+    id = it["id"]; A = overlap_areas(it)
     own = sget(id, "pr")
     ignore = set(SETTINGS["overlap_ignore_prs"])
     for pat, nums in SETTINGS.get("overlap_ignore_by_item", {}).items():
@@ -71,7 +71,7 @@ def overlap_blocks(it, running, prs, claims=None):
     exclusive = SETTINGS.get("never_parallel_files", ["docs/audit/protected-changes.md"])
     for rid, rit in running.items():
         if rit["repo"] != it["repo"] or kind_of(rit) == "research": continue   # research writes nothing in the repo (audit 2026-12-09)
-        B = areas_of(rit)
+        B = overlap_areas(rit)
         # owner pick O1 (9 Dec): never two items on the protected-changes register at once, folds included (rev-bq-02 bq2-001).
         # queue-31: while a fragment mapping is active, areas_of() carries the item's own fragment instead of the shared file, so
         # two mapped items no longer meet here; an area that still covers the file (a directory such as docs/audit/) still does.
@@ -345,7 +345,7 @@ def plan_check(items, running, prs_by_repo, n=None, fan=None, ctx=None, prompt_p
     for i, a in enumerate(runnable):
         for b in runnable[i + 1:]:
             if a["repo"] != b["repo"] or b["id"] in deps_of(a) or a["id"] in deps_of(b): continue
-            ov = any_overlap(areas_of(a), areas_of(b))
+            ov = any_overlap(overlap_areas(a), overlap_areas(b))
             if ov: overlaps.append((a["id"], b["id"], ov[0][0], ov[0][1]))
     dirs = [(x["id"], ar) for x in code for ar in areas_of(x) if ar.endswith("/") and not dir_area_reason(x["id"], ar)]
     chains, ids = [], {x["id"] for x in items} | {x["id"] for x in parse_tsv(HELD_TSV)}

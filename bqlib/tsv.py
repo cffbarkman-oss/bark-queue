@@ -114,6 +114,16 @@ def areas_of(it):
         if b in own and b in out: continue   # the fragment once, even if the row also declares it
         out.append(b)
     return out
+def overlap_areas(it):
+    """queue-50 (Charlie t253u, 16 Dec 2026): areas_of(it) without the repo's implicit areas (the generated registers of
+    queue-49), for overlap, fan-in and the planning gate only. A row that also declares README.md or docs/review/attack-surface.md
+    by hand no longer waits for every open PR that regenerated them (on 16 Dec 00:33 four BLOOM rows were each held by 25-27 PRs
+    through those files alone): the item regenerates them after its rebase like every other item. The prompt scope
+    (scope_areas), the gate-11 areas file and money/fable checks still use the declared areas unchanged."""
+    A = areas_of(it)
+    if not A or not it.get("repo"): return A
+    imp = set(item_implicit_areas(it))
+    return [a for a in A if _norm_area(a) not in imp] if imp else A
 def scope_areas(it):
     """The areas the implement, review and fix prompts name: areas_of(it) plus the item's fragment paths of every active mapping
     (an item of a mapped repo may always write its own fragment, never the shared file). The raw column when nothing is mapped."""
