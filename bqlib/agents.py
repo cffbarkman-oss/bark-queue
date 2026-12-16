@@ -1,7 +1,7 @@
 """bqlib/agents.py: building and running implement, review, fix and research agent calls: prompts, worktrees, permissions, costs, the trunk baseline.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob
+import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex
 from bqlib.common import DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, REVIEWS, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, boost_effort, log, plain_under_home, relhome, scrub, ss_redact
 from bqlib.state import (LOCK, fix_rounds_used, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
@@ -709,7 +709,9 @@ def build_prompts(it, base, wt, branch, runner):
     kw["baseline"] = tb_cfg()["root"]   # queue-10: review.md point 4 reads <baseline>/<repo>/<sha>/ when its `done` exists
     review = tpl("review.md", **kw)
     if frags: review += "\n\n" + "\n".join(fragment_review_notes(base, frags))
-    return item_prompt, tpl("implement.md", **kw), review, tpl("fix.md", **dict(kw, areas=fix_areas(it, frags, kw["areas"]))), tpl("research.md", **kw)
+    vnote = "\n\n" + vc_agent_note(it, wt) if kind_of(it) != "research" and vc_applies(it, wt) else ""   # queue-51: runner line, no template edit
+    return (item_prompt, tpl("implement.md", **kw) + vnote, review, tpl("fix.md", **dict(kw, areas=fix_areas(it, frags, kw["areas"]))) + vnote,
+            tpl("research.md", **kw))
 # queue-49 (T3 t319): the generator commands that write a repo's implicit areas, for the prompt note
 IMPLICIT_AREAS_HOW = {"BLOOM": "`node scripts/index.mjs`, `node scripts/counts.mjs`"}
 def implicit_areas_note(it, paths):
@@ -893,6 +895,7 @@ def run_item(it):
         setstatus(id, "failed", f"worker error: {str(e)[:200]}")
     finally:
         if status(id) in TERMINAL:   # progress markers only matter for an unfinished run
+            vc_cancel(id)   # queue-51: nobody reads a check of an item that ended (a failed push after a fix); its unit stops
             shutil.rmtree(item_tmpdir(id), ignore_errors=True)
             if not DRY and os.path.isdir(agent_tmpdir(id)) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", id):
                 subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", agent_tmpdir(id)], cwd="/", capture_output=True)
@@ -923,7 +926,8 @@ def _run_item(it):
     pr = sget(id, "pr"); text = ""
     if not (pr and commits_ahead(wt, base)):
         setstatus(id, "implementing"); log(f"{id}: implement with {runner['key']}")
-        ok, text = run_agent(id, "implement", runner, wt, impl_t_full, "implement", resume_note)
+        with vc_watch(it, wt, base):   # queue-51: the runner's check starts once the agent's commit settles
+            ok, text = run_agent(id, "implement", runner, wt, impl_t_full, "implement", resume_note)
         if ok and text.strip(): open(P("state", id, "implement-summary.md"), "w").write(text)
         if not ok and commits_ahead(wt, base) == 0:
             setstatus(id, "failed", f"implement failed: {text[:160]}"); return
@@ -933,6 +937,7 @@ def _run_item(it):
             setstatus(id, "no-changes", areas_needed_note(id, text) or "no commits made"); return
         setstatus(id, "failed", "no commits made; uncommitted changes left in " + wt); return
     if is_dirty(wt): sset(id, "warn", "worktree had uncommitted tracked changes after implement; only commits are pushed")
+    vc_kick(it, wt, base, "implement")   # queue-51: one runner check per committed tree, read by the reviewers
     if not push(it, wt, branch):
         setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed"); return
     pr = sget(id, "pr") or open_pr(it, wt, branch, base, runner["key"])
@@ -978,7 +983,7 @@ def _run_item(it):
             rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
             sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
             rev_runners = reviewers_for(it, runner)
-            done_ri = []
+            done_ri = []; vnote = None
             for ri in review_order(rev_runners):   # queue-03 F2: reviewers whose pool is not paused go first; a paused one waits last
                 rev_runner = rev_runners[ri]; done_ri.append(ri)
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
@@ -995,9 +1000,10 @@ def _run_item(it):
                     texts.append(f"## Reviewer {ri+1}: {saved.get('model') or rev_runner['model']}\n\n{text}"); verdicts.append(v)
                     continue
                 v = None; text = ""; rtags = []
+                if vnote is None: vnote = vc_review_note(it, wt, base, rsha)   # queue-51: once per round, for every reviewer of this head
                 for attempt in range(2):  # one retry if the verdict line is missing
                     setstatus(id, ("reviewing" if rnd == 0 else f"re-review-{rnd}") + ("" if ri == 0 else f" ({rev_runner['key']})"))
-                    prompt = rev_t + f"\n\nReview round: {rnd}.\n\n---\n\n# ITEM PROMPT (what was asked)\n\n" + item_prompt
+                    prompt = rev_t + ("\n\n" + vnote if vnote else "") + f"\n\nReview round: {rnd}.\n\n---\n\n# ITEM PROMPT (what was asked)\n\n" + item_prompt
                     rtags.append(tag0 + ("" if attempt == 0 else "b"))
                     ok, text = run_agent(id, "review", rev_runner, wt, prompt, rtags[-1], resume_note)
                     v = parse_review(text) if ok else None
@@ -1043,9 +1049,11 @@ def _run_item(it):
         with open(tmp, "w") as f: json.dump({"round": rnd + 1, "verdict": list(verdict), "before": before, "text": text}, f)
         os.replace(tmp, P("state", id, "fix-pending.json"))
         if fix_rounds_used(id) < rnd + 1: sset(id, "fix-rounds", rnd + 1)
-        ok, ftext = run_agent(id, "fix", runner, wt, fprompt, f"fix{rnd+1}", resume_note)
+        with vc_watch(it, wt, base):
+            ok, ftext = run_agent(id, "fix", runner, wt, fprompt, f"fix{rnd+1}", resume_note)
         if not ok and commits_ahead(wt, base) == before:
             setstatus(id, "done-blocked", f"fix round {rnd+1} failed: {ftext[:120]}"); return
+        vc_kick(it, wt, base, f"fix round {rnd+1}")
         if not push(it, wt, branch):
             setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed after fix"); return
         sset(id, "review-round", rnd + 1); sdel(id, "fix-pending.json")   # round first: a restart in between re-reviews, it does not re-fix
@@ -1250,6 +1258,419 @@ def trunk_baseline_tick(now=None):
     _tb["last"] = now
     th = threading.Thread(target=trunk_baseline_pass, daemon=True, name="trunk-baseline"); _tb["thread"] = th; th.start()
     return True
+
+# ---------- verified tree cache (queue-51, T3 t321 10x plan; load t320) ----------
+# The same full check (BLOOM `npm run check`, ~25-30 min here) used to run on the same tree 3-5 times per item: the implementer at
+# the end, each reviewer, each fix round. The runner now runs it once per key, in the bark-agent sandbox (unit bqv-verify-<id>, a
+# fresh detached worktree in the unit's private tmp, like the trunk baseline), and publishes the result read-only for agents under
+# <root>/<repo>/<key>/: check.txt, gate-summary.json, exit-code, inputs.json, and `done` written last.
+#   key = sha256 of (repo, HEAD^{tree}, base, node major, command, settings verified_cache.version)
+# base is the branch's fork point (git merge-base HEAD origin/<trunk>), exported as BARK_BASE_REF and BARK_COMMIT_SCOPE_BASE for
+# every step; command is install && build && check (a fresh `npm ci` and `npm run build` each time, as CI does before the check).
+# A folder without `done`, or one that is not owned by the runner and closed to writes by others, is never a result. Publish
+# rules are the baseline's: the worktree must still be the commit and clean after the run, and secret-shaped output is withheld.
+# Status of a key that is queued, running or was not published: <root>/<repo>/status/<key>.json (runner-written, 0644).
+# Consumers: the review prompt gets a runner note naming the folder (vc_review_note); implement and fix prompts tell the agent to
+# read `bqueue verified <id>` for its final full check (vc_agent_note). Everything fails closed to the old flow: a dirty worktree,
+# a HEAD that is not the key's, a missing or untrusted folder means the agent runs the check itself.
+# Off switch: settings verified_cache.enabled = false. Invalidate everything: bump verified_cache.version.
+VC_ROOT = "/srv/bark-queue/verified"
+VC_REPOS = {"BLOOM": {"install": "npm ci --no-audit --no-fund", "build": "npm run build", "check": "npm run check",
+                      "summary": "dist/gate-summary.json"}}
+VC_NODE_PATH = "/usr/local/bin:/usr/bin:/bin"   # the sandbox's PATH without /home/bark/.local/bin (only claude is bound there)
+VC_KEY_RE = re.compile(r"[0-9a-f]{64}")
+VC_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+VC_SUMMARY_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]*")
+def vc_cfg():
+    """settings.verified_cache with its defaults. Only false (or 0, "false", "off", "no") switches it off. repos: {repo: {install,
+    build, check, summary}}; a repo without all three commands is left out (no cache, old flow)."""
+    c = SETTINGS.get("verified_cache")
+    c = c if isinstance(c, dict) else {}
+    def num(k, d):
+        try: return max(1, int(c.get(k, d)))
+        except Exception: return d
+    repos = {}
+    for r, v in (c.get("repos") if isinstance(c.get("repos"), dict) else VC_REPOS).items():
+        if not (isinstance(v, dict) and TB_REPO_RE.fullmatch(str(r)) and all(isinstance(v.get(k), str) and v[k].strip() for k in ("install", "build", "check"))): continue
+        s = v.get("summary")
+        repos[r] = {"install": v["install"].strip(), "build": v["build"].strip(), "check": v["check"].strip(),
+                    "summary": s if isinstance(s, str) and VC_SUMMARY_RE.fullmatch(s) and ".." not in s.split("/") else None}
+    return {"enabled": c.get("enabled", True) not in (False, 0, "false", "off", "no"), "version": str(c.get("version", 1)),
+            "keep": num("keep", 200), "root": str(c.get("root") or VC_ROOT), "repos": repos,
+            "timeout_s": num("timeout_s", SETTINGS.get("later_gates_timeout_s", 5400)), "settle_s": num("settle_s", 60),
+            "poll_s": num("poll_s", 20), "max_running": num("max_running", 4), "max_attempts": num("max_attempts", 2),
+            "node": str(c.get("node") or "")}
+def vc_command(rc):
+    """The whole command one key stands for: install && build && check (each step also runs on its own, pinned to the base)."""
+    return f"{rc['install']} && {rc['build']} && {rc['check']}"
+def vc_key(repo, tree, base, node, command, version):
+    """sha256 over the inputs that decide the check's verdict. Refuses anything malformed (no key, no reuse)."""
+    import hashlib
+    if not (TB_REPO_RE.fullmatch(str(repo)) and TB_SHA_RE.fullmatch(str(tree)) and TB_SHA_RE.fullmatch(str(base))
+            and re.fullmatch(r"\d{1,3}", str(node)) and isinstance(command, str) and command.strip()):
+        raise ValueError(f"bad verified-cache key inputs {repo!r} {tree!r} {base!r} {node!r}")
+    blob = json.dumps({"repo": repo, "tree": tree, "base": base, "node": int(node), "command": command, "version": str(version)},
+                      sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()
+def vc_dir(repo, key, root=None):
+    if not TB_REPO_RE.fullmatch(str(repo)) or not VC_KEY_RE.fullmatch(str(key)): raise ValueError(f"bad verified-cache key {repo!r} {key!r}")
+    return os.path.join(root or vc_cfg()["root"], repo, key)
+def vc_status_path(repo, key, root=None):
+    return os.path.join(os.path.dirname(vc_dir(repo, key, root)), "status", key + ".json")
+_vc_node = {}
+def vc_node_major(cfg=None):
+    """Major version of the node the sandbox runs (cached 5 min); None when it cannot be read."""
+    cfg = cfg or vc_cfg()
+    path = cfg["node"] or shutil.which("node", path=VC_NODE_PATH) or ""
+    hit = _vc_node.get(path)
+    if hit and time.time() - hit[1] < 300: return hit[0]
+    try: out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30, cwd="/").stdout.strip() if path else ""
+    except Exception: out = ""
+    m = re.fullmatch(r"v(\d{1,3})\.\d+\.\d+\S*", out)
+    major = int(m.group(1)) if m else None
+    if major is not None: _vc_node[path] = (major, time.time())
+    return major
+def _vc_as_agent():
+    import pwd
+    try: return pwd.getpwuid(os.geteuid()).pw_name == AGENT_USER
+    except Exception: return False
+def _vc_git(wt, *a):
+    """git in a worktree: through git() (as bark-agent for agent paths), or directly when already bark-agent (`bqueue verified`
+    inside the sandbox, where sudo is not allowed)."""
+    if _vc_as_agent(): return subprocess.run(["git", "-C", wt] + list(a), capture_output=True, text=True, timeout=120)
+    return git(wt, *a)
+def vc_inputs(repo, wt, trunk, cfg=None):
+    """(inputs, "") for the worktree's current HEAD, or (None, why). No inputs, so no reuse, for: the cache off or the repo not
+    configured; untracked files that are not ignored or uncommitted changes (a dirty tree is never the commit); a HEAD, tree or
+    fork point that cannot be read; an unknown node version. `--no-optional-locks`: never takes the index lock an agent may need."""
+    cfg = cfg or vc_cfg()
+    if not cfg["enabled"]: return None, "settings verified_cache.enabled is false"
+    rc = cfg["repos"].get(repo)
+    if not rc: return None, f"no verified_cache command for repo {repo}"
+    if not wt or not os.path.isdir(wt): return None, f"no worktree {wt}"
+    if not VC_REF_RE.fullmatch(str(trunk)) or ".." in str(trunk): return None, f"bad trunk name {trunk!r}"
+    st = _vc_git(wt, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal")
+    if st.returncode != 0: return None, "git status failed"
+    if st.stdout.strip(): return None, "the worktree has uncommitted or untracked files"
+    head = _vc_git(wt, "rev-parse", "--verify", "-q", "HEAD^{commit}").stdout.strip()
+    tree = _vc_git(wt, "rev-parse", "--verify", "-q", "HEAD^{tree}").stdout.strip()
+    base = _vc_git(wt, "merge-base", "HEAD", f"refs/remotes/origin/{trunk}").stdout.strip()
+    if not (TB_SHA_RE.fullmatch(head) and TB_SHA_RE.fullmatch(tree)): return None, "HEAD not readable"
+    if not TB_SHA_RE.fullmatch(base): return None, f"no fork point with origin/{trunk}"
+    node = vc_node_major(cfg)
+    if node is None: return None, "node version not readable"
+    command = vc_command(rc)
+    return {"repo": repo, "trunk": trunk, "head": head, "tree": tree, "base": base, "node": node, "command": command,
+            "version": cfg["version"], "key": vc_key(repo, tree, base, node, command, cfg["version"])}, ""
+def vc_owner_uid():
+    """The runner's user: the owner of the queue home (bark live; the test user in tests). Only its files count as results."""
+    try: return os.stat(HOME).st_uid
+    except OSError: return None
+def _vc_closed(st, uid, kind):
+    return kind(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == uid and not st.st_mode & 0o022
+def vc_trusted(d, root, entries=True):
+    """True when every folder from the root down to d is a real folder owned by the runner and writable by nobody else, and (with
+    entries) every entry in d is such a regular file: what bark-agent or bark-ci could have written or replaced is never a result."""
+    uid = vc_owner_uid(); root = os.path.abspath(root); d = os.path.abspath(d)
+    if uid is None or not path_inside(d, root): return False
+    rel = os.path.relpath(d, root); cur = root; parts = [root]
+    for p in ([] if rel == "." else rel.split(os.sep)): cur = os.path.join(cur, p); parts.append(cur)
+    try:
+        if not all(_vc_closed(os.lstat(p), uid, stat.S_ISDIR) for p in parts): return False
+        return not entries or all(_vc_closed(os.lstat(os.path.join(d, n)), uid, stat.S_ISREG) for n in os.listdir(d))
+    except OSError: return False
+def vc_ready(repo, key, root=None):
+    try:
+        d = vc_dir(repo, key, root)
+        return os.path.isfile(os.path.join(d, "done")) and vc_trusted(d, root or vc_cfg()["root"])
+    except ValueError: return False
+def vc_status(repo, key, root=None):
+    """The key's status record ({state, why, item, head, at, ...}) or None (none, unreadable, or not the runner's own file)."""
+    try:
+        p = vc_status_path(repo, key, root)
+        if not _vc_closed(os.lstat(p), vc_owner_uid(), stat.S_ISREG) or not vc_trusted(os.path.dirname(p), root or vc_cfg()["root"], entries=False): return None
+        d = json.load(open(p, encoding="utf-8"))
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError): return None
+def _vc_mkdirs(root, *parts):
+    """root/parts... as folders of mode 0755 (created by the runner, so owned by it)."""
+    cur = root; os.makedirs(cur, exist_ok=True); os.chmod(cur, 0o755)
+    for p in parts:
+        cur = os.path.join(cur, p)
+        if os.path.islink(cur): os.unlink(cur)
+        os.makedirs(cur, exist_ok=True); os.chmod(cur, 0o755)
+    return cur
+def vc_set_status(repo, key, state, root=None, **info):
+    root = root or vc_cfg()["root"]
+    try:
+        d = _vc_mkdirs(root, repo, "status")
+        _tb_write(d, key + ".json", json.dumps(dict(info, state=state, key=key, at=datetime.datetime.now().astimezone().isoformat(timespec="seconds")),
+                                               indent=1, sort_keys=True) + "\n")
+    except OSError as e: log(f"verified cache {repo} {key[:12]}: status not written ({str(e)[:120]})")
+def vc_publish(repo, key, outputs, meta, root=None):
+    """Publish one result like tb_publish: a leftover folder for the key (no `done`) goes first, then the files, then `done`."""
+    root = root or vc_cfg()["root"]
+    d = vc_dir(repo, key, root); _vc_mkdirs(root, repo)
+    if os.path.islink(d): os.unlink(d)
+    elif os.path.lexists(d): shutil.rmtree(d)
+    os.makedirs(d); os.chmod(d, 0o755)
+    for name, text in outputs.items(): _tb_write(d, name, text)
+    _tb_write(d, "inputs.json", json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    _tb_write(d, "done", f"{key}\n{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}\n")
+    return d
+def vc_prune(repo, root=None, keep=None):
+    """Keep the newest `keep` (settings verified_cache.keep, 200) key folders of the repo by the time of `done`; remove the rest,
+    and status files of keys that have no folder and no running thread once they are older than two check time-outs. Only
+    64-hex names are ever removed. Returns the removed keys."""
+    c = vc_cfg(); root = root or c["root"]; keep = keep or c["keep"]
+    base = os.path.join(root, repo)
+    if not TB_REPO_RE.fullmatch(str(repo)) or not os.path.isdir(base) or os.path.islink(base): return []
+    def when(k):
+        try: return os.path.getmtime(os.path.join(base, k, "done"))
+        except OSError:
+            try: return os.lstat(os.path.join(base, k)).st_mtime
+            except OSError: return 0
+    keys = sorted((k for k in os.listdir(base) if VC_KEY_RE.fullmatch(k)), key=lambda k: (when(k), k), reverse=True)
+    gone = []
+    for k in keys[keep:]:
+        p = os.path.join(base, k)
+        try:
+            if os.path.islink(p) or not os.path.isdir(p): os.unlink(p)
+            else: shutil.rmtree(p)
+            gone.append(k)
+        except OSError as e: log(f"verified cache {repo}: could not remove {k[:12]}: {str(e)[:120]}")
+    sdir_ = os.path.join(base, "status"); kept = set(keys[:keep])
+    try: names = os.listdir(sdir_) if os.path.isdir(sdir_) and not os.path.islink(sdir_) else []
+    except OSError: names = []
+    for n in names:
+        k = n[:-5] if n.endswith(".json") else ""
+        th = _vc["threads"].get(k)
+        if not VC_KEY_RE.fullmatch(k) or k in kept or (th and th.is_alive()): continue
+        try:
+            if time.time() - os.lstat(os.path.join(sdir_, n)).st_mtime > 2 * c["timeout_s"]: os.unlink(os.path.join(sdir_, n))
+        except OSError: pass
+    return gone
+def vc_worktree(id):
+    """In the unit's own private tmp (bark-agent, 700; bound as /tmp only into bqv-verify-<id>), like the baseline's: no agent
+    sandbox can change the tree under the run."""
+    return f"{agent_tmpdir('verify-' + id)}/wt"
+def vc_run_step(id, wt, cmd, timeout, cancel=None):
+    """One command in the verify worktree as bark-agent in the sandbox (unit bqv-verify-<id>). (rc, stdout, stderr); rc 124 on a
+    timeout. A set `cancel` (a newer head of the item) stops the unit within seconds; rc is then whatever the stop left."""
+    uid = f"verify-{id}"; tdir = agent_tmpdir(uid)
+    full = sandbox_cmd(uid, "/tmp" + wt[len(tdir):] if wt.startswith(tdir + "/") else wt, ["bash", "-c", cmd], "bqv")
+    cpus = agent_cpus(uid)
+    if cpus: full = full[:full.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + full[full.index("--"):]
+    p = subprocess.Popen(full, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    box = {}
+    reader = threading.Thread(target=lambda: box.update(zip(("o", "e"), p.communicate())), daemon=True); reader.start()
+    end = time.time() + timeout
+    while reader.is_alive():
+        reader.join(min(5, max(0.05, end - time.time())))
+        if reader.is_alive() and (time.time() >= end or (cancel is not None and cancel.is_set())):
+            stop_unit(f"bqv-{uid}"); reader.join(60)
+            if time.time() >= end: return 124, box.get("o") or "", (box.get("e") or "") + f"\n(timed out after {timeout} s)\n"
+            break
+    return p.returncode if p.returncode is not None else 1, box.get("o") or "", box.get("e") or ""
+def vc_output(inp, rc, out, err):
+    return (f"# bark-queue verified tree (queue-51): {inp['repo']} tree {inp['tree']} (commit {inp['head']})\n# command: {inp['command']}\n"
+            f"# base: BARK_BASE_REF={inp['base']} BARK_COMMIT_SCOPE_BASE={inp['base']} (fork point with origin/{inp['trunk']})\n"
+            f"# node major: {inp['node']}\n# exit code: {rc}\n"
+            f"# --- stdout ---\n{out}{'' if not out or out.endswith(chr(10)) else chr(10)}# --- stderr ---\n{err}")
+def vc_compute(id, inp, cancel=None):
+    """Make a fresh detached worktree at the key's commit, run node --version, install, build, check and read the gate summary in
+    it, and publish. Returns "published", "setup-failed", "timeout", "node-mismatch", "no-summary", "moved" (HEAD or tree changed),
+    "changed" (a tracked or untracked, not ignored, file differs after the run), "withheld" (secret-shaped output) or "superseded"
+    (a newer head of the item cancelled it). Only "published" writes a result folder."""
+    c = vc_cfg(); repo, key = inp["repo"], inp["key"]; rc_ = c["repos"][repo]
+    if vc_ready(repo, key, c["root"]): return "published"
+    rpath = agent_repo_path(repo); wt = vc_worktree(id); tdir = agent_tmpdir(f"verify-{id}")
+    private = wt.startswith(tdir + "/")
+    if private: subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", AGENT_USER, "-g", AGENT_USER, tdir], cwd="/", capture_output=True)
+    def clear():
+        git(rpath, "worktree", "remove", "--force", wt)
+        if private: subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", wt], cwd="/", capture_output=True)
+        elif os.path.lexists(wt): shutil.rmtree(wt, ignore_errors=True)
+        git(rpath, "worktree", "prune")
+    clear()
+    try:
+        git(rpath, "worktree", "add", "-q", "--detach", wt, inp["head"], check=True)
+        if git(wt, "rev-parse", "HEAD").stdout.strip() != inp["head"] or git(wt, "rev-parse", "HEAD^{tree}").stdout.strip() != inp["tree"]:
+            return "moved"
+        started = time.time(); end = started + c["timeout_s"]
+        vc_set_status(repo, key, "running", c["root"], item=id, head=inp["head"], tree=inp["tree"], base=inp["base"], node=inp["node"])
+        log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: running `{inp['command']}` once for tree {inp['tree'][:8]} "
+            f"(base {inp['base'][:8]}, node {inp['node']}, key {key[:12]})")
+        codes = {}; outputs = {}
+        steps = [("node", "node --version"), ("install", rc_["install"]), ("build", rc_["build"]), ("check", rc_["check"])]
+        if rc_["summary"]: steps.append(("summary", "cat -- " + shlex.quote(rc_["summary"])))
+        for name, cmd in steps:
+            if cancel is not None and cancel.is_set(): return "superseded"
+            rc, o, e = vc_run_step(id, wt, tb_pinned(cmd, inp["base"]), max(1, int(end - time.time())), cancel)
+            if cancel is not None and cancel.is_set(): return "superseded"
+            if rc == 124: log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: {name} timed out; nothing published"); return "timeout"
+            codes[name] = rc
+            if name == "node":
+                m = re.search(r"\bv(\d{1,3})\.\d+\.\d+", o)
+                if rc != 0 or not m or int(m.group(1)) != inp["node"]:
+                    log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: the sandbox node is not major {inp['node']} ({scrub(o.strip()[:40])}); nothing published")
+                    return "node-mismatch"
+            elif name in ("install", "build") and rc != 0:
+                log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: {name} failed rc={rc}: {scrub(' '.join((e or o).split())[-300:])}; nothing published, agents run the check themselves")
+                return "setup-failed"
+            elif name == "check": outputs["check.txt"] = vc_output(inp, rc, o, e); outputs["exit-code"] = f"{rc}\n"
+            elif name == "summary":
+                try: json.loads(o)
+                except ValueError: o = ""
+                if rc != 0 or not o.strip():
+                    log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: no readable {rc_['summary']} after the check; nothing published"); return "no-summary"
+                outputs["gate-summary.json"] = o if o.endswith("\n") else o + "\n"
+        if git(wt, "rev-parse", "HEAD").stdout.strip() != inp["head"] or git(wt, "rev-parse", "HEAD^{tree}").stdout.strip() != inp["tree"]:
+            log(f"{id}: runner check (queue-51): the worktree left {inp['head'][:8]} during the run; result discarded"); return "moved"
+        st = git(wt, "status", "--porcelain", "--untracked-files=normal")
+        changed = [x[3:] for x in st.stdout.splitlines() if x.strip()]
+        if st.returncode != 0 or changed:
+            why = f"git status rc={st.returncode}" if st.returncode != 0 else f"{len(changed)} changed or untracked file(s), first {changed[0][:80]}"
+            log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: the tree changed during the run ({scrub(why)}); nothing published"); return "changed"
+        kinds = sorted({k for t in outputs.values() for k in ss_redact(t)[1]})
+        if kinds:
+            log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: secret-shaped output ({', '.join(kinds)}; the value is not logged); not published"); return "withheld"
+        meta = {k: inp[k] for k in ("repo", "trunk", "head", "tree", "base", "node", "command", "version", "key")}
+        meta.update(item=id, exit_codes=codes, seconds=int(time.time() - started), steps={n: cmd for n, cmd in steps},
+                    env={"BARK_BASE_REF": inp["base"], "BARK_COMMIT_SCOPE_BASE": inp["base"]},
+                    finished=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+        d = vc_publish(repo, key, outputs, meta, c["root"])
+        log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: published {d} (check rc={codes['check']}, {meta['seconds']} s)")
+        return "published"
+    finally: clear()
+_vc = {"lock": threading.Lock(), "cond": threading.Condition(), "threads": {}, "by_item": {}, "tries": {}, "running": 0}
+def _vc_work(id, inp, cancel, prev):
+    if prev is not None: prev.join()   # the item's superseded run stops first: one bqv-verify-<id> unit at a time
+    c = vc_cfg(); repo, key = inp["repo"], inp["key"]; res = "superseded"
+    with _vc["cond"]:
+        while _vc["running"] >= c["max_running"] and not cancel.is_set(): _vc["cond"].wait(15)
+        if not cancel.is_set(): _vc["running"] += 1
+    if not cancel.is_set():
+        try: res = vc_compute(id, inp, cancel)
+        except Exception as e:
+            res = "error"; log(f"{id}: runner check (queue-51) at {inp['head'][:8]} failed: {type(e).__name__}: {scrub(str(e)[:200])}")
+        finally:
+            with _vc["cond"]: _vc["running"] -= 1; _vc["cond"].notify_all()
+    if res == "withheld":
+        with _vc["lock"]: _vc["tries"][key] = c["max_attempts"]   # never retried, like the baseline
+    if res != "published" or not vc_ready(repo, key, c["root"]):
+        vc_set_status(repo, key, "superseded" if res == "superseded" else "not-published", c["root"], why=res, item=id, head=inp["head"])
+        if res == "superseded": log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: stopped, a newer head of the item replaces it")
+    else: vc_set_status(repo, key, "published", c["root"], item=id, head=inp["head"], path=vc_dir(repo, key, c["root"]))
+    try: vc_prune(repo, c["root"])
+    except Exception as e: log(f"verified cache {repo}: prune failed: {str(e)[:120]}")
+def vc_start(id, inp):
+    """Start the item's runner check for `inp` unless its result exists or it is already running. A run of the same item for
+    another key (an older head) is cancelled. Returns "done", "running", "started", "gave-up" (max_attempts runs of this key in
+    this runner process) or "off". Only the runner process starts checks (not `bqueue verified`)."""
+    c = vc_cfg()
+    if DRY or not c["enabled"] or not inp or not _IS_RUNNER[0]: return "off"
+    key = inp["key"]
+    with _vc["lock"]:
+        if vc_ready(inp["repo"], key, c["root"]): return "done"
+        th = _vc["threads"].get(key)
+        if th and th.is_alive(): return "running"
+        if _vc["tries"].get(key, 0) >= c["max_attempts"]: return "gave-up"
+        _vc["tries"][key] = _vc["tries"].get(key, 0) + 1
+        old = _vc["by_item"].get(id); prev = None
+        if old and old[1].is_alive():
+            old[2].set(); prev = old[1]
+        cancel = threading.Event()
+        th = threading.Thread(target=_vc_work, args=(id, inp, cancel, prev), daemon=True, name=f"verify-{id}")
+        _vc["threads"][key] = th; _vc["by_item"][id] = (key, th, cancel)
+        vc_set_status(inp["repo"], key, "queued", c["root"], item=id, head=inp["head"], tree=inp["tree"], base=inp["base"], node=inp["node"])
+        th.start()
+    return "started"
+def vc_cancel(id):
+    """Stop the item's queued or running check (its unit stops within seconds; nothing is published). True when one was running."""
+    with _vc["lock"]: old = _vc["by_item"].get(id)
+    if old and old[1].is_alive(): old[2].set(); return True
+    return False
+def vc_wait(key, timeout):
+    th = _vc["threads"].get(key)
+    if th: th.join(timeout)
+    return not (th and th.is_alive())
+def vc_applies(it, wt):
+    """The runner check is for agent worktrees (the sandbox runs it as bark-agent) of a configured repo, while the cache is on."""
+    c = vc_cfg()
+    return bool(not DRY and c["enabled"] and in_agent_root(wt) and it.get("repo") in c["repos"])
+def vc_kick(it, wt, trunk, why):
+    """After an implement or fix round committed: start the check for the worktree's HEAD (no-op when done or running)."""
+    if not vc_applies(it, wt): return None
+    inp, no = vc_inputs(it["repo"], wt, trunk)
+    if not inp:
+        log(f"{it['id']}: runner check (queue-51) after {why}: not started ({no}); agents run the full check themselves"); return None
+    res = vc_start(it["id"], inp)
+    if res != "running": log(f"{it['id']}: runner check (queue-51) after {why} at {inp['head'][:8]}: {res} (key {inp['key'][:12]})")
+    return inp
+class vc_watch:
+    """While an implement or fix agent runs: once the worktree is clean at a new commit and HEAD has not moved for settle_s, start
+    the check for it, so the agent's own final check can read the result instead of running another one (task 3)."""
+    def __init__(self, it, wt, trunk): self.it, self.wt, self.trunk, self.stop, self.th = it, wt, trunk, threading.Event(), None
+    def __enter__(self):
+        if vc_applies(self.it, self.wt) and _IS_RUNNER[0]:
+            self.th = threading.Thread(target=self._loop, daemon=True, name=f"verify-watch-{self.it['id']}"); self.th.start()
+        return self
+    def __exit__(self, *exc):
+        self.stop.set()
+        if self.th: self.th.join(30)
+        return False
+    def _loop(self):
+        start = _vc_git(self.wt, "rev-parse", "HEAD").stdout.strip(); seen = since = None; started = None
+        while not self.stop.wait(vc_cfg()["poll_s"]):
+            try:
+                inp, _ = vc_inputs(self.it["repo"], self.wt, self.trunk)
+                if not inp or inp["head"] == start: seen = None; continue
+                if inp["key"] != seen: seen, since = inp["key"], time.time(); continue
+                if started != seen and time.time() - since >= vc_cfg()["settle_s"]:
+                    started = seen; res = vc_start(self.it["id"], inp)
+                    log(f"{self.it['id']}: runner check (queue-51) during the agent run at {inp['head'][:8]}: {res} (key {inp['key'][:12]})")
+            except Exception as e: log(f"{self.it['id']}: runner check watch: {type(e).__name__}: {str(e)[:150]}")
+def vc_note(inp, d):
+    return (f"Runner note (queue-51): the runner has already run this repo's full check once on exactly this tree, in its own sandbox: "
+            f"`{d}` (`done` exists). Inputs: tree `{inp['tree']}` (commit `{inp['head']}`), base BARK_BASE_REF=BARK_COMMIT_SCOPE_BASE="
+            f"`{inp['base']}` (the branch's fork point with origin/{inp['trunk']}), node {inp['node']}, command `{inp['command']}` in a fresh "
+            "detached worktree. For this branch's full check, read `check.txt`, `exit-code` and `gate-summary.json` in that folder instead "
+            "of running it again, and name the folder in your review; this replaces only the branch-side full check. It holds only while "
+            f"`git status --porcelain` in the worktree prints nothing and `git rev-parse HEAD^{{tree}}` prints `{inp['tree']}`: otherwise, or "
+            "when the folder cannot be read, run the full check yourself. Targeted tests are still yours to run, and the trunk side of point 4 "
+            "is unchanged.")
+def vc_review_note(it, wt, trunk, rsha):
+    """The runner line for the review prompt of the round at head rsha: the result folder when the runner's check for exactly this
+    clean tree is published (it waits for a check that is queued or running), else "" (the reviewers run the check themselves)."""
+    if not vc_applies(it, wt): return ""
+    id = it["id"]; c = vc_cfg()
+    inp, why = vc_inputs(it["repo"], wt, trunk)
+    if not inp or inp["head"] != rsha:
+        log(f"{id}: runner check (queue-51) for the review of {str(rsha)[:14]}: none ({why or 'HEAD moved'}); reviewers run the full check themselves")
+        return ""
+    if vc_start(id, inp) in ("started", "running"):
+        sset(id, "phase", f"runner check (queue-51) of {rsha[:8]}: waiting for the one full check the reviewers will read")
+        try: vc_wait(inp["key"], c["timeout_s"] + 900)
+        finally: sdel(id, "phase")
+    again, _ = vc_inputs(it["repo"], wt, trunk)
+    if not vc_ready(it["repo"], inp["key"], c["root"]) or not again or again["key"] != inp["key"]:
+        s = vc_status(it["repo"], inp["key"], c["root"]) or {}
+        log(f"{id}: runner check (queue-51) at {rsha[:8]}: no published result ({s.get('why') or s.get('state') or 'none'}); reviewers run the full check themselves")
+        return ""
+    log(f"{id}: runner check (queue-51) at {rsha[:8]}: reviewers read {vc_dir(it['repo'], inp['key'], c['root'])}")
+    return vc_note(inp, vc_dir(it["repo"], inp["key"], c["root"]))
+def vc_agent_note(it, wt):
+    """The runner line for the implement and fix prompts: how to read the runner's check for the final full check (task 3)."""
+    if not vc_applies(it, wt): return ""
+    c = vc_cfg()
+    q = f"python3 {HOME}/bqueue.py verified {it['id']} --wt {wt}"
+    return (f"Runner note (queue-51): the runner runs this repo's full check (`{vc_command(c['repos'][it['repo']])}`) once per committed tree "
+            f"in its own sandbox, starting when your worktree is clean and HEAD has not moved for {c['settle_s']} s. For your final full "
+            f"check, commit everything first, then run `{q} --wait 540` (Bash timeout 600000; run it again while it prints `running`). "
+            "`done <folder>`: that folder's `check.txt`, `exit-code` and `gate-summary.json` are the full check of your HEAD; read them "
+            "instead of running the check again, fix what is red and commit (a new commit gets a new check). `none: ...`: run the full "
+            "check yourself. Targeted tests stay yours to run at any time.")
 
 def adopt_own_pr(it, prs):
     """If an open PR's head is this item's own queue branch (queue/<id>-...), e.g. a manual session did the item,

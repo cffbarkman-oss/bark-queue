@@ -1,0 +1,349 @@
+"""queue-51-verified-tree-cache (T3 t321): one runner-owned full check per (repo, tree, base, node, command, version).
+Run: python3 -I tests/test_verified_cache.py
+
+A scratch BQ_HOME, a local origin and clone, and a fake sandbox step (vc_run_step) stand in for BLOOM and the bqv unit. Probes:
+ (1) the key changes with repo, tree, base, node, command and version, and refuses malformed inputs;
+ (2) inputs: a clean tree gives the fork point as base; a dirty or untracked file gives no inputs (no reuse);
+ (3) end to end: one run per key, steps pinned to the fork point, files then `done`, modes 0755/0644, status published;
+ (4) no reuse across tree, node, command or version; the same key is never run twice;
+ (5) publish guard: tracked or untracked change, HEAD moved, secret output, node mismatch, failed setup, timeout, no summary;
+ (6) trust: a group-writable file, a symlink, a foreign owner or a missing `done` is never a result;
+ (7) a newer head of the item cancels the older run; the review note waits for a running check and names the folder;
+ (8) the watch starts the check once a commit settles during an agent run; `bqueue verified` reports done/running/none;
+ (9) disabled: no note, no thread, no prompt line (the old flow); prune keeps the newest 200; vc_run_step's unit, cancel, timeout."""
+import os, sys, tempfile, importlib.util, json, shutil, stat, subprocess, threading, time, io, contextlib
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+home = tempfile.mkdtemp(prefix="bqverified-")
+for d in ("state", "prompts", "logs"): os.makedirs(os.path.join(home, d))
+open(os.path.join(home, "prompts", "p.md"), "w").write("# vc-a\ndo the thing\n")
+shutil.copytree(os.path.join(ROOT, "templates"), os.path.join(home, "templates"))
+shutil.copy(os.path.join(ROOT, "models.json"), home)
+VROOT = os.path.join(home, "verified")
+json.dump({"claude_slots": 5, "verified_cache": {"root": VROOT, "settle_s": 1, "poll_s": 1,
+                                                 "repos": {"vr": {"install": "npm ci", "build": "npm run build", "check": "npm run check",
+                                                                  "summary": "dist/gate-summary.json"}}}},
+          open(os.path.join(home, "settings.json"), "w"))
+json.dump({"vr": {"path": "/nonexistent", "slug": "o/vr", "trunk": "main", "check": "npm run check"}}, open(os.path.join(home, "repos.json"), "w"))
+os.environ.update(BQ_HOME=home, BQ_DRY="1", BQ_QUEUE_MD=os.path.join(home, "QUEUE.md"), BQ_STUB_SECONDS="0")
+for k in ("BQ_DRY_LEAK", "BQ_POLL", "BQ_FIXTURE_PRS"): os.environ.pop(k, None)
+spec = importlib.util.spec_from_file_location("bq", os.path.join(ROOT, "bqueue.py"))
+bq = importlib.util.module_from_spec(spec); spec.loader.exec_module(bq)
+bq.reload_settings()
+AG = sys.modules["bqlib.agents"]; CLI = sys.modules["bqlib.cli"]
+fails = []
+def check(name, cond):
+    if not cond: fails.append(name)
+LOG = []
+bq.log = lambda m: LOG.append(m)
+bq.DRY = False; bq._IS_RUNNER[0] = True
+AG.in_agent_root = lambda p: True   # only the cache's own test (vc_applies); git and sh keep the real rule
+
+# ---- a local origin, the agent clone (the item worktree) and a private verify worktree path ----
+T = tempfile.mkdtemp(prefix="bqvc-git-")
+ORG, WT, VWT = os.path.join(T, "origin"), os.path.join(T, "agent"), os.path.join(T, "vwt", "wt")
+def g(d, *a): return subprocess.run(["git", "-C", d] + list(a), capture_output=True, text=True, check=True).stdout.strip()
+os.makedirs(ORG); g(ORG, "init", "-q", "-b", "main"); g(ORG, "config", "user.email", "q@x"); g(ORG, "config", "user.name", "q")
+open(os.path.join(ORG, ".gitignore"), "w").write("dist/\nnode_modules/\n"); open(os.path.join(ORG, "f"), "w").write("one\n")
+g(ORG, "add", "."); g(ORG, "commit", "-q", "-m", "one")
+subprocess.run(["git", "clone", "-q", ORG, WT], check=True, capture_output=True)
+g(WT, "config", "user.email", "q@x"); g(WT, "config", "user.name", "q"); g(WT, "checkout", "-q", "-b", "queue/vc-a")
+FORK = g(WT, "rev-parse", "HEAD")
+open(os.path.join(ORG, "f"), "w").write("main moved\n"); g(ORG, "commit", "-q", "-am", "main two"); g(WT, "fetch", "-q", "origin")
+def commit(text, msg="c"):
+    open(os.path.join(WT, "g"), "w").write(text); g(WT, "add", "g"); g(WT, "commit", "-q", "-m", msg); return g(WT, "rev-parse", "HEAD")
+H1 = commit("a\n")
+bq.agent_repo_path = lambda repo: WT
+AG.vc_worktree = lambda id: VWT
+NODE = [22]
+AG.vc_node_major = lambda cfg=None: NODE[0]
+it = {"id": "vc-a", "repo": "vr", "base": "@trunk", "areas": "x/", "kind": "code", "prompt_file": "p.md", "model": "opus", "depends": "-",
+      "commit_subject": "queue(vc-a): <summary>", "title": "t", "adopt": "-"}
+
+# ---- the fake sandbox step: records what ran where, with which base ----
+STEPS = []; MODE = {"check_rc": 0, "secret": False, "node": "v22.4.1", "setup": 0, "summary": True, "hold": None, "tamper": None, "timeout": None}
+ENVQ = {k: v for k, v in os.environ.items() if k not in ("BARK_BASE_REF", "BARK_COMMIT_SCOPE_BASE")}
+def fake_step(id, wt, cmd, timeout, cancel=None):
+    pre, raw = cmd.split("; ", 1)
+    bases = subprocess.run(["bash", "-c", pre + '; printf "%s %s" "$BARK_BASE_REF" "$BARK_COMMIT_SCOPE_BASE"'], env=ENVQ, capture_output=True, text=True).stdout.split()
+    STEPS.append((id, raw, g(wt, "rev-parse", "HEAD"), tuple(bases)))
+    hold = MODE["hold"]
+    if hold and raw == "npm run check":
+        while not hold.is_set() and not (cancel and cancel.is_set()): time.sleep(0.02)
+        if cancel and cancel.is_set(): return 143, "", "stopped\n"
+    if MODE["timeout"] == raw: return 124, "", "(timed out)\n"
+    if raw == "node --version": return 0, MODE["node"] + "\n", ""
+    if raw in ("npm ci", "npm run build"): return MODE["setup"], "fine\n", ""
+    if raw == "npm run check":
+        if MODE["tamper"] == "tracked": open(os.path.join(wt, "f"), "w").write("edited\n")
+        if MODE["tamper"] == "untracked": open(os.path.join(wt, "planted.txt"), "w").write("x\n")
+        if MODE["tamper"] == "moved": g(wt, "-c", "user.email=q@x", "-c", "user.name=q", "commit", "-q", "--allow-empty", "-m", "moved")
+        out = "ok   lockfile integrity (5ms)\n" + ("API_KEY=" + "Zq9" * 8 + "x!\n" if MODE["secret"] else "")
+        return MODE["check_rc"], out, ("failed: commit scope\n" if MODE["check_rc"] else "")
+    if raw.startswith("cat -- "): return (0, '{"schemaVersion": 1, "status": "passed"}\n', "") if MODE["summary"] else (1, "", "no such file\n")
+    return 99, "", "unexpected step " + raw
+REAL_STEP = AG.vc_run_step
+AG.vc_run_step = fake_step
+def run_once(inp, id="vc-a"):
+    r = bq.vc_start(id, inp)
+    th = AG._vc["threads"].get(inp["key"])
+    if th: th.join(30)
+    return r
+def inputs(wt=WT): return bq.vc_inputs("vr", wt, "main")[0]
+
+# (1) the key
+C = bq.vc_command(bq.vc_cfg()["repos"]["vr"]); A, B = "a" * 40, "b" * 40
+k0 = bq.vc_key("vr", A, B, 22, C, "1")
+check("key is a sha256 and stable", bq.VC_KEY_RE.fullmatch(k0) and k0 == bq.vc_key("vr", A, B, 22, C, "1"))
+for what, k in (("repo", bq.vc_key("vs", A, B, 22, C, "1")), ("tree", bq.vc_key("vr", "c" * 40, B, 22, C, "1")),
+                ("base", bq.vc_key("vr", A, "c" * 40, 22, C, "1")), ("node", bq.vc_key("vr", A, B, 24, C, "1")),
+                ("command", bq.vc_key("vr", A, B, 22, C + " --x", "1")), ("version", bq.vc_key("vr", A, B, 22, C, "2"))):
+    check(f"key changes with the {what}", k != k0)
+for bad in (("v r", A, B, 22, C, "1"), ("vr", "abc", B, 22, C, "1"), ("vr", A, "origin/main", 22, C, "1"), ("vr", A, B, "x", C, "1"), ("vr", A, B, 22, " ", "1")):
+    try: bq.vc_key(*bad); ok = False
+    except ValueError: ok = True
+    check(f"key refuses malformed inputs {bad[:4]}", ok)
+check("command is install && build && check", C == "npm ci && npm run build && npm run check")
+
+# (2) inputs
+i1 = inputs()
+check("inputs: HEAD, tree and the fork point (not origin/main's tip)", i1 and i1["head"] == H1 and i1["tree"] == g(WT, "rev-parse", "HEAD^{tree}")
+      and i1["base"] == FORK and i1["base"] != g(WT, "rev-parse", "origin/main"))
+check("inputs: the key is vc_key of those inputs", i1["key"] == bq.vc_key("vr", i1["tree"], FORK, 22, C, "1"))
+os.makedirs(os.path.join(WT, "dist"), exist_ok=True); open(os.path.join(WT, "dist", "x.js"), "w").write("built\n")
+check("inputs: ignored build output does not make the tree dirty", inputs() and inputs()["key"] == i1["key"])
+open(os.path.join(WT, "g"), "w").write("edited\n")
+r = bq.vc_inputs("vr", WT, "main")
+check("inputs: a tracked edit gives no inputs (no reuse)", r[0] is None and "uncommitted" in r[1])
+g(WT, "checkout", "-q", "--", "g"); open(os.path.join(WT, "new.txt"), "w").write("u\n")
+check("inputs: an untracked file gives no inputs (no reuse)", bq.vc_inputs("vr", WT, "main")[0] is None)
+os.remove(os.path.join(WT, "new.txt"))
+check("inputs: an unknown repo or bad trunk gives none", bq.vc_inputs("zz", WT, "main")[0] is None and bq.vc_inputs("vr", WT, "../x")[0] is None)
+
+# (3) end to end
+order = []; _w = AG._tb_write
+def rec_write(d, name, text):
+    if os.path.basename(os.path.dirname(d)) != "status" and os.path.basename(d) != "status":
+        order.append((name, os.path.exists(os.path.join(d, "done"))))
+    _w(d, name, text)
+AG._tb_write = rec_write
+r = run_once(i1); AG._tb_write = _w
+D1 = bq.vc_dir("vr", i1["key"])
+check("first start runs the check", r == "started" and bq.vc_ready("vr", i1["key"]))
+check("steps: node, install, build, check, summary", [s[1] for s in STEPS] == ["node --version", "npm ci", "npm run build", "npm run check", "cat -- dist/gate-summary.json"])
+check("every step ran at the key's commit", all(s[2] == H1 for s in STEPS))
+check("every step pinned both bases to the fork point", all(s[3] == (FORK, FORK) for s in STEPS))
+check("unit id is verify-<id>", all(s[0] == "vc-a" for s in STEPS))
+check("files are written first and done last", [n for n, _ in order][-1] == "done" and not any(had for n, had in order)
+      and sorted(n for n, _ in order[:-1]) == ["check.txt", "exit-code", "gate-summary.json", "inputs.json"])
+check("published folder is 0755 and its files 0644", stat.S_IMODE(os.stat(D1).st_mode) == 0o755
+      and all(stat.S_IMODE(os.stat(os.path.join(D1, f)).st_mode) == 0o644 for f in os.listdir(D1))
+      and stat.S_IMODE(os.stat(VROOT).st_mode) == 0o755 and stat.S_IMODE(os.stat(os.path.join(VROOT, "vr")).st_mode) == 0o755)
+meta = json.load(open(os.path.join(D1, "inputs.json")))
+check("inputs.json records tree, base, node, command, key", meta["tree"] == i1["tree"] and meta["base"] == FORK and meta["node"] == 22
+      and meta["command"] == C and meta["key"] == i1["key"] and meta["env"] == {"BARK_BASE_REF": FORK, "BARK_COMMIT_SCOPE_BASE": FORK})
+check("check.txt keeps the output and exit code", "ok   lockfile integrity" in open(os.path.join(D1, "check.txt")).read()
+      and open(os.path.join(D1, "exit-code")).read() == "0\n" and json.load(open(os.path.join(D1, "gate-summary.json")))["status"] == "passed")
+check("status file says published", (bq.vc_status("vr", i1["key"]) or {}).get("state") == "published")
+check("the verify worktree is removed afterwards", not os.path.exists(VWT))
+
+# (4) no reuse across inputs; never twice for one key
+STEPS.clear()
+check("same key again: done, nothing runs", bq.vc_start("vc-a", i1) == "done" and STEPS == [])
+H2 = commit("b\n"); i2 = inputs()
+check("a new tree is a new key with no result", i2["key"] != i1["key"] and not bq.vc_ready("vr", i2["key"]))
+NODE[0] = 24; i3 = inputs(); NODE[0] = 22
+check("another node major is a new key with no result", i3["key"] not in (i1["key"], i2["key"]) and not bq.vc_ready("vr", i3["key"]))
+bq.SETTINGS["verified_cache"]["repos"]["vr"]["check"] = "npm run check -- --x"; i4 = inputs()
+bq.SETTINGS["verified_cache"]["repos"]["vr"]["check"] = "npm run check"
+check("another command is a new key with no result", i4["key"] != i2["key"] and not bq.vc_ready("vr", i4["key"]))
+bq.SETTINGS["verified_cache"]["version"] = 2; i5 = inputs(); del bq.SETTINGS["verified_cache"]["version"]
+check("a version bump is a new key with no result", i5["key"] != i2["key"] and not bq.vc_ready("vr", i5["key"]))
+check("the old tree's result stays only under its own key", bq.vc_ready("vr", i1["key"]))
+MODE["check_rc"] = 1; STEPS.clear(); run_once(i2); MODE["check_rc"] = 0
+D2 = bq.vc_dir("vr", i2["key"])
+check("a red check is published as red (same verdict)", bq.vc_ready("vr", i2["key"]) and open(os.path.join(D2, "exit-code")).read() == "1\n"
+      and "failed: commit scope" in open(os.path.join(D2, "check.txt")).read())
+
+# (5) publish guard
+def guard(name, why, **mode):
+    MODE.update(mode); txt = commit(f"{name}\n", name); inp = inputs(); STEPS.clear(); LOG.clear()
+    run_once(inp)
+    for k in mode: MODE[k] = {"check_rc": 0, "secret": False, "node": "v22.4.1", "setup": 0, "summary": True, "tamper": None, "timeout": None}[k]
+    st = bq.vc_status("vr", inp["key"]) or {}
+    check(f"guard {name}: nothing published", not os.path.exists(bq.vc_dir("vr", inp["key"])) and not bq.vc_ready("vr", inp["key"]))
+    check(f"guard {name}: status not-published ({why})", st.get("state") == "not-published" and st.get("why") == why)
+    return inp
+guard("tracked", "changed", tamper="tracked")
+guard("untracked", "changed", tamper="untracked")
+guard("moved", "moved", tamper="moved")
+iw = guard("secret", "withheld", secret=True)
+STEPS.clear()
+check("guard secret: a withheld key is not run again", bq.vc_start("vc-a", iw) == "gave-up" and STEPS == [])
+guard("node", "node-mismatch", node="v20.1.0")
+guard("setup", "setup-failed", setup=1)
+guard("timeout", "timeout", timeout="npm run check")
+guard("summary", "no-summary", summary=False)
+ia = inputs(); STEPS.clear(); MODE["summary"] = False
+check("a failed key is retried once, then given up", run_once(ia) == "started" and bq.vc_start("vc-a", ia) == "gave-up" and not bq.vc_ready("vr", ia["key"]))
+MODE["summary"] = True
+
+# (6) trust
+os.chmod(os.path.join(D1, "check.txt"), 0o664)
+check("trust: a group-writable file is not a result", not bq.vc_ready("vr", i1["key"]))
+os.chmod(os.path.join(D1, "check.txt"), 0o644); check("trust: restored file is a result again", bq.vc_ready("vr", i1["key"]))
+os.chmod(D1, 0o775); check("trust: a group-writable folder is not a result", not bq.vc_ready("vr", i1["key"])); os.chmod(D1, 0o755)
+os.chmod(os.path.join(VROOT, "vr"), 0o777); check("trust: a writable repo folder is not a result", not bq.vc_ready("vr", i1["key"]))
+os.chmod(os.path.join(VROOT, "vr"), 0o755)
+os.symlink("/etc/hostname", os.path.join(D1, "extra"))
+check("trust: a symlink inside is not a result", not bq.vc_ready("vr", i1["key"])); os.remove(os.path.join(D1, "extra"))
+FAKEK = "e" * 64; os.symlink(D1, os.path.join(VROOT, "vr", FAKEK))
+check("trust: a symlinked key folder is not a result", not bq.vc_ready("vr", FAKEK)); os.remove(os.path.join(VROOT, "vr", FAKEK))
+_own = AG.vc_owner_uid; AG.vc_owner_uid = lambda: os.getuid() + 1
+check("trust: files of another owner are not a result", not bq.vc_ready("vr", i1["key"]) and bq.vc_status("vr", i1["key"]) is None)
+AG.vc_owner_uid = _own
+os.rename(os.path.join(D1, "done"), os.path.join(D1, "done.x"))
+check("trust: no done, no result", not bq.vc_ready("vr", i1["key"])); os.rename(os.path.join(D1, "done.x"), os.path.join(D1, "done"))
+for bad in (("vr", "../" + "a" * 61), ("v/r", "a" * 64), ("vr", "A" * 64)):
+    try: bq.vc_dir(*bad); ok = False
+    except ValueError: ok = True
+    check(f"vc_dir refuses {bad!r}", ok)
+
+# (7) a newer head cancels the older run; the review note waits and names the folder
+MODE["hold"] = threading.Event(); HA = commit("slow\n"); ia = inputs(); STEPS.clear()
+check("slow run starts", bq.vc_start("vc-a", ia) == "started")
+for _ in range(500):
+    if any(s[1] == "npm run check" for s in STEPS): break
+    time.sleep(0.01)
+tha = AG._vc["threads"][ia["key"]]
+HB = commit("newer\n"); ib = inputs(); MODE["hold"] = None
+check("newer head starts its own run", bq.vc_start("vc-a", ib) == "started")
+tha.join(30); AG._vc["threads"][ib["key"]].join(30)
+check("the older run is cancelled, nothing published", (bq.vc_status("vr", ia["key"]) or {}).get("state") == "superseded" and not bq.vc_ready("vr", ia["key"]))
+check("the newer run is published", bq.vc_ready("vr", ib["key"]))
+MODE["hold"] = threading.Event(); HC = commit("review\n"); ic = inputs()
+threading.Timer(0.5, MODE["hold"].set).start()
+note = bq.vc_review_note(it, WT, "main", HC); MODE["hold"] = None
+DC = bq.vc_dir("vr", ic["key"])
+check("review note waits for the running check and names its folder", bq.vc_ready("vr", ic["key"]) and f"`{DC}`" in note
+      and ic["tree"] in note and FORK in note and "Runner note (queue-51)" in note)
+check("review note keeps targeted tests and the fail-closed rule", "Targeted tests are still yours" in note and "run the full check yourself" in note)
+check("review note: no phase file left behind", bq.sget("vc-a", "phase") is None)
+MODE["hold"] = threading.Event(); commit("ended\n"); ie = inputs(); STEPS.clear(); bq.vc_start("vc-a", ie)
+for _ in range(500):
+    if any(s[1] == "npm run check" for s in STEPS): break
+    time.sleep(0.01)
+check("an item that ends cancels its running check", bq.vc_cancel("vc-a"))
+AG._vc["threads"][ie["key"]].join(30); MODE["hold"] = None
+check("the cancelled check publishes nothing", not bq.vc_ready("vr", ie["key"]) and (bq.vc_status("vr", ie["key"]) or {}).get("state") == "superseded"
+      and bq.vc_cancel("vc-a") is False)
+g(WT, "reset", "-q", "--hard", HC)
+check("review note for another head is empty", bq.vc_review_note(it, WT, "main", "f" * 40) == "")
+open(os.path.join(WT, "g"), "w").write("dirty\n")
+check("review note for a dirty tree is empty", bq.vc_review_note(it, WT, "main", HC) == "")
+g(WT, "checkout", "-q", "--", "g")
+
+# (8) the watch during an agent run, and `bqueue verified`
+STEPS.clear()
+with bq.vc_watch(it, WT, "main") as w:
+    check("watch thread runs during the agent run", w.th is not None and w.th.is_alive())
+    open(os.path.join(WT, "g"), "w").write("watch\n"); time.sleep(2.5)
+    check("watch: a dirty tree starts nothing", STEPS == [])
+    g(WT, "add", "g"); g(WT, "commit", "-q", "-m", "watch"); HW = g(WT, "rev-parse", "HEAD")
+    for _ in range(100):
+        iw2 = inputs()
+        if bq.vc_ready("vr", iw2["key"]): break
+        time.sleep(0.1)
+check("watch: the settled commit got its check", bq.vc_ready("vr", inputs()["key"]) and STEPS and all(s[2] == HW for s in STEPS))
+check("watch: the thread stops with the agent run", not w.th.is_alive())
+open(os.path.join(home, "queue.tsv"), "w").write("\t".join(bq.COLS) + "\n" + "\t".join(it.get(c, "-") for c in bq.COLS) + "\n")
+code, line = CLI.verified_lookup("vc-a", WT)
+check("verified: done with the folder", code == 0 and line.startswith(f"done {bq.vc_dir('vr', inputs()['key'])} check exit code 0"))
+commit("unchecked\n"); code, line = CLI.verified_lookup("vc-a", WT)
+check("verified: a new head without a check is none", code == 1 and "has no check for this tree yet" in line)
+iu = inputs(); bq.vc_set_status("vr", iu["key"], "running", item="vc-a", head=iu["head"])
+code, line = CLI.verified_lookup("vc-a", WT)
+check("verified: a running check is code 3", code == 3 and line.startswith("running "))
+bq.vc_set_status("vr", iu["key"], "not-published", why="changed")
+code, line = CLI.verified_lookup("vc-a", WT)
+check("verified: not published is none with the reason", code == 1 and "(changed)" in line)
+open(os.path.join(WT, "g"), "w").write("dirty\n"); code, line = CLI.verified_lookup("vc-a", WT)
+check("verified: a dirty tree is none", code == 1 and "uncommitted" in line); g(WT, "checkout", "-q", "--", "g")
+check("verified: an unknown item is none", CLI.verified_lookup("nope", WT)[0] == 1)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    try: CLI.cmd_verified(type("A", (), {"id": "vc-a", "wt": WT, "wait": 0})()); rc = None
+    except SystemExit as e: rc = e.code
+check("cmd_verified prints one line and exits with the code", rc == 1 and buf.getvalue().startswith("none: "))
+
+# (9) disabled = the old flow
+pr = bq.build_prompts(it, "main", WT, "queue/vc-a", {"key": "opus"})
+check("prompts: implement and fix carry the runner line", all("Runner note (queue-51)" in pr[i] and "bqueue.py verified vc-a" in pr[i] for i in (1, 3)))
+check("prompts: the review template itself is unchanged", "Runner note (queue-51)" not in pr[2])
+bq.SETTINGS["verified_cache"]["enabled"] = False
+pr = bq.build_prompts(it, "main", WT, "queue/vc-a", {"key": "opus"}); STEPS.clear()
+check("disabled: no prompt line", not any("queue-51" in x for x in pr))
+check("disabled: no review note, no kick, no start", bq.vc_review_note(it, WT, "main", g(WT, "rev-parse", "HEAD")) == ""
+      and bq.vc_kick(it, WT, "main", "implement") is None and bq.vc_start("vc-a", i2) == "off" and STEPS == [])
+with bq.vc_watch(it, WT, "main") as w: check("disabled: no watch thread", w.th is None)
+check("disabled: verified says none", CLI.verified_lookup("vc-a", WT)[0] == 1 and "enabled is false" in CLI.verified_lookup("vc-a", WT)[1])
+bq.SETTINGS["verified_cache"]["enabled"] = True
+AG.in_agent_root = lambda p: False
+check("a worktree outside the agent root keeps the old flow", not bq.vc_applies(it, WT) and bq.vc_review_note(it, WT, "main", g(WT, "rev-parse", "HEAD")) == "")
+AG.in_agent_root = lambda p: True
+bq.DRY = True; check("dry runs keep the old flow", not bq.vc_applies(it, WT) and bq.vc_start("vc-a", i2) == "off"); bq.DRY = False
+
+# prune: the newest 200 key folders stay
+PR = os.path.join(home, "prune-root"); os.makedirs(os.path.join(PR, "vr", "status"))
+keys = [f"{i:064x}" for i in range(203)]
+for i, k in enumerate(keys):
+    os.makedirs(os.path.join(PR, "vr", k)); open(os.path.join(PR, "vr", k, "done"), "w").write(k)
+    os.utime(os.path.join(PR, "vr", k, "done"), (1_000_000 + i, 1_000_000 + i))
+os.makedirs(os.path.join(PR, "vr", "not-a-key"))
+for k in (keys[0], keys[-1]):
+    open(os.path.join(PR, "vr", "status", k + ".json"), "w").write("{}"); os.utime(os.path.join(PR, "vr", "status", k + ".json"), (1, 1))
+gone = bq.vc_prune("vr", PR)
+left = sorted(k for k in os.listdir(os.path.join(PR, "vr")) if bq.VC_KEY_RE.fullmatch(k))
+check("prune keeps the newest 200 keys", left == sorted(keys[3:]) and sorted(gone) == sorted(keys[:3]))
+check("prune leaves other names alone", os.path.isdir(os.path.join(PR, "vr", "not-a-key")))
+check("prune drops old status files of removed keys only", sorted(os.listdir(os.path.join(PR, "vr", "status"))) == [keys[-1] + ".json"])
+check("keep defaults to 200", bq.vc_cfg()["keep"] == 200 and bq.vc_cfg()["enabled"] is True)
+
+# vc_run_step: unit bqv-verify-<id>, /tmp/wt inside the sandbox, affinity, cancel and timeout stop the unit
+seen = {}; stopped = []; rel = threading.Event()
+def fake_sandbox(id, wt, cmd, prefix="bqa", etherscan=False): seen.update(id=id, wt=wt, prefix=prefix); return ["systemd-run", "--", *cmd]
+class FakePopen:
+    def __init__(self, cmd, **kw): seen["cmd"] = cmd; self.returncode = None
+    def communicate(self, timeout=None):
+        if seen.get("block"): rel.wait(20)
+        self.returncode = 0 if not seen.get("block") else -15; return "out\n", ""
+saved = (AG.sandbox_cmd, AG.agent_cpus, AG.subprocess.Popen, AG.stop_unit, AG.vc_run_step)
+AG.sandbox_cmd, AG.agent_cpus, AG.subprocess.Popen = fake_sandbox, (lambda id: "3,4"), FakePopen
+AG.stop_unit = lambda u: (stopped.append(u), rel.set())
+try:
+    tdir = bq.agent_tmpdir("verify-vc-a"); step = REAL_STEP
+    r = step("vc-a", tdir + "/wt", "true", 10)
+    check("run step: unit bqv-verify-<id>, /tmp/wt, affinity before --", r == (0, "out\n", "") and seen["id"] == "verify-vc-a" and seen["prefix"] == "bqv"
+          and seen["wt"] == "/tmp/wt" and seen["cmd"][:4] == ["systemd-run", "-p", "CPUAffinity=3 4", "--"])
+    seen["block"] = True; ev = threading.Event(); threading.Timer(0.3, ev.set).start(); t0 = time.time()
+    r = step("vc-a", tdir + "/wt", "true", 30, ev)
+    check("run step: cancel stops the unit within seconds", stopped == ["bqv-verify-vc-a"] and time.time() - t0 < 10 and r[0] != 0)
+    stopped.clear(); rel.clear(); t0 = time.time()
+    r = step("vc-a", tdir + "/wt", "true", 1)
+    check("run step: a timeout stops the unit and returns 124", r[0] == 124 and stopped == ["bqv-verify-vc-a"] and time.time() - t0 < 10)
+finally:
+    AG.sandbox_cmd, AG.agent_cpus, AG.subprocess.Popen, AG.stop_unit, AG.vc_run_step = saved
+
+# _run_item wiring (source): the watch around implement and fix, a kick after each, the review note once per round
+src = open(os.path.join(ROOT, "bqlib", "agents.py"), encoding="utf-8").read()
+body = src.split("def _run_item(it):", 1)[1].split("\ndef ", 1)[0]
+check("run_item: implement runs inside vc_watch", 'with vc_watch(it, wt, base):   # queue-51: the runner\'s check starts once the agent\'s commit settles\n            ok, text = run_agent(id, "implement"' in body)
+check("run_item: fix runs inside vc_watch", 'with vc_watch(it, wt, base):\n            ok, ftext = run_agent(id, "fix"' in body)
+check("run_item: a kick after implement and after each fix", 'vc_kick(it, wt, base, "implement")' in body and 'vc_kick(it, wt, base, f"fix round {rnd+1}")' in body)
+check("run_item: an ended item cancels its check", "vc_cancel(id)" in src.split("def run_item(it):", 1)[1].split("\ndef ", 1)[0])
+check("run_item: reviewers get the note of their round", "vnote = vc_review_note(it, wt, base, rsha)" in body and 'rev_t + ("\\n\\n" + vnote if vnote else "")' in body)
+check("the review and implement templates are not edited", "queue-51" not in open(os.path.join(ROOT, "templates", "review.md")).read()
+      and "queue-51" not in open(os.path.join(ROOT, "templates", "implement.md")).read())
+check("settings.json turns the cache on with version 1", json.load(open(os.path.join(ROOT, "settings.json")))["verified_cache"]["enabled"] is True)
+
+shutil.rmtree(T, ignore_errors=True); shutil.rmtree(home, ignore_errors=True)
+print("FAIL: " + ", ".join(fails) if fails else "all probes passed"); sys.exit(1 if fails else 0)
