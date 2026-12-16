@@ -18,10 +18,27 @@ The rules apply to PRs of the repos in `settings.ci_policy_repos` (default `["BL
   finished push run on BLOOM main of CI, Bark workflow verification or Bloom static quality is not green. A cancelled
   run that has a newer run is ignored.
 - queue-51 (Charlie t253u, 16 Dec 2026, T3 decision under delegation): after BLOOM #283 a merge that adds tests leaves the
-  five aggregate registers stale until a `ci(docs-registers-refresh)` PR lands. When CI is main's only red workflow and
-  `hooks/registers-stale.sh` verified for that exact sha that only the index and counts gates failed and that rendering the
-  aggregates makes both pass in main mode, main-watch writes `REGISTERS-STALE` (STATUS.md shows it) instead of `MAIN-RED`.
-  No verdict yet, any other failure, or staleness older than 6 hours is `MAIN-RED` as before. See docs/howto.d/queue-51-registers-stale.md.
+  five aggregate registers stale until a `ci(docs-registers-refresh)` PR lands. main-watch writes `REGISTERS-STALE`
+  (STATUS.md shows it) instead of `MAIN-RED` only when CI is main's only red workflow and `hooks/registers-stale.sh` verified
+  both of these for that exact sha:
+  - **CI run** (`hooks/regstale.py`, queue-51b/51c): only `gates (22)`/`(24)` (and `CI result`) failed. In each gates job,
+    `Run npm run check` is the only failed step and every other non-`Post` step passed. check-all's final `failed:` line
+    names only `index` (required), `counts`, `map`, `selftest` and `unit tests`, and each of these fails only in its
+    aggregate staleness form. For `index`, `counts` and `map` that means only aggregate-register problems. For `selftest`
+    it means the real tree fails only index/map/counts, every mutation is caught and the summary is `1 check(s)`. For
+    `unit tests` it means npm's pretest `index.mjs --check` stopped the tests with only aggregate problems. The log may
+    hold no other lines except the runner's step echo, npm's `> … check` lines and the runner's final
+    `##[error]Process completed with exit code N.`
+  - **Local proof** (the authority): the commit is on origin/main. In a private checkout the refresh changes only the five
+    aggregates. Then these pass: `index.mjs --check --mode=main`, `counts.mjs --check --mode=main`, `map-check.mjs`,
+    `npm run build`, `node scripts/selftest.mjs` and `npm test`. Every step must fit in `REGSTALE_BUDGET_S` (1740 s); a
+    time-out is a cached `not`. All BLOOM code (`npm ci`, the node scripts, build, tests) runs under `env -i` with only
+    PATH, LANG, TZ, `CI=1` and a throwaway HOME, so the queue's gh config and tokens are not in its environment. This is
+    not a sandbox: BLOOM code still runs as the queue user. `npm test` runs on the host's single Node version (CI's gates
+    use 22 and 24).
+
+  No verdict yet, any other failure, or staleness older than 6 hours is `MAIN-RED` as before. See
+  docs/howto.d/queue-51-registers-stale.md and docs/howto.d/queue-51b-registers-stale-selftest.md.
 - While `MAIN-RED` exists the runner gives no BLOOM PR `ready-to-merge`. The label is `in-progress` and the item note is
   "main is red". The runner also asks for no full CI (no `full-ci` label, no trunk-mode request, no `ci-full-needed`),
   and `runner.log` gets one line per hour.

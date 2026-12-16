@@ -11,9 +11,14 @@ CI run each. On main the index and counts gates still require the five aggregate
 when the only red workflow on main is CI, it asks `hooks/registers-stale.sh <run> <sha>`:
 
 1. `hooks/regstale.py`: the failed jobs are only `gates (22)` / `gates (24)` (and `CI result`); every other job passed or
-   skipped; check-all's final `failed: ...` line names only `index` and `counts`.
-2. A detached checkout of that commit: `node scripts/registers-refresh.mjs --check` reports stale; after rendering,
-   `index.mjs --check --mode=main` and `counts.mjs --check --mode=main` pass; the rendering changed only the five aggregates.
+   skipped; check-all's final `failed: ...` line names only `index`, `counts`, `map`, `selftest` and `unit tests` (index
+   always among them), and every detail line check-all printed for each of those gates is an aggregate staleness form
+   (queue-51b, see `queue-51b-registers-stale-selftest.md`).
+2. A detached checkout of that commit (the authority): `node scripts/registers-refresh.mjs --check` reports stale; the
+   rendering changes only the five aggregates; after it `index.mjs --check --mode=main`, `counts.mjs --check --mode=main` and
+   `map-check.mjs` (main mode: the commit is on origin/main) pass; then, after `npm run build` as in CI,
+   `node scripts/selftest.mjs` and `npm test` pass. Each step has at most what is left of `REGSTALE_BUDGET_S` (1740 s, under
+   main-watch's 1800 s); a failure or a time-out there is a cached `not`.
 
 main-watch only reads the cached verdict of the exact sha it judges (`registers-stale/<sha>.verdict`) and starts the check in
 the background when there is none, so a cron tick never waits on it. Only `stale-only` writes `REGISTERS-STALE` (since, verdict,
@@ -22,8 +27,11 @@ run) instead of MAIN-RED; STATUS.md shows it and T3 opens the refresh PR with `~
 `REGSTALE_MAX_S` (6 h) stays MAIN-RED. The check-out is a private `mktemp -d` folder under the queue home. Every other workflow
 and every other gate keeps the t248 rule.
 
-Each failed `gates` job must itself print check-all's `failed: ...` line naming only `index` / `counts` (a gates job that died
-before check-all is `not`), and every other job must have passed (only `light`, which skips on every push, may be skipped).
+Each failed `gates` job must itself print exactly one check-all `failed: ...` line (the line that is `failed: ` right after
+the timestamp; selftest's `selftest failed: 1 check(s)` is not it) whose gates match its `FAIL <gate>` lines; a gates job that
+died before check-all is `not`. Every other job must have passed (only `light`, which skips on every push, may be skipped).
+A stale fragment (main 28238a8e: `docs/registers.d/venues.json is stale`) is a real red and stays `not`, in the log check and
+again in the local check, where index still fails after the refresh.
 
 Owner decision (review t3rev-bq35 item 5): this narrows t248's "every push to main must be fully green" to "fully green except
 verified register staleness for at most 6 h". T3 took it under Charlie's t253u delegation (high-quality output at speed and

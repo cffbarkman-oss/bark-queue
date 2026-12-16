@@ -54,6 +54,8 @@ check("cancelled CI run: RED", os.path.exists(flag))
 run_watch(runs(("CI", "completed", "failure"), ("Bark workflow verification", "completed", "success"), ("Bloom static quality", "completed", "success")), "stale-only y")
 run_watch(runs(("CI", "completed", "failure"), ("Bark workflow verification", "completed", "success"), ("Bloom static quality", "completed", "success")), "not z")
 check("stale then not: REGISTERS-STALE removed, MAIN-RED", os.path.exists(flag) and not os.path.exists(stale))
+check("a verification that ignores TERM is killed (timeout -k), so it cannot hold the lock for good",
+      'timeout -k 60 1800 "$Q/hooks/registers-stale.sh"' in open(SCRIPT).read())
 shutil.rmtree(tmp, ignore_errors=True)
 if fails: print("FAIL:", *fails, sep="\n  "); sys.exit(1)
 print("test_main_watch_stale: all probes pass")
