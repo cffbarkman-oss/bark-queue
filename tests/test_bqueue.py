@@ -921,11 +921,11 @@ check("queue-10 tb_run_step: unit bqv-baseline-<repo>, working directory /tmp/wt
 _rv = bq.build_prompts(dict(it("tb-rev", "scripts/"), repo="r", commit_subject="x", title="t"), "t", "/wt", "b", {"key": "opus"})[2]
 check("queue-10 review prompt names <root>/<repo>/<sha>/done", f"`{_tbroot}/r/<sha>/done` exists" in _rv and "git rev-parse origin/t" in _rv)
 check("queue-10 review prompt names the three files", all(f"`{f}`" in _rv for f in ("protected.txt", "check-from-audit-status.txt", "exit-codes.json")))
-check("queue-10 review prompt keeps the fallback (throwaway clone of origin/<base>)", "Otherwise (no folder, no `done`" in _rv and "fall back: run the trunk checks yourself on `origin/t` in a throwaway clone under `$TMPDIR`" in _rv)
+check("queue-10 review prompt keeps the fallback (throwaway clone of origin/<base>)", "Otherwise (no folder, no `done`" in _rv and "run the trunk checks yourself in a throwaway clone under `$TMPDIR`, never straight in `/tmp`." in _rv)
 check("queue-10 review prompt: the branch checks still run every time", "Either way, run every check on this branch yourself" in _rv)
-check("queue-10 review prompt: P12 comparison rule unchanged",
-      "any protected-regions line on this branch that the trunk does not show is **blocking** (owner 9 Dec P12), even if the trunk is already red on another line." in _rv
-      and "a gate that passes on `origin/t` but fails on this branch (for example gate 11 `commit scope`) is never \"known\" or \"the trunk's\"; it is **blocking**" in _rv)
+check("queue-10 review prompt: P12 comparison rule (v2 wording, T3 16 Dec)",
+      "Any protected-regions line on this branch that the trunk does not show is **blocking** (owner 9 Dec P12)." in _rv
+      and "So is any gate that passes on `origin/t` and fails here (for example gate 11 `commit scope` or `secret scan` history): name the exact gate and error." in _rv)
 check("queue-10 review prompt has no unfilled placeholder", "{baseline}" not in _rv and "{repo}" not in _rv and "{base}" not in _rv)
 # queue-33b: the runner's code is in bqlib/*.py (bqueue.py is the entry point only), so the check reads every module
 _bqsrc = [open(_p, encoding="utf-8").read() for _p in sorted(glob.glob(os.path.join(_here, "..", "bqlib", "*.py")))]
