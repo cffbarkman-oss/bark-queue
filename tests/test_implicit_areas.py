@@ -109,6 +109,21 @@ check("2 an open PR that regenerated README.md holds no item that does not decla
 check("2 fan-in: that PR holds nothing", not bq.fan_in([a, c], {}, {"BLOOM": [readme_pr]}).get(readme_pr["url"]))
 pc = bq.plan_check([a, c], {}, {"BLOOM": []}, n=3, fan={})
 check("2 plan-check: no overlap pair", pc["overlaps"] == [])
+# queue-50 (t253u): rows that declare a register by hand do not meet on it, nor wait for a PR that regenerated it
+d = row("bl-d", "BLOOM", "packages/d/,README.md,docs/review/attack-surface.md")
+e = row("bl-e", "BLOOM", "packages/e/,docs/review/attack-surface.md,README.md")
+reg_pr = {"number": 10, "url": "https://github.com/o/BLOOM/pull/10", "base": "main", "head": "queue/reg2-2026-12-16", "files": ["README.md", "docs/review/attack-surface.md"]}
+check("2b two rows declaring the same registers: no overlap", reasons(d, {"bl-e": e}) == [] and reasons(e, {"bl-d": d}) == [])
+check("2b a PR that only regenerated registers holds neither", reasons(d, {}, [reg_pr]) == [] and not bq.fan_in([d, e], {}, {"BLOOM": [reg_pr]}).get(reg_pr["url"]))
+check("2b plan-check: no overlap pair on registers", bq.plan_check([d, e], {}, {"BLOOM": []}, n=3, fan={})["overlaps"] == [])
+f2 = row("bl-f", "BLOOM", "packages/d/x.ts,README.md")
+code_pr = {"number": 11, "url": "https://github.com/o/BLOOM/pull/11", "base": "main", "head": "queue/code-2026-12-16", "files": ["README.md", "packages/d/x.ts"]}
+check("2b a real shared file still meets", reasons(f2, {"bl-d": d}) != [] and reasons(d, {}, [code_pr]) != [])
+g = row("bl-g", "BLOOM", "README.md")
+check("2b a row that declares only registers keeps them for overlap", reasons(g, {}, [reg_pr]) != [])
+check("2b ./README.md is normalised like README.md", reasons(row("bl-h", "BLOOM", "packages/h/,./README.md"), {}, [reg_pr]) == [])
+check("2b a research row is unchanged", bq.overlap_areas(row("bl-r", "BLOOM", "docs/r/,README.md", kind="research")) == ["docs/r/", "README.md"])
+check("2b declared areas, prompt scope unchanged", bq.areas_of(d) == ["packages/d/", "README.md", "docs/review/attack-surface.md"])
 
 # ---- (3) settings override, exact files only ----
 settings({"implicit_areas": {}}); reset()

@@ -101,7 +101,7 @@ def item_fragments(it):
     if not it.get("repo") or not fid: return []
     return [(m["shared"], m["fragment"].replace("{id}", fid), m) for m in fragment_maps(it["repo"])]
 def areas_of(it):
-    """The item's areas for overlap, fan-in, the planning gate and never_parallel_files: the declared areas, with each shared
+    """The item's areas (overlap, fan-in and the planning gate use overlap_areas(), which drops the generated registers; never_parallel_files uses these): the declared areas, with each shared
     path of an active fragment mapping replaced by the item's own fragment path (queue-31). Unchanged for a repo with no active
     mapping, and for a dict with no repo or id (money and fable-path checks pass {"areas": ...})."""
     A = declared_areas(it)
@@ -114,6 +114,17 @@ def areas_of(it):
         if b in own and b in out: continue   # the fragment once, even if the row also declares it
         out.append(b)
     return out
+def overlap_areas(it):
+    """queue-50 (Charlie t253u, 16 Dec 2026): areas_of(it) without the repo's implicit areas (the generated registers of
+    queue-49), for overlap, fan-in and the planning gate only. A row that also declares README.md or docs/review/attack-surface.md
+    by hand no longer waits for every open PR that regenerated them (on 16 Dec 00:33 four BLOOM rows were each held by 25-27 PRs
+    through those files alone): the item regenerates them after its rebase like every other item. The prompt scope
+    (scope_areas), the gate-11 areas file and money/fable checks still use the declared areas unchanged."""
+    A = areas_of(it)
+    if not A or not it.get("repo"): return A
+    imp = set(item_implicit_areas(it))
+    out = [a for a in A if _norm_area(a) not in imp] if imp else A
+    return out or A   # a row that declares only registers (a hand edit of README prose) keeps them: it still meets
 def scope_areas(it):
     """The areas the implement, review and fix prompts name: areas_of(it) plus the item's fragment paths of every active mapping
     (an item of a mapped repo may always write its own fragment, never the shared file). The raw column when nothing is mapped."""

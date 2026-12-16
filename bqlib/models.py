@@ -6,7 +6,7 @@ from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, now_
 from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, boost_effort, boost_until, log,
     pace_boost_until, pace_cfg, pace_state, scrub)
 from bqlib.state import pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
-from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
+from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, overlap_areas, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
 from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
     cancel_superseded, ci_full_gate, ci_full_tag, ci_full_words, ci_mode, ci_ordinary_run_state, ci_read_layout, ci_policy_repo, ci_request_block_note, ci_request_ok,
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
@@ -814,6 +814,6 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
         for b in allrows:
             if a is b or b["id"] == a["id"] or a["repo"] != b["repo"]: continue
             if b["id"] in deps_of(a) or a["id"] in deps_of(b): continue
-            ov = any_overlap(areas_of(a), areas_of(b))
+            ov = any_overlap(overlap_areas(a), overlap_areas(b))
             if ov: warns.append(f"{a['id']} and {b['id']} declare overlapping areas {ov[0][0]} / {ov[0][1]} (the runner will serialise them)")
     return errs, warns
