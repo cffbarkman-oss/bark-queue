@@ -34,10 +34,34 @@ for r in runs:  # newest first
 print('RED' if bad else 'GREEN'); print('\n'.join(bad)); print('pending: '+'; '.join(pending))
 " 2>/dev/null)
 state=$(echo "$res" | head -1)
+# queue-51 (Charlie t253u, 16 Dec 2026): after BLOOM #283 a merge that adds tests leaves the five aggregate registers stale until a
+# ci(docs-registers-refresh) PR lands, and main's CI fails only its index and counts gates. When CI is the only red workflow, has
+# exactly one failed run, and hooks/registers-stale.sh verifies exactly that, REGISTERS-STALE is written instead of MAIN-RED.
+# A verdict still being computed leaves MAIN-RED as it is (the UNKNOWN rule); anything else stays RED.
+STALE=$Q/REGISTERS-STALE
 if [ "$state" = RED ]; then
+  badlines=$(echo "$res" | sed -n '2,$p' | grep -v '^pending: ' | grep -v '^$')
+  if [ -n "$badlines" ] && [ "$(echo "$badlines" | wc -l)" = 1 ] && echo "$badlines" | grep -q '^CI [0-9a-f]* failure https://'; then
+    rid=$(echo "$badlines" | grep -oE '/runs/[0-9]+' | head -1 | cut -d/ -f3)
+    full=$(gh run view "$rid" -R $REPO --json headSha -q .headSha 2>/dev/null)
+    case "$full" in "$(echo "$badlines" | awk '{print $2}')"*)
+      v=$(timeout 1200 "$Q/hooks/registers-stale.sh" "$rid" "$full" 2>/dev/null | head -1)
+      case "$v" in stale-only*) state=STALE;; pending*) state=PENDING;; esac;;
+    esac
+  fi
+fi
+if [ "$state" = STALE ]; then
+  [ -e "$STALE" ] || echo "$(date '+%F %T %Z') main has stale registers only (queue-51): $v" >> $LOG
+  { echo "BLOOM main has only stale aggregate registers since $(date '+%F %T %Z') (queue-51): T3 opens the ci(docs-registers-refresh) PR."; echo "$v"; echo "$badlines"; } > $STALE.tmp && mv $STALE.tmp $STALE
+  if [ -e "$FLAG" ]; then echo "$(date '+%F %T %Z') removed MAIN-RED: the red is stale registers only (queue-51)" >> $LOG; rm -f "$FLAG"; fi
+elif [ "$state" = PENDING ]; then
+  echo "$(date '+%F %T %Z') registers-stale verification still running; MAIN-RED unchanged" >> $LOG
+elif [ "$state" = RED ]; then
+  rm -f "$STALE"
   if [ ! -e "$FLAG" ]; then echo "$(date '+%F %T %Z') MAIN RED: $(echo "$res" | sed -n 2p)" >> $LOG; fi
   { echo "BLOOM main is RED since $(date '+%F %T %Z'). P0 fix-forward: no merges until green (T3 t248)."; echo "$res" | tail -n +2; } > $FLAG.tmp && mv $FLAG.tmp $FLAG
 elif [ "$state" = GREEN ]; then
+  rm -f "$STALE"
   if [ -e "$FLAG" ]; then echo "$(date '+%F %T %Z') main green again; removed MAIN-RED" >> $LOG; rm -f "$FLAG"; fi
 else
   echo "$(date '+%F %T %Z') main state UNKNOWN ($(echo "$res" | sed -n 2p | head -c 120)); MAIN-RED unchanged" >> $LOG
