@@ -13,3 +13,5 @@ STATUS.md
 .env*
 queue*.tsv.bak-*
 *.bak-*
+REGISTERS-STALE
+registers-stale/

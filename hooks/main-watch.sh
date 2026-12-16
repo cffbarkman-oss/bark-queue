@@ -34,10 +34,51 @@ for r in runs:  # newest first
 print('RED' if bad else 'GREEN'); print('\n'.join(bad)); print('pending: '+'; '.join(pending))
 " 2>/dev/null)
 state=$(echo "$res" | head -1)
+# queue-51 (Charlie t253u, 16 Dec 2026; T3 owner decision under delegation): after BLOOM #283 a merge that adds tests leaves the
+# five aggregate registers stale until a ci(docs-registers-refresh) PR lands, and main's CI fails only its index and counts gates.
+# When CI is the only red workflow with exactly one failed run, main-watch reads the cached verdict of hooks/registers-stale.sh for
+# that exact sha (started in the background when there is none yet). Only "stale-only" writes REGISTERS-STALE instead of MAIN-RED;
+# no verdict yet, "not", "unknown" or anything else is RED as before (fail closed). Stale for longer than REGSTALE_MAX_S (default
+# 6 h) is RED again, so a refresh cannot be forgotten.
+STALE=$Q/REGISTERS-STALE
+MAXS=${REGSTALE_MAX_S:-21600}
+v=""
 if [ "$state" = RED ]; then
+  badlines=$(echo "$res" | sed -n '2,$p' | grep -v '^pending: ' | grep -v '^$')
+  if [ -n "$badlines" ] && [ "$(echo "$badlines" | wc -l)" = 1 ] && echo "$badlines" | grep -q '^CI [0-9a-f]* failure https://'; then
+    rid=$(echo "$badlines" | grep -oE '/runs/[0-9]+' | head -1 | cut -d/ -f3)
+    full=$(gh run view "$rid" -R $REPO --json headSha -q .headSha 2>/dev/null)
+    case "$full" in "$(echo "$badlines" | awk '{print $2}')"*)
+      if echo "$full" | grep -qE '^[0-9a-f]{40}$'; then
+        candidate=1
+        v=$(head -1 "$Q/registers-stale/$full.verdict" 2>/dev/null)
+        if [ -z "$v" ]; then
+          setsid nohup timeout 1800 "$Q/hooks/registers-stale.sh" "$rid" "$full" >/dev/null 2>&1 < /dev/null &
+          echo "$(date '+%F %T %Z') registers-stale verification started for $full (run $rid); RED until it says stale-only" >> $LOG
+        fi
+        case "$v" in stale-only*) state=STALE;; esac
+      fi;;
+    esac
+  fi
+fi
+if [ "$state" = STALE ]; then
+  since=$(sed -n 's/^since=//p' "$STALE" 2>/dev/null | head -1); case "$since" in ''|*[!0-9]*) since=$(date +%s);; esac
+  if [ $(( $(date +%s) - since )) -gt "$MAXS" ]; then
+    state=RED; timed_out=1; echo "$(date '+%F %T %Z') registers stale for more than $MAXS s without a refresh: RED (queue-51)" >> $LOG
+  fi
+fi
+if [ "$state" = STALE ]; then
+  [ -e "$STALE" ] || echo "$(date '+%F %T %Z') main has stale registers only (queue-51): $v" >> $LOG
+  { echo "BLOOM main has only stale aggregate registers (queue-51): T3 opens the ci(docs-registers-refresh) PR (~/bin/t3-registers-refresh.sh)."; echo "since=$since"; echo "$v"; echo "$badlines"; } > $STALE.tmp && mv $STALE.tmp $STALE
+  if [ -e "$FLAG" ]; then echo "$(date '+%F %T %Z') removed MAIN-RED: the red is stale registers only (queue-51)" >> $LOG; rm -f "$FLAG"; fi
+elif [ "$state" = RED ]; then
+  # REGISTERS-STALE (and its since=) is kept while the red is still one CI failure whose verdict is not "not": a timed-out
+  # staleness, or a new main sha whose verification has not finished. So the 6 h bound never restarts on a new merge.
+  case "$v" in not*) rm -f "$STALE";; *) [ -n "${candidate:-}" ] || rm -f "$STALE";; esac
   if [ ! -e "$FLAG" ]; then echo "$(date '+%F %T %Z') MAIN RED: $(echo "$res" | sed -n 2p)" >> $LOG; fi
   { echo "BLOOM main is RED since $(date '+%F %T %Z'). P0 fix-forward: no merges until green (T3 t248)."; echo "$res" | tail -n +2; } > $FLAG.tmp && mv $FLAG.tmp $FLAG
 elif [ "$state" = GREEN ]; then
+  rm -f "$STALE"
   if [ -e "$FLAG" ]; then echo "$(date '+%F %T %Z') main green again; removed MAIN-RED" >> $LOG; rm -f "$FLAG"; fi
 else
   echo "$(date '+%F %T %Z') main state UNKNOWN ($(echo "$res" | sed -n 2p | head -c 120)); MAIN-RED unchanged" >> $LOG
