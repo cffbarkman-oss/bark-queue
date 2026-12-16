@@ -474,7 +474,8 @@ exit 3
 BLOOM_ENV = {"PATH", "HOME", "LANG", "TZ", "CI", "PWD", "SHLVL", "_", "OLDPWD"}
 
 
-class LocalVerification(unittest.TestCase):
+class StubBloom(unittest.TestCase):
+    """The stub BLOOM harness (no tests of its own; tests/test_regstale_precompute.py reuses it)."""
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="bqregstale-")
@@ -526,11 +527,12 @@ class LocalVerification(unittest.TestCase):
                          "the private checkout is removed")
         self.assertEqual([f for f in os.listdir(self.d) if f.startswith("wt.")], [], "the private directory is removed")
 
-    def run_check(self, fails=None, refresh_writes=None, budget=None, sha=None, hang=None, extra_env=None, before=None):
-        """Runs registers-stale.sh with stub failures (see prepare). Returns the printed line."""
+    def run_check(self, fails=None, refresh_writes=None, budget=None, sha=None, hang=None, extra_env=None, before=None, args=None):
+        """Runs registers-stale.sh (with args, default run 49713948386 and the stub sha) with stub failures (see prepare).
+        Returns the printed line."""
         env = self.prepare(fails, refresh_writes, budget, hang, extra_env)
         if before: before()
-        r = subprocess.run(["bash", os.path.join(ROOT, "hooks", "registers-stale.sh"), "49713948386", sha or self.sha],
+        r = subprocess.run(["bash", os.path.join(ROOT, "hooks", "registers-stale.sh"), *(args or ["49713948386", sha or self.sha])],
                            env=env, capture_output=True, text=True, timeout=120)
         self.log = get(os.path.join(self.ctl, "log"))
         self.assertCheckoutRemoved()
@@ -538,6 +540,9 @@ class LocalVerification(unittest.TestCase):
 
     def verdict_file(self):
         return get(os.path.join(self.d, self.sha + ".verdict")).strip()
+
+
+class LocalVerification(StubBloom):
 
     def test_all_pass_is_stale_only(self):
         out = self.run_check()
