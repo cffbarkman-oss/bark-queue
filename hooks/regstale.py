@@ -16,23 +16,30 @@ FAILED_LINE_RE = re.compile(r"(?:^|\s)failed: (.+?)\s*$")
 OK_CONCLUSIONS = ("success", "skipped", "neutral")
 
 
+SKIP_OK_JOBS = frozenset({"light"})   # the light tier job skips at job level on every push to main (ci-07)
+
+
 def failed_jobs_reason(jobs):
-    """'' when the failed jobs are only gates (22)/(24) (and CI result, which fails with them); else why not."""
+    """'' when every job passed except failed gates (22)/(24) (and CI result, which fails with them), and only the light job
+    skipped (a skipped job that needs gates would hide work that never ran); else why not."""
     if not isinstance(jobs, list) or not jobs: return "no jobs readable"
-    failed = [j.get("name", "?") for j in jobs if j.get("conclusion") not in OK_CONCLUSIONS]
+    failed = [j.get("name", "?") for j in jobs if j.get("conclusion") == "failure"]
     if not failed: return "no failed job"
     other = [n for n in failed if not ALLOWED_FAILED_JOB_RE.match(n)]
     if other: return "other failed jobs: " + ", ".join(sorted(other))
-    bad = [j.get("name") for j in jobs if j.get("conclusion") not in OK_CONCLUSIONS + ("failure",)]
+    bad = [j.get("name", "?") for j in jobs if j.get("conclusion") not in ("success", "failure")
+           and not (j.get("conclusion") == "skipped" and j.get("name") in SKIP_OK_JOBS)]
     if bad: return "jobs neither passed nor failed: " + ", ".join(sorted(bad))
     if not any(n.startswith("gates (") for n in failed): return "no failed gates job"
     return ""
 
 
-def failed_gates(log_text):
-    """Every gate named on check-all's final 'failed: a, b' stderr lines in a --log-failed text (timestamps tolerated)."""
+def failed_gates(log_text, job=None):
+    """Every gate named on check-all's final 'failed: a, b' stderr lines in a --log-failed text (timestamps tolerated). With job,
+    only lines of that job (gh prefixes each --log-failed line with '<job name>\t<step>\t')."""
     out = set()
     for raw in (log_text or "").splitlines():
+        if job is not None and not raw.startswith(job + "\t"): continue
         m = FAILED_LINE_RE.search(raw.rstrip())
         if not m: continue
         out.update(g.strip() for g in m.group(1).split(",") if g.strip())
@@ -43,11 +50,14 @@ def verdict(jobs, log_text):
     """('stale-only', note) when only the gates jobs failed and only on the index and counts gates; else ('not', why)."""
     why = failed_jobs_reason(jobs)
     if why: return "not", why
-    gates = failed_gates(log_text)
-    if not gates: return "not", "no check-all 'failed:' line in the failed logs"
-    extra = sorted(gates - STALE_GATES)
-    if extra: return "not", "other failed gates: " + ", ".join(extra)
-    return "stale-only", "failed gates: " + ", ".join(sorted(gates))
+    allg = set()
+    for name in sorted(j.get("name", "") for j in jobs if j.get("conclusion") == "failure" and j.get("name", "").startswith("gates (")):
+        gates = failed_gates(log_text, job=name)   # each failed gates job must itself name only index / counts
+        if not gates: return "not", name + ": no check-all 'failed:' line (it failed before or outside check-all)"
+        extra = sorted(gates - STALE_GATES)
+        if extra: return "not", name + ": other failed gates: " + ", ".join(extra)
+        allg |= gates
+    return "stale-only", "failed gates: " + ", ".join(sorted(allg))
 
 
 def main(argv):
@@ -58,10 +68,10 @@ def main(argv):
         j = subprocess.run(["gh", "run", "view", rid, "-R", repo, "--json", "jobs"], capture_output=True, text=True, timeout=120)
         lg = subprocess.run(["gh", "run", "view", rid, "-R", repo, "--log-failed"], capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.SubprocessError) as e:
-        print("not gh error: " + type(e).__name__); return 1
-    if j.returncode or lg.returncode: print("not gh failed"); return 1
+        print("unknown gh error: " + type(e).__name__); return 1
+    if j.returncode or lg.returncode: print("unknown gh failed"); return 1
     try: jobs = json.loads(j.stdout).get("jobs")
-    except Exception: print("not unreadable jobs"); return 1
+    except Exception: print("unknown unreadable jobs"); return 1
     v, note = verdict(jobs, lg.stdout)
     print(v + " " + note)
     return 0 if v == "stale-only" else 1

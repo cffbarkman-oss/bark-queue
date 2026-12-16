@@ -10,11 +10,21 @@ CI run each. On main the index and counts gates still require the five aggregate
 `hooks/main-watch.sh` (t248) used to write MAIN-RED for that, which stops every ready-to-merge label and full-CI request. Now,
 when the only red workflow on main is CI, it asks `hooks/registers-stale.sh <run> <sha>`:
 
-1. `bqlib/regstale.py`: the failed jobs are only `gates (22)` / `gates (24)` (and `CI result`); every other job passed or
+1. `hooks/regstale.py`: the failed jobs are only `gates (22)` / `gates (24)` (and `CI result`); every other job passed or
    skipped; check-all's final `failed: ...` line names only `index` and `counts`.
 2. A detached checkout of that commit: `node scripts/registers-refresh.mjs --check` reports stale; after rendering,
    `index.mjs --check --mode=main` and `counts.mjs --check --mode=main` pass; the rendering changed only the five aggregates.
 
-Both hold: `REGISTERS-STALE` is written (sha, run, verdict) instead of MAIN-RED, and T3 opens the refresh PR. Anything else,
-any gh error: MAIN-RED as before. While a verdict is still being computed MAIN-RED is left as it is (the UNKNOWN rule). The
-verdict is cached per commit in `registers-stale/<sha>.verdict`. Every other workflow and every other gate keeps the t248 rule.
+main-watch only reads the cached verdict of the exact sha it judges (`registers-stale/<sha>.verdict`) and starts the check in
+the background when there is none, so a cron tick never waits on it. Only `stale-only` writes `REGISTERS-STALE` (since, verdict,
+run) instead of MAIN-RED; STATUS.md shows it and T3 opens the refresh PR with `~/bin/t3-registers-refresh.sh`. No verdict yet,
+`not`, `unknown` (a transient gh/git/npm failure, never cached), more than one red run or workflow, or staleness older than
+`REGSTALE_MAX_S` (6 h) stays MAIN-RED. The check-out is a private `mktemp -d` folder under the queue home. Every other workflow
+and every other gate keeps the t248 rule.
+
+Each failed `gates` job must itself print check-all's `failed: ...` line naming only `index` / `counts` (a gates job that died
+before check-all is `not`), and every other job must have passed (only `light`, which skips on every push, may be skipped).
+
+Owner decision (review t3rev-bq35 item 5): this narrows t248's "every push to main must be fully green" to "fully green except
+verified register staleness for at most 6 h". T3 took it under Charlie's t253u delegation (high-quality output at speed and
+volume): BLOOM's gates are unchanged, each stale main commit is still checked in full, and the refresh is bounded.

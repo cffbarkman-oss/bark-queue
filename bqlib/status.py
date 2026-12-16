@@ -37,6 +37,16 @@ def main_red_status_line():
     return (f"**P0: main red** - every push to main must be fully green; fix forward. No ready-to-merge, no full CI request.{first}"
             + (f" Report: {relhome(rep[0])}" if rep[0] else ""))
 
+def registers_stale_status_line():
+    """queue-51: REGISTERS-STALE (hooks/main-watch.sh) - main's only red is stale aggregate registers; T3 opens the refresh PR."""
+    try: text = open(P("REGISTERS-STALE"), encoding="utf-8", errors="replace").read()
+    except OSError: return None
+    since = next((l[6:] for l in text.splitlines() if l.startswith("since=")), "")
+    try: at = datetime.datetime.fromtimestamp(float(since)).astimezone().strftime("%a %d %b %H:%M %Z")
+    except Exception: at = "?"
+    return (f"**Registers stale on main** since {at} (queue-51): only the index and counts gates fail, verified by "
+            "hooks/registers-stale.sh. T3: open the refresh PR with ~/bin/t3-registers-refresh.sh; after 6 h it is MAIN-RED.")
+
 # ---------- bqueue ci-load (queue-30 task 6): from gh run list / gh run view / gh pr list only (no gh api) ----------
 def _ts(s):
     try: return datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
@@ -171,7 +181,9 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None)
     plan_line (queue-29): the hourly plan-check counts line."""
     try: red = main_red_status_line()   # queue-30 (t248): a red main is the first thing in STATUS.md
     except Exception as e: red = f"**P0: main red** (details unavailable: {str(e)[:80]})"
-    L = ["# Bark queue status", ""] + ([red, ""] if red else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}{pace_status_note()}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
+    try: stale = registers_stale_status_line()   # queue-51
+    except Exception: stale = None
+    L = ["# Bark queue status", ""] + ([red, ""] if red else []) + ([stale, ""] if stale else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}{pace_status_note()}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
          "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
          f"- Global: {reason or 'running'}",
          f"- Host: {host_line()}",

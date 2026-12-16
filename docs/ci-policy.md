@@ -17,6 +17,11 @@ The rules apply to PRs of the repos in `settings.ci_policy_repos` (default `["BL
 - `hooks/main-watch.sh` (cron every 3 minutes, installed by T3) writes `MAIN-RED` in the queue home while the latest
   finished push run on BLOOM main of CI, Bark workflow verification or Bloom static quality is not green. A cancelled
   run that has a newer run is ignored.
+- queue-51 (Charlie t253u, 16 Dec 2026, T3 decision under delegation): after BLOOM #283 a merge that adds tests leaves the
+  five aggregate registers stale until a `ci(docs-registers-refresh)` PR lands. When CI is main's only red workflow and
+  `hooks/registers-stale.sh` verified for that exact sha that only the index and counts gates failed and that rendering the
+  aggregates makes both pass in main mode, main-watch writes `REGISTERS-STALE` (STATUS.md shows it) instead of `MAIN-RED`.
+  No verdict yet, any other failure, or staleness older than 6 hours is `MAIN-RED` as before. See docs/howto.d/queue-51-registers-stale.md.
 - While `MAIN-RED` exists the runner gives no BLOOM PR `ready-to-merge`. The label is `in-progress` and the item note is
   "main is red". The runner also asks for no full CI (no `full-ci` label, no trunk-mode request, no `ci-full-needed`),
   and `runner.log` gets one line per hour.
