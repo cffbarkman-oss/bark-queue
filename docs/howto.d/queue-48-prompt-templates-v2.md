@@ -44,21 +44,9 @@ The texts are exactly those in the item prompt. No factual fix was needed: the B
 (`scripts/secret-scan.mjs --check`, `scripts/check-protected.mjs`, `scripts/check-all.mjs --from <gate>`,
 `scripts/index.mjs`, `scripts/counts.mjs`) all exist on BLOOM `origin/main` with those flags.
 
-## Open: two queue-10 pins in tests/test_bqueue.py (needs T3)
+## Queue-10 pins in tests/test_bqueue.py
 
-The item's list of pinned strings missed two checks in `tests/test_bqueue.py`. Both pin sentences of the old review text,
-and both fail with the exact v2 review text (they pass on trunk):
-
-- `tests/test_bqueue.py:924` "keeps the fallback" wants `fall back: run the trunk checks yourself on `origin/t` in a
-  throwaway clone under `$TMPDIR``. v2 says this in other words in point 4 ("run the trunk checks yourself in a throwaway
-  clone under `$TMPDIR`, never straight in `/tmp`").
-- `tests/test_bqueue.py:926-928` "P12 comparison rule unchanged" wants the old P12 sentences. v2 keeps the rule (a new
-  protected-regions line, or a gate green on trunk and red here, is blocking) but drops "even if the trunk is already red
-  on another line" and "never known or the trunk's".
-
-That file is outside this item's areas, so it is unchanged here. Option A (recommended): widen the areas to
-`tests/test_bqueue.py` and re-pin both checks to the v2 wording. Option B: put the old sentences back into
-`templates/review.md`, which this branch can do inside its areas but which departs from the exact text.
+The two queue-10 checks (`keeps the fallback`, `P12 comparison rule`) now pin the v2 wording of `templates/review.md` (T3 decision widen-areas, 16 Dec 2026, queue-48b-repin-v2).
 
 ## Undo
 
