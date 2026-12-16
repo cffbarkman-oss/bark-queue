@@ -53,7 +53,8 @@ def overlap_blocks(it, running, prs, claims=None):
     """Everything the item's areas collide with, in the order item_reason has always checked it: open PRs, then running items (O1
     before plain overlap), then manual claims in QUEUE.md. Yields (blocker key, reason), at most one per PR, running item or claim.
     item_reason stops at the first; the fan-in count (queue-26) takes all. The rules are the ones from before queue-26: ignore
-    lists, PRs on other bases, skipped files, O1 (never_parallel_files) and the one-way fold rule. Nothing here is loosened."""
+    lists, PRs on other bases, skipped files, O1 (never_parallel_files) and the one-way fold rule. queue-50 (t253u): areas come from
+    overlap_areas(), so a repo's generated registers alone never make an overlap; O1 still reads the declared areas."""
     id = it["id"]; A = overlap_areas(it)
     own = sget(id, "pr")
     ignore = set(SETTINGS["overlap_ignore_prs"])
@@ -72,10 +73,11 @@ def overlap_blocks(it, running, prs, claims=None):
     for rid, rit in running.items():
         if rit["repo"] != it["repo"] or kind_of(rit) == "research": continue   # research writes nothing in the repo (audit 2026-12-09)
         B = overlap_areas(rit)
+        A1, B1 = areas_of(it), areas_of(rit)   # O1 reads the declared areas: queue-50 drops registers from overlap only
         # owner pick O1 (9 Dec): never two items on the protected-changes register at once, folds included (rev-bq-02 bq2-001).
         # queue-31: while a fragment mapping is active, areas_of() carries the item's own fragment instead of the shared file, so
         # two mapped items no longer meet here; an area that still covers the file (a directory such as docs/audit/) still does.
-        o1 = next((f for f in exclusive if any(file_in_area(f, a) for a in A) and any(file_in_area(f, b) for b in B)), None)
+        o1 = next((f for f in exclusive if any(file_in_area(f, a) for a in A1) and any(file_in_area(f, b) for b in B1)), None)
         if o1: yield item_key(rid), f"both edit {o1}: waits for running item {rid} (O1)"; continue
         # a trunk-merge (fold) item touches almost everything, so it does not wait for other running items (audit 2026-12-08);
         # the others still wait for a running fold (one-way, rev-bq-02 bq2-001)

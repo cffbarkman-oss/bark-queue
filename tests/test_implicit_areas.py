@@ -119,6 +119,10 @@ check("2b plan-check: no overlap pair on registers", bq.plan_check([d, e], {}, {
 f2 = row("bl-f", "BLOOM", "packages/d/x.ts,README.md")
 code_pr = {"number": 11, "url": "https://github.com/o/BLOOM/pull/11", "base": "main", "head": "queue/code-2026-12-16", "files": ["README.md", "packages/d/x.ts"]}
 check("2b a real shared file still meets", reasons(f2, {"bl-d": d}) != [] and reasons(d, {}, [code_pr]) != [])
+g = row("bl-g", "BLOOM", "README.md")
+check("2b a row that declares only registers keeps them for overlap", reasons(g, {}, [reg_pr]) != [])
+check("2b ./README.md is normalised like README.md", reasons(row("bl-h", "BLOOM", "packages/h/,./README.md"), {}, [reg_pr]) == [])
+check("2b a research row is unchanged", bq.overlap_areas(row("bl-r", "BLOOM", "docs/r/,README.md", kind="research")) == ["docs/r/", "README.md"])
 check("2b declared areas, prompt scope unchanged", bq.areas_of(d) == ["packages/d/", "README.md", "docs/review/attack-surface.md"])
 
 # ---- (3) settings override, exact files only ----

@@ -101,7 +101,7 @@ def item_fragments(it):
     if not it.get("repo") or not fid: return []
     return [(m["shared"], m["fragment"].replace("{id}", fid), m) for m in fragment_maps(it["repo"])]
 def areas_of(it):
-    """The item's areas for overlap, fan-in, the planning gate and never_parallel_files: the declared areas, with each shared
+    """The item's areas (overlap, fan-in and the planning gate use overlap_areas(), which drops the generated registers; never_parallel_files uses these): the declared areas, with each shared
     path of an active fragment mapping replaced by the item's own fragment path (queue-31). Unchanged for a repo with no active
     mapping, and for a dict with no repo or id (money and fable-path checks pass {"areas": ...})."""
     A = declared_areas(it)
@@ -123,7 +123,8 @@ def overlap_areas(it):
     A = areas_of(it)
     if not A or not it.get("repo"): return A
     imp = set(item_implicit_areas(it))
-    return [a for a in A if _norm_area(a) not in imp] if imp else A
+    out = [a for a in A if _norm_area(a) not in imp] if imp else A
+    return out or A   # a row that declares only registers (a hand edit of README prose) keeps them: it still meets
 def scope_areas(it):
     """The areas the implement, review and fix prompts name: areas_of(it) plus the item's fragment paths of every active mapping
     (an item of a mapped repo may always write its own fragment, never the shared file). The raw column when nothing is mapped."""
