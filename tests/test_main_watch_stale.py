@@ -41,6 +41,7 @@ run_watch(ci_red, "stale-only " + SHA)
 old = open(stale).read().replace("since=", "since=1")   # pretend it has been stale since 1970
 open(stale, "w").write("\n".join("since=1000" if l.startswith("since=") else l for l in old.splitlines()) + "\n")
 run_watch(ci_red, "stale-only " + SHA); check("stale for longer than REGSTALE_MAX_S: RED", os.path.exists(flag))
+run_watch(ci_red, "stale-only " + SHA); check("timed out stays RED on the next tick (since= kept)", os.path.exists(flag) and os.path.exists(stale))
 run_watch(ci_red, "stale-only x", head="cd" * 20); check("sha mismatch: RED", os.path.exists(flag) and not os.path.exists(stale))
 run_watch(green, "stale-only x"); check("green: no flags", not os.path.exists(flag) and not os.path.exists(stale))
 run_watch(runs(("CI", "completed", "failure"), ("Bark workflow verification", "completed", "failure"), ("Bloom static quality", "completed", "success")), "stale-only x")

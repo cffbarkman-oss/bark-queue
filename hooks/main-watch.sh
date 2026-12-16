@@ -63,7 +63,7 @@ fi
 if [ "$state" = STALE ]; then
   since=$(sed -n 's/^since=//p' "$STALE" 2>/dev/null | head -1); case "$since" in ''|*[!0-9]*) since=$(date +%s);; esac
   if [ $(( $(date +%s) - since )) -gt "$MAXS" ]; then
-    state=RED; echo "$(date '+%F %T %Z') registers stale for more than $MAXS s without a refresh: RED (queue-51)" >> $LOG
+    state=RED; timed_out=1; echo "$(date '+%F %T %Z') registers stale for more than $MAXS s without a refresh: RED (queue-51)" >> $LOG
   fi
 fi
 if [ "$state" = STALE ]; then
@@ -71,7 +71,7 @@ if [ "$state" = STALE ]; then
   { echo "BLOOM main has only stale aggregate registers (queue-51): T3 opens the ci(docs-registers-refresh) PR (~/bin/t3-registers-refresh.sh)."; echo "since=$since"; echo "$v"; echo "$badlines"; } > $STALE.tmp && mv $STALE.tmp $STALE
   if [ -e "$FLAG" ]; then echo "$(date '+%F %T %Z') removed MAIN-RED: the red is stale registers only (queue-51)" >> $LOG; rm -f "$FLAG"; fi
 elif [ "$state" = RED ]; then
-  rm -f "$STALE"
+  [ -n "${timed_out:-}" ] || rm -f "$STALE"   # a timed-out staleness keeps its since=, so the 6 h bound never restarts
   if [ ! -e "$FLAG" ]; then echo "$(date '+%F %T %Z') MAIN RED: $(echo "$res" | sed -n 2p)" >> $LOG; fi
   { echo "BLOOM main is RED since $(date '+%F %T %Z'). P0 fix-forward: no merges until green (T3 t248)."; echo "$res" | tail -n +2; } > $FLAG.tmp && mv $FLAG.tmp $FLAG
 elif [ "$state" = GREEN ]; then
