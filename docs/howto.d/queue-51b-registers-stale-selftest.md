@@ -42,3 +42,35 @@ or timed-out step is a cached `not <step> ...`, so a slow host gives MAIN-RED ra
 
 Tests: `tests/test_regstale.py` embeds check-all's real output from run 49713948386 (gates (22), both legs) and the queue-51b
 excerpt of run 49707948737. It drives `hooks/registers-stale.sh` against a stub BLOOM checkout with a fake gh and npm.
+
+## queue-51c: job steps, log edges and BLOOM's environment (T3 review t3rev-bq36-50026cae)
+
+- **Job steps.** `gh run view --json jobs` lists each job's steps. In each failed gates job exactly one step may fail, and
+  it must be the only step named `Run npm run check`. Every other step that is not a `Post ...` step must be completed with
+  success. A later `if: always()` step that fails for a real reason, or a normal step that the failure skipped, is `not`.
+  In run 49713948386 the five upload-artifact steps passed and only setup-node's post step was skipped.
+- **Log edges.** Before the first gate line the log may hold only the runner's `##[group]Run npm run check` … `##[endgroup]`
+  echo (as the first lines), npm's `> <pkg> check` / `> node scripts/check-all.mjs` and blank lines. After check-all's
+  final `failed:` line it may hold only the runner's `##[error]Process completed with exit code N.` and blank lines. Any
+  other line is `not`.
+- **Selftest's real-tree line.** A check named twice, or keys run together (`index=1map=1`), is `not`.
+- **BLOOM's environment** (owner decision by T3 under Charlie's delegation). `npm ci`, every `node scripts/...`,
+  `npm run build` and `npm test` run as
+  `env -i PATH=$PATH HOME=<mktemp -d in the private directory> LANG=C.UTF-8 TZ=UTC CI=1`. GH_TOKEN, GITHUB_TOKEN,
+  GH_CONFIG_DIR and the queue's HOME do not reach BLOOM code. This hides credentials from the environment and from `$HOME`.
+  It is not a sandbox: BLOOM code still runs as the queue user and could read files by absolute path. npm's cache sits in
+  the throwaway HOME, so `npm ci` downloads the dependencies again for each verified sha.
+- **Layout.** The private directory `registers-stale/wt.XXXXXX` holds the checkout in `src` and the HOME next to it, so the
+  refresh's `git status` sees neither. A directory left by a run killed with SIGKILL is removed by the next run, under the
+  lock.
+- **Time.** Every BLOOM command, the `git fetch` and `regstale.py` get at most what is left of `REGSTALE_BUDGET_S`. A
+  budget of 0 is `not out of time`, never `timeout 0` (no limit). Each runs under `timeout -k 30`. main-watch starts the
+  verification under `timeout -k 60 1800`. On TERM, registers-stale.sh kills the running step's process group (timeout
+  leads its own group, so the TERM would not reach a step that ignores it). It then exits, and the checkout is removed.
+- **Known limit.** The local `npm test` runs on the host's single Node version, while CI's gates use 22 and 24.
+
+Tests: `tests/test_regstale.py` covers each failed, skipped or incomplete step, including a later failing `if: always()`
+upload step; lines before the first gate and after the final line; the real-tree parse; which variables reach every stub
+(GH_TOKEN, GITHUB_TOKEN and the caller's HOME do not); a cached `not` for budget 0 and for a hanging step; TERM against a
+step that ignores it (it returns at once, removes the checkout and kills the step); and removal of a killed run's leftover
+checkout.

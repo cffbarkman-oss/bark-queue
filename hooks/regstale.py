@@ -19,7 +19,13 @@ printed for it is one of the aggregate staleness forms below (see docs/howto.d/q
 The gate names come only from check-all's final per-job line, the one that is "failed: a, b" right after the timestamp (not
 selftest's "selftest failed: 1 check(s)").
 
-Fails closed: any other failed job, failed gate, detail line, missing or repeated final line, or a gh error is "not".
+queue-51c (T3 review t3rev-bq36): the steps of each failed gates job (gh run view --json jobs) must show exactly one failed
+step, "Run npm run check", and every other step that is not a "Post ..." step must have passed (a later if: always() step that
+failed, or a step the failure skipped, is work CI never proved). In the log, before the first gate line only the runner's
+"##[group]Run ..." echo of the step and npm's "> <pkg> check" / "> node scripts/check-all.mjs" lines may appear, and after the
+final line only the runner's own "##[error]Process completed with exit code N." line.
+
+Fails closed: any other failed job or step, failed gate, detail line, missing or repeated final line, or a gh error is "not".
 """
 import json, re, subprocess, sys
 
@@ -39,9 +45,12 @@ AGG_PROBLEMS = frozenset(["  - %s has stale counts; run node scripts/counts.mjs 
     "  - docs/package-index.md is stale" + _REFRESH, "  - README.md package table is stale" + _REFRESH])
 HEADERS = {"index": "package index failed (main mode):", "counts": "counts failed:", "map": "map references failed:"}
 PRETEST_RE = re.compile(r"^> [\w@./-]+@[\w.+-]+ pretest$")
-REAL_TREE_RE = re.compile(r"^  FAIL the real tree does not pass: ((?:\w+=\d+ ?)+)$")
+REAL_TREE_RE = re.compile(r"^  FAIL the real tree does not pass: (\w+=\d+(?: \w+=\d+)*)$")
 SELFTEST_OK_RE = re.compile(r"^  ok   \S")
 PERF_RE = re.compile(r"^perf-budgets: ")   # check-all prints perf-budgets' report after its ok line
+CHECK_STEP = "Run npm run check"           # the gates job step that runs check-all (run 49713948386: step 9)
+NPM_PREAMBLE_RE = re.compile(r"^> (?:[\w@./-]+@[\w.+-]+ check|node scripts/check-all\.mjs)$")
+PROCESS_DONE_RE = re.compile(r"^##\[error\]Process completed with exit code \d+\.$")
 
 
 def failed_jobs_reason(jobs):
@@ -57,6 +66,21 @@ def failed_jobs_reason(jobs):
     if bad: return "jobs neither passed nor failed: " + ", ".join(sorted(bad))
     if not any(n.startswith("gates (") for n in failed): return "no failed gates job"
     return ""
+
+
+def steps_reason(job):
+    """'' when the job's only failed step is CHECK_STEP (exactly one step has that name) and every other step that is not a
+    'Post ...' step completed with success; else why not."""
+    steps = job.get("steps") if isinstance(job, dict) else None
+    if not isinstance(steps, list) or not steps or not all(isinstance(s, dict) for s in steps): return "no steps readable"
+    name = lambda s: str(s.get("name", "?"))
+    if [name(s) for s in steps].count(CHECK_STEP) != 1: return "not exactly one '" + CHECK_STEP + "' step"
+    failed = [name(s) for s in steps if s.get("conclusion") == "failure"]
+    if failed != [CHECK_STEP]: return "failed steps are " + (", ".join(failed) or "none") + ", not only '" + CHECK_STEP + "'"
+    bad = [name(s) + " " + str(s.get("conclusion")) for s in steps
+           if name(s) != CHECK_STEP and (s.get("status") != "completed" or
+                                         (s.get("conclusion") != "success" and not name(s).startswith("Post ")))]
+    return "other steps did not pass: " + ", ".join(bad)[:200] if bad else ""
 
 
 def job_lines(log_text, job=None):
@@ -82,10 +106,17 @@ def failed_gates(log_text, job=None):
 def gate_blocks(lines):
     """(blocks, why): the detail lines check-all printed under each 'FAIL <gate> (Nms)' line, up to the next status line or the
     final 'failed:' line. why is non-empty when a line outside a FAIL block is not check-all's own (an 'ok' line, perf-budgets'
-    report, the step preamble before the first gate) or a gate fails twice."""
-    blocks, cur, started, done = {}, None, False, False
-    for line in lines:
-        if done: continue                       # after the final line: the runner's "##[error]Process completed ..."
+    report), the runner's (its '##[group]' echo of the step as the first lines, its '##[error]Process completed with exit code
+    N.' after the final line) or npm's ('> <pkg> check', '> node scripts/check-all.mjs' before the first gate), or a gate fails
+    twice. Blank lines are ignored."""
+    blocks, cur, started, done, group = {}, None, False, False, bool(lines) and lines[0].startswith("##[group]")
+    for i, line in enumerate(lines):
+        if group:                               # the runner's echo of the step's script, shell and env: not BLOOM output
+            if i and line == "##[endgroup]": group = False
+            continue
+        if done:
+            if line and not PROCESS_DONE_RE.match(line): return {}, "unexpected line after check-all's failed: line: " + line[:80]
+            continue
         if FINAL_LINE_RE.match(line): done = True; continue
         m = GATE_LINE_RE.match(line)
         if m:
@@ -95,7 +126,10 @@ def gate_blocks(lines):
                 cur = m.group(2); blocks[cur] = []
             continue
         if cur is not None: blocks[cur].append(line); continue
-        if started and line and not PERF_RE.match(line): return {}, "unexpected line between passing gates: " + line[:80]
+        if not line: continue
+        if started and not PERF_RE.match(line): return {}, "unexpected line between passing gates: " + line[:80]
+        if not started and not NPM_PREAMBLE_RE.match(line): return {}, "unexpected line before the first gate: " + line[:80]
+    if group: return {}, "the runner's ##[group] never ends"
     return blocks, ""
 
 
@@ -114,7 +148,9 @@ def _selftest(lines):
         if SELFTEST_OK_RE.match(l): continue
         m = REAL_TREE_RE.match(l)
         if not m or real is not None: return "other selftest line: " + l.strip()[:100]
-        real = dict(kv.split("=") for kv in m.group(1).split())
+        pairs = [kv.split("=") for kv in m.group(1).split()]
+        real = dict(pairs)
+        if len(real) != len(pairs): return "a check is named twice on the real tree line"
     if real is None: return "no 'the real tree does not pass' line"
     nonzero = {k for k, v in real.items() if int(v) != 0}
     if not nonzero: return "the real tree line names no failing check"
@@ -159,7 +195,11 @@ def verdict(jobs, log_text):
     why = failed_jobs_reason(jobs)
     if why: return "not", why
     allg = set()
-    for name in sorted(j.get("name", "") for j in jobs if j.get("conclusion") == "failure" and j.get("name", "").startswith("gates (")):
+    for job in sorted((j for j in jobs if j.get("conclusion") == "failure" and j.get("name", "").startswith("gates (")),
+                      key=lambda j: j["name"]):
+        name = job["name"]
+        why = steps_reason(job)                     # check-all is the only step that failed, and nothing was skipped
+        if why: return "not", name + ": " + why
         gates, why = job_reason(log_text, name)   # each failed gates job must itself show only staleness
         if why: return "not", name + ": " + why
         allg |= gates

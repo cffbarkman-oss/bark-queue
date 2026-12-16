@@ -1,14 +1,24 @@
 """queue-51 / queue-51b: hooks/regstale.py (the CI log classifier) and hooks/registers-stale.sh (the local verification, with a
 stub BLOOM checkout, a fake gh and a fake npm). Run: python3 -I tests/test_regstale.py"""
-import importlib.util, json, os, shutil, subprocess, tempfile, unittest
+import importlib.util, json, os, shutil, signal, subprocess, tempfile, time, unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location("regstale", os.path.join(ROOT, "hooks", "regstale.py"))
 rs = importlib.util.module_from_spec(spec); spec.loader.exec_module(rs)
 failed_gates, failed_jobs_reason, verdict, gate_reason = rs.failed_gates, rs.failed_jobs_reason, rs.verdict, rs.gate_reason
 
 J = lambda n, c: {"name": n, "conclusion": c}
+S = lambda n, c="success", st="completed": {"name": n, "status": st, "conclusion": c}
+# The steps of gates (22) and (24) in run 49713948386 (gh run view --json jobs): check-all's step 9 failed, the if: always()
+# upload-artifact steps passed, setup-node's post step skipped.
+GATES_STEPS = [S("Set up job"), S("Run actions/checkout@v4"), S("Run actions/checkout@v4"),
+               S("Run test \"$(git rev-parse --is-shallow-repository)\" = false && git rev-parse --verify 'refs/remotes/origin/main^{commit}'"),
+               S("Run actions/setup-node@v4"), S("Run node scripts/lockfile-check.mjs"), S("Run npm ci"), S("Run npm run build"),
+               S("Run npm run check", "failure")] + [S("Run actions/upload-artifact@v4")] * 5 + [
+               S("Post Run actions/setup-node@v4", "skipped"), S("Post Run actions/checkout@v4"), S("Post Run actions/checkout@v4"),
+               S("Complete job")]
+G = lambda n, steps=None: {"name": n, "conclusion": "failure", "steps": GATES_STEPS if steps is None else steps}
 OK = [J("changes", "success"), J("light", "skipped"), J("build (22)", "success"), J("unit (22)", "success"), J("system (22)", "success")]
-RED = OK + [J("gates (22)", "failure"), J("gates (24)", "failure"), J("CI result", "failure")]
+RED = OK + [G("gates (22)"), G("gates (24)"), J("CI result", "failure")]
 
 # Run 49707948737 (main 28238a8e), gates (22), exactly as quoted in the queue-51b item: a stale fragment, a real red.
 LOG_28238A8E = """\
@@ -21,10 +31,21 @@ gates (22)\tRun npm run check\t2026-12-16T03:19:14.8661868Z failed: index, selft
 """
 
 # Run 49713948386 (main 160a0bed), gates (22), step "Run npm run check": check-all's whole output as gh run view --log-failed
-# printed it, from npm's "> bark-recon@0.1.0 check" to the runner's last line (the step preamble with its env lines is left
-# out; the classifier ignores everything before the first gate line). A pure aggregate staleness: index, counts, selftest, map,
-# unit tests. The gates (24) leg differs only in timings and perf-budgets' breach count.
+# printed it, from the runner's "##[group]Run npm run check" echo (its env values shortened here) to the runner's last line. A
+# pure aggregate staleness: index, counts, selftest, map, unit tests. The gates (24) leg differs only in timings and
+# perf-budgets' breach count.
 CHECK_ALL_160A0BED = """\
+\ufeff2026-12-16T03:58:02.2530746Z ##[group]Run npm run check
+2026-12-16T03:58:02.2531222Z \x1b[36;1mnpm run check\x1b[0m
+2026-12-16T03:58:02.2552526Z shell: /usr/bin/bash -e {0}
+2026-12-16T03:58:02.2552930Z env:
+2026-12-16T03:58:02.2553237Z   BARK_CI_TRUNK: 1
+2026-12-16T03:58:02.2553642Z   BARK_PERF_RUN: 1
+2026-12-16T03:58:02.2554045Z   BARK_COMMIT_SCOPE_BASE: 688b4e5f
+2026-12-16T03:58:02.2554675Z   BARK_SECRET_SCAN_EVENT: push
+2026-12-16T03:58:02.2555121Z   BARK_SECRET_SCAN_BEFORE: 688b4e5f
+2026-12-16T03:58:02.2555599Z ##[endgroup]
+2026-12-16T03:58:02.3443627Z
 2026-12-16T03:58:02.3444896Z > bark-recon@0.1.0 check
 2026-12-16T03:58:02.3445586Z > node scripts/check-all.mjs
 2026-12-16T03:58:02.3446055Z
@@ -308,6 +329,91 @@ class Real160a0bed(unittest.TestCase):
     def test_a_leg_without_its_own_log(self):
         self.assertNot(as_job(CHECK_ALL_160A0BED), "gates (24)")
 
+    def test_line_after_the_final_line(self):   # queue-51c: only the runner's own "Process completed" line may follow
+        self.assertNot(REAL + as_job(ts("Error: artifact upload failed")), "after check-all's failed: line")
+        self.assertNot(edit("##[error]Process completed with exit code 1.", "##[error]Process completed with exit code 1.\nnpm error x"),
+                       "after check-all's failed: line")
+        self.assertNot(edit("##[error]Process completed with exit code 1.", "##[warning]something"), "after check-all's failed: line")
+
+    def test_line_before_the_first_gate(self):
+        self.assertNot(edit("> node scripts/check-all.mjs\n", "> node scripts/check-all.mjs\nError: cannot find module\n"),
+                       "before the first gate")
+        self.assertNot(edit("##[endgroup]\n", "##[endgroup]\nnode: warning\n"), "before the first gate")
+
+    def test_output_before_the_runner_group(self):
+        self.assertNot(edit("\ufeff2026-12-16T03:58:02.2530746Z ##[group]", "2026-12-16T03:58:02.2Z stray\n2026-12-16T03:58:02.2530746Z ##[group]"),
+                       "before the first gate")
+
+    def test_runner_group_never_ends(self):
+        self.assertNot(edit("##[endgroup]\n", ""), "never ends")
+
+    def test_without_the_runner_preamble_is_still_stale_only(self):
+        t = CHECK_ALL_160A0BED[CHECK_ALL_160A0BED.index("2026-12-16T03:58:02.3443627Z"):]
+        self.assertEqual(verdict(RED, as_job(t) + as_job(t, "gates (24)"))[0], "stale-only")
+
+    def test_selftest_real_tree_key_twice(self):
+        self.assertNot(edit("index=1 claims=0 map=1", "index=1 claims=1 claims=0 map=1"), "named twice")
+
+    def test_selftest_real_tree_keys_run_together(self):
+        self.assertNot(edit("index=1 claims=0 map=1", "index=1map=1 claims=0"), "other selftest line")
+
+
+def with_steps(edit_steps, job="gates (22)"):
+    """RED with the steps of one gates job changed by edit_steps(list) -> list."""
+    return [G(j["name"], edit_steps(list(GATES_STEPS))) if j["name"] == job else j for j in RED]
+
+
+def replace_step(name, new, last=False):
+    def f(steps):
+        idx = [i for i, s in enumerate(steps) if s["name"] == name]
+        steps[idx[-1] if last else idx[0]] = new
+        return steps
+    return f
+
+
+class Steps(unittest.TestCase):
+    """queue-51c: check-all's step must be the only failed step of each failed gates job, and nothing else may be skipped."""
+    def assertNot(self, jobs, contains):
+        v, why = verdict(jobs, REAL)
+        self.assertEqual(v, "not", why)
+        self.assertIn(contains, why)
+
+    def test_real_steps_pass(self):
+        self.assertEqual(rs.steps_reason(G("gates (22)")), "")
+
+    def test_later_always_step_fails(self):   # an if: always() upload after check-all that failed for a real reason
+        self.assertNot(with_steps(replace_step("Run actions/upload-artifact@v4", S("Run actions/upload-artifact@v4", "failure"), last=True)),
+                       "failed steps are Run npm run check, Run actions/upload-artifact@v4")
+        self.assertNot(with_steps(replace_step("Run actions/upload-artifact@v4", S("Run actions/upload-artifact@v4", "failure")),
+                                  "gates (24)"), "gates (24)")
+
+    def test_later_step_skipped(self):
+        self.assertNot(with_steps(lambda st: st[:9] + [S("Run node scripts/coverage.mjs", "skipped")] + st[9:]),
+                       "Run node scripts/coverage.mjs skipped")
+
+    def test_earlier_step_failed_or_skipped(self):
+        self.assertNot(with_steps(replace_step("Run npm run build", S("Run npm run build", "failure"))), "Run npm run build")
+        self.assertNot(with_steps(replace_step("Run npm run build", S("Run npm run build", "skipped"))), "Run npm run build skipped")
+        self.assertNot(with_steps(replace_step("Run npm ci", S("Run npm ci", "cancelled"))), "Run npm ci cancelled")
+
+    def test_post_step_failure_or_incomplete(self):
+        self.assertNot(with_steps(replace_step("Post Run actions/checkout@v4", S("Post Run actions/checkout@v4", "failure"))),
+                       "Post Run actions/checkout@v4")
+        self.assertNot(with_steps(replace_step("Post Run actions/checkout@v4", S("Post Run actions/checkout@v4", None, "in_progress"))),
+                       "other steps did not pass")
+
+    def test_check_step_passed_or_renamed(self):
+        self.assertNot(with_steps(replace_step("Run npm run check", S("Run npm run check"))), "failed steps are none")
+        self.assertNot(with_steps(replace_step("Run npm run check", S("Run npm run check:all", "failure"))), "not exactly one")
+
+    def test_two_check_steps(self):
+        self.assertNot(with_steps(lambda st: st + [S("Run npm run check", "failure")]), "not exactly one")
+
+    def test_no_steps(self):
+        self.assertNot(with_steps(lambda st: []), "no steps readable")
+        self.assertNot([dict(j, steps=None) if j["name"] == "gates (24)" else j for j in RED], "no steps readable")
+        self.assertNot([{k: v for k, v in j.items() if k != "steps"} for j in RED], "no steps readable")
+
 
 class Jobs(unittest.TestCase):
     def test_other_job(self):
@@ -337,24 +443,35 @@ class Jobs(unittest.TestCase):
 # hooks/registers-stale.sh against a stub BLOOM: every stub script logs its call to $STUBCTL/log and exits with the code in
 # $STUBCTL/fail/<name> (default 0); registers-refresh --check reports stale unless told otherwise, and the refresh writes
 # README.md (or the file named in $STUBCTL/refresh-writes).
+# $STUBCTL is baked into the stub at CTL, since registers-stale.sh runs BLOOM code under env -i. Each stub also writes its
+# environment to $STUBCTL/env-<name>; one named in $STUBCTL/hang/<name> never ends (and ignores TERM if the file says so).
 STUB = r"""import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-const ctl = process.env.STUBCTL, name = process.argv[2], args = process.argv.slice(3);
+const ctl = CTL, name = process.argv[2], args = process.argv.slice(3);
 const at = (f) => join(ctl, f);
 writeFileSync(at("log"), readFileSync(at("log"), "utf8") + name + " " + args.join(" ") + "\n");
-const set = existsSync(at("fail/" + name));
-const code = set ? Number(readFileSync(at("fail/" + name), "utf8")) : 0;
-if (name === "registers-refresh" && args[0] === "--check") process.exit(set ? code : 1);   // stale unless told otherwise
-if (name === "registers-refresh") {
-  const f = existsSync(at("refresh-writes")) ? readFileSync(at("refresh-writes"), "utf8").trim() : "README.md";
-  if (f) writeFileSync(f, "rendered\n");
+writeFileSync(at("env-" + name), JSON.stringify(process.env));
+if (existsSync(at("hang/" + name))) {
+  if (readFileSync(at("hang/" + name), "utf8").trim() === "ignore-term") process.on("SIGTERM", () => {});
+  writeFileSync(at("pid"), String(process.pid));
+  setInterval(() => {}, 1000);
+} else {
+  const set = existsSync(at("fail/" + name));
+  const code = set ? Number(readFileSync(at("fail/" + name), "utf8")) : 0;
+  if (name === "registers-refresh" && args[0] === "--check") process.exit(set ? code : 1);   // stale unless told otherwise
+  if (name === "registers-refresh") {
+    const f = existsSync(at("refresh-writes")) ? readFileSync(at("refresh-writes"), "utf8").trim() : "README.md";
+    if (f) writeFileSync(f, "rendered\n");
+  }
+  process.exit(code);
 }
-process.exit(code);
 """
 FAKE_NPM = """#!/bin/bash
-case "$1" in ci) exit 0;; test) exec node scripts/stub.mjs npm-test;; run) [ "$2" = build ] && exec node scripts/stub.mjs build;; esac
+case "$1" in ci) exec node scripts/stub.mjs npm-ci;; test) exec node scripts/stub.mjs npm-test;; run) [ "$2" = build ] && exec node scripts/stub.mjs build;; esac
 exit 3
 """
+# Only what registers-stale.sh passes (PATH, HOME, LANG, TZ, CI) and what bash adds when the fake npm runs.
+BLOOM_ENV = {"PATH", "HOME", "LANG", "TZ", "CI", "PWD", "SHLVL", "_", "OLDPWD"}
 
 
 class LocalVerification(unittest.TestCase):
@@ -375,7 +492,8 @@ class LocalVerification(unittest.TestCase):
         origin = os.path.join(t, "origin"); os.makedirs(os.path.join(origin, "scripts"))
         g = lambda *a, cwd=origin: subprocess.run(["git", "-C", cwd, *a], check=True, capture_output=True, text=True)
         g("init", "-q", "-b", "main")
-        with open(os.path.join(origin, "scripts", "stub.mjs"), "w") as f: f.write(STUB)
+        cls.ctl = os.path.join(t, "ctl")
+        with open(os.path.join(origin, "scripts", "stub.mjs"), "w") as f: f.write(STUB.replace("CTL", json.dumps(cls.ctl), 1))
         for s in ("registers-refresh", "index", "counts", "map-check", "selftest"):
             with open(os.path.join(origin, "scripts", s + ".mjs"), "w") as f:
                 f.write('import { spawnSync } from "node:child_process";\nprocess.exit(spawnSync(process.execPath, '
@@ -390,29 +508,44 @@ class LocalVerification(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def run_check(self, fails=None, refresh_writes=None, budget=None, sha=None):
-        """Runs registers-stale.sh with stub failures; fails maps a stub name to its exit code. Returns the printed line."""
-        d = os.path.join(self.q, "registers-stale"); shutil.rmtree(d, ignore_errors=True)
-        ctl = os.path.join(self.tmp, "ctl"); shutil.rmtree(ctl, ignore_errors=True); os.makedirs(os.path.join(ctl, "fail"))
+    def prepare(self, fails=None, refresh_writes=None, budget=None, hang=None, extra_env=None):
+        """A fresh verdict directory and stub control; fails maps a stub name to its exit code, hang a stub name to '' or
+        'ignore-term'. Returns the environment for registers-stale.sh."""
+        self.d = os.path.join(self.q, "registers-stale"); shutil.rmtree(self.d, ignore_errors=True)
+        ctl = self.ctl; shutil.rmtree(ctl, ignore_errors=True); os.makedirs(os.path.join(ctl, "fail")); os.makedirs(os.path.join(ctl, "hang"))
         for name, code in (fails or {}).items(): put(os.path.join(ctl, "fail", name), str(code))
+        for name, how in (hang or {}).items(): put(os.path.join(ctl, "hang", name), how)
         if refresh_writes is not None: put(os.path.join(ctl, "refresh-writes"), refresh_writes)
         put(os.path.join(ctl, "log"), "")
-        env = dict(os.environ, PATH=self.bin + ":" + os.environ["PATH"], MAIN_WATCH_Q=self.q, REGSTALE_CHECKOUT=self.src,
-                   STUBCTL=ctl)
+        env = dict(os.environ, PATH=self.bin + ":" + os.environ["PATH"], MAIN_WATCH_Q=self.q, REGSTALE_CHECKOUT=self.src, **(extra_env or {}))
         if budget is not None: env["REGSTALE_BUDGET_S"] = str(budget)
-        r = subprocess.run(["bash", os.path.join(ROOT, "hooks", "registers-stale.sh"), "49713948386", sha or self.sha],
-                           env=env, capture_output=True, text=True, timeout=120)
-        self.log = get(os.path.join(ctl, "log"))
+        return env
+
+    def assertCheckoutRemoved(self):
         self.assertEqual(subprocess.run(["git", "-C", self.src, "worktree", "list"], capture_output=True, text=True).stdout.count("\n"), 1,
                          "the private checkout is removed")
+        self.assertEqual([f for f in os.listdir(self.d) if f.startswith("wt.")], [], "the private directory is removed")
+
+    def run_check(self, fails=None, refresh_writes=None, budget=None, sha=None, hang=None, extra_env=None, before=None):
+        """Runs registers-stale.sh with stub failures (see prepare). Returns the printed line."""
+        env = self.prepare(fails, refresh_writes, budget, hang, extra_env)
+        if before: before()
+        r = subprocess.run(["bash", os.path.join(ROOT, "hooks", "registers-stale.sh"), "49713948386", sha or self.sha],
+                           env=env, capture_output=True, text=True, timeout=120)
+        self.log = get(os.path.join(self.ctl, "log"))
+        self.assertCheckoutRemoved()
         return r.stdout.strip()
+
+    def verdict_file(self):
+        return get(os.path.join(self.d, self.sha + ".verdict")).strip()
 
     def test_all_pass_is_stale_only(self):
         out = self.run_check()
         self.assertTrue(out.startswith("stale-only " + self.sha + " run 49713948386: failed gates: counts, index, map, selftest, unit tests"), out)
         self.assertIn("index, counts, map, selftest and npm test pass", out)
         self.assertEqual(get(os.path.join(self.q, "registers-stale", self.sha + ".verdict")).strip(), out)
-        self.assertEqual(self.log.split("\n")[:3], ["registers-refresh --check", "registers-refresh ", "index --check --mode=main"])
+        self.assertEqual(self.log.split("\n")[:4], ["npm-ci ", "registers-refresh --check", "registers-refresh ",
+                                                   "index --check --mode=main"])
         self.assertIn("selftest \nnpm-test \n", self.log)
 
     def test_each_failing_step_is_a_cached_not(self):
@@ -435,8 +568,64 @@ class LocalVerification(unittest.TestCase):
         self.assertTrue(self.run_check({"registers-refresh": 0}).startswith("not aggregates are current"))
 
     def test_out_of_budget_is_a_cached_not(self):
-        out = self.run_check(budget=0)
-        self.assertTrue(out.startswith("not out of time") or out.startswith("unknown"), out)
+        out = self.run_check(budget=0)   # budget 0 must not become "timeout 0" (no limit)
+        self.assertEqual(out, "not out of time before regstale (budget 0s)")
+        self.assertEqual(self.verdict_file(), out)
+
+    def test_hanging_step_is_a_cached_time_out(self):
+        out = self.run_check(budget=6, hang={"build": ""})
+        self.assertTrue(out.startswith("not npm run build failed after the refresh timed out after ") or
+                        out.startswith("not out of time before"), out)
+        self.assertEqual(self.verdict_file(), out)
+
+    def test_bloom_code_gets_no_queue_credentials(self):
+        home = os.path.join(self.tmp, "callerhome"); os.makedirs(home, exist_ok=True)
+        out = self.run_check(extra_env={"GH_TOKEN": "fake-gh-token-for-test", "GITHUB_TOKEN": "fake-github-token-for-test",
+                                        "GH_CONFIG_DIR": home, "STUBCTL": self.ctl, "HOME": home})
+        self.assertTrue(out.startswith("stale-only"), out)
+        names = ("npm-ci", "registers-refresh", "index", "counts", "map-check", "build", "selftest", "npm-test")
+        for name in names:
+            with self.subTest(stub=name):
+                env = json.loads(get(os.path.join(self.ctl, "env-" + name)))
+                self.assertEqual(set(env) - BLOOM_ENV, set(), "only PATH, HOME, LANG, TZ and CI reach BLOOM code")
+                self.assertNotIn("GH_TOKEN", env); self.assertNotIn("GITHUB_TOKEN", env)
+                self.assertNotEqual(env["HOME"], home)
+                self.assertTrue(env["HOME"].startswith(os.path.join(self.d, "wt.")), env["HOME"])
+                self.assertEqual(env["CI"], "1")
+        self.assertFalse(os.path.exists(json.loads(get(os.path.join(self.ctl, "env-npm-test")))["HOME"]), "the throwaway HOME is removed")
+
+    def test_term_kills_a_step_that_ignores_it_and_removes_the_checkout(self):
+        env = self.prepare(hang={"build": "ignore-term"})
+        p = subprocess.Popen(["bash", os.path.join(ROOT, "hooks", "registers-stale.sh"), "49713948386", self.sha], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        pidf = os.path.join(self.ctl, "pid")
+        try:
+            for _ in range(600):
+                if os.path.exists(pidf) and get(pidf).strip(): break
+                time.sleep(0.1)
+            else: self.fail("the build never started")
+            pid = int(get(pidf))
+            t0 = time.time(); p.send_signal(signal.SIGTERM); p.communicate(timeout=20)
+            self.assertLess(time.time() - t0, 10, "TERM is handled at once, not after the step's own time-out")
+        finally:
+            if p.poll() is None: p.kill(); p.communicate()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.d, self.sha + ".verdict")), "a killed verification caches nothing")
+        self.assertCheckoutRemoved()
+        for _ in range(50):
+            try:
+                with open("/proc/%d/stat" % pid) as f: alive = f.read().rsplit(")", 1)[1].split()[0] != "Z"
+            except FileNotFoundError: alive = False
+            if not alive: break
+            time.sleep(0.1)
+        self.assertFalse(alive, "the step that ignored TERM is killed")
+
+    def test_leftover_checkout_of_a_killed_run_is_removed(self):
+        def leftover():
+            os.makedirs(self.d, exist_ok=True)
+            for w in (os.path.join(self.d, "wt.oldrun", "src"), os.path.join(self.d, "wt.olderrun")):
+                subprocess.run(["git", "-C", self.src, "worktree", "add", "-q", "--detach", w, self.sha], check=True, capture_output=True)
+        self.assertTrue(self.run_check(before=leftover).startswith("stale-only"))
 
     def test_regstale_not_is_cached_without_a_checkout(self):
         with open(os.path.join(self.tmp, "log.txt"), "w") as f: f.write(LOG_28238A8E)

@@ -35,9 +35,13 @@ print('RED' if bad else 'GREEN'); print('\n'.join(bad)); print('pending: '+'; '.
 " 2>/dev/null)
 state=$(echo "$res" | head -1)
 # queue-51 (Charlie t253u, 16 Dec 2026; T3 owner decision under delegation): after BLOOM #283 a merge that adds tests leaves the
-# five aggregate registers stale until a ci(docs-registers-refresh) PR lands, and main's CI fails only its index and counts gates.
+# five aggregate registers stale until a ci(docs-registers-refresh) PR lands. Main's CI then fails up to five check-all gates, each
+# only in its aggregate staleness form: index, counts, map, selftest (the real tree fails only index/map/counts) and unit tests
+# (npm's pretest index check stopped them) (queue-51b); "Run npm run check" is the only failed step of each gates job (queue-51c).
 # When CI is the only red workflow with exactly one failed run, main-watch reads the cached verdict of hooks/registers-stale.sh for
-# that exact sha (started in the background when there is none yet). Only "stale-only" writes REGISTERS-STALE instead of MAIN-RED;
+# that exact sha (started in the background when there is none yet). That script is the authority: it renders the five aggregates
+# in a private checkout, then requires index, counts and map-check in main mode, npm run build, selftest.mjs and npm test to pass
+# (BLOOM code under env -i with a throwaway HOME), all within REGSTALE_BUDGET_S. Only "stale-only" writes REGISTERS-STALE instead of MAIN-RED;
 # no verdict yet, "not", "unknown" or anything else is RED as before (fail closed). Stale for longer than REGSTALE_MAX_S (default
 # 6 h) is RED again, so a refresh cannot be forgotten.
 STALE=$Q/REGISTERS-STALE
@@ -53,7 +57,7 @@ if [ "$state" = RED ]; then
         candidate=1
         v=$(head -1 "$Q/registers-stale/$full.verdict" 2>/dev/null)
         if [ -z "$v" ]; then
-          setsid nohup timeout 1800 "$Q/hooks/registers-stale.sh" "$rid" "$full" >/dev/null 2>&1 < /dev/null &
+          setsid nohup timeout -k 60 1800 "$Q/hooks/registers-stale.sh" "$rid" "$full" >/dev/null 2>&1 < /dev/null &
           echo "$(date '+%F %T %Z') registers-stale verification started for $full (run $rid); RED until it says stale-only" >> $LOG
         fi
         case "$v" in stale-only*) state=STALE;; esac
