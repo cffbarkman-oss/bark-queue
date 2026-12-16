@@ -1,5 +1,5 @@
 # Runner tests for the Bark queue (owner M12, 9 Dec 2026 night).
-# Runs on the one self-hosted runner registered for this repo (user bark-ci: no sudo, no access to /home/bark).
+# Runs on GitHub-hosted ubuntu-latest (public repo, Charlie t261u 16 Dec 2026); before that on the self-hosted bark-queue runner.
 # The tests are offline probes with a scratch BQ_HOME; they need only python3 and git.
 name: ci
 
@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   runner-tests:
-    runs-on: [self-hosted, bark-queue]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
