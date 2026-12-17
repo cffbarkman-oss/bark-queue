@@ -2,9 +2,9 @@
 
 Source: T3, 16 Dec 2026 13:40, under Charlie's delegation (item `queue-55-auto-test-areas`; addendum 16 Dec 20:00: change
 the areas with the `bqlib/tsv.py` helpers `queue_row` and `write_rows`, and back up queue.tsv first).
-Code: `bqlib/agents.py` (`auto_test_on`, `auto_test_package`, `auto_test_refusal`, `review_decisions`, `auto_test_decision`,
-`auto_test_overlap`, `widen_test_areas`, `auto_test_areas`, `auto_test_pending`, `auto_test_note`, and the review loop of
-`_run_item`).
+Code: `bqlib/agents.py` (`auto_test_on`, `auto_test_package`, `auto_test_refusal`, `review_decisions` with `decision_paths`
+and `decision_more`, `auto_test_decision`, `auto_test_overlap`, `widen_test_areas`, `auto_test_areas`, `auto_test_pending`,
+`auto_test_note`, and the review loop of `_run_item`).
 Switch: `auto_test_areas` in `settings.json`. Probes: `tests/test_auto_test_areas.py`.
 
 ## Why
@@ -23,7 +23,12 @@ The shortcut runs when a review round has owner items (`owner-decision` above 0)
    them as `` `DECISION widen-areas <paths>` ``. A table row or prose does not count. So an owner item written as prose
    keeps the stop.
 2. **Every line is `widen-areas`, with readable paths.** The paths end where the code span or bold mark closes, or else
-   where the reason starts (`: `, ` - `, ` (`, `;`). Commas and spaces separate paths.
+   where the reason starts (`: `, ` - `, ` (`, `;`). Commas and spaces separate paths. After the paths, neither the rest
+   of the line nor the entry's next lines may name another path or a second `DECISION`: such a line may ask for more
+   than the runner can read. A word with a `/` or a file extension (`apps/web/src/x.ts`, `HOWTO.md`) counts as a path,
+   unless it is a listed path or its file name. The entry's next lines run up to a blank line, a heading, the `REVIEW`
+   line or the next `DECISION` line. After a blank line, an indented paragraph (a list item's own) still belongs to the
+   entry.
 3. **Every path is a test file of a fixed shape:** `tests/test_<name>.py` directly in the repo's `tests/` folder, or
    `<a>/<b>/test/<name>.test.ts` or `<a>/<b>/test/<name>.test.mjs` with exactly four segments. The `.test.ts` shape
    includes `*.synthetic.test.ts`. Four segments is the layout of every BLOOM test file. Only a plain repo-relative path
@@ -44,7 +49,8 @@ The shortcut runs when a review round has owner items (`owner-decision` above 0)
 
 Anything else keeps the stop of before, word for word: `needs Charlie's decision on N item(s) (...); no fix round run`,
 labelled `needs-owner-decision`. That covers another DECISION kind (gate, waiver, scope, money, protected, mainnet,
-secrets), a review that mixes kinds, a test path in another package and any non-test file. The reason goes to
+secrets), a review that mixes kinds, a widen line that names more than its paths, a test path in another package and any
+non-test file. The reason goes to
 `logs/runner.log` as `<id>: queue-55: review round N: the owner item(s) stay with Charlie, as before (<reason>)`.
 
 ## What the runner does
@@ -90,8 +96,8 @@ T3 took a path out of the row in between, or when the record cannot be read.
 - The fix-round cap holds. The shortcut never adds a fix round beyond `max_fix_rounds`.
 - The overlap rule holds. A path joins the areas only when nothing has it that would hold a continuation row with it: no
   open PR, running item or manual claim.
-- Unknown state fails closed. A refused path, an unreadable line, a count that does not match, a file that changed or a git
-  error each keep the stop of before.
+- Unknown state fails closed. A refused path, an unreadable line or one that names more than its paths, a count that does
+  not match, a file that changed or a git error each keep the stop of before.
 - Money stays with Charlie: a P4 test path or a P4 item never qualifies.
 
 ## Undo

@@ -899,10 +899,11 @@ FIX_BATCH_NOTE = ("Batched fix round (queue-30, BLOOM CI load): this one round a
 # state/<id>/auto-decision), the commit-scope areas are republished as after any queue.tsv change (sync_md), and the fix round of
 # that review adds the tests on the same PR. The fix-round cap, a clean fresh review of the new head and CI still decide the label.
 # Everything else keeps today's stop (needs-owner-decision): another DECISION kind, an owner item without its DECISION line, a
-# test path of another package or under docs/, scripts/ or .github/, a P4 money path or item, no fix round left, a reviewed
-# head git cannot name, a new path the scheduler's overlap rule holds (an open PR, a running item or a manual claim has it, or
-# the open-PR list is unknown: auto_test_overlap), and a queue.tsv row the runner cannot read or rewrite exactly. Off switch:
-# settings auto_test_areas = false (only JSON true, or no key at all, keeps it on).
+# widen line that names more than its path list (decision_paths), a test path of another package or under docs/, scripts/ or
+# .github/, a P4 money path or item, no fix round left, a reviewed head git cannot name, a new path the scheduler's overlap
+# rule holds (an open PR, a running item or a manual claim has it, or the open-PR list is unknown: auto_test_overlap), and a
+# queue.tsv row the runner cannot read or rewrite exactly. Off switch: settings auto_test_areas = false (only JSON true, or no
+# key at all, keeps it on).
 AUTO_TEST_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)+")   # no dot folder, glob, comma, tab or space
 AUTO_TEST_SHAPES = (re.compile(r"tests/test_[A-Za-z0-9_]+\.py"),               # tests/test_*.py, in the repo's tests/ folder
                     re.compile(r"[^/]+/[^/]+/test/[^/]+\.test\.(?:ts|mjs)"))   # <a>/<b>/test/*.test.ts (so *.synthetic.test.ts), *.test.mjs
@@ -910,6 +911,9 @@ AUTO_TEST_DENY = ("docs", "scripts", ".github")   # folders the runner never wid
 DECISION_LINE_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,3}[.)])[ \t]+)?((?:\*\*|__|`)*)[ \t]*DECISION\b(.*)$", re.M)
 DECISION_KIND_RE = re.compile(r"[ \t]+([A-Za-z][A-Za-z-]*)(.*)$")
 DECISION_END_RE = re.compile(r"\s[-–—](?=\s|$)|:(?=\s|$)|\s\(|;|\*\*")   # where the reason starts on an unmarked line
+DECISION_WORD_RE = re.compile(r"[\w./-]+")   # the words of a reason (decision_paths); every other character separates them
+DECISION_PATHISH_RE = re.compile(r"/|\.[A-Za-z][A-Za-z0-9]+$")   # a word that may be a path: a / or a file extension (HOWTO.md)
+DECISION_STOP_RE = re.compile(r"[ \t>]*(?:#{1,6}(?:[ \t]|$)|REVIEW\b)")   # a heading or the verdict line ends a DECISION entry
 def auto_test_on():
     """settings.auto_test_areas: on while the key is missing or exactly JSON true. Any other value (false, 0, "off", a typo)
     keeps the owner-decision stop of before."""
@@ -935,10 +939,14 @@ def auto_test_refusal(p, pkgs):
     if auto_test_package(p) not in pkgs: return f"its package {auto_test_package(p)}/ holds none of the item's areas"
     if p4_money_areas(p): return "a P4 money path (owner M10: the tests of money code count as money)"
     return ""
-def decision_paths(deco, tail):
+def decision_paths(deco, tail, more=""):
     """The path words of one `DECISION widen-areas <paths>` line, [] when none can be read. They end where the code span or bold
     mark the line opened with closes (it must close), else at the first reason separator (`: `, ` - `, ` (`, `;`, `**`).
-    Commas and spaces separate paths. Backticks, quotes and a sentence's last full stop around a path are dropped."""
+    Commas and spaces separate paths. Backticks, quotes and a sentence's last full stop around a path are dropped.
+    None when the rest of the line, or `more` (the next lines of its entry, decision_more), names DECISION again or another
+    word that may be a path: one with a / or a file extension (apps/web/src/x.ts, HOWTO.md). Only these paths and their
+    file names may come back there. Such a line can ask for more paths than the runner reads, so the owner stop stays
+    (review round 1 of queue-55)."""
     if not tail[:1].isspace(): return []
     if deco:
         end = tail.find("`" if "`" in deco else deco[:2])
@@ -950,23 +958,40 @@ def decision_paths(deco, tail):
         w = w.strip("`'\"*").rstrip(".;:")
         w = w[2:] if w.startswith("./") else w
         if w: out.append(w)
+    if not out: return []
+    rest = tail[end:] + "\n" + more
+    if "DECISION" in rest: return None
+    named = set(out) | {p.rsplit("/", 1)[-1] for p in out}
+    for w in DECISION_WORD_RE.findall(rest):
+        w = w.rstrip("._"); w = w[2:] if w.startswith("./") else w
+        if w not in named and DECISION_PATHISH_RE.search(w): return None
     return out
+def decision_more(text, pos):
+    """The lines after a DECISION line (it ends at pos) that belong to its entry, for decision_paths: up to a blank line, a
+    heading, the REVIEW line or the next DECISION line. After a blank line, only an indented paragraph (a list item's own)
+    still belongs to it."""
+    more = []; gap = False
+    for line in text[pos:].split("\n")[1:]:
+        if not line.strip(): gap = True; continue
+        if gap and not line.startswith((" ", "\t")) or DECISION_LINE_RE.match(line) or DECISION_STOP_RE.match(line): break
+        more.append(line)
+    return "\n".join(more)
 def review_decisions(text):
     """The DECISION lines of one review (templates/review.md, "Needs Charlie's decision") as [(kind, paths)]: one per line that
     starts with DECISION after list, quote, bold or code marks. A table row or prose does not count. kind is "?" when none can be
-    read; paths is decision_paths() for a widen-areas line and [] for any other kind."""
-    out = []
-    for m in DECISION_LINE_RE.finditer(text or ""):
+    read; paths is decision_paths() for a widen-areas line, with the next lines of its entry, and [] for any other kind."""
+    out = []; text = text or ""
+    for m in DECISION_LINE_RE.finditer(text):
         k = DECISION_KIND_RE.match(m.group(2))
         kind = k.group(1) if k else "?"
-        out.append((kind, decision_paths(m.group(1), k.group(2)) if kind == "widen-areas" else []))
+        out.append((kind, decision_paths(m.group(1), k.group(2), decision_more(text, m.end())) if kind == "widen-areas" else []))
     return out
 def auto_test_decision(it, reviewed):
     """(paths, "") when the runner may decide the owner items of a review round by itself, else ([], why). reviewed holds one (verdict,
     review text) per reviewer of the round, in reviewer order. Each reviewer's owner-decision count must equal its DECISION lines,
-    so an owner item written as prose keeps the stop; each line must be `widen-areas`, and each path must pass auto_test_refusal
-    against the item's declared areas. An item whose own areas are P4 money code never qualifies (owner M10). The paths come
-    back once each, in the order the reviews name them."""
+    so an owner item written as prose keeps the stop; each line must be `widen-areas` with a path list that nothing more follows
+    (decision_paths), and each path must pass auto_test_refusal against the item's declared areas. An item whose own areas are
+    P4 money code never qualifies (owner M10). The paths come back once each, in the order the reviews name them."""
     if p4_money_areas(it.get("areas")): return [], "the item's own areas are P4 money code (owner 9 Dec P4 and M10): its scope stays with Charlie"
     pkgs = {auto_test_package(a) for a in declared_areas(it)} - {""}
     paths = []
@@ -975,6 +1000,7 @@ def auto_test_decision(it, reviewed):
         if len(lines) != v[2]: return [], f"reviewer {n} counts {v[2]} owner item(s) but lists {len(lines)} DECISION line(s)"
         for kind, ps in lines:
             if kind != "widen-areas": return [], f"reviewer {n} lists a DECISION {kind[:40]} line"
+            if ps is None: return [], f"reviewer {n} lists a DECISION widen-areas line that names another path or DECISION after its paths"
             if not ps: return [], f"reviewer {n} lists a DECISION widen-areas line with no readable path"
             for p in ps:
                 why = auto_test_refusal(p, pkgs)

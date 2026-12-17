@@ -7,13 +7,16 @@ review round sees a new head. The open-PR list (open_prs) is a stub too: empty u
  (1) path shapes: tests/test_*.py and <a>/<b>/test/*.test.ts or *.test.mjs (so *.synthetic.test.ts) in a package of the item's
      areas pass; another package, a non-test file, docs/, scripts/, .github/, a P4 money path, a glob, a dot folder, .. fail;
  (2) DECISION lines as reviews write them (numbered, bulleted, bold, code span, quoted); table rows and prose do not count;
+     a path (a / or a file extension) or DECISION after the paths, or in the next lines of the entry, makes the line name
+     more than its paths, while the paths themselves, a blank line, a heading and the REVIEW line do not;
  (3) the round rule: each reviewer's owner-decision count equals its DECISION lines, each line is widen-areas and each path
-     passes (1); a mixed review, a prose owner item, an unreadable line or a P4 money item keeps the stop;
+     passes (1); a mixed review, a prose owner item, an unreadable line, a line that names more or a P4 money item keeps
+     the stop;
  (4) end to end, one reviewer and two: only the areas column of the item's queue.tsv row changes (the backup equals the old
      file), one line goes to logs/runner.log and to state/<id>/auto-decision, the commit-scope areas carry the path, the fix
      round starts once with the runner note and the new areas, and a clean fresh review of the new head ends the item;
- (5) mixed decisions and every refused shape end exactly as before queue-55: needs Charlie's decision, no fix round, and
-     queue.tsv, its backups and state/<id>/auto-decision untouched;
+ (5) mixed decisions and every refused shape, a line that names more included, end exactly as before queue-55: needs
+     Charlie's decision, no fix round, and queue.tsv, its backups and state/<id>/auto-decision untouched;
  (6) settings.auto_test_areas false, or any value but true, keeps today's stop; the tracked settings.json has it on;
  (7) the fix-round cap: a later review may decide again while a fix round is left, never past max_fix_rounds;
  (8) blocking findings plus a test-file owner item: the one fix round of that review also adds the tests;
@@ -31,7 +34,8 @@ review round sees a new head. The open-PR list (open_prs) is a stub too: empty u
 Against the trunk before queue-55 every group fails. Groups 1-3, 6, 10 and 11 hit the missing helpers, and group 9 the
 missing fix record. In groups 4, 7, 8 and 12 the decided fix round never runs. Group 5 logs no reason, and group 13 finds
 no howto. Group 14 logs no reason, never decides, and then hits a missing helper. Against the code of review round 0
-(54b6af2), the five stop probes of group 14 fail, because the runner widened the path anyway."""
+(54b6af2), the five stop probes of group 14 fail, because the runner widened the path anyway. Against review round 1
+(d964cdd), the probes of groups 2, 3 and 5 for a line that names more fail: the runner read its first path only and decided."""
 import os, io, sys, json, glob, shutil, tempfile, subprocess, contextlib, importlib.util
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqautotest-")
@@ -202,6 +206,25 @@ def g2_decision_lines():
           "The owner makes the DECISION widen-areas call.\nDECISIONS follow.\ndecision widen-areas tests/test_x.py") == [])
     text = "## Blocking\n\nNone.\n\n" + DEC("tests/test_x.py", "tests/test_y.py")
     check("2 one entry per line, in order", D(text) == [("widen-areas", ["tests/test_x.py"]), ("widen-areas", ["tests/test_y.py"])])
+    # review round 1: a path (a / or a file extension) or DECISION after the paths, or in the next lines of the entry, makes
+    # the line name more than its paths (None); before, the runner read the first path only and decided the line
+    more = [("widen-areas", None)]
+    for k, l in enumerate((f"1. DECISION widen-areas {T1}; apps/web/lib/x.ts", f"1. DECISION widen-areas {T1} (new file), apps/web/lib/x.ts (the fix)",
+                           f"DECISION widen-areas {T1}: and apps/web/lib/x.ts too", f"DECISION widen-areas {T1} - apps/web/lib/",
+                           "1. DECISION widen-areas tests/test_bqueue.py; HOWTO.md", f"1. `DECISION widen-areas {T1}` `apps/web/lib/x.ts`",
+                           f"- **DECISION widen-areas {T1}** and apps/web/lib/x.ts", "1. `DECISION widen-areas tests/test_bqueue.py`, `bqueue.py`: both move.",
+                           "1. `DECISION widen-areas tests/test_x.py` (and `DECISION waiver gate-11 x`)",
+                           "1. `DECISION widen-areas tests/test_bqueue.py`: and ‘HOWTO.md’…", "1. `DECISION widen-areas tests/test_bqueue.py`: and _HOWTO.md_."), 1):
+        check(f"2 a path or DECISION after the paths ({k})", D(l) == more)
+    for k, l in enumerate((f"1. DECISION widen-areas {T1},\n   apps/web/lib/x.ts", f"1. `DECISION widen-areas {T1}`: the tests.\n   The fix also needs apps/web/lib/x.ts.",
+                           f"1. `DECISION widen-areas {T1}`: the tests.\nand HOWTO.md", f"- `DECISION widen-areas {T1}`: the tests.\n\n  apps/web/lib/x.ts as well.",
+                           f"> 1. `DECISION widen-areas {T1}`: the tests,\n> and DECISION waiver gate-11."), 1):
+        check(f"2 a path or DECISION in the next lines of the entry ({k})", D(l) == more)
+    one = [("widen-areas", [T1])]
+    check("2 the reason may repeat the paths and their file names", D(f"1. `DECISION widen-areas {T1}`: chart.test.ts is new, e.g. for the scale; ./{T1}:12 pins it.") == one)
+    check("2 a blank line, a heading or the REVIEW line ends the entry", D(f"1. `DECISION widen-areas {T1}`: needed.\n\nNearly best-in-class; next, templates/review.md.") == one
+          and D(f"1. `DECISION widen-areas {T1}`: needed.\n## Nits\n- bqlib/x.py:3") == one
+          and D(f"1. `DECISION widen-areas {T1}`: needed.\nREVIEW x blocking=0 residual-high=0 owner-decision=1 note=see bqlib/tsv.py") == one)
 
 # ---- (3) the round rule ----
 @section
@@ -225,6 +248,11 @@ def g3_round_rule():
           == ([], "reviewer 1 counts 0 owner item(s) but lists 1 DECISION line(s)"))
     check("3 an unreadable widen line", A(it, [((0, 0, 1), "1. `DECISION widen-areas tests/test_bqueue.py: no closing mark")])
           == ([], "reviewer 1 lists a DECISION widen-areas line with no readable path"))
+    names = "reviewer 1 lists a DECISION widen-areas line that names another path or DECISION after its paths"
+    for k, l in enumerate((f"1. DECISION widen-areas {T1}; apps/web/lib/x.ts", f"1. DECISION widen-areas {T1} (new file), apps/web/lib/x.ts (the fix)",
+                           f"1. `DECISION widen-areas {T1}` `apps/web/lib/x.ts`", f"- **DECISION widen-areas {T1}** and HOWTO.md",
+                           f"1. DECISION widen-areas {T1},\n   apps/web/lib/x.ts"), 1):
+        check(f"3 a test path, then another path ({k})", A(it, [((0, 0, 1), l)]) == ([], names))
     check("3 an unknown kind", A(it, [((0, 0, 1), "DECISION: widen it")]) == ([], "reviewer 1 lists a DECISION ? line"))
     check("3 no owner item at all", A(it, [((0, 1, 0), "1. Blocking: a bug.")]) == ([], "no reviewer lists a DECISION line"))
     money = {"id": "ata-money-rule", "areas": "packages/quote/src/price.ts,apps/web/src/"}
@@ -289,7 +317,9 @@ def g5_no_automation():
              ("ata-scripts", "apps/web/src/,scripts/ci/a.mjs", 1, DEC("scripts/ci/test/a.test.mjs"), "under scripts/"),
              ("ata-github", "apps/web/src/,.github/workflows/ci.yml", 1, DEC(".github/workflows/test/ci.test.mjs"), "under .github/"),
              ("ata-prose", "apps/web/src/", 1, "Charlie should widen the areas to the chart test.", "counts 1 owner item(s) but lists 0 DECISION line(s)"),
-             ("ata-money", "packages/quote/src/", 1, DEC("packages/quote/test/price.test.ts"), "P4 money"))
+             ("ata-money", "packages/quote/src/", 1, DEC("packages/quote/test/price.test.ts"), "P4 money"),
+             ("ata-semi", "apps/web/src/", 1, f"## Needs Charlie's decision\n\n1. DECISION widen-areas {T1}; apps/web/lib/x.ts", "names another path or DECISION after its paths"),
+             ("ata-wrap", "apps/web/src/", 1, f"## Needs Charlie's decision\n\n1. `DECISION widen-areas {T1}`,\n   `apps/web/lib/x.ts`: both.", "names another path or DECISION after its paths"))
     for id, areas, o, body, why in cases:
         add_row(id, areas); git_wt(id); REV[id] = {"review0": review(id, o=o, body=body)}
         old = read(TSV); b0 = baks()
