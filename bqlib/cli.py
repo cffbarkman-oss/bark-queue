@@ -1,7 +1,7 @@
 """bqlib/cli.py: argparse and the cmd_* functions.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, re, sys, json, time, subprocess, shutil, datetime, fcntl, argparse, getpass
+import os, re, sys, json, time, subprocess, shutil, datetime, fcntl, argparse, getpass, calendar, decimal, fractions
 from bqlib.common import DRY, HELD_TSV, HOME, P, PAUSEFILE, PROMPTS, QUEUE_TSV, STATE, STOPFILE, TERMINAL, now_s
 from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, pace_lanes, pace_state, relhome
 from bqlib.state import pause_until, report_dir, sget, sset, status
@@ -98,6 +98,8 @@ def cmd_add(a):
     if os.path.exists(dest): shutil.copy(dest, dest + f".bak-{int(time.time())}")
     write_rows(dest, old.rstrip("\n") + "\n" + "\n".join(lines) + "\n")
     sync_md()
+    if not a.hold:   # queue-57: the queue-add time, where `bqueue stages` starts the lane wait (a held row: at its release)
+        for r in rows: log(f"{r['id']}: queued by bqueue add")
     print(f"added {len(rows)} item(s) to {'held list' if a.hold else 'queue'}: {', '.join(r['id'] for r in rows[:6])}{' ...' if len(rows)>6 else ''}")
     if not a.hold and not DRY: cmd_start(a)
 def cmd_release(a):
@@ -116,6 +118,8 @@ def cmd_release(a):
     shutil.copy(HELD_TSV, HELD_TSV + f".bak-{int(time.time())}")
     old = open(QUEUE_TSV).read() if os.path.exists(QUEUE_TSV) else HEADER
     write_rows(QUEUE_TSV, old.rstrip("\n") + "\n" + "\n".join(move) + "\n"); write_rows(HELD_TSV, "\n".join(keep) + "\n"); sync_md()
+    for l in move:   # queue-57: a released row joins the queue now, so `bqueue stages` starts its lane wait here
+        log(l.split("\t")[0] + ": queued by bqueue release")
     print(f"released {len(move)} item(s) to the queue")
     if not DRY: cmd_start(a)
 def cmd_retry(a):
@@ -438,6 +442,231 @@ def cmd_verified(a):
         time.sleep(min(20, max(1, end - time.time())))
     print(line); sys.exit(code)
 
+# ---------- queue-57 (T3 audit, 16 Dec 2026): `bqueue stages`, the daily report of stage times and cost ----------
+# On 16 Dec T3 timed each item's stages by hand from logs/runner.log and costs/all.tsv. This command does that audit for any day.
+# So the 10x time-per-item target is tracked with real numbers. Read-only: it opens files for reading only. It writes no state and
+# no log line. It calls no gh, uses no network and starts no process. Home: bqlib/cli.py, not a new bqlib/stagereport.py, as T3
+# decided for queue-46 (t313 on 14 Dec 2026). A new module would also need bqlib/__init__.py ORDER, tests/test_modules.py and
+# docs/bqueue-modules.md. The exact lines each stage reads: docs/howto.d/queue-57-stage-cost-report.md.
+STAGE_KEYS = ("lane_wait", "implement", "review_until_clean", "ci_wait", "ready_merged")
+STAGE_LABELS = {"lane_wait": "lane wait", "implement": "implement", "review_until_clean": "review until clean", "ci_wait": "CI wait",
+                "ready_merged": "ready -> merged"}
+STAGE_COST_KEYS = ("implement", "review", "review-r", "fix", "other")
+# log() writes "YYYY-MM-DD HH:MM:SS <zone> <message>" (%F %T %Z, the host's local time); a boundary line is "<id>: <message>"
+STAGE_HEAD_RE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}) (\S*) ([A-Za-z0-9][A-Za-z0-9._-]*): (.*)")
+# The runner.log lines that mark a stage boundary, by kind (each one is "<id>: <message>"; the pattern matches the message)
+STAGE_LINES = (("waiting", r"waiting - "), ("queued", r"queued by bqueue (?:add|release)$"), ("claim", r"claimed and started(?: |$)"),
+               ("pr", r"draft PR \S"), ("fix", r"fix round [0-9]+ of [0-9]+(?: |$)"), ("ready", r"merge label -> ready-to-merge on \S"),
+               ("marked", r"PR marked ready for review(?: |$)"))
+STAGE_MSG_RE = re.compile("|".join(f"(?P<{k}>{p})" for k, p in STAGE_LINES))
+STAGE_ZONES = {"UTC": 0, "GMT": 0, "Z": 0, "CET": 3600, "CEST": 7200}
+STAGE_MAX_COST = decimal.Decimal(10) ** 9   # a cost_usd of a billion or more is no cost of a session: unreadable
+def stage_epoch(day, hms, zone):
+    """Epoch seconds of a runner.log time, or None when the date or time is not a real one: the line is then skipped, never guessed.
+    log() writes the host's local time and its zone name (%Z). CET, CEST, UTC, GMT and +HH[MM] have fixed offsets, so a stage
+    across a clock change keeps its true length; another name is read in the host's own zone, the one log() wrote."""
+    try: wall = datetime.datetime.strptime(f"{day} {hms}", "%Y-%m-%d %H:%M:%S")
+    except ValueError: return None
+    off = STAGE_ZONES.get(zone)
+    m = re.fullmatch(r"([+-])([0-9]{2}):?([0-9]{2})?", zone)
+    if off is None and m: off = (1 if m.group(1) == "+" else -1) * (int(m.group(2)) * 3600 + int(m.group(3) or 0) * 60)
+    if off is not None: return calendar.timegm(wall.timetuple()) - off
+    dst = 0 if zone == time.tzname[0] else 1 if zone == time.tzname[1] else -1
+    try: return int(time.mktime(wall.timetuple()[:8] + (dst,)))
+    except (OverflowError, ValueError): return None
+def stage_log_files():
+    """The files to read: logs/runner.log and the old copies rotate_log keeps (runner.log.1 is the newest of those), oldest
+    first. No other file in logs/ is read: not runner.log.lock, not runner-tmux.log (a copy of the runner's output), nor the
+    folders per item."""
+    try: names = os.listdir(P("logs"))
+    except OSError: return []
+    old = sorted((int(m.group(1)), n) for n in names for m in [re.fullmatch(r"runner\.log\.([0-9]+)", n)] if m)
+    return [P("logs", n) for _, n in reversed(old)] + ([P("logs", "runner.log")] if "runner.log" in names else [])
+def stage_events(paths):
+    """The runner.log lines that mark a stage boundary (STAGE_MSG_RE), per item id: {id: [(epoch, line number, kind, local
+    time)]}, and the number of such lines whose time is not a real one (skipped). Kinds: waiting, queued, claim, pr, fix, ready,
+    marked. The line number runs on across the files, oldest first, so it orders two lines of the same second."""
+    ev, bad, n = {}, 0, 0
+    for path in paths:
+        try: f = open(path, encoding="utf-8", errors="replace")
+        except OSError: continue
+        with f:
+            for line in f:
+                n += 1
+                h = STAGE_HEAD_RE.match(line)
+                k = STAGE_MSG_RE.match(h.group(5)) if h else None
+                if not k: continue
+                t = stage_epoch(h.group(1), h.group(2), h.group(3))
+                if t is None: bad += 1; continue
+                ev.setdefault(h.group(4), []).append((t, n, k.lastgroup, f"{h.group(1)} {h.group(2)}"))
+    return ev, bad
+def stage_bounds(evs, merged=None):
+    """{stage key: (start, end)} for one item; start and end are (epoch, line number, kind, local time) points, and a stage
+    with a missing start or end is left out. merged is the item's (epoch, local time) from stage_merged_at, or None.
+    - claimed: the first "claimed and started" line (a resumed or retried item has more than one; the first counts);
+    - lane wait: from the first "waiting - " or "queued by bqueue add|release" line before that, to claimed;
+    - implement: from claimed to the first "draft PR" line;
+    - review until clean: from that line to the first "merge label -> ready-to-merge" or "PR marked ready for review" line
+      after the last "fix round N of M" line (after the draft PR line when no fix round ran, after claimed with neither);
+    - CI wait: from that clean line to the first "merge label -> ready-to-merge" line at or after it (0 when it is that line);
+    - ready -> merged: from that line to merged."""
+    pts = sorted(evs)
+    def first(kinds, after=None, same=False):
+        return next((p for p in pts if p[2] in kinds and (after is None or p[:2] > after[:2] or (same and p[:2] == after[:2]))), None)
+    claim = first(("claim",))
+    wait = next((p for p in pts if p[2] in ("waiting", "queued") and p[:2] < claim[:2]), None) if claim else None
+    pr = first(("pr",)); fixes = [p for p in pts if p[2] == "fix"]
+    anchor = max([p for p in (pr, fixes[-1] if fixes else None) if p], default=None) or claim
+    clean = first(("ready", "marked"), anchor)
+    ready = first(("ready",), clean, same=True) if clean else None
+    done = (merged[0], 0, "merged", merged[1]) if merged else None
+    pairs = (("lane_wait", wait, claim), ("implement", claim, pr), ("review_until_clean", pr, clean), ("ci_wait", clean, ready),
+             ("ready_merged", ready, done))
+    return {k: (a, b) for k, a, b in pairs if a and b}
+def stage_merged_at(id):
+    """state/<id>/pr-closed-at as (epoch, local time), or None. It holds GitHub's closedAt; prune_worktrees writes it once the PR
+    is merged or closed (the runner logs no merge line). A value with no zone is not used. Read-only (sget); an id that is not a
+    plain name is never looked up."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", id) or ".." in id: return None
+    try: t = datetime.datetime.fromisoformat((sget(id, "pr-closed-at") or "").replace("Z", "+00:00"))
+    except ValueError: return None
+    if t.tzinfo is None: return None
+    e = int(t.timestamp())
+    return e, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e))
+def stage_in_window(when, day, since):
+    """True for a local time "YYYY-MM-DD HH:MM..." on `day`, at `since` (HH:MM) or later. A None `since` means 00:00."""
+    return when[:10] == day and when[11:16] >= (since or "00:00")
+def stage_stats(secs):
+    """n, median, p90 and max of a list of seconds. p90 is the nearest rank: the value at rank ceil(0.9 n) of the sorted list,
+    worked out in integers, so no float rounding can move the rank. The median of an even count is the mean of the two middle
+    values."""
+    v = sorted(secs); n = len(v)
+    if not n: return {"n": 0, "median_s": None, "p90_s": None, "max_s": None}
+    mid = v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+    return {"n": n, "median_s": int(mid) if mid == int(mid) else mid, "p90_s": v[(90 * n + 99) // 100 - 1], "max_s": v[-1]}
+def stage_tenths(x):
+    """A number of at least 0 as text, rounded half up to one decimal, exactly (with Fraction). Float formatting rounds the
+    binary value instead: 87 s is 1.45 min, and f"{87 / 60:.1f}" prints it as 1.4."""
+    t = int(fractions.Fraction(x) * 10 + fractions.Fraction(1, 2))
+    return f"{t // 10}.{t % 10}"
+def stage_min(s):
+    """Seconds as minutes with one decimal (stage_tenths); None for no value."""
+    return None if s is None else stage_tenths(fractions.Fraction(s) / 60)
+def stage_cost_key(phase):
+    """The cost stage of a costs/all.tsv phase (run_agent's tag): implement; review is reviewer 1 (review<N>, and review<N>b, its
+    verdict retry); review-r is reviewer 2 or later (review<N>-r<M>[b]); fix is fix<N>. Any other tag (research, or an unknown
+    one) is other, so the stages always add up to the total."""
+    if phase == "implement": return "implement"
+    if re.fullmatch(r"review[0-9]+b?", phase): return "review"
+    if re.fullmatch(r"review[0-9]+-r[0-9]+b?", phase): return "review-r"
+    return "fix" if re.fullmatch(r"fix[0-9]+", phase) else "other"
+def stage_cost_value(text):
+    """cost_usd as an exact Decimal, or None: no cost reported (OpenCode reports none), or not a finite amount from 0 up to a
+    billion with at most 30 decimals. The caller counts a None as unpriced, never as $0."""
+    try: d = decimal.Decimal(str(text).strip())
+    except (decimal.InvalidOperation, ValueError): return None
+    return d if d.is_finite() and 0 <= d < STAGE_MAX_COST and d.as_tuple().exponent >= -30 else None
+def stage_costs(rows, day, since):
+    """The cost half of the report from costs/all.tsv rows (read_costs) whose time is in the window: (total, {cost stage: totals
+    with "efforts": {effort: totals}}, rows with an unreadable cost_usd, rows with an unreadable time). Totals: the runs, the
+    unpriced runs and the exact Decimal sum of cost_usd. A row whose time cannot be read is on no day, so it is only counted."""
+    zero = lambda: {"runs": 0, "unpriced": 0, "cost": decimal.Decimal(0)}
+    tot, per, bad_cost, bad_time = zero(), {k: dict(zero(), efforts={}) for k in STAGE_COST_KEYS}, 0, 0
+    # 60 digits hold every sum of the amounts stage_cost_value accepts, exactly. Inexact fails closed if one ever would not.
+    with decimal.localcontext(decimal.Context(prec=60, traps=[decimal.Inexact, decimal.InvalidOperation])):
+        for r in rows:
+            when = str(r.get("time") or "")
+            if not re.match(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}", when): bad_time += 1; continue
+            if not stage_in_window(when, day, since): continue
+            raw = str(r.get("cost_usd") or "").strip(); c = stage_cost_value(raw)
+            if c is None and raw: bad_cost += 1
+            s = per[stage_cost_key(str(r.get("phase") or "").strip())]
+            e = s["efforts"].setdefault(str(r.get("effort") or "").strip() or "(none)", zero())
+            for t in (tot, s, e):
+                t["runs"] += 1
+                if c is None: t["unpriced"] += 1
+                else: t["cost"] += c
+    return tot, per, bad_cost, bad_time
+def stage_money(t, total):
+    """A cost entry for the report: runs, unpriced, cost_usd (the exact sum as a string) and its share of the total in percent,
+    rounded half up to 0.1 from the exact quotient (None while nothing is priced)."""
+    share = stage_tenths(fractions.Fraction(t["cost"]) * 100 / fractions.Fraction(total)) if total > 0 else None
+    return {"runs": t["runs"], "unpriced": t["unpriced"], "cost_usd": format(t["cost"], "f"), "share_pct": share}
+def stage_report(day, since=None):
+    """The `bqueue stages` report as a dict: what --json prints and stage_text renders. It reads logs/runner.log, its rotated
+    copies, state/<id>/pr-closed-at and costs/all.tsv, and it writes nothing. A stage counts on the day its end falls in, from
+    `since` on. So each stage counts once, on one day. Its start may be on an earlier day, as far back as the kept logs reach.
+    An item with a missing stage counts only in the stages it has. A stage that would end before it starts is not counted;
+    it is listed under skipped."""
+    paths = stage_log_files()
+    ev, bad_lines = stage_events(paths)
+    per, items, skipped = {k: [] for k in STAGE_KEYS}, {}, []
+    for id in sorted(ev):
+        for k, (a, b) in stage_bounds(ev[id], stage_merged_at(id)).items():
+            if not stage_in_window(b[3], day, since): continue
+            s = b[0] - a[0]
+            if s < 0: skipped.append({"item": id, "stage": k, "seconds": s}); continue
+            per[k].append(s); items.setdefault(id, {})[k] = s
+    stages = []
+    for k in STAGE_KEYS:
+        st = stage_stats(per[k])
+        st.update({f"{x}_min": None if st[f"{x}_s"] is None else float(stage_min(st[f"{x}_s"])) for x in ("median", "p90", "max")})
+        stages.append(dict(stage=k, label=STAGE_LABELS[k], **st))
+    tot, cst, bad_cost, bad_time = stage_costs(read_costs(), day, since)
+    costs = dict(file=relhome(P("costs", "all.tsv")), unreadable_cost=bad_cost, unreadable_time=bad_time, **stage_money(tot, tot["cost"]))
+    costs["stages"] = []
+    for k in STAGE_COST_KEYS:   # effort rows: the dearest first, then by name
+        eff = sorted(cst[k]["efforts"].items(), key=lambda kv: (-kv[1]["cost"], kv[0]))
+        costs["stages"].append(dict(stage=k, **stage_money(cst[k], tot["cost"]), efforts=[dict(effort=e, **stage_money(t, tot["cost"])) for e, t in eff]))
+    ranked = sorted(items.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
+    return {"day": day, "since": since or "00:00", "logs": [relhome(p) for p in paths], "unreadable_log_times": bad_lines,
+            "stages": stages, "skipped": skipped, "costs": costs,
+            "items": [{"item": id, "total_s": sum(v.values()), "stages_s": {k: v.get(k) for k in STAGE_KEYS}} for id, v in ranked]}
+def stage_text(r):
+    """The report as text: stage times, cost per stage and the 5 slowest items, in tab-separated columns (as `bqueue costs`)."""
+    mins = lambda s: stage_min(s) or "-"
+    pct = lambda x: "-" if x is None else x + "%"
+    cents = lambda x: str(decimal.Decimal(x).quantize(decimal.Decimal("0.01"), rounding=decimal.ROUND_HALF_UP))
+    c = r["costs"]
+    L = [f"# bqueue stages: {r['day']} from {r['since']} (read-only)", "",
+         "A stage counts on the day it ends, from the --since time on. Its start may be on an earlier day.",
+         f"Read: {', '.join(r['logs']) or 'no logs/runner.log'}; state/<id>/pr-closed-at; {c['file']}.", "",
+         "## Stage times in minutes (p90: nearest rank)", "", "stage\tn\tmedian\tp90\tmax"]
+    L += [f"{s['label']}\t{s['n']}\t{mins(s['median_s'])}\t{mins(s['p90_s'])}\t{mins(s['max_s'])}" for s in r["stages"]]
+    for x in r["skipped"]:
+        L.append(f"skipped: {x['item']} {STAGE_LABELS[x['stage']]} ends {-x['seconds']} s before its start")
+    if r["unreadable_log_times"]: L.append(f"not read: {r['unreadable_log_times']} runner.log boundary line(s) with an impossible time")
+    L += ["", "## Cost per stage (costs/all.tsv): runs and summed cost_usd, split by effort; the share of the total", "",
+          "stage\teffort\truns\tunpriced\tcost_usd\tshare"]
+    for s in c["stages"]:
+        if s["stage"] == "other" and not s["runs"]: continue
+        L.append(f"{s['stage']}\tall\t{s['runs']}\t{s['unpriced']}\t{cents(s['cost_usd'])}\t{pct(s['share_pct'])}")
+        L += [f"{s['stage']}\t{e['effort']}\t{e['runs']}\t{e['unpriced']}\t{cents(e['cost_usd'])}\t{pct(e['share_pct'])}" for e in s["efforts"]]
+    L.append(f"total\tall\t{c['runs']}\t{c['unpriced']}\t{cents(c['cost_usd'])}\t{pct(c['share_pct'])}")
+    if c["unpriced"]: L.append(f"unpriced: {c['unpriced']} run(s) with no cost_usd, never counted as $0")
+    if c["unreadable_cost"]: L.append(f"of those, {c['unreadable_cost']} have a cost_usd that is not an amount")
+    if c["unreadable_time"]: L.append(f"not read: {c['unreadable_time']} cost row(s) with no readable time, counted over the whole file")
+    L += ["", "## The 5 slowest items (minutes per stage counted above)", "",
+          "item\t" + "\t".join(STAGE_LABELS[k] for k in STAGE_KEYS) + "\ttotal"]
+    L += [f"{x['item']}\t" + "\t".join(mins(x["stages_s"][k]) for k in STAGE_KEYS) + f"\t{mins(x['total_s'])}" for x in r["items"][:5]]
+    if not r["items"]: L.append("- none: no stage ended in this window")
+    return "\n".join(L)
+def cmd_stages(a):
+    """`bqueue stages [--day YYYY-MM-DD] [--since HH:MM] [--json]` (queue-57), read-only: prints stage_report as text or as JSON."""
+    r = stage_report(a.day or datetime.date.today().isoformat(), a.since)
+    print(json.dumps(r, indent=1, allow_nan=False) if a.json else stage_text(r))
+def stage_day_arg(s):
+    """--day: a real calendar date written YYYY-MM-DD; anything else is refused (argparse exits 2)."""
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", s): return datetime.date.fromisoformat(s).isoformat()
+    except ValueError: pass
+    raise argparse.ArgumentTypeError(f"not a date YYYY-MM-DD: {s!r}")
+def stage_since_arg(s):
+    """--since: HH:MM on the 24-hour clock, 00:00 to 23:59; anything else is refused (argparse exits 2)."""
+    m = re.fullmatch(r"([0-9]{2}):([0-9]{2})", s)
+    if m and int(m.group(1)) < 24 and int(m.group(2)) < 60: return s
+    raise argparse.ArgumentTypeError(f"not a time HH:MM: {s!r}")
+
 def main():
     ap = argparse.ArgumentParser(prog="bqueue"); sp = ap.add_subparsers(dest="c", required=True)
     s = sp.add_parser("add"); s.add_argument("tsv"); s.add_argument("--hold", action="store_true")
@@ -454,6 +683,12 @@ def main():
     sp.add_parser("status").set_defaults(f=cmd_status)
     s = sp.add_parser("costs", help="per-item and per-pool totals of costs/all.tsv"); s.add_argument("--item"); s.add_argument("--since", help="YYYY-MM-DD")
     s.set_defaults(f=cmd_costs)
+    s = sp.add_parser("stages", help="read-only (queue-57): per-stage median/p90/max minutes from logs/runner.log, cost per stage from "
+                                     "costs/all.tsv and the 5 slowest items, for one day")
+    s.add_argument("--day", type=stage_day_arg, default=None, help="YYYY-MM-DD (default: today, the host's local date)")
+    s.add_argument("--since", type=stage_since_arg, default=None, help="HH:MM: only stages and cost rows from this time of the day on")
+    s.add_argument("--json", action="store_true", help="the report as JSON (costs as exact decimal strings; all times in seconds)")
+    s.set_defaults(f=cmd_stages)
     sp.add_parser("labels").set_defaults(f=cmd_labels)
     s = sp.add_parser("ci-load", help="CI load from gh run list (no gh api): runs per hour, queued, duplicates, superseded heads, queue wait")
     s.add_argument("--hours", type=float, default=6); s.add_argument("--repo", default="BLOOM"); s.add_argument("--write", action="store_true", help="also write reports/<date>/ci-load.md")
