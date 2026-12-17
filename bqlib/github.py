@@ -1,7 +1,7 @@
 """bqlib/github.py: gh and git wrappers, the bark-agent process wrappers, PR, label and CI reads, reruns, CI policy state and MAIN-RED.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import zlib, os, json, re, time, subprocess, datetime, signal, glob
+import zlib, os, json, re, time, subprocess, datetime, signal, glob, shlex
 from bqlib.common import DRY, ETHERSCAN_ENV, HOME, P, QUEUE_TSV, _IS_RUNNER, now_s
 from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, log, relhome, scrub
 from bqlib.state import report_dir, sdel, sdir, secret_hit_files, secret_sweep, sget, sset, status
@@ -193,19 +193,46 @@ def git(wt, *a, check=False):
     r = sh(["git", "-C", wt] + list(a))
     if check and r.returncode != 0: raise RuntimeError(f"git {' '.join(a)}: {r.stderr.strip()[:300]}")
     return r
+PY_CACHE_DIR = "__pycache__"
+def stray_files(wt):
+    """queue-17 (rev-bq-05 bq5-003; T3 9 Dec late: the runner ignores Python cache folders in its stray-file check). The paths
+    that make the tree differ from its commit, read with `git status --porcelain -z --untracked-files=all`: every tracked change,
+    and every untracked file that is not ignored, except a file inside a `__pycache__` folder. Python writes those next to
+    each module a test imports, so counting them would mark every BLOOM tree dirty. Returns None when git status fails, and
+    callers then fail closed. `--no-optional-locks` means the read never takes the index lock that an agent may hold."""
+    r = git(wt, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all")
+    if r.returncode != 0: return None
+    out, parts, i = [], (r.stdout or "").split("\0"), 0
+    while i < len(parts):
+        e = parts[i]; i += 1
+        if len(e) < 4: continue
+        if "R" in e[:2] or "C" in e[:2]: i += 1   # -z lists a rename's (or copy's) source path next
+        if e[:2] == "??" and PY_CACHE_DIR in e[3:].split("/")[:-1]: continue
+        out.append(e[3:])
+    return out
 def is_dirty(wt):
+    """True when the tree is not exactly its commit: a tracked change, or, since queue-17 (bq5-003), an untracked file that is
+    neither ignored nor a Python cache (stray_files). A review of a tree holding a file the PR lacks (a forgotten `git add`) is
+    then recorded `dirty:` and never binds the green label. True as well when git status fails (fail closed)."""
     if DRY: return False
-    return bool(git(wt, "status", "--porcelain", "--untracked-files=no").stdout.strip())
+    s = stray_files(wt)
+    return s is None or bool(s)
 _prn = [900]
 def pr_comment(url, text_file):
     if DRY or not url: return
     r = sh(["gh", "pr", "comment", url, "--body-file", text_file])
     if r.returncode != 0: log(f"pr comment failed on {url}: {r.stderr.strip()[:200]}")
-OWNER_OK_RE = re.compile(r"^owner 20\d\d-\d\d-\d\d\b")
+OWNER_OK_RE = re.compile(r"^owner (20\d\d-\d\d-\d\d)\b")
 def owner_ok(id):
     """rev-bq-04 bq4-007: state/<id>/owner-approved counts only when it cites a dated owner decision (8 Dec 23:10 rule).
     queue-23 (owner t183u, 10 Dec 2026): it lifts the review-binding check and the P4/M10 Fable hold at label time, never CI."""
-    return bool(OWNER_OK_RE.match((sget(id, "owner-approved") or "").strip()))
+    # queue-17 (rev-bq-05 bq5-004): the date must be a real calendar day. It may be at most one day ahead (time zones).
+    # So a typo such as `owner 2099-99-99` does not count.
+    m = OWNER_OK_RE.match((sget(id, "owner-approved") or "").strip())
+    if not m: return False
+    try: day = datetime.date.fromisoformat(m.group(1))
+    except ValueError: return False
+    return day <= datetime.date.today() + datetime.timedelta(days=1)
 WAIVE_GATES_RE = re.compile(r"^[ \t]*waive-gates:[ \t]*(.*)$", re.M)
 def owner_waived_gates(id):
     """queue-23 (owner t183u, 10 Dec 2026): the CI gates the owner waived for this item, from lines `waive-gates: <gate>[, <gate>]`
@@ -215,6 +242,13 @@ def owner_waived_gates(id):
 def waiver_tag(waived):
     """State-key suffix for a CI result worked out under owner waivers, so adding or removing a waiver never reuses an old result."""
     return f"-w{zlib.crc32(','.join(sorted(waived)).encode()):08x}" if waived else ""
+def known_red_tag():
+    """queue-17 (rev-bq-05 bq5-012): a fingerprint of settings known_trunk_red_gates and known_trunk_red_lines. A CI answer is
+    kept with the fingerprint it was worked out under (state/<id>/ci-<head12>...known) and is not reused under other lists, for
+    example after T3 empties the list or the trunk line moves. The key is unchanged, so `rm state/<id>/ci-<head12>*`
+    still clears both files."""
+    lists = [SETTINGS.get("known_trunk_red_gates", []), SETTINGS.get("known_trunk_red_lines", {})]
+    return f"k{zlib.crc32(json.dumps(lists, sort_keys=True, default=str).encode()):08x}"
 PR_FILES_API_MAX = 3000   # GitHub lists at most 3,000 files of a PR; a list that long may be cut, so it counts as unknown
 _pr_files_cache = {}       # (pr url, head) -> (time, files); definite answers only
 def _pr_files_uncached(url):
@@ -308,23 +342,54 @@ def pr_info(url):
     except Exception: return None
 GATE_FAILED_RE = re.compile(r"^\S+Z failed: (.+)$", re.M)
 PROT_FAIL_RE = re.compile(r"protected regions check failed: (.*)")
+# queue-17 (bq5-008, bq5-009): what check-all.mjs prints around a gate's output.
+# A status line ends the block of a gate. Keep-going check-all (BLOOM ci-04) prints the next one right after it.
+# Such a line is `ok   <gate> (<n>ms)` or `FAIL <gate> (<n>ms)`.
+# Its summary line (`failed: a, b`) is no gate output. The same holds for its framing lines.
+# GitHub may put the summary anywhere.
+CHECKALL_GATE_LINE_RE = re.compile(r"^(?:ok {3}|FAIL )\S.* \(\d+ms\)$")
+CHECKALL_SKIP_RE = re.compile("|".join([r"^failed: .+$", r"^all \d+ gates ok$", r"^last \d+ lines of .+:$", r"^failing tests in .+:$",
+                                        r"^\(failing-test lines capped at .+\)$"]))
+def _log_line(raw): return re.sub(r"^\S+Z ", "", raw).rstrip()
 def gate_error_lines(text):
     """The protected-regions gate's error lines in a CI job log (one error per line, timestamps stripped)."""
+    # queue-17 (rev-bq-05 bq5-008): a blank line no longer ends the block. An error printed after one was masked.
+    # A status line or a `##[` line ends it.
+    # check-all's summary line is skipped here. GATE_FAILED_RE reads its gate names, and an unknown name blocks there.
     out, on = [], False
     for raw in (text or "").splitlines():
-        ln = re.sub(r"^\S+Z ", "", raw).rstrip()
+        ln = _log_line(raw)
         m = PROT_FAIL_RE.search(ln)
-        if m: on = True; ln = m.group(1)
-        elif not on: continue
-        if not ln.strip() or ln.startswith("##["): on = False; continue
-        out.append(ln.strip())
+        if m:   # the header carries the first error; it is always kept, whatever it looks like
+            on = True
+            if m.group(1).strip(): out.append(m.group(1).strip())
+            continue
+        if not on: continue
+        if ln.startswith("##[") or CHECKALL_GATE_LINE_RE.match(ln): on = False; continue
+        if ln.strip() and not CHECKALL_SKIP_RE.match(ln.strip()): out.append(ln.strip())
+    return sorted(set(out))
+def gate_section_lines(gate, text):
+    """queue-17 (rev-bq-05 bq5-009): what check-all printed for a failed gate other than protected-regions.
+    The block starts after its `FAIL <gate> (<n>ms)` line. A status line or a `##[` line ends it.
+    Timestamps are stripped. Blank lines, check-all's framing lines and its summary line are skipped."""
+    out, on = [], False
+    start = re.compile(r"^FAIL " + re.escape(gate) + r" \(\d+ms\)$")
+    for raw in (text or "").splitlines():
+        ln = _log_line(raw)
+        if start.match(ln): on = True; continue
+        if not on: continue
+        if ln.startswith("##[") or CHECKALL_GATE_LINE_RE.match(ln): on = False; continue
+        if ln.strip() and not CHECKALL_SKIP_RE.match(ln.strip()): out.append(ln.strip())
     return sorted(set(out))
 def unknown_red_lines(gate, text):
     """Owner 9 Dec P12 / rev-bq-04 bq4-002: a PR whose protected-regions output shows a line the trunk does not is blocking.
     settings.known_trunk_red_lines = {gate: [exact trunk lines]}. No list, or no readable line, fails closed."""
-    if gate != "protected-regions": return []
-    known = set(SETTINGS.get("known_trunk_red_lines", {}).get(gate, []))
-    lines = gate_error_lines(text)
+    # queue-17 (rev-bq-05 bq5-009): each known gate is compared now. Any gate but protected-regions used to be masked whole.
+    # Its lines are what check-all printed for it (gate_section_lines). A gate with no list of its own blocks.
+    lists = SETTINGS.get("known_trunk_red_lines")
+    mine = lists.get(gate) if isinstance(lists, dict) else None
+    known = {x for x in mine if isinstance(x, str)} if isinstance(mine, list) else set()
+    lines = gate_error_lines(text) if gate == "protected-regions" else gate_section_lines(gate, text)
     if not lines: return [f"{gate}: no error lines found in the log to compare with the trunk"]
     return [f"{gate}: new red line not on the trunk: {l[:160]}" for l in lines if l not in known]
 def check_run_id(c):
@@ -362,16 +427,27 @@ def rerun_failed_once(id, rid, slug, head, name=""):
     return True
 _verify = {}
 NODE24 = "/usr/local/lib/bark-node24/bin/node"   # copy of CI's Node 24 tool (bark-recon CI runs Node 22 and 24); /srv is hidden in the sandbox
+LATER_NODE_MISMATCH = 97   # queue-17: the exit code for a `node` of the wrong version (a host fault)
+LATER_NODE_MISMATCH_RE = re.compile(r"^=== later gates: node \S* is not (\d+) ===$", re.M)
+def later_gates_node_check(major, node_dir=""):
+    """queue-17: a shell group that ends the whole run with LATER_NODE_MISMATCH, and a marker line, unless `node` (with node_dir
+    first on PATH) is Node `major`. Both legs then run on the version they name, or nothing is recorded."""
+    pre = f"PATH={node_dir}:$PATH " if node_dir else ""
+    return ("{ v=$(" + pre + "node --version 2>/dev/null); case \"$v\" in v" + str(major) + ".*) ;; *) echo \"=== later gates: node "
+            "${v:-missing} is not " + str(major) + " ===\"; exit " + str(LATER_NODE_MISMATCH) + ";; esac; }")
 def later_gates_cmd(nxt, base, node24_dir):
     """rev-bq-05 / bq4-003 (b)(c): the later gates as CI would run them: the PR base as BARK_COMMIT_SCOPE_BASE and a pull_request
     event file (openapi.mjs compares the whole PR range), on Node 22 and then Node 24. Each leg prints a marker line first."""
-    q = json.dumps(nxt)
+    # queue-17: each leg first checks that `node` is the version it names (later_gates_node_check).
+    # rev-bq-06 bq6-007: the gate name is shell-quoted. With json.dumps, a `$(...)` in a name ran.
+    q = shlex.quote(nxt)
     return (f'ev="${{TMPDIR:-/tmp}}/bq-later-event.json"; printf \'{{"pull_request":{{"base":{{"sha":"%s"}}}}}}\' {base} > "$ev" && '
             f'export GITHUB_EVENT_PATH="$ev" BARK_COMMIT_SCOPE_BASE={base} CI=true && '
             f'(git cat-file -e {base}^{{commit}} 2>/dev/null || git fetch -q origin) && '
-            f'node scripts/lockfile-check.mjs && npm ci --no-audit --no-fund && npm run build && '
+            f'{later_gates_node_check(22)} && node scripts/lockfile-check.mjs && npm ci --no-audit --no-fund && npm run build && '
             f'echo "=== later gates on node 22 ===" && node scripts/check-all.mjs --from {q} && '
-            f'echo "=== later gates on node 24 ===" && PATH={node24_dir}:$PATH node scripts/check-all.mjs --from {q}')
+            f'echo "=== later gates on node 24 ===" && {later_gates_node_check(24, node24_dir)} && '
+            f'PATH={node24_dir}:$PATH node scripts/check-all.mjs --from {q}')
 def later_gates_failures(o, rc, nxt):
     """Failures per Node leg from the later-gates output (marker lines split the legs)."""
     if rc == 0: return ""
