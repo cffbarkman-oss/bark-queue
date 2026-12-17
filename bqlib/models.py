@@ -753,6 +753,11 @@ def ci_policy_gate(id, it, url, head, have):
             return "needs-attention", f"CI on {head[:8]} failed: {', '.join(st)} ({rule})"
         return "in-progress", None
     if "full-ci" not in have:
+        if done and (sget(id, STALE_MERGE_KEY) or "").split(" ", 1)[0] == head:
+            # queue-56: the runner took full-ci off for its own main merge at this head and the push failed (or GitHub still shows
+            # this head): needs-attention with the same note as while the label was on; any other answer waits as below
+            w, n = stale_merge_gate(id, it, url, head, *ci_full_gate(id, url, head, "t247", mode))
+            if w == "needs-attention": return w, n
         if done: return "in-progress", f"full-ci was requested once on {head[:8]} and the label is gone; not requested twice (T3 looks; queue-30)"
         if not ci_request_ok(id, head): return "in-progress", ci_request_block_note(id, head, mode)
         light = ci_unexpected_failures(id, url, head)
@@ -876,9 +881,12 @@ def stale_merge_main_once(id, it, head, base, slug, rid):
         first = next((l.strip() for l in (m.stdout + "\n" + m.stderr).splitlines() if l.strip()), f"rc {m.returncode}")
         return undo(f"merging origin/{base} ({main_sha[:8]}) conflicts ({first[:120]})")
     if rev("MERGE_HEAD") != main_sha: return undo(f"the merge did not take origin/{base} ({main_sha[:8]})")
-    ch = git(wt, "diff", "--cached", "--name-only", "HEAD")
+    # --no-renames: a file moved out of .github/ is listed by its old path too; -z: raw paths, never C-quoted (core.quotePath).
+    # A raw name that is not UTF-8 cannot be decoded: the list is unreadable then, and the merge is refused.
+    try: ch = git(wt, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD")
+    except Exception as e: return undo(f"the merge's changed files cannot be listed ({type(e).__name__})")
     if ch.returncode: return undo("the merge's changed files cannot be listed")
-    files = [x for x in ch.stdout.splitlines() if x.strip()]
+    files = [x for x in ch.stdout.split("\0") if x]
     wf = [x for x in files if x == ".github" or x.startswith(".github/")]
     if wf: return undo(f"the merge changes {', '.join(wf[:3])}{' ...' if len(wf) > 3 else ''} under .github/")
     if not files: return undo(f"merging origin/{base} ({main_sha[:8]}) changes no file")
@@ -929,6 +937,8 @@ def stale_merge_gate(id, it, url, head, want, note):
         why = "main is red (MAIN-RED)" if main_red() else "main's registers are stale (REGISTERS-STALE): the refresh PR has not landed"
         _stale_wait(id, head, why)
         return want, f"{note}; {tag}: the runner merges main into the branch once main is no longer red ({why}; queue-56)"
+    if not _IS_RUNNER[0]:   # only the runner process merges or pushes, as with the CI dispatch and the later gates; never `bqueue labels` or a CLI setstatus
+        return want, f"{note}; {tag}: the main merge waits for the runner's label sync (only the runner process merges; queue-56)"
     out, text = stale_merge_main_once(id, it, head, base, slug, rid)
     if out == "wait":
         _stale_wait(id, head, text)

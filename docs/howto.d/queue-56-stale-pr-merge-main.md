@@ -40,6 +40,19 @@ these:
 3. **Refused.** Any of those checks failing is a refusal: nothing is pushed, the reason goes into the note and the log, and
    T3 merges main by hand as before.
 
+The runner lists the changed files with `git diff --cached --name-only --no-renames -z HEAD`. A file moved out of `.github/`
+is listed by its old path as well, and a non-ASCII path comes raw instead of C-quoted. If that list cannot be read (a file
+name that is not UTF-8), the merge is refused as well.
+
+Only the runner process merges. A label sync from another process, such as `bqueue labels` or `bqueue secret-clear` through
+setstatus, keeps needs-attention and says the merge waits for the runner. This matches the CI dispatch and the later-gates
+run, which also check `_IS_RUNNER`.
+
+After a failed push the full-ci label is already gone, since the runner withdraws the request before it pushes.
+`ci_policy_gate` then reads the recorded answer at that head instead of its rule for a missing label (in-progress, "the label
+is gone"). So the label stays needs-attention with the same note, and no second PR comment is posted. Any other full-CI answer
+at that head keeps the old in-progress hold and never turns ready-to-merge.
+
 `state/<id>/stale-merge-main` holds `<reviewed head> <note>`. It is written before the merge starts and again with the outcome,
 so a head gets at most one automatic main merge, even after a crash part-way. `state/<id>/stale-merge-main-verdict` caches a
 finished run's verdict, keyed by run id and a fingerprint of its jobs, so a re-run of the failed jobs is classified again.
@@ -62,8 +75,10 @@ gh. The probes cover:
 - a second call on the same head that does nothing;
 - a non-stale failure that keeps the exact note, with the verdict cached and read again after a job re-run;
 - a conflict, REGISTERS-STALE and MAIN-RED waits, and a `.github/` change;
+- a rename out of `.github/`, a non-ASCII name under it, and a name that is not UTF-8;
 - a dirty worktree, an unknown verdict, an unreviewed head, another repo, and main already in the branch;
-- a full run still going, a failed push, and the wrong branch checked out.
+- a full run still going, a failed push and the loop after it, and the wrong branch checked out;
+- a label sync from a process that is not the runner.
 
 `tests/test_bqueue.py` runs the file too.
 

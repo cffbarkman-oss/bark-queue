@@ -12,9 +12,12 @@ throwaway repos (origin, a seed clone, the item's worktree). Probes:
      re-read when the run's jobs change (a re-run of the failed jobs);
  (4) a conflicting main: merge aborted, worktree back at the head, nothing pushed, full-ci kept, recorded once;
  (5) REGISTERS-STALE (and MAIN-RED) present: waits without touching git, logs once, then merges when the file is gone;
- (6) a merge that changes .github/: aborted, nothing pushed;
+ (6) a merge that changes .github/: aborted, nothing pushed; so is a rename out of .github/ or a non-ASCII name under it
+     (git's default listing hides both from a prefix test), and a file name that is not UTF-8 (the list cannot be read);
  (7) fail closed: dirty worktree, unknown verdict (gh error), no clean review on the head, another repo, main already in the
-     branch, a full run still going, a failed push (worktree back at the head)."""
+     branch, a full run still going, a failed push (worktree back at the head; the next loop keeps needs-attention and its
+     note, though full-ci is gone);
+ (8) only the runner process merges: a label sync from another process (`bqueue labels`, `bqueue secret-clear`) waits."""
 import os, sys, tempfile, importlib.util, json, shutil, subprocess
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqq56-")
@@ -107,19 +110,22 @@ class FakeGH:
 def run(rid, status="completed", concl="failure", created="2026-12-16T13:40:00Z", head=None):
     return {"databaseId": rid, "createdAt": created, "status": status, "conclusion": concl, "workflowName": "CI", "event": "pull_request", "_head": head}
 
-def repos(name, main_files=None, branch_files=None):
-    """origin (bare), main with one register fragment, the PR branch with one commit; then main moves (`main_files`, the
-    refresh PR by default). The item's worktree is a clone on the branch at the reviewed head. Returns (origin, wt, head, main)."""
+def repos(name, main_files=None, branch_files=None, init_files=None):
+    """origin (bare), main with one register fragment (and `init_files`), the PR branch with one commit; then main moves
+    (`main_files`, the refresh PR by default; a None text deletes the file). The item's worktree is a clone on the branch at the
+    reviewed head. Returns (origin, wt, head, main)."""
     base = os.path.join(home, "git", name); os.makedirs(base)
     origin, seed, wt = os.path.join(base, "origin.git"), os.path.join(base, "seed"), os.path.join(base, "wt")
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], check=True)
     subprocess.run(["git", "clone", "-q", origin, seed], check=True, capture_output=True)
     def commit(files, msg):
         for p, t in files.items():
+            if t is None: os.remove(os.path.join(seed, p)); continue
             os.makedirs(os.path.dirname(os.path.join(seed, p)) or seed, exist_ok=True); open(os.path.join(seed, p), "w").write(t)
         g(seed, "add", "-A"); g(seed, "commit", "-q", "-m", msg)
     g(seed, "checkout", "-q", "-b", "main")
-    commit({"README.md": "registers v1\n", "src/a.txt": "a\n"}, "init"); g(seed, "push", "-q", "origin", "main")
+    first = {"README.md": "registers v1\n", "src/a.txt": "a\n"}; first.update(init_files or {})
+    commit(first, "init"); g(seed, "push", "-q", "origin", "main")
     g(seed, "checkout", "-q", "-b", BR)
     commit(branch_files or {"src/b.txt": "pr work\n"}, "queue(q56): pr work"); g(seed, "push", "-q", "origin", BR)
     head = g(seed, "rev-parse", "HEAD")
@@ -137,6 +143,7 @@ bq.pr_changed_files = lambda id, head=None: []
 bq.m10_seat_on = lambda: False
 bq.ci_main_yml = lambda repo: PLANA_YML
 bq.DRY = False
+bq._IS_RUNNER[0] = True   # these syncs are the runner's own; probe (8) is a sync from another process
 def row(id, repo="BLOOM"):
     return {"id": id, "repo": repo, "base": "@trunk", "model": "opus", "prompt_file": "p.md", "areas": "src/", "depends": "-",
             "commit_subject": "queue(<id>): <summary>", "title": "t", "adopt": "-", "kind": "code", "_line": 1}
@@ -269,6 +276,34 @@ check("6 .github: nothing pushed, worktree back at the head and clean", origin_t
       and g(wt, "rev-parse", "HEAD") == H and clean(wt) and not os.path.exists(os.path.join(wt, ".github")))
 check("6 .github: needs-attention, refused with the path named", w == "needs-attention" and ".github/workflows/ci.yml" in (bq.sget("p6", "note") or "")
       and "refused" in (bq.sget("p6", "note") or "") and "full-ci" in gh.labels)
+# review round 0: by default git lists a renamed file by its new path only and C-quotes a non-ASCII path
+WF = "on: push\njobs: {}\n"
+origin, wt, H, M = repos("p6b", init_files={".github/workflows/x.yml": WF}, main_files={".github/workflows/x.yml": None, "ci/x.yml": WF, "README.md": "registers v2\n"})
+check("6b fixture: git's default listing shows only the new path ci/x.yml, never .github/",
+      sorted(g(origin, "diff", "--name-only", f"{H}...{M}").split("\n")) == ["README.md", "ci/x.yml"])
+fresh("p6b", wt, H)
+gh = FakeGH(origin); w = sync("p6b", gh); n6 = bq.sget("p6b", "note") or ""
+check("6b rename out of .github/: nothing pushed, worktree back at the head and clean", origin_tip(origin) == H and "push" not in gh.events
+      and g(wt, "rev-parse", "HEAD") == H and clean(wt) and os.path.exists(os.path.join(wt, ".github", "workflows", "x.yml")))
+check("6b rename out of .github/: needs-attention, refused, the old path named", w == "needs-attention" and "refused" in n6
+      and ".github/workflows/x.yml under .github/" in n6 and "full-ci" in gh.labels)
+origin, wt, H, M = repos("p6c", main_files={"README.md": "registers v2\n", ".github/workflows/prüf.yml": "on: push\n"})
+check("6c fixture: git's default listing quotes the non-ASCII path (a prefix test missed it)",
+      sorted(g(origin, "diff", "--name-only", f"{H}...{M}").split("\n")) == ['".github/workflows/pr\\303\\274f.yml"', "README.md"])
+fresh("p6c", wt, H)
+gh = FakeGH(origin); w = sync("p6c", gh); n6 = bq.sget("p6c", "note") or ""
+check("6c non-ASCII name under .github/workflows/: nothing pushed, worktree back at the head and clean", origin_tip(origin) == H
+      and "push" not in gh.events and g(wt, "rev-parse", "HEAD") == H and clean(wt) and not os.path.exists(os.path.join(wt, ".github")))
+check("6c non-ASCII name: needs-attention, refused, the path named as it is", w == "needs-attention" and "refused" in n6
+      and ".github/workflows/prüf.yml under .github/" in n6 and "full-ci" in gh.labels)
+# a file name that is not UTF-8 (byte 0xff): the raw list cannot be decoded, so nothing can say .github/ is untouched
+origin, wt, H, M = repos("p6d", main_files={"README.md": "registers v2\n", "src/x\udcff.txt": "x\n"})
+fresh("p6d", wt, H)
+gh = FakeGH(origin); w = sync("p6d", gh); n6 = bq.sget("p6d", "note") or ""
+check("6d a file name that is not UTF-8: the listing fails, so the merge is aborted and nothing pushed",
+      origin_tip(origin) == H and "push" not in gh.events and "cannot be listed" in n6 and "merge aborted" in n6)
+check("6d not UTF-8: needs-attention and refused, with the worktree back at the head", w == "needs-attention" and "refused" in n6
+      and g(wt, "rev-parse", "HEAD") == H and clean(wt) and not os.path.exists(os.path.join(wt, ".git", "MERGE_HEAD")))
 
 # ---- (7) fail closed ----
 origin, wt, H, M = repos("p7a")
@@ -327,12 +362,34 @@ w = sync("p7g", gh)
 check("7 failed push: nothing on origin, worktree back at the reviewed head and clean, recorded as refused",
       origin_tip(origin) == H and g(wt, "rev-parse", "HEAD") == H and clean(wt) and "git push failed" in (bq.sget("p7g", "note") or "")
       and (bq.sget("p7g", "stale-merge-main") or "").startswith(H + " ") and w == "needs-attention")
+# review round 0: full-ci was removed before the push, so the next loop must not fall to "the label is gone" (in-progress)
+n7, n = bq.sget("p7g", "note"), runlog().count("p7g: queue-56")
+gh_b = FakeGH(origin, labels=gh.labels); w = sync("p7g", gh_b)
+check("7 failed push, next loop: still needs-attention (full-ci is gone), the same note, no merge, no comment",
+      w == "needs-attention" and "full-ci" not in gh_b.labels and "needs-attention" in gh_b.labels and bq.sget("p7g", "note") == n7
+      and not [e for e in gh_b.events if e.startswith("git ") or e == "push"] and not [c for c in gh_b.calls if c[1:3] == ["pr", "comment"]]
+      and runlog().count("p7g: queue-56") == n and origin_tip(origin) == H)
 
 origin, wt, H, M = repos("p7h")
 fresh("p7h", wt, H)
 bq.sset("p7h", "branch", "other-branch")
 gh = FakeGH(origin); sync("p7h", gh)
 check("7 the worktree has another branch checked out: refused", origin_tip(origin) == H and "not other-branch" in (bq.sget("p7h", "note") or ""))
+
+# ---- (8) only the runner process merges (review round 0): `bqueue labels` in another process waits ----
+origin, wt, H, M = repos("p8")
+fresh("p8", wt, H)
+bq._IS_RUNNER[0] = False
+try: gh = FakeGH(origin); w = sync("p8", gh)
+finally: bq._IS_RUNNER[0] = True
+n8 = bq.sget("p8", "note") or ""
+check("8 not the runner process: nothing merged or recorded, no git command, full-ci kept", origin_tip(origin) == H
+      and not [e for e in gh.events if e.startswith("git ") or e == "push"] and bq.sget("p8", "stale-merge-main") is None and "full-ci" in gh.labels)
+check("8 not the runner process: needs-attention, and the note says only the runner merges",
+      w == "needs-attention" and "only the runner process merges" in n8 and "stale aggregate registers" in n8)
+gh = FakeGH(origin); w = sync("p8", gh)
+check("8 the runner's own next sync then merges and pushes once", origin_tip(origin) != H and w == "needs-attention"
+      and g(origin, "rev-list", "--parents", "-n", "1", origin_tip(origin)).split()[1:] == [H, M])
 
 shutil.rmtree(home, ignore_errors=True)
 print("test_stale_pr_merge_main: " + ("FAIL: " + ", ".join(fails) if fails else "all probes pass")); sys.exit(1 if fails else 0)
