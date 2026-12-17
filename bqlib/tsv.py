@@ -185,6 +185,21 @@ def item_implicit_areas(it):
     """implicit_areas() of the row's repo for a code row; [] for a research row (it commits no registers)."""
     return implicit_areas(it.get("repo")) if kind_of(it) != "research" else []
 def deps_of(it): return [a.strip() for a in it["depends"].split(",") if a.strip() and a.strip() != "-"]
+# ---------- superseded-PR markers in the title (queue-53, T3 16 Dec 2026 13:40) ----------
+# A recreate or continuation row names the closed PR it replaces in its title, so an item that depends on the replaced item can
+# follow it (bqlib/overlap.py dep_waits). Three spellings, keyword case ignored: "Recreate #N", "supersedes #N" (the PR of the
+# row's own repo) and "Continuation on <repo> #N" (<repo> must be that same repo; overlap.py checks it). One number per marker:
+# "Recreate #183-#186" names #183 only, so a range never matches a PR that its row does not spell out.
+SUPERSEDES_RE = re.compile(r"(?<![\w-])(?:recreate|supersedes)\s+#(\d+)(?!\w)"
+                           r"|(?<![\w-])continuation\s+on\s+([A-Za-z0-9][A-Za-z0-9._/-]*)\s+#(\d+)(?!\w)", re.I)
+def supersedes_of(it):
+    """[(repo or None, PR number)] the row's title names as superseded, in title order: None for "Recreate #N" / "supersedes #N"
+    (the row's own repo), the name as written for "Continuation on <repo> #N". [] for a title with no marker."""
+    out = []
+    for m in SUPERSEDES_RE.finditer(str(it.get("title") or "")):
+        ref = (None, int(m.group(1))) if m.group(1) else (m.group(2), int(m.group(3)))
+        if ref not in out: out.append(ref)
+    return out
 # Only the production runner home publishes the CI copy: a test or dry run with its own BQ_HOME must never overwrite it
 # (audit 9 Dec 2026 13:30: the probe tests rewrote the live file three times; the runner restored it as "tampering").
 PUBLISHED_AREAS_FILE = os.environ.get("BQ_PUBLISHED_AREAS") or ("/srv/bark-queue/commit-scope-areas.tsv" if os.path.realpath(HOME) == "/home/bark/code/bark-queue" else "")
