@@ -18,8 +18,9 @@ nothing unless all of these hold:
   head, status done, no fix round pending);
 - the run that `ci_full_run_state` read at the head is finished and has failed;
 - `hooks/regstale.py` calls that run `stale-only`. The runner loads the hook from its own checkout and makes the same two
-  read-only `gh run view` calls as `python3 -I hooks/regstale.py <slug> <run>`. It then calls the same `verdict()` function, so no
-  new pattern is added. A gh error, an unreadable job list or a classifier error counts as `unknown`.
+  read-only `gh run view` calls as `python3 -I hooks/regstale.py <slug> <run>`. It then calls the same `verdict()` function.
+  For a run in BLOOM's PR mode, `verdict()` also reads the PR's own diff with read-only gh calls (see "PR mode" below). A gh
+  error, an unreadable job list or a classifier error counts as `unknown`.
 
 Anything else (`not`, `unknown`, an unreviewed head, another repo) returns ci_full_gate's answer and its note unchanged.
 
@@ -57,6 +58,21 @@ at that head keeps the old in-progress hold and never turns ready-to-merge.
 so a head gets at most one automatic main merge, even after a crash part-way. `state/<id>/stale-merge-main-verdict` caches a
 finished run's verdict, keyed by run id and a fingerprint of its jobs, so a re-run of the failed jobs is classified again.
 
+## PR mode (queue-56b, T3 17 Dec 2026)
+
+A PR's full run checks the registers in BLOOM's PR mode. Its index gate prints `package index failed (pr mode):`, and each
+stale aggregate gets one "this pull request changes a generated part ... stay as on <base>" line. Until queue-56b the hook
+read only main-mode lines, so it never called a real PR run stale-only, and this merge never ran. Now a PR-mode run is
+stale-only only when all three of these hold:
+
+- each PR-mode line has BLOOM's exact form and all name one base, and the run never mixes the modes;
+- it is a pull_request run, with exactly one open PR on main at the run's head;
+- that PR's own diff (`gh pr diff`) leaves all five aggregates alone, by old path and by new path. A PR that changed them
+  itself would keep failing after a main merge.
+
+Anything unclear is `not`. A gh error during this lookup is `unknown`: nothing is cached, and the next loop asks again.
+`queue-56b-regstale-pr-mode.md` has the details, the real runs that it was probed on, and what stays unverified.
+
 ## Why no gate is weaker
 
 The merge only refreshes the branch. It is a new head that nobody reviewed, so on the next loop `sync_merge_label`'s
@@ -79,6 +95,9 @@ gh. The probes cover:
 - a dirty worktree, an unknown verdict, an unreviewed head, another repo, and main already in the branch;
 - a full run still going, a failed push and the loop after it, and the wrong branch checked out;
 - a label sync from a process that is not the runner.
+
+Probe (9) covers BLOOM's PR-mode form and the PR lookup (queue-56b). In every probe, the failed full run is run
+49797953425's real check-all output in PR mode.
 
 `tests/test_bqueue.py` runs the file too.
 

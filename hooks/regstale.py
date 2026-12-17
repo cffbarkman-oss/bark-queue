@@ -25,7 +25,19 @@ failed, or a step the failure skipped, is work CI never proved). In the log, bef
 "##[group]Run ..." echo of the step and npm's "> <pkg> check" / "> node scripts/check-all.mjs" lines may appear, and after the
 final line only the runner's own "##[error]Process completed with exit code N." line.
 
+queue-56b (T3 17 Dec 2026, the reviewer's proposal on bark-queue #42): a pull request run checks the registers in BLOOM's PR
+mode, so its lines differ from the main-mode forms above. The PR-mode index header is "package index failed (pr mode):"
+(scripts/index.mjs:317). Under it, and under the counts and map headers, BLOOM prints one line per aggregate whose generated
+parts differ from the PR's base commit: "  - <aggregate> <label>: this pull request changes a generated part, but ... stay as on
+<base> ...". Each line is matched in full (PR_PROBLEM_RE). The same line comes from two causes. Main may have refreshed the
+aggregates after <base>, which a main merge fixes. Or the PR changed them itself, which a main merge does not fix. So a PR-mode
+run is stale-only only when the PR's own diff leaves all five aggregates untouched. verdict() reads that diff itself with
+read-only gh calls (pr_own_aggregates), so the runner and this script agree. A run mixing both modes, or naming two bases, is
+"not"; so is a run that is not a pull_request run, or a PR that cannot be found at the run's head. See
+docs/howto.d/queue-56b-regstale-pr-mode.md.
+
 Fails closed: any other failed job or step, failed gate, detail line, missing or repeated final line, or a gh error is "not".
+A gh error while reading the PR's own diff raises PrDiffUnknown instead (the script prints "unknown"; the runner asks again).
 """
 import json, re, subprocess, sys
 
@@ -51,6 +63,26 @@ PERF_RE = re.compile(r"^perf-budgets: ")   # check-all prints perf-budgets' repo
 CHECK_STEP = "Run npm run check"           # the gates job step that runs check-all (run 49713948386: step 9)
 NPM_PREAMBLE_RE = re.compile(r"^> (?:[\w@./-]+@[\w.+-]+ check|node scripts/check-all\.mjs)$")
 PROCESS_DONE_RE = re.compile(r"^##\[error\]Process completed with exit code \d+\.$")
+
+# queue-56b: BLOOM's PR-mode forms. Each aggregate has the labels BLOOM gives it: scripts/index.mjs pullRequestIndexProblems
+# ("is stale", "package table is stale") and scripts/counts.mjs updateCounts ("has stale counts").
+PR_HEADERS = {"index": "package index failed (pr mode):", "counts": HEADERS["counts"], "map": HEADERS["map"]}
+PR_LABELS = {"README.md": ("package table is stale", "has stale counts"), "docs/package-index.md": ("is stale",),
+             "docs/architecture.md": ("has stale counts",), "docs/state-of-the-project.md": ("has stale counts",),
+             "docs/research/bark-map.md": ("has stale counts",)}
+_AGG_RE = "|".join(re.escape(a) for a in AGGREGATES)
+_FRAGMENT_RE = r"docs/registers\.d/[A-Za-z0-9._-]+\.json"
+PR_PROBLEM_RE = re.compile(   # BLOOM scripts/counts.mjs pullRequestPartProblems, the whole line
+    r"^  - (" + _AGG_RE + r") (is stale|package table is stale|has stale counts): "
+    r"this pull request changes a generated part, but on pull requests the aggregate registers stay as on "
+    r"([0-9a-f]{40}) and are refreshed on main after the merge "
+    r"\(node scripts/registers-refresh\.mjs\)\. Restore (" + _AGG_RE + r")'s generated parts from ([0-9a-f]{40}) and update "
+    r"(docs/registers\.d/<package directory>\.json|" + _FRAGMENT_RE + r"(?:, " + _FRAGMENT_RE + r")*) "
+    r"instead \(node scripts/index\.mjs writes it\)$")
+RUN_JOB_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/(\d+)/job/\d+$")
+PR_BASE = "main"        # a PR-mode run counts only for an open PR on BLOOM's trunk (the runner merges main into such PRs only)
+GH_TIMEOUT_S = 60       # each read-only gh call of the PR lookup
+TOO_LARGE_RE = re.compile(r"HTTP 406|too_large|maximum number of files|diff exceeded", re.I)   # as bqlib/github.py reads it
 
 
 def failed_jobs_reason(jobs):
@@ -141,6 +173,34 @@ def _problems(lines, header):
     return "" if len(lines) > 1 else "no problem listed"
 
 
+def pr_line_base(line):
+    """The base commit that a BLOOM PR-mode problem line names, or '' when the line is not exactly that form. That form names
+    an aggregate with one of its BLOOM labels, the same path in "Restore <path>'s" and one 40-hex base twice."""
+    m = PR_PROBLEM_RE.match(line)
+    if not m or m.group(4) != m.group(1) or m.group(5) != m.group(3) or m.group(2) not in PR_LABELS[m.group(1)]: return ""
+    return m.group(3)
+
+
+def _pr_problems(lines, header):
+    """('', bases) when lines (blank lines dropped) are the header, then one or more PR-mode problem lines; else (why, set())."""
+    bad = [l for l in lines if l != header and not pr_line_base(l)]
+    if bad: return "not PR-mode aggregate staleness: " + bad[0].strip()[:100], set()
+    if not lines or lines[0] != header or header in lines[1:]: return "PR-mode header missing or repeated", set()
+    if len(lines) < 2: return "no problem listed", set()
+    return "", {pr_line_base(l) for l in lines[1:]}
+
+
+def _form(lines, gate):
+    """(why, mode, bases) for the output of the index, counts or map gate. It must be BLOOM's main-mode form ("main") or its
+    PR-mode form ("pr", with the base commits its lines name), never a mix. The PR-mode index header or any PR-mode line
+    selects the PR-mode rules; a main-mode line beside them is then "not"."""
+    pr_header = PR_HEADERS[gate] != HEADERS[gate] and bool(lines) and lines[0] == PR_HEADERS[gate]
+    if pr_header or any(pr_line_base(l) for l in lines):
+        why, bases = _pr_problems(lines, PR_HEADERS[gate])
+        return why, "pr", bases
+    return _problems(lines, HEADERS[gate]), "main", set()
+
+
 def _selftest(lines):
     if not lines or lines[-1] != "selftest failed: 1 check(s)": return "no 'selftest failed: 1 check(s)' line"
     body, real = lines[:-1], None
@@ -158,52 +218,161 @@ def _selftest(lines):
     return "the real tree also fails " + ", ".join(extra) if extra else ""
 
 
-def gate_reason(gate, detail):
-    """'' when the detail lines check-all printed for a failed gate are only the aggregate staleness form of that gate."""
+def gate_form(gate, detail):
+    """(why, mode, bases). why: '' when check-all printed only an aggregate staleness form of that gate under its FAIL line.
+    mode is "main" or "pr" for the forms that differ between BLOOM's register modes (None for selftest).
+    bases are the base commits that its PR-mode lines name."""
     lines = [l for l in detail if l.strip()]
-    if gate in HEADERS: return _problems(lines, HEADERS[gate])
+    if gate in HEADERS: return _form(lines, gate)
     if gate == "unit tests":
         if len(lines) < 2 or not PRETEST_RE.match(lines[0]) or lines[1] != "> node scripts/index.mjs --check":
-            return "not npm's pretest index check"
-        return _problems(lines[2:], HEADERS["index"])
-    if gate == "selftest": return _selftest(lines)
-    return "not a staleness gate"
+            return "not npm's pretest index check", None, set()
+        return _form(lines[2:], "index")
+    if gate == "selftest": return _selftest(lines), None, set()
+    return "not a staleness gate", None, set()
+
+
+def gate_reason(gate, detail):
+    """'' when the detail lines check-all printed for a failed gate are only the aggregate staleness form of that gate, in
+    either register mode (verdict() then adds the PR mode's own condition)."""
+    return gate_form(gate, detail)[0]
 
 
 def job_reason(log_text, job):
-    """(gates, '') when the failed gates job's check-all output is aggregate staleness only; else (set(), why)."""
+    """(gates, '', modes, bases) when the failed gates job's check-all output shows aggregate staleness and nothing else.
+    modes are the register modes of its forms, and bases the base commits its PR-mode lines name. Else (set(), why, set(),
+    set())."""
+    no = lambda why: (set(), why, set(), set())
     lines = job_lines(log_text, job)
     finals = [l for l in lines if FINAL_LINE_RE.match(l)]
-    if not finals: return set(), "no check-all 'failed:' line (it failed before or outside check-all)"
-    if len(finals) > 1: return set(), "more than one check-all 'failed:' line"
+    if not finals: return no("no check-all 'failed:' line (it failed before or outside check-all)")
+    if len(finals) > 1: return no("more than one check-all 'failed:' line")
     gates = failed_gates("\n".join(finals))
     extra = sorted(gates - STALE_GATES)
-    if extra: return set(), "other failed gates: " + ", ".join(extra)
-    if "index" not in gates: return set(), "the index gate passed, so this is not aggregate staleness"
+    if extra: return no("other failed gates: " + ", ".join(extra))
+    if "index" not in gates: return no("the index gate passed, so this is not aggregate staleness")
     blocks, why = gate_blocks(lines)
-    if why: return set(), why
+    if why: return no(why)
+    modes, bases = set(), set()
     for g in sorted(gates & set(blocks)):
-        why = gate_reason(g, blocks[g])
-        if why: return set(), g + ": " + why
+        why, mode, b = gate_form(g, blocks[g])
+        if why: return no(g + ": " + why)
+        if mode: modes.add(mode)
+        bases |= b
     if set(blocks) != gates:
-        return set(), "the FAIL lines (" + ", ".join(sorted(blocks)) + ") do not match the failed: line"
-    return gates, ""
+        return no("the FAIL lines (" + ", ".join(sorted(blocks)) + ") do not match the failed: line")
+    return gates, "", modes, bases
 
 
-def verdict(jobs, log_text):
-    """('stale-only', note) when only the gates jobs failed and each one only on aggregate staleness; else ('not', why)."""
+def run_of(jobs):
+    """(repo slug, run id) named by the URL of every failed gates job; None when one lacks such a URL or two differ."""
+    runs = set()
+    for j in jobs:
+        if j.get("conclusion") == "failure" and str(j.get("name", "")).startswith("gates ("):
+            m = RUN_JOB_URL_RE.match(str(j.get("url") or ""))
+            if not m: return None
+            runs.add(m.groups())
+    return runs.pop() if len(runs) == 1 else None
+
+
+class PrDiffUnknown(Exception):
+    """gh cannot answer now (an error, a time-out, output unlike what gh prints): no verdict yet, so ask again later."""
+
+
+def gh(args, timeout=GH_TIMEOUT_S):
+    """One read-only gh call (the tests replace this function)."""
+    return subprocess.run(["gh"] + list(args), capture_output=True, text=True, timeout=timeout)
+
+
+def _gh_call(args):
+    try: return gh(args, timeout=GH_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise PrDiffUnknown("gh " + " ".join(args[:2]) + ": " + type(e).__name__) from None
+
+
+def _gh_json(args, kind):
+    r = _gh_call(args)
+    if r.returncode: raise PrDiffUnknown("gh " + " ".join(args[:2]) + " failed (rc " + str(r.returncode) + ")")
+    try: out = json.loads(r.stdout or "")
+    except ValueError: out = None
+    if not isinstance(out, kind): raise PrDiffUnknown("gh " + " ".join(args[:2]) + " printed no JSON " + kind.__name__)
+    return out
+
+
+def touched_aggregates(diff_text):
+    """The aggregates that a git-format diff (gh pr diff prints one) adds, changes, deletes, copies or renames, by old or new
+    path. Each file's diff starts with a 'diff --git a/<old> b/<new>' line, and git never quotes a plain ASCII path such as an
+    aggregate's. A header that only seems to name one, such as an odd name with ' b/README.md' inside it, counts too (stricter,
+    never laxer)."""
+    hit = set()
+    for line in (diff_text or "").split("\n"):
+        line = line[:-1] if line.endswith("\r") else line
+        if line.startswith("diff --git "):
+            hit.update(a for a in AGGREGATES if line.startswith("diff --git a/" + a + " ") or line.endswith(" b/" + a))
+    return hit
+
+
+def pr_own_aggregates(slug, rid):
+    """(aggregates, '') with the aggregates the PR's own diff touches ([] for none), or (None, why) when that cannot be a fact
+    for run `rid`. The run must be a pull_request run, and its branch must have exactly one open PR on main at the run's head.
+    gh pr diff is GitHub's diff of the PR against its merge base with main, so main's own commits are not in it. The head is
+    checked before and after the diff is read. Read-only gh calls; raises PrDiffUnknown when gh cannot answer now."""
+    run = _gh_json(["run", "view", rid, "-R", slug, "--json", "event,headSha,headBranch"], dict)
+    event, head, branch = run.get("event"), str(run.get("headSha") or ""), str(run.get("headBranch") or "")
+    if event != "pull_request": return None, "run " + rid + " is not a pull_request run (" + str(event) + ")"
+    if not re.fullmatch(r"[0-9a-f]{40}", head) or not branch: return None, "run " + rid + " names no head commit and branch"
+    prs = _gh_json(["pr", "list", "-R", slug, "--head", branch, "--state", "open", "--json",
+                    "number,headRefOid,baseRefName,isCrossRepository"], list)
+    at = [p for p in prs if isinstance(p, dict) and p.get("headRefOid") == head and p.get("baseRefName") == PR_BASE
+          and p.get("isCrossRepository") is False and str(p.get("number", "")).isdigit()]
+    if len(at) != 1: return None, str(len(at)) + " open PRs on " + PR_BASE + " at " + branch + "@" + head[:8]
+    n = str(at[0]["number"])
+    d = _gh_call(["pr", "diff", n, "-R", slug, "--color", "never"])
+    if d.returncode:
+        if TOO_LARGE_RE.search((d.stderr or "") + (d.stdout or "")):
+            return None, "PR #" + n + "'s diff is too large for GitHub"
+        raise PrDiffUnknown("gh pr diff failed (rc " + str(d.returncode) + ")")
+    diff = d.stdout or ""
+    if diff and not diff.startswith("diff --git "): raise PrDiffUnknown("gh pr diff printed no git diff")
+    after = _gh_json(["pr", "view", n, "-R", slug, "--json", "headRefOid,baseRefName,state"], dict)
+    if (after.get("headRefOid"), after.get("baseRefName"), after.get("state")) != (head, PR_BASE, "OPEN"):
+        return None, "PR #" + n + " changed during the diff read"
+    return sorted(touched_aggregates(diff)), ""
+
+
+def verdict(jobs, log_text, pr_paths=None):
+    """('stale-only', note) when only the gates jobs failed, each one only on aggregate staleness; else ('not', why).
+
+    queue-56b: a run in BLOOM's PR mode also needs the PR's own diff to touch none of the five aggregates. pr_paths is what
+    that diff changes; it must hold every aggregate the diff touches, and other paths do not matter. None makes verdict() read
+    it with pr_own_aggregates (read-only gh), which raises PrDiffUnknown when gh cannot answer now."""
     why = failed_jobs_reason(jobs)
     if why: return "not", why
-    allg = set()
+    allg, modes, bases = set(), set(), set()
     for job in sorted((j for j in jobs if j.get("conclusion") == "failure" and j.get("name", "").startswith("gates (")),
                       key=lambda j: j["name"]):
         name = job["name"]
         why = steps_reason(job)                     # check-all is the only step that failed, and nothing was skipped
         if why: return "not", name + ": " + why
-        gates, why = job_reason(log_text, name)   # each failed gates job must itself show only staleness
+        gates, why, m, b = job_reason(log_text, name)   # each failed gates job must itself show only staleness
         if why: return "not", name + ": " + why
-        allg |= gates
-    return "stale-only", "failed gates: " + ", ".join(sorted(allg)) + " (aggregate staleness only)"
+        allg |= gates; modes |= m; bases |= b
+    # The PR-mode notes built here and in pr_own_aggregates keep every variable part to a single word, while the stale-only
+    # note stays long. So no real value gives a note whose length has the seed-phrase shape.
+    note = "failed gates: " + ", ".join(sorted(allg)) + " (aggregate staleness only"
+    if modes == {"main"}: return "stale-only", note + ")"
+    if modes != {"pr"}: return "not", "the gates mix BLOOM's main-mode and PR-mode forms"
+    if len(bases) != 1: return "not", "PR mode: the lines name more than one base (" + "/".join(sorted(x[:8] for x in bases)) + ")"
+    base = min(bases)
+    if pr_paths is None:
+        run = run_of(jobs)
+        if run is None: return "not", "PR mode: the failed gates jobs do not name one run, so the PR's own diff cannot be read"
+        pr_paths, why = pr_own_aggregates(*run)
+        if pr_paths is None: return "not", "PR mode: " + why
+    touched = sorted(({pr_paths} if isinstance(pr_paths, str) else set(pr_paths)) & set(AGGREGATES))
+    if touched: return "not", "PR mode: the PR itself changes " + ",".join(touched) + ", so no main merge fixes it"
+    return "stale-only", (note + "; BLOOM's PR mode, base " + base[:8] + ": the PR's own diff leaves all five aggregate registers "
+                          "untouched, so the lines come from main's newer registers)")
 
 
 def main(argv):
@@ -211,14 +380,15 @@ def main(argv):
     repo, rid = argv[1], argv[2]
     if not rid.isdigit(): print("not bad run id"); return 2
     try:
-        j = subprocess.run(["gh", "run", "view", rid, "-R", repo, "--json", "jobs"], capture_output=True, text=True, timeout=120)
-        lg = subprocess.run(["gh", "run", "view", rid, "-R", repo, "--log-failed"], capture_output=True, text=True, timeout=300)
+        j = gh(["run", "view", rid, "-R", repo, "--json", "jobs"], timeout=120)
+        lg = gh(["run", "view", rid, "-R", repo, "--log-failed"], timeout=300)
     except (OSError, subprocess.SubprocessError) as e:
         print("unknown gh error: " + type(e).__name__); return 1
     if j.returncode or lg.returncode: print("unknown gh failed"); return 1
     try: jobs = json.loads(j.stdout).get("jobs")
     except Exception: print("unknown unreadable jobs"); return 1
-    v, note = verdict(jobs, lg.stdout)
+    try: v, note = verdict(jobs, lg.stdout)
+    except PrDiffUnknown as e: print("unknown PR mode: " + str(e)); return 1
     print(v + " " + note)
     return 0 if v == "stale-only" else 1
 
