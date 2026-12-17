@@ -1,12 +1,13 @@
-"""bqlib/scheduler.py: lane accounting, the load guard, usage pacing, brake and wait reasons, the stall check and worktree pruning.
+"""bqlib/scheduler.py: lane accounting, the load guard, usage pacing, brake and wait reasons, the stall check, the supply-low alert
+(queue-54) and worktree pruning.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, json, re, time, subprocess, threading, fnmatch, datetime
+import os, json, re, time, math, subprocess, threading, fnmatch, datetime
 from zoneinfo import ZoneInfo
 from bqlib.common import DRY, P, PROMPTS, STATE, STOPFILE, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import (FABLE_WARN_EVERY, PACE_CUT_WAIT_BOUNDS, PACE_CUT_WAIT_DEFAULT, PACE_FAST, PACE_LOCK, PACE_SESSION_GUARD, PACE_SLOW,
-    PACE_STEP, REPOS, SETTINGS, boost_until, log, pace_cfg, pace_log, pace_save, pace_seed_boost, pace_state)
-from bqlib.state import sdir, sget, sset, status
+    PACE_STEP, REPOS, SETTINGS, boost_until, log, pace_cfg, pace_log, pace_save, pace_seed_boost, pace_state, relhome, scrub)
+from bqlib.state import pause_until, sdir, sget, sset, status
 from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
 from bqlib.github import AGENT_ROOT, agent_repo_path, git, in_agent_root, last_open_prs, sh
 from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
@@ -529,6 +530,150 @@ def check_stall(items, ready_free, held_by_host, global_reason_text):
         elif os.path.exists(P("state", "stall-alert")): os.remove(P("state", "stall-alert"))
     except Exception: pass
     if msg and time.time() - STALL_STATE["logged"] > 900: STALL_STATE["logged"] = time.time(); log(msg)
+
+# ---------- supply-low alert (queue-54, T3 16 Dec 2026 13:40 under Charlie's delegation) ----------
+# Why: twice on 16 Dec the lanes idled because every remaining row was blocked (held PRs, owner decisions, closed dependencies)
+# and nobody noticed for hours. After each scheduling pass the loop calls supply_low_tick. It reads only what that pass decided
+# (each queued row's wait reason in state/<id>/waiting, the host guard's list, the lanes in use) and compares, per pool, the rows
+# that would start if a lane were free with the lanes that are free now or soon. It never starts, skips or reorders a row, makes
+# no gh call, and writes only SUPPLY-LOW (queue home) and state/supply-low.json, which no scheduling decision reads.
+SUPPLY_LOW_FILE = P("SUPPLY-LOW")
+SUPPLY_STATE = "supply-low.json"   # under state/; per pool: the low clock, the alert flag and the last count
+SUPPLY_DEFAULTS = {"enabled": True, "minutes": 20}
+SUPPLY_POOLS = ("claude", "opencode", "haiku")   # the loop's pool_used keys
+SUPPLY_TOP = 5   # blocking reasons named in the line
+SUPPLY_COUNTS = ("queued", "runnable", "cap", "used", "soon", "lanes")
+LANE_WAIT = "ready: waiting for a free"   # the loop's reason for a row that passed every check but found no free lane (bqlib/status.py)
+_REVIEW_STATUS = re.compile(r"(?:reviewing|re-review-(\d+))(?: \(.*\))?")   # run_item: round 0, round N; " (<key>)" for reviewer 2+
+def supply_cfg():
+    """settings supply_low = {"enabled", "minutes"} over SUPPLY_DEFAULTS. Only a JSON false turns the alert off, and minutes that
+    are not a finite number >= 0 read as 20: a bad value fails towards alerting, never towards silence."""
+    c = dict(SUPPLY_DEFAULTS); s = SETTINGS.get("supply_low")
+    if isinstance(s, dict): c.update(s)
+    m = c.get("minutes")
+    ok = isinstance(m, (int, float)) and not isinstance(m, bool) and math.isfinite(m) and m >= 0
+    return {"enabled": c.get("enabled") is not False, "minutes": float(m) if ok else float(SUPPLY_DEFAULTS["minutes"])}
+def supply_last_stage(id, it):
+    """True when a running item frees its lane at the end of the stage it is in: it has ended (the loop drops its worker at the
+    next pass), a research item is researching, or a code item is in review round max_fix_rounds, after which run_item ends it
+    whatever the verdict (no fix round can follow). Any other or unknown status counts as busy."""
+    st = status(id) or ""
+    if st in TERMINAL: return True
+    if kind_of(it) == "research": return st == "researching"
+    m = _REVIEW_STATUS.fullmatch(st)
+    return bool(m) and int(m.group(1) or 0) >= int(SETTINGS["max_fix_rounds"])
+def supply_reason_key(why):
+    """A wait reason as the SUPPLY-LOW ranking groups it: on one line and without a trailing "(...)" detail, so the rows that one
+    PR, dependency or rule holds count together ("areas overlap open PR #12 (a.ts)" and "... #12 (b.ts)" are one reason)."""
+    t = " ".join(str(why or "").split())
+    return re.sub(r"\s*\([^()]*\)$", "", t) or t or "no wait reason recorded"
+def _supply_num(v): return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+def _supply_pool(o):
+    """One pool's record from state/supply-low.json, every field checked: a field of the wrong type reads as absent, and the
+    counts are kept only when all of them are whole numbers >= 0."""
+    if not isinstance(o, dict): return {}
+    out = {} if _supply_num(o.get("since")) is None else {"since": o["since"]}
+    out.update({k: True for k in ("alerted", "active") if o.get(k) is True})
+    if all(type(o.get(k)) is int and o[k] >= 0 for k in SUPPLY_COUNTS):
+        out.update({k: o[k] for k in SUPPLY_COUNTS})
+        r = o.get("reasons")
+        out["reasons"] = {str(k): v for k, v in r.items() if type(v) is int and v > 0} if isinstance(r, dict) else {}
+    return out
+def _supply_t(t):
+    return "?" if _supply_num(t) is None else datetime.datetime.fromtimestamp(t).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+def supply_line(pools, now):
+    """The SUPPLY-LOW line for the alerted pools of `pools` (supply_low_tick's records), or None when none of them has a count:
+    the time; per pool its runnable rows against its free-or-soon lanes and since when it is low; then the SUPPLY_TOP blocking
+    reasons of those pools that hold the most queued rows (most rows first, then by text), each with its row count."""
+    segs, why = [], {}
+    for p in SUPPLY_POOLS:
+        s = pools.get(p) or {}
+        if not s.get("alerted") or "lanes" not in s: continue
+        segs.append(f"{p} {s['runnable']} runnable of {s['queued']} queued < {s['lanes']} free-or-soon lane{'' if s['lanes'] == 1 else 's'} "
+                    f"(cap {s['cap']}, {s['used']} in use, {s['soon']} of them in their last stage), low since {_supply_t(s.get('since'))}"
+                    + (f" [not counted now: {s['held']}]" if s.get("held") else ""))
+        for k, n in (s.get("reasons") or {}).items(): why[k] = why.get(k, 0) + n
+    if not segs: return None
+    top = sorted(why.items(), key=lambda kv: (-kv[1], kv[0]))[:SUPPLY_TOP]
+    tail = " | ".join(f"{k if len(k) <= 160 else k[:157] + '...'} ({n} row{'' if n == 1 else 's'})" for k, n in top)
+    return scrub(f"SUPPLY-LOW {_supply_t(now)}: " + "; ".join(segs) + ". Top blocking reasons: "
+                 + (tail or "none, no queued row of these pools is blocked: too few rows are queued"))
+def _supply_write(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f: f.write(text)
+    os.replace(tmp, path)   # readers (STATUS.md, `bqueue status`) never see half a line
+def supply_low_tick(pending, workers, running, reason=None, held_by_host=(), load_held=None, now=None):
+    """queue-54: the supply check after one scheduling pass (bqlib/status.py _loop_once); returns the SUPPLY-LOW line or None.
+    Per pool: runnable = queued rows that would start if a lane were free (their wait reason is LANE_WAIT, or they are otherwise
+    ready and only throttled by the host guard: held_by_host); lanes = free-or-soon lanes = cap - (in use - in their last stage,
+    supply_last_stage), never below 0. A pool is low while runnable < lanes. Once it has been low for supply_low.minutes (20) on
+    end it is alerted: SUPPLY-LOW gets one line (supply_line) and one P1 line is logged; the file goes when no pool is alerted.
+    Fail closed: a pass that cannot count a pool (global hold `reason`: STOP or a wait-for-process gate; the pool's usage-limit
+    pause; the legacy load guard, `load_held`) changes nothing for it, so an unknown state never starts, ends or clears a low
+    spell. A gh error holds its rows ("open-PR list ... unknown", the brake), so they count as blocked: it can raise the alert,
+    never clear it. A pool the queue does not feed (no queued row, nothing running, no low spell) is skipped, so an unused pool
+    never alerts. A pool that has just emptied is still counted, so a queue that runs dry does alert."""
+    now = time.time() if now is None else now; c = supply_cfg(); spath = P("state", SUPPLY_STATE)
+    if not c["enabled"]:   # rollback switch: nothing is counted, and the two files of the alert go
+        had = os.path.exists(SUPPLY_LOW_FILE)
+        for f in (SUPPLY_LOW_FILE, spath):
+            if os.path.exists(f): os.remove(f)
+        if had: log(f"supply-low: settings supply_low.enabled is false: {relhome(SUPPLY_LOW_FILE)} removed (queue-54)")
+        return None
+    old = None
+    try:
+        with open(spath, encoding="utf-8") as f: raw = json.load(f)
+        if isinstance(raw, dict) and isinstance(raw.get("pools"), dict): old = {p: _supply_pool(raw["pools"].get(p)) for p in SUPPLY_POOLS}
+    except Exception: pass   # missing or unreadable: as below
+    lost = old is None and os.path.exists(SUPPLY_LOW_FILE)
+    # the alert is up but its record is gone: every pool counts as alerted, so a pool that is still low keeps it (no second P1
+    # line), a pool that is not low ends it, and a pool that cannot be counted leaves the line as it is
+    old = {p: ({"alerted": True} if lost else {}) for p in SUPPLY_POOLS} if old is None else old
+    queued = [it for it in pending if status(it["id"]) is None]   # rows the pass started are claimed by now
+    host = set(held_by_host or ()); new = {}
+    for p in SUPPLY_POOLS:
+        o = old[p]
+        held = (f"global hold: {reason}" if reason else f"{p} usage-limit pause" if pause_until(p) > now
+                else "legacy load guard" if (load_held or {}).get(p) else None)
+        if held: new[p] = dict(o, held=held); continue   # nothing evaluated: clock, alert and last count stay
+        mine = [it for it in queued if item_provider(it) == p]
+        busy = [i for i in workers if i in running and item_provider(running[i]) == p]
+        if not (mine or busy or o.get("since") is not None or o.get("active")): new[p] = {}; continue   # not fed: nothing to run dry
+        runnable, reasons = 0, {}
+        for it in mine:
+            w = sget(it["id"], "waiting") or ""
+            if it["id"] in host or w.startswith(LANE_WAIT): runnable += 1
+            else: k = supply_reason_key(w); reasons[k] = reasons.get(k, 0) + 1
+        cap = max(0, int(SETTINGS.get(f"{p}_slots", SETTINGS["claude_slots"])))   # the loop's own cap
+        soon = sum(1 for i in busy if supply_last_stage(i, running[i]))
+        lanes = max(0, cap - (len(busy) - soon))
+        since = min(o["since"], now) if o.get("since") is not None else now
+        low = runnable < lanes
+        new[p] = {"since": since if low else None, "alerted": bool(low and (o.get("alerted") or now - since >= c["minutes"] * 60)),
+                  "active": bool(mine or busy), "queued": len(mine), "runnable": runnable, "cap": cap, "used": len(busy),
+                  "soon": soon, "lanes": lanes, "reasons": reasons}
+    alerted = [p for p in SUPPLY_POOLS if new[p].get("alerted")]
+    newly = [p for p in alerted if not old[p].get("alerted")]
+    back = [p for p in SUPPLY_POOLS if old[p].get("alerted") and not new[p].get("alerted") and "lanes" in new[p]]
+    line = supply_line(new, now)
+    # the file first, then the record, then the log: a write that fails leaves the record as it was, so the next pass does the
+    # same again and the P1 line of an alert is never lost (nor logged twice)
+    if line:
+        try:
+            with open(SUPPLY_LOW_FILE, encoding="utf-8") as f: cur = f.read()
+        except OSError: cur = None
+        if cur != line + "\n": _supply_write(SUPPLY_LOW_FILE, line + "\n")
+    elif not alerted and os.path.exists(SUPPLY_LOW_FILE): os.remove(SUPPLY_LOW_FILE)
+    os.makedirs(STATE, exist_ok=True)
+    _supply_write(spath, json.dumps({"updated": now, "pools": new}, indent=1, sort_keys=True) + "\n")
+    if lost: log("supply-low: state/supply-low.json missing or unreadable while SUPPLY-LOW exists: a pool still low keeps the alert "
+                 "(no new P1 line), a pool that is not low clears it (queue-54)")
+    if newly and line: log(f"P1: {line}")
+    again = "; ".join(f"{p} has {new[p]['runnable']} runnable for {new[p]['lanes']} free-or-soon lane(s) again" for p in back)
+    if not alerted and any(o.get("alerted") for o in old.values()):
+        log(f"supply-low: cleared: {again or 'no pool is low'}; {relhome(SUPPLY_LOW_FILE)} removed (queue-54)")
+    elif again: log(f"supply-low: {again}; SUPPLY-LOW still lists {', '.join(alerted)}")
+    return line
 
 def requeue_interrupted(items):
     """Items left mid-run by a dead runner resume from their worktree: only the status goes; the round state in state/<id>/
