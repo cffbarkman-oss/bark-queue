@@ -108,9 +108,12 @@ def _num(url):
 def follow_successors(d, url, rows, seen):
     """d's PR url is closed unmerged. A breadth-first walk of d's successors that takes each item once, nearest first, then
     in successor_ids order. Returns ("met", s, s's PR, via) for the first successor that is done with a merged PR, else
-    ("wait", s, why, via) for the first one that is not followed further, else for the first one followed, else None. A
-    successor that ended with a CLOSED PR and has successors off its own path is followed to them, up to SUCCESSOR_MAX_DEPTH
-    hops in all. It is named only when no successor further on can be (a cycle, or nothing but transparent ones beyond). A
+    ("wait", s, why, via) for the first live one that is not followed further, else for the first one followed, else for
+    the first dead one, else None. A successor that ended with a CLOSED PR and has successors off its own path is followed
+    to them, up to SUCCESSOR_MAX_DEPTH hops in all. It is named only when no successor further on can be (a cycle, or
+    only transparent or dead ones beyond). A dead successor is not followed and, as it stands, can never meet d. It ended
+    failed or no-changes, or ended done without a PR. It is named only when no other successor is left, so the wait and
+    the fan-in key go to a successor that can still clear d (queue-53b). Which successor meets d is unchanged. A
     successor whose PR is the closed PR it succeeds (a continuation that pushed to that same PR) is transparent. Its marker
     successors are that PR's own and already in the walk, so it is never met, never the wait, never a hop and never in via.
     Only its superseded_by successor joins, at its depth. via: the followed successors on the way to s. seen: the dependent
@@ -118,7 +121,7 @@ def follow_successors(d, url, rows, seen):
     root, seen = set(seen), set(seen)
     level = [(s, url, (), ()) for s in successor_ids(d, url, rows, seen)]   # (item, the closed PR it succeeds, via, path)
     seen.update(x[0] for x in level)
-    first, held, depth = None, None, 1
+    first, held, dead, depth = None, None, None, 1
     while level:
         nxt, i = [], 0
         while i < len(level):   # a transparent item adds its own successors to the level it is on
@@ -128,16 +131,18 @@ def follow_successors(d, url, rows, seen):
                 new = successor_ids(s, su, rows, seen); seen.update(new)
                 level += [(x, purl, via, path + (s,)) for x in new]; continue
             if st in TERMINAL_OK and su and pr_merged(su): return ("met", s, su, list(via))
-            why = (f"successor {s} not done" if st not in TERMINAL_OK else f"successor {s} done without a PR" if not su
-                   else f"successor {s} {_num(su)} not merged yet")
+            why = (f"successor {s} not done" if st not in TERMINAL else f"successor {s} ended {st}" if st not in TERMINAL_OK
+                   else f"successor {s} done without a PR" if not su else f"successor {s} {_num(su)} not merged yet")
             kids = successor_ids(s, su, rows, root | set(path) | {s}) if st in TERMINAL and su and depth < SUCCESSOR_MAX_DEPTH else []
             if kids and pr_state(su) == "CLOSED":
                 new = [x for x in kids if x not in seen]; seen.update(new)
                 nxt += [(x, su, via + (s,), path + (s,)) for x in new]
                 held = held or ("wait", s, why, list(via)); continue
+            # queue-53b: a dead successor (ended failed or no-changes, or done without a PR) is named last
+            if st in TERMINAL and (st not in TERMINAL_OK or not su): dead = dead or ("wait", s, why, list(via)); continue
             first = first or ("wait", s, why, list(via))
         level, depth = nxt, depth + 1
-    return first or held   # held, the nearest followed successor: named only when no successor is left unfollowed
+    return first or held or dead   # then the nearest followed successor, then the nearest dead one
 def dep_waits(it, note=True):
     """dep_blocks with the successor each wait names: yields (dep id, blocker key, reason, successor id or None). A dependency
     whose closed PR has a waiting successor is held by that successor (its PR, or item:<id> before it has one), and the reason

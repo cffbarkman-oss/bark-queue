@@ -12,8 +12,10 @@ continuation item, every dependent waited for ever. Probes, run in a scratch BQ_
      a dependency still running;
  (7) same repo only: another repo's #N never matches, "Continuation on <other repo> #N" neither matches;
  (8) settings.superseded_by names a successor explicitly; a value that is no string is ignored;
- (9) review round 2: a continuation on the closed PR itself is transparent; the walk is breadth-first and takes each item once."""
-import os, sys, tempfile, importlib.util, json, time, io, argparse, contextlib, subprocess
+ (9) round 2: continuations on the closed PR itself are transparent;
+     the breadth-first walk takes each item once;
+     queue-53b: dead successors give way to all others in the wait."""
+import os, sys, tempfile, importlib.util, json, time, io, argparse, contextlib, subprocess, shutil
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqdeps53-")
 for d in ("state", "prompts"): os.makedirs(os.path.join(home, d))
@@ -218,7 +220,7 @@ check("6 an unknown fixture state for the dependency's PR keeps it waiting (old 
 fixture({U(11): "OPEN", U(21): "MERGED"})
 check("6 an open dependency PR waits for that PR (old note), even with a merged successor", reason("kid") == "depends on dep: PR not merged yet")
 fixture({U(11): "CLOSED", U(21): "MERGED"}); state("rec", status="failed")
-check("6 a merged successor that did not end ok waits", reason("kid") == "depends on dep: successor rec not done (#11 closed unmerged)")
+check("6 a merged successor that did not end ok waits", reason("kid") == "depends on dep: successor rec ended failed (#11 closed unmerged)")
 os.remove(os.path.join(home, "state", "rec", "pr")); state("rec", status="done")
 check("6 a successor done without a PR waits", reason("kid") == "depends on dep: successor rec done without a PR (#11 closed unmerged)")
 state("rec", pr="not a url"); fixture({U(11): "CLOSED", "not a url": "MERGED"})
@@ -370,6 +372,78 @@ state("b1", status="done-blocked", pr=U(21)); state("x", status="done-blocked", 
 fixture({**{U(n): "CLOSED" for n in (10, 11, 12, 13, 14, 21, 31)}, U(41): "MERGED"})
 check("9 breadth-first: an item is walked at its smallest depth", waits("kid") == [] and logs == ["kid: dependency dep met through merged successor m (#41)"])
 bq.successor_ids = _si
+# queue-53b (round-2 reviewer 2, high): a dead successor is named only when no other successor is left. Dead: ended failed
+# or no-changes, or done without a PR. As it stands it can never meet dep. A continuation that failed before it pushed has
+# no PR on record, so it is not transparent. The wait and the fan-in key go to the successor that can clear it.
+def dead(st, pr=None, rec=True, states=None):
+    """Successor c ("Continuation on r #11", status st, PR pr), then a queued "Recreate #11" when rec: kid's waits."""
+    reset()
+    write_queue([row("dep"), row("c", title="Continuation on r #11")] + ([row("rec", title="Recreate #11")] if rec else [])
+                + [row("kid", depends="dep")])
+    state("dep", status="done-blocked", pr=U(11)); state("c", status=st)
+    if pr: state("c", pr=pr)
+    fixture(states or {U(11): "CLOSED", U(22): "CLOSED"})
+    return waits("kid")
+fan_now = lambda: bq.fan_in(bq.parse_tsv(bq.QUEUE_TSV), {}, {"r": [], "s": []})
+REC = [("dep", "item:rec", "depends on dep: successor rec not done (#11 closed unmerged)", "rec")]
+ALONE = lambda key, why: [("dep", key, f"depends on dep: successor c {why} (#11 closed unmerged)", "c")]
+check("9 a failed continuation with no PR gives way to rec, the queued recreate", dead("failed") == REC)
+check("9 fan-in counts kid on item:rec, never on the failed item", fan_now() == {"item:rec": ["kid"]})
+check("9 a failed successor on a closed PR of its own gives way too", dead("failed", pr=U(22)) == REC)
+check("9 fan-in never counts that closed PR", fan_now() == {"item:rec": ["kid"]})
+check("9 no-changes, and done without a PR, give way as well", dead("no-changes") == REC and dead("done") == REC and dead("done-blocked") == REC)
+check("9 a dead successor alone is still named: failed, no PR", dead("failed", rec=False) == ALONE("item:c", "ended failed"))
+check("9 alone and failed on its own closed PR: the key is that PR", dead("failed", pr=U(22), rec=False) == ALONE(U(22), "ended failed"))
+check("9 alone and no-changes", dead("no-changes", rec=False) == ALONE("item:c", "ended no-changes"))
+check("9 alone and done without a PR", dead("done", rec=False) == ALONE("item:c", "done without a PR"))
+check("9 a running successor is live, so it stays the wait", dead("implement-running") == ALONE("item:c", "not done"))
+check("9 a done successor with an open PR is live and stays the wait",
+      dead("done", pr=U(22), states={U(11): "CLOSED", U(22): "OPEN"}) == ALONE(U(22), "#22 not merged yet"))
+reset()
+write_queue([row("dep"), row("c", title="Continuation on r #11"), row("c2", title="Recreate #11"), row("kid", depends="dep")])
+state("dep", status="done-blocked", pr=U(11)); state("c", status="no-changes"); state("c2", status="failed")
+fixture({U(11): "CLOSED"})
+check("9 two dead successors: the first in walk order is named", reason("kid") == "depends on dep: successor c ended no-changes (#11 closed unmerged)")
+# a live successor further on, and a followed one, are named before a nearer dead one
+reset()
+write_queue([row("dep"), row("c", title="Continuation on r #11"), row("s1", title="Recreate #11"), row("s2", title="Recreate #21"),
+             row("kid", depends="dep")])
+state("dep", status="done-blocked", pr=U(11)); state("c", status="failed"); state("s1", status="done-blocked", pr=U(21))
+fixture({U(11): "CLOSED", U(21): "CLOSED"})
+check("9 a live successor behind a closed one comes before a nearer dead one",
+      waits("kid") == [("dep", "item:s2", "depends on dep: successor s2 not done (via s1; #11 closed unmerged)", "s2")])
+write_queue([row("dep"), row("c", title="Continuation on r #11"), row("s1", title="Recreate #11"), row("t", title="Continuation on r #21"),
+             row("kid", depends="dep")])
+state("t", status="done-blocked", pr=U(21))
+check("9 a followed successor is named before a dead one",
+      waits("kid") == [("dep", U(21), "depends on dep: successor s1 #21 not merged yet (#11 closed unmerged)", "s1")])
+# gating is unchanged. A failed successor on a closed PR is still followed. Only a done one with a merged PR meets dep.
+reset()
+write_queue([row("dep"), row("c", title="Continuation on r #11"), row("m", title="Recreate #22"), row("kid", depends="dep")])
+state("dep", status="done-blocked", pr=U(11)); state("c", status="failed", pr=U(22)); state("m", status="done", pr=U(32))
+fixture({U(11): "CLOSED", U(22): "CLOSED", U(32): "MERGED"})
+check("9 a failed successor with a closed PR is followed: met through its recreate",
+      waits("kid") == [] and logs == ["kid: dependency dep met through merged successor m (#32)"])
+fixture({U(11): "CLOSED", U(22): "CLOSED", U(32): "OPEN"})
+check("9 while that recreate is open, the wait names it via the failed one",
+      reason("kid") == "depends on dep: successor m #32 not merged yet (via c; #11 closed unmerged)")
+# round-2 reviewer 2 nit: two gating guards that no probe pinned. A dependency that has not ended waits as before, and a
+# successor that has not ended is never followed, even when its PR is closed and a recreate of it merged.
+reset()
+write_queue([row("dep"), row("rec", title="Recreate #11"), row("kid", depends="dep")])
+state("dep", status="implement-running", pr=U(11)); state("rec", status="done", pr=U(21))
+fixture({U(11): "CLOSED", U(21): "MERGED"})
+check("9 a running dependency with a merged recreate still waits", reason("kid") == "depends on dep (not done)")
+os.remove(os.path.join(home, "state", "dep", "status"))
+check("9 a queued dependency with a merged recreate still waits", reason("kid") == "depends on dep (not done)")
+reset()
+write_queue([row("dep"), row("s1", title="Recreate #11"), row("m", title="Recreate #21"), row("kid", depends="dep")])
+state("dep", status="done-blocked", pr=U(11)); state("s1", status="implement-running", pr=U(21)); state("m", status="done", pr=U(31))
+fixture({U(11): "CLOSED", U(21): "CLOSED", U(31): "MERGED"})
+check("9 a successor that has not ended is never followed", reason("kid") == "depends on dep: successor s1 not done (#11 closed unmerged)")
 
 bq.log = _log
-print("FAIL: " + "; ".join(fails) if fails else "all queue-53 dependency-successor probes passed"); sys.exit(1 if fails else 0)
+if fails:
+    print("FAIL: " + "; ".join(fails)); print(f"scratch home kept: {home}"); sys.exit(1)
+shutil.rmtree(home, ignore_errors=True)   # round-2 reviewer 2 nit: no bqdeps53- folder is left behind by a passing run
+print("all queue-53 dependency-successor probes passed")

@@ -44,10 +44,17 @@ While the successor has not merged yet, the waiting reason names it first, so th
     depends on <d>: successor <s> #M not merged yet (#N closed unmerged)
     depends on <d>: successor <s2> #M not merged yet (via <s1>; #N closed unmerged)
     depends on <d>: successor <s> not done (#N closed unmerged)
+    depends on <d>: successor <s> ended failed (#N closed unmerged)
 
-The wait names the nearest successor that is not followed further (`superseded_by` first, then file order), so a closed
-successor gives way to its own successor. Only when every successor is followed (a cycle, or nothing but transparent rows
-beyond) is the nearest closed one named.
+The wait names the nearest live successor that is not followed further (`superseded_by` first, then file order), so a
+closed successor gives way to its own successor. When no live successor is left unfollowed (a cycle,
+or nothing but transparent or dead rows beyond), the nearest followed one is named.
+
+A dead successor gives way to all others (queue-53b). It is not followed, and as it stands it can never meet the
+dependency. It ended `failed` or `no-changes`, or it ended `done` / `done-blocked` without a PR. A continuation that fails
+before it pushes is one. It has no PR on record, so it is not transparent. A dead successor is named only when no other
+successor is left to name. Its reason then says `ended failed`, `ended no-changes` or `done without a PR`. Until then,
+the wait and the fan-in count go to a live successor that can still clear the dependency.
 
 `bqueue status` (STATUS.md and the waiting counts), `bqueue plan-check` (a `note: <id> waits for a successor: ...` line, and
 `successor_waits` in `--json`) and the fan-in count show it. Fan-in counts the dependent on the successor (its PR, or `item:<s>`
@@ -71,6 +78,9 @@ Code: `bqlib/overlap.py` (`dep_waits`, `follow_successors`, `successor_ids`, `pr
   (`depends on <d>: PR not merged yet`).
 - A continuation whose own PR is the closed PR never meets a dependency by itself, since that PR stays closed. Each item
   is walked at most once per dependency, so continuations on one closed PR cost one title scan each.
+- queue-53b changes the wording and the choice of the named successor, nothing more. Whether a dependency is met is
+  unchanged. A successor that ended `failed` or `no-changes` never meets it. If its own PR is `CLOSED`, it is still
+  followed to its own successors, as before.
 - Nothing else in the scheduler changed: overlap, O1, the brake, the planning gate's rules and every review or CI rule
   read the same inputs as before.
 
@@ -78,6 +88,7 @@ Code: `bqlib/overlap.py` (`dep_waits`, `follow_successors`, `successor_ids`, `pr
 
 - One dependency: if `s` was wrongly matched, edit `s`'s title so it no longer carries the marker, or remove the
   `superseded_by` entry. The dependent waits again from the next poll.
+- queue-53b alone: revert its fix commit. The wait then names the first unfollowed successor, dead or not, as before.
 - All of it: revert this PR's commits. The old rule (wait for `d`'s own merged PR) comes back unchanged, and nothing on disk
   (state files, queue rows, settings) needs a migration, because the markers are plain title text and `superseded_by` is
   then ignored.
