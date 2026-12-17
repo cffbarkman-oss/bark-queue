@@ -3,7 +3,8 @@
 Source: T3, 16 Dec 2026 13:40, under Charlie's delegation (item `queue-55-auto-test-areas`; addendum 16 Dec 20:00: change
 the areas with the `bqlib/tsv.py` helpers `queue_row` and `write_rows`, and back up queue.tsv first).
 Code: `bqlib/agents.py` (`auto_test_on`, `auto_test_package`, `auto_test_refusal`, `review_decisions`, `auto_test_decision`,
-`widen_test_areas`, `auto_test_areas`, `auto_test_pending`, `auto_test_note`, and the review loop of `_run_item`).
+`auto_test_overlap`, `widen_test_areas`, `auto_test_areas`, `auto_test_pending`, `auto_test_note`, and the review loop of
+`_run_item`).
 Switch: `auto_test_areas` in `settings.json`. Probes: `tests/test_auto_test_areas.py`.
 
 ## Why
@@ -34,6 +35,12 @@ The shortcut runs when a review round has owner items (`owner-decision` above 0)
    Owner M10: the tests of money code count as money.
 7. **A fix round is left** under `max_fix_rounds` (2), and git named the reviewed commit.
 8. **The switch is on:** `auto_test_areas` is `true` in settings.json, or the key is missing.
+9. **No overlap.** Each path the runner would add passes the scheduler's own overlap rule (`overlap_blocks`, as in
+   `item_reason` for a continuation row): no open PR changes it, no running item declares it, and no manual claim in
+   QUEUE.md holds it. Running items are the queue.tsv rows with a live status. The PR list is the one the scheduler reads
+   (`open_prs`); while it is unknown, the stop stays. The check runs under the runner's lock right before the write, so two
+   items cannot both add one file. Adding a path that the item's areas already hold changes nothing, so the runner does not
+   check it again.
 
 Anything else keeps the stop of before, word for word: `needs Charlie's decision on N item(s) (...); no fix round run`,
 labelled `needs-owner-decision`. That covers another DECISION kind (gate, waiver, scope, money, protected, mainnet,
@@ -81,6 +88,8 @@ T3 took a path out of the row in between, or when the record cannot be read.
 - The shortcut gives one answer, the one that is always yes, and only for test files in the item's own package folder. A test
   can only make a PR stricter, and the runner note forbids deleting, skipping or loosening a check.
 - The fix-round cap holds. The shortcut never adds a fix round beyond `max_fix_rounds`.
+- The overlap rule holds. A path joins the areas only when nothing has it that would hold a continuation row with it: no
+  open PR, running item or manual claim.
 - Unknown state fails closed. A refused path, an unreadable line, a count that does not match, a file that changed or a git
   error each keep the stop of before.
 - Money stays with Charlie: a P4 test path or a P4 item never qualifies.

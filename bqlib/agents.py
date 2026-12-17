@@ -6,11 +6,11 @@ from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE
 from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, boost_effort, log, plain_under_home, relhome, scrub, ss_redact
 from bqlib.state import (LOCK, fix_rounds_used, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
     set_pause, sget, sset, status)
-from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, queue_row,
-    scope_areas, sync_md, write_rows)
+from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, parse_tsv,
+    queue_row, scope_areas, sync_md, write_rows)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
-    is_dirty, kill_group, merge_main_hold, post_agent_text, sandbox_cmd, sh, stop_unit)
-from bqlib.overlap import base_of, file_in_area, is_glob, lit
+    is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, sandbox_cmd, sh, stop_unit)
+from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
 from bqlib.models import (fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, is_limit_error, is_overload, money_item,
     oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label, wait_pause)
 
@@ -900,8 +900,9 @@ FIX_BATCH_NOTE = ("Batched fix round (queue-30, BLOOM CI load): this one round a
 # that review adds the tests on the same PR. The fix-round cap, a clean fresh review of the new head and CI still decide the label.
 # Everything else keeps today's stop (needs-owner-decision): another DECISION kind, an owner item without its DECISION line, a
 # test path of another package or under docs/, scripts/ or .github/, a P4 money path or item, no fix round left, a reviewed
-# head git cannot name, and a queue.tsv row the runner cannot read or rewrite exactly. Off switch: settings auto_test_areas =
-# false (only JSON true, or no key, keeps it on).
+# head git cannot name, a new path the scheduler's overlap rule holds (an open PR, a running item or a manual claim has it, or
+# the open-PR list is unknown: auto_test_overlap), and a queue.tsv row the runner cannot read or rewrite exactly. Off switch:
+# settings auto_test_areas = false (only JSON true, or no key at all, keeps it on).
 AUTO_TEST_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)+")   # no dot folder, glob, comma, tab or space
 AUTO_TEST_SHAPES = (re.compile(r"tests/test_[A-Za-z0-9_]+\.py"),               # tests/test_*.py, in the repo's tests/ folder
                     re.compile(r"[^/]+/[^/]+/test/[^/]+\.test\.(?:ts|mjs)"))   # <a>/<b>/test/*.test.ts (so *.synthetic.test.ts), *.test.mjs
@@ -980,16 +981,29 @@ def auto_test_decision(it, reviewed):
                 if why: return [], f"reviewer {n} names {p[:120]}: {why}"
                 if p not in paths: paths.append(p)
     return (paths, "") if paths else ([], "no reviewer lists a DECISION line")
+def auto_test_overlap(it, add, prs):
+    """Review round 0 of queue-55: the first collision of the paths the runner would add, under the scheduler's own overlap rule
+    (overlap_blocks: an open PR's files, a running item's areas, a manual claim in QUEUE.md), or "" when there is none. A
+    continuation row with those areas waits in item_reason for the same thing; without this check the widened item would edit
+    the file next to another PR or running item. Running items are the queue.tsv rows with a live status (live_running), read
+    again here; prs is the repo's open_prs() list."""
+    others = {k: x for k, x in live_running(parse_tsv(QUEUE_TSV)).items() if k != it["id"]}
+    return next((why for _key, why in overlap_blocks(dict(it, areas=",".join(add)), others, prs)), "")
 def widen_test_areas(it, paths, ctx):
     """Adds `paths` to the item's areas in queue.tsv, with queue_row and write_rows of tsv.py. That column of that line is the
     only change: the line must be the row queue_row read, its id must be in queue.tsv once, and its areas must be the ones the
     item started with. A path an area already holds is not added again. So a restart after the write changes nothing.
+    The paths it adds must pass auto_test_overlap first; an open-PR list that is unknown stops it too.
     Before the write queue.tsv is backed up (queue.tsv.bak-<time>-auto-test-areas) and read again, and it is read once more
     after it. Then sync_md() republishes the commit-scope areas, and one line goes to logs/runner.log and
     state/<id>/auto-decision. Returns (areas, line), or (None, why): queue.tsv is unchanged then, unless the read after the
     write found another change (logged; the backup stays)."""
     id = it["id"]; add = []; bak = ""; pub = ""
     try:
+        # The PR list is read before the lock (gh can take a while), and only when a path would be added: the row check below
+        # makes the lock's `add` the same list. A list the scheduler cannot read now is unknown state, so the stop stays.
+        prs = open_prs(it["repo"]) if any(not any(file_in_area(p, a) for a in declared_areas(it)) for p in paths) else []
+        if prs is None: return None, f"the open-PR list of {it['repo']} is unknown (a gh error, a timeout or no gh budget left), so the scheduler's overlap rule cannot be checked"
         with LOCK:   # one worker at a time rewrites queue.tsv in this runner
             row = queue_row(id)
             if not row: return None, "its row is in neither queue.tsv nor queue-held.tsv"
@@ -1003,6 +1017,8 @@ def widen_test_areas(it, paths, ctx):
             have = declared_areas(row)
             add = [p for p in paths if not any(file_in_area(p, a) for a in have)]
             if add:
+                hit = auto_test_overlap(it, add, prs)   # under the lock, so two workers that add one path cannot both pass
+                if hit: return None, f"adding {', '.join(add)[:200]} would break the scheduler's overlap rule: {hit}"
                 f[ci] = f[ci] + "," + ",".join(add)
                 new = "\n".join(lines[:n - 1] + ["\t".join(f)] + lines[n:])
                 stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S"); bak = f"{QUEUE_TSV}.bak-{stamp}-auto-test-areas"; k = 1

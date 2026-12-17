@@ -3,7 +3,7 @@ own package runs one fix round by itself (T3 16 Dec 2026). Run: python3 -I tests
 
 A scratch BQ_HOME with a real queue.tsv, and dry runs (BQ_DRY=1: stub agents, no network, no gh, nothing pushed). A scripted
 reviewer gives each probe its review text and verdict; the stub implementer and fixer each make one empty commit, so every
-review round sees a new head. Probes:
+review round sees a new head. The open-PR list (open_prs) is a stub too: empty unless a probe sets it. Probes:
  (1) path shapes: tests/test_*.py and <a>/<b>/test/*.test.ts or *.test.mjs (so *.synthetic.test.ts) in a package of the item's
      areas pass; another package, a non-test file, docs/, scripts/, .github/, a P4 money path, a glob, a dot folder, .. fail;
  (2) DECISION lines as reviews write them (numbered, bulleted, bold, code span, quoted); table rows and prose do not count;
@@ -24,10 +24,14 @@ review round sees a new head. Probes:
  (11) CI's published copy of the commit-scope areas gets the path, as after any queue.tsv area change;
  (12) labels: the decided fix round is in-progress, the owner stop needs-owner-decision, and ready-to-merge still needs a
      clean review of the PR head and green CI;
- (13) the howto names the switch and the undo.
+ (13) the howto names the switch and the undo;
+ (14) the scheduler's overlap rule (review round 0): a running row, an open PR or a manual claim that has the path keeps
+     today's stop, and so does an open-PR list that is unknown. A finished item, a near row or a PR on other files does not.
+     Of two items that add one path, the second stops. A path the areas hold already needs no PR list.
 Against the trunk before queue-55 every group fails. Groups 1-3, 6, 10 and 11 hit the missing helpers, and group 9 the
 missing fix record. In groups 4, 7, 8 and 12 the decided fix round never runs. Group 5 logs no reason, and group 13 finds
-no howto."""
+no howto. Group 14 logs no reason, never decides, and then hits a missing helper. Against the code of review round 0
+(54b6af2), the five stop probes of group 14 fail, because the runner widened the path anyway."""
 import os, io, sys, json, glob, shutil, tempfile, subprocess, contextlib, importlib.util
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqautotest-")
@@ -126,6 +130,8 @@ def fake_build_prompts(it, *a):
         del CRASH[it["id"]]; raise Restart("build_prompts")
     return _real_build_prompts(it, *a)
 bq.run_agent, bq.build_prompts = fake_run_agent, fake_build_prompts
+OPEN_PRS = {}   # repo -> the open-PR list the runner reads: no key is no open PR, and None is an unknown list (a gh error)
+bq.open_prs = lambda repo: OPEN_PRS.get(repo, [])
 def run(id, crash=None):
     """One runner life of the item, with its row as the scheduler reads it from queue.tsv: (ended, the dict it ran with)."""
     if crash: CRASH[id] = crash
@@ -490,6 +496,61 @@ def g12_labels():
 def g13_howto():
     h = read(os.path.join(ROOT, "docs", "howto.d", "queue-55-auto-test-areas.md")) or ""
     check("13 the howto names the switch, the backup and the undo", '"auto_test_areas": false' in h and "queue.tsv.bak-" in h and "auto-decision" in h)
+
+# ---- (14) the scheduler's overlap rule (review round 0) ----
+@section
+def g14_overlap():
+    T4, T5 = "apps/ovl/test/ovl.test.ts", "apps/ovl/test/race.test.ts"   # a package no other group uses
+    other = {"number": 9001, "url": "https://github.com/o/r/pull/9001", "base": "main", "head": "queue/ata-ovl-other-2026-12-17", "files": [T4]}
+    add_row("ata-ovl-hold", "apps/ovl/lib/," + T4)   # another item that declares T4; it runs only while its status is live
+    claim = "\n" + "\n".join(["## Claims", "", "| Item | Status | Who | Areas |", "|---|---|---|---|", f"| hand-ovl | claimed | t3 | {T4} |"]) + "\n"
+    def setup(kind):
+        if kind == "running": bq.sset("ata-ovl-hold", "status", "fix-1")
+        elif kind == "pr": OPEN_PRS["r"] = [other]
+        elif kind == "claim": open(bq.QUEUE_MD, "a", encoding="utf-8").write(claim)
+        elif kind == "unknown": OPEN_PRS["r"] = None
+    def undo():
+        bq.sset("ata-ovl-hold", "status", "done"); OPEN_PRS.pop("r", None)
+        open(bq.QUEUE_MD, "w", encoding="utf-8").write((read(bq.QUEUE_MD) or "").replace(claim, ""))
+    rule = f"adding {T4} would break the scheduler's overlap rule: "
+    cases = (("running", rule + "areas overlap running item ata-ovl-hold"),
+             ("pr", rule + f"areas overlap open PR #9001 ({T4})"),
+             ("claim", rule + "areas overlap manual claim hand-ovl (t3) in QUEUE.md"),
+             ("unknown", "the open-PR list of r is unknown (a gh error, a timeout or no gh budget left), so the scheduler's overlap rule cannot be checked"))
+    for kind, why in cases:
+        id = f"ata-ovl-{kind}"; add_row(id, "apps/ovl/src/"); git_wt(id); REV[id] = {"review0": review(id, o=1, body=DEC(T4))}
+        setup(kind); old = read(TSV); b0 = baks()
+        try: run(id)
+        finally: undo()
+        check(f"14 {kind}: the owner stop, word for word", S(id, "status") == "done-blocked" and S(id, "note") == NOTE(1, 0)
+              and bq.merge_signal_for(S(id, "status"), S(id, "note")) == "needs-owner-decision")
+        check(f"14 {kind}: no fix round", no_fix(id) and S(id, "fix-rounds") is None)
+        check(f"14 {kind}: queue.tsv, backups, auto-decision untouched", read(TSV) == old and baks() == b0 and not os.path.exists(bq.P("state", id, "auto-decision")))
+        check(f"14 {kind}: the reason is logged", len([l for l in stayed(id, 0) if f"({why})" in l]) == 1)
+    check("14 the claim is gone from QUEUE.md again", "hand-ovl" not in (read(bq.QUEUE_MD) or ""))
+    # nothing live holds T4: a finished item declares it, a running row sits next to it, and a PR changes other files
+    add_row("ata-ovl-near", "apps/ovl/lib/"); bq.sset("ata-ovl-near", "status", "review-1")
+    OPEN_PRS["r"] = [dict(other, files=["apps/ovl/lib/near.ts", "apps/web/test/ovl.test.ts"])]
+    id = "ata-ovl-free"; add_row(id, "apps/ovl/src/"); git_wt(id); REV[id] = {"review0": review(id, o=1, body=DEC(T4))}
+    try: run(id)
+    finally: bq.sset("ata-ovl-near", "status", "done"); OPEN_PRS.pop("r", None)
+    check("14 nothing live holds the path: the runner decides, and the fix round runs", tags(id) == ["implement", "review0", "fix1", "review1"]
+          and S(id, "status") == "done" and row_areas(id) == "apps/ovl/src/," + T4 and len(logged(id, "queue-55 auto-decision")) == 1)
+    # two running items add one path in turn: the second one meets the new row of the first in queue.tsv
+    a, b = add_row("ata-ovl-a", "apps/ovl/src/"), add_row("ata-ovl-b", "apps/ovl/src/")
+    for x in ("ata-ovl-a", "ata-ovl-b"): bq.sset(x, "status", "review-0")
+    ra = bq.widen_test_areas(dict(a), [T5], "probe"); old = read(TSV); b1 = baks()
+    rb = bq.widen_test_areas(dict(b), [T5], "probe")
+    check("14 the first of two items adds the path", ra[0] == "apps/ovl/src/," + T5)
+    check("14 the second item stops at the row of the first and writes nothing", rb == (None, f"adding {T5} would break the scheduler's overlap rule: areas overlap running item ata-ovl-a")
+          and read(TSV) == old and baks() == b1)
+    OPEN_PRS["r"] = None   # a restart after the write: the path is in the row, so no PR list is read
+    try: rc = bq.widen_test_areas(dict(bq.queue_row("ata-ovl-a")), [T5], "probe")
+    finally: OPEN_PRS.pop("r", None)
+    check("14 a path the areas hold already needs no PR list", rc[0] == "apps/ovl/src/," + T5 and rc[1].endswith(f"queue.tsv unchanged; already in its areas: {T5}"))
+    for x in ("ata-ovl-a", "ata-ovl-b"): bq.sset(x, "status", "done")
+    h = read(os.path.join(ROOT, "docs", "howto.d", "queue-55-auto-test-areas.md")) or ""
+    check("14 the howto lists the overlap rule", "overlap_blocks" in h and "open_prs" in h)
 
 if fails:
     sys.stdout.write(OUT.getvalue()[-6000:])
