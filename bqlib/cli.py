@@ -13,7 +13,7 @@ from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gat
 from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label, validate_rows
 from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config
 from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_usage
-from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note
+from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note, supply_low_line
 
 def cmd_ci_load(a):
     repo = a.repo; r = REPOS.get(repo)
@@ -160,6 +160,8 @@ def cmd_status(a):
     except Exception as e:
         print(f"(merge-now list unavailable: {str(e)[:120]})")
     if os.path.exists(P("state", "stall-alert")): print("!! " + open(P("state", "stall-alert")).read().strip() + "\n")
+    supply = supply_low_line()   # queue-54: read from the file each time, so it is current between runner passes
+    if supply: print("!! " + supply + "\n")
     live = [(it["id"], status(it["id"])) for it in items if status(it["id"]) and status(it["id"]) not in TERMINAL]
     if live:   # queue-03: read from state/ now, so it is current even between two runner passes (or with no runner)
         print("## In progress now (phase, reviewer, waiting reason)\n")
