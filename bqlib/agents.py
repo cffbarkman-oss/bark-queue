@@ -891,6 +891,206 @@ FIX_BATCH_NOTE = ("Batched fix round (queue-30, BLOOM CI load): this one round a
                   "of this review round below, all in one push; there is no separate round per reviewer, and every push costs a CI run. Do not "
                   "merge the trunk into the branch unless the PR is conflicting.")
 
+# ---------- prior round context for re-reviews (queue-58, T3 audit, 16 Dec 2026) ----------
+# Each review round used to start cold. It never saw what the round before it had found, so rounds kept raising new findings
+# before anyone confirmed the old ones were fixed (exec-aud006-consent-mandatory: 6 rounds, 564 minutes; reviews were 53% of
+# that day's model spend). From round 1 on, the reviewer prompt ends with a PRIOR ROUND section (prior_round_note):
+#  - the blocking and high findings of round N-1, for every reviewer, cut from its review file reviews/<id>.round<N-1>*.md
+#    (its findings section only; PRIOR_CAP characters at most, all reviewers together);
+#  - the commit round N-1 reviewed, and the command `git diff <that sha>..HEAD`.
+# The reviewer first says for each such finding whether it is fixed at HEAD, then reviews the whole PR diff as before. Context
+# only: model, effort, template, scope, severity rules and verdict line are unchanged, and the section never narrows the review
+# to the delta. Round 0 gets no section, so its prompt stays byte-identical to the one before. A later round gets none when no
+# review file of the round before can be read, when settings rereview_prior is anything but true, or when building it fails
+# (logged); its prompt is then the one of before as well. Howto: docs/howto.d/queue-58-rereview-prior-findings.md.
+PRIOR_CAP = 6000   # characters of quoted findings in one PRIOR ROUND section, all reviewers together (T3's cap)
+PRIOR_HEADING_RE = re.compile(r"[ \t]{0,3}(#{1,6})(?!#)(?:[ \t]+(.*?))?[ \t#]*$")   # a markdown heading: its level and its title
+PRIOR_FENCE_RE = re.compile(r"[ \t]{0,3}(`{3,}|~{3,})")   # a code fence line; the lines up to its closing fence are code
+PRIOR_TITLE_RE = re.compile(r"[\W_]*(?:\d+[.)]?[\W_]*)?findings\b", re.I)   # Findings, **Findings**, 2. Findings (fixable ...)
+PRIOR_VERDICT_RE = re.compile(r"[ \t>*`]*REVIEW[ \t]+\S+[ \t]+blocking=")   # the verdict line ends a review's findings
+PRIOR_CELL_RE = re.compile(r"(?<!\\)\|")   # a table cell border (an escaped \| is cell text)
+PRIOR_DROP = {"nit", "nits", "low", "info", "note", "notes", "none", "fyi", "n/a", "pre-existing", "-", "–", "—"}   # never counted
+def prior_review_files(id, rnd):
+    """[(reviewer index, path)]: the review file of each reviewer of review round rnd, in reviewer order. While the item runs,
+    the round's verdict record names them (review-verdicts.json, written after each file); only that run's reviewers count.
+    Without a record (an item run again after it ended) it is the newest run of each reviewer's file, as new_review_file names
+    them: <id>.round<rnd>.md for reviewer 1, .r2.md for reviewer 2, then .run2.md, .run3.md and so on. When the record's files
+    are gone, the result is []: an older run's review never stands in."""
+    num = r"([2-9]|[1-9][0-9]+)"
+    rx = re.compile(re.escape(id) + rf"\.round{int(rnd)}(?:\.r{num})?(?:\.run{num})?\.md")
+    rec = load_verdicts(id).get(str(rnd))
+    revs = rec.get("reviewers") if isinstance(rec, dict) else None
+    names = {}
+    if isinstance(revs, dict) and revs:
+        for k, e in revs.items():
+            m = rx.fullmatch(os.path.basename(str(e.get("file") or ""))) if isinstance(e, dict) else None
+            if m and re.fullmatch(r"[0-9]+", str(k)) and int(m.group(1) or 1) == int(k) + 1: names[int(k)] = m.group(0)
+    else:
+        try: listing = os.listdir(REVIEWS)
+        except OSError: listing = []
+        runs = {}
+        for name in listing:
+            m = rx.fullmatch(name)
+            if not m: continue
+            ri, run = int(m.group(1) or 1) - 1, int(m.group(2) or 1)
+            if run > runs.get(ri, (0, ""))[0]: runs[ri] = (run, name)
+        names = {ri: name for ri, (_run, name) in runs.items()}
+    return [(ri, P("reviews", names[ri])) for ri in sorted(names)]
+def prior_round_sha(id, rnd, wt):
+    """The commit review round rnd reviewed, from its verdict record, when it is a plain commit id that git can name in the
+    worktree; else "" (no record, a dirty head, or a commit the worktree does not have): then there is no delta command."""
+    rec = load_verdicts(id).get(str(rnd))
+    sha = rec.get("sha") if isinstance(rec, dict) else None
+    if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)): return ""
+    return sha if git(wt, "cat-file", "-e", sha + "^{commit}").returncode == 0 else ""
+def prior_read(path, limit=1 << 20):
+    """A review file's text (at most limit characters), or None when the path is not a plain file (a link, a folder)."""
+    if os.path.islink(path) or not os.path.isfile(path): return None
+    with open(path, encoding="utf-8", errors="replace") as f: return f.read(limit)
+def prior_fenced(lines):
+    """For each line, True when it opens or closes a code fence, or lies inside one (so it is no heading and no table row). A fence
+    closes on a line of its own character, at least as long. A backtick opener with another backtick after it is inline code,
+    not a fence. An unclosed fence runs to the end, as in CommonMark."""
+    out, fence = [], ""
+    for line in lines:
+        s = line.strip()
+        if fence:
+            if s and set(s) == {fence[0]} and len(s) >= len(fence): fence = ""
+            out.append(True); continue
+        m = PRIOR_FENCE_RE.match(line)
+        if m and not (m.group(1)[0] == "`" and "`" in line[m.end():]): fence = m.group(1)
+        out.append(bool(fence))
+    return out
+def prior_cells(line):
+    """The trimmed cells of a markdown table row."""
+    s = line.strip()
+    s = s[1:] if s.startswith("|") else s
+    s = s[:-1] if s.endswith("|") and not s.endswith("\\|") else s
+    return [c.strip() for c in PRIOR_CELL_RE.split(s)]
+def prior_delim(line):
+    """True for the delimiter row under a table header (| --- | :-: |): only dashes and colons between the cell borders."""
+    return "|" in line and all(re.fullmatch(r":?-+:?", c) for c in prior_cells(line))
+def prior_dropped(cell):
+    """True for a severity that never counts: its first word is nit, low, info, note, none and the like, and it names no
+    blocking or high. So `low (blocking)` stays, and `medium (not blocking)` stays too (it may be residual-high)."""
+    s = re.sub(r"[*_`]", "", cell).strip().lower()
+    if re.search(r"\b(?:blocking|high)\b", re.sub(r"\b(?:not|non)[ -]+(?:blocking|high)\b", "", s)): return False
+    return re.split(r"[^a-z/–—-]", s, 1)[0] in PRIOR_DROP
+def prior_rows(lines, fenced, tables_only=False):
+    """(every line, filtered lines, rows kept, rows dropped) of one part of a review. A table is a header row with a delimiter
+    row under it; it ends at the first line without a cell border. The filtered lines leave out the rows that prior_dropped names
+    in each table with a severity column, and such a table once no row is left. tables_only: only the tables with a severity
+    column, each followed by a blank line."""
+    full, filt, kept, dropped, i = [], [], 0, 0, 0
+    while i < len(lines):
+        if not fenced[i] and "|" in lines[i] and i + 1 < len(lines) and not fenced[i + 1] and prior_delim(lines[i + 1]):
+            col = next((k for k, c in enumerate(prior_cells(lines[i])) if "severity" in re.sub(r"[*_`]", "", c).lower()), None)
+            j = i + 2
+            while j < len(lines) and not fenced[j] and "|" in lines[j]: j += 1
+            if col is not None or not tables_only:
+                rows = lines[i + 2:j]
+                keep = rows if col is None else [r for r in rows if not prior_dropped((prior_cells(r) + [""] * col)[col])]
+                if col is not None: kept += len(keep); dropped += len(rows) - len(keep)
+                tail = [""] if tables_only else []
+                full += lines[i:j] + tail
+                if keep: filt += lines[i:i + 2] + keep + tail
+            i = j; continue
+        if not tables_only: full.append(lines[i]); filt.append(lines[i])
+        i += 1
+    return full, filt, kept, dropped
+def prior_findings(text):
+    """(findings, where they come from, verdict) of one review, its runner header removed. The findings are the review's first
+    findings section, which ends at the next heading of the same or a higher level, or at the verdict line. A review with no such heading
+    gives its tables with a severity column, and one with neither gives its whole text (none, when its verdict is clean). Rows
+    rated nit, low or info are left out only when the rows kept still number at least the larger of the review's blocking and
+    residual-high counts. Some reviews rate a counted finding low; such a review keeps every row."""
+    v = parse_review(text)
+    lines = text.split("\n"); fenced = prior_fenced(lines)
+    start = end = level = None
+    for i, line in enumerate(lines):
+        if fenced[i]: continue
+        h = PRIOR_HEADING_RE.match(line)
+        if start is None:
+            if h and h.group(2) and PRIOR_TITLE_RE.match(h.group(2)): start, level = i + 1, len(h.group(1))
+        elif (h and len(h.group(1)) <= level) or PRIOR_VERDICT_RE.match(line): end = i; break
+    need = max(v[0], v[1]) if v else None   # each counted finding has its own row, or one row counts in both
+    if start is not None:
+        full, filt, kept, dropped = prior_rows(lines[start:end], fenced[start:end]); where = "its findings section"
+    else:
+        full, filt, kept, dropped = prior_rows(lines, fenced, tables_only=True); where = "its tables with a severity column"
+        if not full:
+            if need == 0: return "", "", v
+            full = filt = [l for k, l in enumerate(lines) if fenced[k] or not PRIOR_VERDICT_RE.match(l)]
+            where = "the whole review (it has no findings section or severity table)"
+    out = full
+    if need is not None and kept >= need:
+        out = filt
+        if dropped: where += f"; {dropped} nit, low or info " + ("row is" if dropped == 1 else "rows are") + " left out"
+    return "\n".join(out).strip(), where, v
+def prior_block(prev, ri, path, text):
+    """One reviewer's part of the PRIOR ROUND section: a heading with its verdict counts, the file it comes from, and its
+    findings with every line quoted (after the secret-shape scrub), so no line of a review can pass for a runner instruction."""
+    if text.startswith("**Fresh-session review"): text = text.split("\n\n", 1)[1] if "\n\n" in text else ""   # the runner's header
+    body, where, v = prior_findings(text)
+    head = f"## Round {prev}, reviewer {ri + 1}: " + (f"blocking={v[0]} residual-high={v[1]} owner-decision={v[2]}" if v else "no verdict line")
+    if not body: return f"{head}\n\nFrom `{path}`: " + ("no blocking or high finding." if v else "the review is empty.")
+    return f"{head}\n\nFrom `{path}`, {where}:\n\n" + "\n".join(("> " + l).rstrip() for l in scrub(body).split("\n"))
+def prior_cut(text, n, path, cap):
+    """text in at most n characters. A longer text ends where a note naming the file with the rest still fits: at the last line
+    end when less than 200 characters of an unfinished line follow it (a stub such as `| **blocking**` says nothing), else at
+    the last space. The note goes on that same line. So a cut splits no token, and the note's punctuation joins the cut line:
+    the cut makes no new secret shape in text that was scrubbed whole before."""
+    if len(text) <= n: return text
+    note = f" [cut at the {cap}-character cap; the rest is in {path}]"
+    if n <= len(note): return text[:n]   # a share too small to hold the note (a cap far below PRIOR_CAP)
+    head = text[:n - len(note)]
+    nl = len(head) if text[len(head)] == "\n" else head.rfind("\n")   # the room may end right at a line end
+    k = nl if 0 < nl and len(head) - nl <= 200 else max(head.rfind(" "), nl)
+    return (head[:k] if k > 0 else head).rstrip() + note
+def prior_fit(blocks, cap):
+    """The reviewers' blocks [(text, path)], joined by blank lines into at most cap characters. Each block gets an equal share;
+    a block that needs less leaves the rest to the longer ones, and a block longer than its share is cut (prior_cut)."""
+    sep = "\n\n"; room = cap - len(sep) * (len(blocks) - 1); share = {}
+    for n, k in enumerate(sorted(range(len(blocks)), key=lambda k: len(blocks[k][0]))):
+        share[k] = min(len(blocks[k][0]), max(room, 0) // (len(blocks) - n)); room -= share[k]
+    out = sep.join(prior_cut(text, share[k], path, cap) for k, (text, path) in enumerate(blocks))
+    return out if len(out) <= cap else out[:cap]   # only a cap smaller than the blank lines between the blocks gets here
+def prior_section(rnd, sha, head, base, findings, cap):
+    """The PRIOR ROUND text for the reviewer prompt of round rnd: what the reviewer does with it, then the findings."""
+    prev = rnd - 1
+    if sha: delta = (f"Round {prev} reviewed commit `{sha}`. To see what changed since then, run `git diff {sha}..HEAD`."
+                     + (" HEAD is still that commit: nothing was committed after that review." if head == sha else ""))
+    else: delta = f"The runner has no commit of round {prev} that git can name here, so this section gives no delta command."
+    return (f"\n\n---\n\n# PRIOR ROUND (review round {prev})\n\n"
+            f"Runner note (queue-58): this is review round {rnd}. {delta}\n\n"
+            "Do these two things, in this order:\n"
+            "1. Start your review with a `## Prior round` section: for each finding quoted below, say whether it is fixed at HEAD "
+            "(fixed, not fixed, or not a defect after all), with the evidence (`file:line`, a test or a command).\n"
+            f"2. Then review the whole PR diff, `git diff origin/{base}...HEAD`, exactly as the review instructions above say. The delta "
+            "command is a pointer, never a limit. Scope, the severity rules, the files you review and the verdict line all stay the same. "
+            "A prior finding that is still open at HEAD is a finding of this round too, under the same rules.\n\n"
+            f"Each quote below comes from that reviewer's review file; together the quotes hold at most {cap} characters.\n\n" + findings)
+def prior_round_note(it, rnd, head, wt, base, cap=PRIOR_CAP):
+    """queue-58: the PRIOR ROUND section for the reviewer prompt of review round rnd at head, appended after the item prompt.
+    "" for round 0, with the switch off, when no review file of round rnd-1 can be read, and on any error (logged): the prompt
+    is then exactly the one of before."""
+    if rnd < 1 or SETTINGS.get("rereview_prior", True) is not True: return ""
+    id = it["id"]; prev = rnd - 1
+    try:
+        blocks = []
+        for ri, path in prior_review_files(id, prev):
+            try: text = prior_read(path)
+            except OSError: text = None
+            if text is not None: blocks.append((prior_block(prev, ri, path, text), path))
+        if not blocks:
+            log(f"{id}: queue-58: no readable review file of round {prev}, so review round {rnd} runs without a PRIOR ROUND section"); return ""
+        sha = prior_round_sha(id, prev, wt)
+        tail = f"the delta from {sha[:12]}" if sha else "no delta command (git names no commit of that round)"
+        log(f"{id}: queue-58: review round {rnd} gets a PRIOR ROUND section from {len(blocks)} review file(s) and {tail}")
+        return prior_section(rnd, sha, head, base, prior_fit(blocks, cap), cap)
+    except Exception as e:
+        log(f"{id}: queue-58: review round {rnd} runs without its PRIOR ROUND section ({type(e).__name__}: {str(e)[:160]})"); return ""
+
 # ---------- owner-decision shortcut, tests only (queue-55, T3 16 Dec 2026 13:40 under Charlie's delegation) ----------
 # BLOOM #308 stopped at blocking=0 owner-decision=1 only because the item's own test file was outside its areas; T3 then widened
 # the row and queued a continuation by hand. That answer never changes (Charlie: never trade quality for speed, add the test), so
@@ -1206,7 +1406,7 @@ def _run_item(it):
             rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
             sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
             rev_runners = reviewers_for(it, runner)
-            done_ri = []; vnote = None
+            done_ri = []; vnote = None; prior = None
             for ri in review_order(rev_runners):   # queue-03 F2: reviewers whose pool is not paused go first; a paused one waits last
                 rev_runner = rev_runners[ri]; done_ri.append(ri)
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
@@ -1224,9 +1424,10 @@ def _run_item(it):
                     continue
                 v = None; text = ""; rtags = []
                 if vnote is None: vnote = vc_review_note(it, wt, base, rsha)   # queue-51: once per round, for every reviewer of this head
+                if prior is None: prior = prior_round_note(it, rnd, rsha, wt, base)   # queue-58: once per round; "" in round 0
                 for attempt in range(2):  # one retry if the verdict line is missing
                     setstatus(id, ("reviewing" if rnd == 0 else f"re-review-{rnd}") + ("" if ri == 0 else f" ({rev_runner['key']})"))
-                    prompt = rev_t + ("\n\n" + vnote if vnote else "") + f"\n\nReview round: {rnd}.\n\n---\n\n# ITEM PROMPT (what was asked)\n\n" + item_prompt
+                    prompt = rev_t + ("\n\n" + vnote if vnote else "") + f"\n\nReview round: {rnd}.\n\n---\n\n# ITEM PROMPT (what was asked)\n\n" + item_prompt + prior
                     rtags.append(tag0 + ("" if attempt == 0 else "b"))
                     ok, text = run_agent(id, "review", rev_runner, wt, prompt, rtags[-1], resume_note)
                     v = parse_review(text) if ok else None
