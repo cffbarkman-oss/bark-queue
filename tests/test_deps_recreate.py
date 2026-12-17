@@ -82,6 +82,29 @@ check("2 logged once per dependent", len(logs) == 1)
 items = bq.parse_tsv(bq.QUEUE_TSV)
 r = bq.plan_check(items, {}, {"r": [], "s": []})
 check("2 plan-check counts the dependent as runnable", r["runnable"] == 1 and r["successors"] == [])
+# Review round 1: the met line now comes from the loop's item_reason alone. bqueue plan-check and the add and release
+# gate never print or log it. The real log runs here, since the stub above would hide a line printed before the JSON.
+RLOG = os.path.join(home, "logs", "runner.log")
+had = os.path.exists(RLOG)
+bq.log = _log; bq._successor_logged.clear()
+o = io.StringIO()
+with contextlib.redirect_stdout(o):
+    try: bq.cmd_plan_check(argparse.Namespace(n=None, json=True, offline=False)); code = None
+    except SystemExit as e: code = e.code
+try: j = json.loads(o.getvalue())
+except ValueError: j = None
+check("2 plan-check --json prints valid JSON with a met dependency", code == 0 and j is not None and j["runnable"] == 1 and j["successor_waits"] == [])
+check("2 plan-check writes nothing to runner.log", not had and not os.path.exists(RLOG))
+o = io.StringIO()
+with contextlib.redirect_stdout(o):
+    try: bq.plan_gate([row("kid2", depends="dep")], os.path.join(home, "prompts")); code = None
+    except SystemExit as e: code = e.code
+check("2 the add and release gate prints and logs nothing either", code is None and o.getvalue() == "" and not os.path.exists(RLOG))
+o = io.StringIO()
+with contextlib.redirect_stdout(o): reason("kid"); reason("kid")
+bq.log = lambda m: logs.append(m)
+check("2 the loop's item_reason still logs it once to runner.log", os.path.exists(RLOG)
+      and open(RLOG).read().count("kid: dependency dep met through merged successor rec (#21)") == 1)
 # a failed dependency with a closed PR is met through the merged successor too
 state("dep", status="failed"); bq._successor_logged.clear()
 check("2 a failed dependency with a merged successor is met", waits("kid") == [])

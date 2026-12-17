@@ -43,9 +43,10 @@ def base_of(it):
 def item_key(id):
     """queue-26: the blocker key of an item: its PR once it has one (so a running item and its open PR count once), else item:<id>."""
     return sget(id, "pr") or "item:" + id
-def dep_blocks(it):
-    """The item's unmet dependencies, in item_reason's order: yields (dep id, blocker key, reason). item_reason takes the first."""
-    for d, key, why, _via in dep_waits(it): yield d, key, why
+def dep_blocks(it, note=True):
+    """The item's unmet dependencies, in item_reason's order: yields (dep id, blocker key, reason). item_reason takes the first.
+    note is passed to dep_waits; fan_in sets it to False."""
+    for d, key, why, _via in dep_waits(it, note): yield d, key, why
 
 # ---------- dependencies follow a merged recreate or continuation (queue-53, T3 16 Dec 2026 13:40) ----------
 # A dependency used to wait until its own PR merged. When that PR was closed unmerged because the work landed through a recreate
@@ -122,11 +123,13 @@ def follow_successors(d, url, rows, seen, depth=1):
             if hop and hop[0] == "met": return hop
         first = first or hop or ("wait", s, why, [])
     return first
-def dep_waits(it):
+def dep_waits(it, note=True):
     """dep_blocks with the successor each wait names: yields (dep id, blocker key, reason, successor id or None). A dependency
     whose closed PR has a waiting successor is held by that successor (its PR, or item:<id> before it has one), and the reason
     names it first so STATUS.md's 120-character note shows it; with no successor, the reason and key stay exactly as they
-    were before."""
+    were before. note: log the met-through-successor line, once per dependent and process. Only the loop's item_reason
+    leaves it on. fan_in and plan_check pass note=False, since `bqueue plan-check` and the add and release gate run them
+    too. Those must not print or log it, because plan-check is read-only and its --json output must stay valid JSON."""
     rows = None
     for d in deps_of(it):
         st, u = status(d), sget(d, "pr")
@@ -140,7 +143,7 @@ def dep_waits(it):
         r = follow_successors(d, u, rows, seen)
         if r is None: yield old; continue
         if r[0] == "met":
-            if (it.get("id"), d) not in _successor_logged:
+            if note and (it.get("id"), d) not in _successor_logged:
                 _successor_logged.add((it.get("id"), d))
                 log(f"{it.get('id')}: dependency {d} met through merged successor {r[1]} ({_num(r[2])})")
             continue
@@ -239,7 +242,7 @@ def fan_in(items, running, prs_by_repo, ctx=None):
     memo = {}
     def held(x, path):
         if x["id"] in memo: return memo[x["id"]]
-        out = {key for _d, key, _w in dep_blocks(x)}
+        out = {key for _d, key, _w in dep_blocks(x, note=False)}
         if kind_of(x) != "research" and x["repo"] in REPOS:
             out |= {key for key, _w in overlap_blocks(x, running, prs_by_repo.get(x["repo"]) or [], claims)}
         for d in deps_of(x):
@@ -439,7 +442,7 @@ def plan_check(items, running, prs_by_repo, n=None, fan=None, ctx=None, prompt_p
     seen = {k for k, _v, _w in hubs}
     hubs += [h for h in plan_snapshot_hubs(unknown, n) if h[0] not in seen]
     code = [x for x in queued if kind_of(x) != "research" and x["repo"] in REPOS]
-    waits = {x["id"]: list(dep_waits(x)) for x in queued}   # read once: the same answers for runnable, chains and successors
+    waits = {x["id"]: list(dep_waits(x, note=False)) for x in queued}   # read once: the same answers for runnable, chains and successors
     runnable = [x for x in code if not waits[x["id"]]]
     # queue-53: dependencies that wait for an unmerged recreate or continuation, shown as notes and never as a violation
     successors = [(x["id"], d, why) for x in queued for d, _k, why, via in waits[x["id"]] if via]

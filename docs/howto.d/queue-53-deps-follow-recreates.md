@@ -31,6 +31,9 @@ When a dependency is met this way the runner logs once per dependent (per runner
 
     <id>: dependency <d> met through merged successor <s> (#M)
 
+Only the runner loop writes it. `plan-check` and the planning gate of `add` and `release` never print or log it, so
+`plan-check --json` output stays valid.
+
 While the successor has not merged yet, the waiting reason names it first, so the 120-character STATUS.md note shows it:
 
     depends on <d>: successor <s> #M not merged yet (#N closed unmerged)
