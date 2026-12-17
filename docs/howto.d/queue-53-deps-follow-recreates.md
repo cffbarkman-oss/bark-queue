@@ -24,8 +24,13 @@ Dependency `d` is met as before (ended `done` / `done-blocked`, PR merged or no 
   `d`'s repo is the repos.json entry whose slug matches the URL of `d`'s PR. One number per marker: `Recreate #183-#186` names
   #183 only. Write one marker per PR, for example `Recreate #183, recreate #184`.
 
-A successor whose own PR was closed is followed the same way (a recreate of a recreate), at most 5 hops in all. An item is
-never visited twice on one path, so a cycle ends; the dependent is never its own dependency's successor.
+A successor whose own PR was closed is followed the same way (a recreate of a recreate), at most 5 hops in all. The walk is
+breadth-first and takes each item once, at its smallest depth, so a cycle ends; the dependent is never its own dependency's
+successor.
+
+A successor whose own PR is the closed PR it succeeds (a continuation that pushed to that PR) is transparent. It can merge
+only through that PR, so it never meets the dependency, is never named in a wait and never counts as a hop. Only a
+`superseded_by` entry for it is followed, at its depth.
 
 When a dependency is met this way the runner logs once per dependent (per runner process):
 
@@ -39,6 +44,10 @@ While the successor has not merged yet, the waiting reason names it first, so th
     depends on <d>: successor <s> #M not merged yet (#N closed unmerged)
     depends on <d>: successor <s2> #M not merged yet (via <s1>; #N closed unmerged)
     depends on <d>: successor <s> not done (#N closed unmerged)
+
+The wait names the nearest successor that is not followed further (`superseded_by` first, then file order), so a closed
+successor gives way to its own successor. Only when every successor is followed (a cycle, or nothing but transparent rows
+beyond) is the nearest closed one named.
 
 `bqueue status` (STATUS.md and the waiting counts), `bqueue plan-check` (a `note: <id> waits for a successor: ...` line, and
 `successor_waits` in `--json`) and the fan-in count show it. Fan-in counts the dependent on the successor (its PR, or `item:<s>`
@@ -60,6 +69,8 @@ Code: `bqlib/overlap.py` (`dep_waits`, `follow_successors`, `successor_ids`, `pr
   #12. Only `superseded_by` can point across repos (for work that moved repo), and only T3 edits settings.json.
 - A dependency with no successor costs no extra gh call and keeps its old reason and blocker key exactly
   (`depends on <d>: PR not merged yet`).
+- A continuation whose own PR is the closed PR never meets a dependency by itself, since that PR stays closed. Each item
+  is walked at most once per dependency, so continuations on one closed PR cost one title scan each.
 - Nothing else in the scheduler changed: overlap, O1, the brake, the planning gate's rules and every review or CI rule
   read the same inputs as before.
 

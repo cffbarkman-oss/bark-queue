@@ -11,7 +11,8 @@ continuation item, every dependent waited for ever. Probes, run in a scratch BQ_
  (6) fail closed: gh failure, gh budget used up, an unknown fixture state, an open dependency PR, a successor done without a PR,
      a dependency still running;
  (7) same repo only: another repo's #N never matches, "Continuation on <other repo> #N" neither matches;
- (8) settings.superseded_by names a successor explicitly; a value that is no string is ignored."""
+ (8) settings.superseded_by names a successor explicitly; a value that is no string is ignored;
+ (9) review round 2: a continuation on the closed PR itself is transparent; the walk is breadth-first and takes each item once."""
 import os, sys, tempfile, importlib.util, json, time, io, argparse, contextlib, subprocess
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqdeps53-")
@@ -285,6 +286,90 @@ bq.SETTINGS["superseded_by"] = "dep=moved"
 check("8 a setting that is not an object is ignored", reason("kid") == "depends on dep: PR not merged yet")
 bq.SETTINGS["superseded_by"] = {"dep": "moved"}
 check("8 superseded_by[d] == s: met", reason("kid") is None and logs[-1] == "kid: dependency dep met through merged successor moved (#5)")
+
+# ---- (9) review round 2: a continuation on the closed PR itself is transparent; the walk takes each item once ----
+# Reviewer 2's probe: ended "Continuation on r #11" rows whose own PR is #11 (they pushed to it), plus one queued recreate.
+# The old depth-first walk expanded them in every order (412 successor_ids calls for five) and then named a dead continuation.
+calls = []
+_si = bq.successor_ids
+bq.successor_ids = lambda *a: (calls.append(a[0]), _si(*a))[1]
+def shared(k, rec=None):
+    reset()
+    write_queue([row("dep")] + [row(f"c{i}", title="Continuation on r #11") for i in range(k)]
+                + [row("rec", title="Recreate #11"), row("kid", depends="dep")])
+    state("dep", status="done-blocked", pr=U(11))
+    for i in range(k): state(f"c{i}", status="failed" if i % 2 else "done-blocked", pr=U(11))
+    if rec: state("rec", status=rec, pr=U(21))
+    fixture({U(11): "CLOSED", U(21): "MERGED"})
+    calls.clear()
+    return waits("kid")
+for k in (5, 7):
+    w = shared(k)
+    check(f"9 {k} continuations on #11 itself: each item costs a single successor_ids call", len(calls) == 2 + k)
+    check(f"9 {k} continuations on #11 itself: the wait names the queued recreate (item:rec) and no via",
+          [(d, key, v) for d, key, _w, v in w] == [("dep", "item:rec", "rec")] and w[0][2] == "depends on dep: successor rec not done (#11 closed unmerged)")
+fan = bq.fan_in(bq.parse_tsv(bq.QUEUE_TSV), {}, {"r": [], "s": []})
+check("9 fan-in counts the dependent on the recreate and never on the closed PR", fan.get("item:rec") == ["kid"] and U(11) not in fan)
+w = shared(5, rec="done")
+check("9 met once the recreate merges, and logged with it", w == [] and logs == ["kid: dependency dep met through merged successor rec (#21)"])
+# with no other successor, a continuation on the closed PR itself leaves the old note and the old key
+reset()
+write_queue([row("dep"), row("c0", title="Continuation on r #11"), row("kid", depends="dep")])
+state("dep", status="done-blocked", pr=U(11)); state("c0", status="done-blocked", pr=U(11))
+fixture({U(11): "CLOSED"})
+check("9 only a continuation on #11 itself: the old note and blocker key", [(d, k, w, v) for d, k, w, v in waits("kid")] == [("dep", U(11), "depends on dep: PR not merged yet", None)])
+write_queue([row("dep"), row("c0", title="Continuation on r #11"), row("rec", title="Recreate #11"), row("kid", depends="dep")])
+state("c0", status="implement-running")
+check("9 a running continuation on #11 itself gives way to the queued recreate in the wait", reason("kid") == "depends on dep: successor rec not done (#11 closed unmerged)")
+# its superseded_by successor still joins the walk, at its depth and without a via
+write_queue([row("dep"), row("c0", title="Continuation on r #11"), row("moved"), row("kid", depends="dep")])
+state("c0", status="done-blocked")
+bq.SETTINGS["superseded_by"] = {"c0": "moved"}
+fixture({U(11): "CLOSED", U(5, "o/s"): "MERGED"})
+check("9 superseded_by of a continuation on #11 itself: the wait names that successor, with no via", reason("kid") == "depends on dep: successor moved not done (#11 closed unmerged)")
+state("moved", status="done", pr=U(5, "o/s"))
+check("9 superseded_by of a continuation on #11 itself: met through it once merged", waits("kid") == [] and logs == ["kid: dependency dep met through merged successor moved (#5)"])
+# a closed successor whose successor the walk already holds is still followed: it is never named itself
+reset()
+write_queue([row("dep"), row("s1", title="Recreate #11"), row("s2", title="Recreate #11, recreate #21"), row("kid", depends="dep")])
+state("dep", status="done-blocked", pr=U(11)); state("s1", status="done-blocked", pr=U(21))
+fixture({U(11): "CLOSED", U(21): "CLOSED"})
+check("9 a closed successor whose own successor the walk already holds is never named", reason("kid") == "depends on dep: successor s2 not done (#11 closed unmerged)")
+# a closed successor whose only successor is a continuation on its own PR is named itself, as the walk falls back to it
+reset()
+write_queue([row("dep"), row("s1", title="Recreate #11"), row("c", title="Continuation on r #21"), row("kid", depends="dep")])
+state("dep", status="done-blocked", pr=U(11)); state("s1", status="done-blocked", pr=U(21)); state("c", status="done-blocked", pr=U(21))
+fixture({U(11): "CLOSED", U(21): "CLOSED"})
+w = waits("kid")
+check("9 a closed successor followed only by a continuation on its own PR is the one named",
+      [(d, k, why, v) for d, k, why, v in w] == [("dep", U(21), "depends on dep: successor s1 #21 not merged yet (#11 closed unmerged)", "s1")])
+# the wait names the nearest successor: s2 on the first level, not s3 behind the closed s1
+reset()
+write_queue([row("dep"), row("s1", title="Recreate #11"), row("s3", title="Recreate #21"), row("s2", title="Recreate #11"), row("kid", depends="dep")])
+state("dep", status="done-blocked", pr=U(11)); state("s1", status="done-blocked", pr=U(21))
+fixture({U(11): "CLOSED", U(21): "CLOSED"})
+check("9 the wait names the nearest successor, never one further behind a closed successor", reason("kid") == "depends on dep: successor s2 not done (#11 closed unmerged)")
+# a diamond: t succeeds both a and b, and is still walked once
+reset()
+write_queue([row("dep"), row("a", title="Recreate #10"), row("b", title="Recreate #10"), row("t", title="Recreate #11, recreate #12"),
+             row("u", title="Recreate #13"), row("kid", depends="dep")])
+state("dep", status="done-blocked", pr=U(10)); state("a", status="done-blocked", pr=U(11)); state("b", status="done-blocked", pr=U(12))
+state("t", status="done-blocked", pr=U(13))
+fixture({U(n): "CLOSED" for n in (10, 11, 12, 13)})
+calls.clear()
+check("9 a diamond: the item that both closed successors name is walked just once",
+      reason("kid") == "depends on dep: successor u not done (via a, t; #10 closed unmerged)" and len(calls) == 5)
+# breadth-first: x is five hops down the a-chain but two through b1, so its merged successor m is met at depth three
+reset()
+write_queue([row("dep"), row("a1", title="Recreate #10"), row("a2", title="Recreate #11"), row("a3", title="Recreate #12"),
+             row("a4", title="Recreate #13"), row("b1", title="Recreate #10"), row("x", title="Recreate #14, recreate #21"),
+             row("m", title="Recreate #31"), row("kid", depends="dep")])
+state("dep", status="done-blocked", pr=U(10))
+for i in range(1, 5): state(f"a{i}", status="done-blocked", pr=U(10 + i))
+state("b1", status="done-blocked", pr=U(21)); state("x", status="done-blocked", pr=U(31)); state("m", status="done", pr=U(41))
+fixture({**{U(n): "CLOSED" for n in (10, 11, 12, 13, 14, 21, 31)}, U(41): "MERGED"})
+check("9 breadth-first: an item is walked at its smallest depth", waits("kid") == [] and logs == ["kid: dependency dep met through merged successor m (#41)"])
+bq.successor_ids = _si
 
 bq.log = _log
 print("FAIL: " + "; ".join(fails) if fails else "all queue-53 dependency-successor probes passed"); sys.exit(1 if fails else 0)

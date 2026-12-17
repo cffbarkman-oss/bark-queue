@@ -54,7 +54,8 @@ def dep_blocks(it, note=True):
 # Now dependency d is also met when d has ended (a terminal status), GitHub says d's PR is CLOSED, and a successor s is done
 # (TERMINAL_OK) with a MERGED PR. s succeeds d when settings.superseded_by[d] == s, or when s's row is in d's repo and its title
 # names d's PR (bqlib/tsv.py supersedes_of). A closed successor is followed the same way, at most SUCCESSOR_MAX_DEPTH hops,
-# never through an item twice. Every unknown answer (gh failure, timeout, budget, an unparsable URL) waits, as pr_merged does.
+# breadth-first and through each item once. A continuation that pushed to the closed PR itself is transparent; follow_successors
+# says how. Every unknown answer (gh failure, timeout, budget, an unparsable URL) waits, as pr_merged does.
 SUCCESSOR_MAX_DEPTH = 5
 PR_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/(\d+)/?$")
 PR_STATES = ("OPEN", "CLOSED", "MERGED")
@@ -104,25 +105,39 @@ def successor_ids(d, url, rows, seen):
 def _num(url):
     ref = pr_ref_of(url)
     return f"#{ref[1]}" if ref else (url or "?")
-def follow_successors(d, url, rows, seen, depth=1):
-    """d's PR url is closed unmerged. ("met", s, s's PR, via) for the first successor that is done with a merged PR (a closed
-    successor is followed to its own successors, up to SUCCESSOR_MAX_DEPTH hops in all); else ("wait", s, why, via) for the
-    first successor found; None when d has none. via: the closed successors passed on the way to s. seen: the items already on
-    the path (the dependent, d, earlier hops), so any cycle stops there."""
-    first = None
-    for s in successor_ids(d, url, rows, seen):
-        st, su = status(s), sget(s, "pr")
-        if st in TERMINAL_OK and su and pr_merged(su): return ("met", s, su, [])
-        if st not in TERMINAL_OK: why = f"successor {s} not done"
-        elif not su: why = f"successor {s} done without a PR"
-        else: why = f"successor {s} {_num(su)} not merged yet"
-        hop = None
-        if st in TERMINAL and su and depth < SUCCESSOR_MAX_DEPTH and successor_ids(s, su, rows, seen | {s}) and pr_state(su) == "CLOSED":
-            hop = follow_successors(s, su, rows, seen | {s}, depth + 1)
-            if hop: hop = (hop[0], hop[1], hop[2], [s] + hop[3])
-            if hop and hop[0] == "met": return hop
-        first = first or hop or ("wait", s, why, [])
-    return first
+def follow_successors(d, url, rows, seen):
+    """d's PR url is closed unmerged. A breadth-first walk of d's successors that takes each item once, nearest first, then
+    in successor_ids order. Returns ("met", s, s's PR, via) for the first successor that is done with a merged PR, else
+    ("wait", s, why, via) for the first one that is not followed further, else for the first one followed, else None. A
+    successor that ended with a CLOSED PR and has successors off its own path is followed to them, up to SUCCESSOR_MAX_DEPTH
+    hops in all. It is named only when no successor further on can be (a cycle, or nothing but transparent ones beyond). A
+    successor whose PR is the closed PR it succeeds (a continuation that pushed to that same PR) is transparent. Its marker
+    successors are that PR's own and already in the walk, so it is never met, never the wait, never a hop and never in via.
+    Only its superseded_by successor joins, at its depth. via: the followed successors on the way to s. seen: the dependent
+    and d, never a successor (review round 2)."""
+    root, seen = set(seen), set(seen)
+    level = [(s, url, (), ()) for s in successor_ids(d, url, rows, seen)]   # (item, the closed PR it succeeds, via, path)
+    seen.update(x[0] for x in level)
+    first, held, depth = None, None, 1
+    while level:
+        nxt, i = [], 0
+        while i < len(level):   # a transparent item adds its own successors to the level it is on
+            s, purl, via, path = level[i]; i += 1
+            st, su = status(s), sget(s, "pr")
+            if su == purl:
+                new = successor_ids(s, su, rows, seen); seen.update(new)
+                level += [(x, purl, via, path + (s,)) for x in new]; continue
+            if st in TERMINAL_OK and su and pr_merged(su): return ("met", s, su, list(via))
+            why = (f"successor {s} not done" if st not in TERMINAL_OK else f"successor {s} done without a PR" if not su
+                   else f"successor {s} {_num(su)} not merged yet")
+            kids = successor_ids(s, su, rows, root | set(path) | {s}) if st in TERMINAL and su and depth < SUCCESSOR_MAX_DEPTH else []
+            if kids and pr_state(su) == "CLOSED":
+                new = [x for x in kids if x not in seen]; seen.update(new)
+                nxt += [(x, su, via + (s,), path + (s,)) for x in new]
+                held = held or ("wait", s, why, list(via)); continue
+            first = first or ("wait", s, why, list(via))
+        level, depth = nxt, depth + 1
+    return first or held   # held, the nearest followed successor: named only when no successor is left unfollowed
 def dep_waits(it, note=True):
     """dep_blocks with the successor each wait names: yields (dep id, blocker key, reason, successor id or None). A dependency
     whose closed PR has a waiting successor is held by that successor (its PR, or item:<id> before it has one), and the reason
