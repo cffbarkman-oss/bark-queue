@@ -503,13 +503,13 @@ def stage_events(paths):
 def stage_bounds(evs, merged=None):
     """{stage key: (start, end)} for one item; start and end are (epoch, line number, kind, local time) points, and a stage
     with a missing start or end is left out. merged is the item's (epoch, local time) from stage_merged_at, or None.
-    - claimed: the first "claimed and started" line (a resumed or retried item has more than one; the first counts);
-    - lane wait: from the first "waiting - " or "queued by bqueue add|release" line before that, to claimed;
-    - implement: from claimed to the first "draft PR" line;
-    - review until clean: from that line to the first "merge label -> ready-to-merge" or "PR marked ready for review" line
-      after the last "fix round N of M" line (after the draft PR line when no fix round ran, after claimed with neither);
-    - CI wait: from that clean line to the first "merge label -> ready-to-merge" line at or after it (0 when it is that line);
-    - ready -> merged: from that line to merged."""
+    The claim is the first "claimed and started" line: a resumed or retried item has more than one, and the first counts.
+    Lane wait runs from the first "waiting - " or "queued by bqueue add|release" line before the claim up to the claim.
+    Implement runs from the claim to the first "draft PR" line. Review until clean runs from that line to the clean line.
+    That is the first "merge label -> ready-to-merge" or "PR marked ready for review" line after the last "fix round N of M"
+    line, or after the draft PR line when no fix round ran, or after the claim with neither. CI wait runs from the clean line
+    to the first "merge label -> ready-to-merge" line at or after it, so it is 0 when they are one line. Ready -> merged runs
+    from that ready line to merged."""
     pts = sorted(evs)
     def first(kinds, after=None, same=False):
         return next((p for p in pts if p[2] in kinds and (after is None or p[:2] > after[:2] or (same and p[:2] == after[:2]))), None)
@@ -647,7 +647,7 @@ def stage_text(r):
     if c["unreadable_cost"]: L.append(f"of those, {c['unreadable_cost']} have a cost_usd that is not an amount")
     if c["unreadable_time"]: L.append(f"not read: {c['unreadable_time']} cost row(s) with no readable time, counted over the whole file")
     L += ["", "## The 5 slowest items (minutes per stage counted above)", "",
-          "item\t" + "\t".join(STAGE_LABELS[k] for k in STAGE_KEYS) + "\ttotal"]
+          "item\t" + "\t".join(STAGE_LABELS[k] for k in STAGE_KEYS) + "\ttotal minutes"]
     L += [f"{x['item']}\t" + "\t".join(mins(x["stages_s"][k]) for k in STAGE_KEYS) + f"\t{mins(x['total_s'])}" for x in r["items"][:5]]
     if not r["items"]: L.append("- none: no stage ended in this window")
     return "\n".join(L)

@@ -42,12 +42,12 @@ slowest first, and the table prints the first 5.
 
 Where the runner writes them:
 
-- `waiting - <reason>`: `_loop_once` (bqlib/status.py), when a queued item's wait reason changes.
+- `waiting - <reason>`: `_loop_once` (bqlib/status.py). It writes one when a queued item's wait reason changes.
 - `claimed and started`: `_loop_once`, when a lane takes the item.
 - `draft PR <url>`: `_run_item` (bqlib/agents.py), after the push. Each run of the item writes it again.
 - `fix round N of M (blocking=... high=...)`: `_run_item`, as a fix round starts.
-- `PR marked ready for review <url>` (in trunk mode with `(trunk mode: ...)` after it) and `merge label -> ready-to-merge on
-  <url>`: `sync_merge_label` (bqlib/models.py).
+- `PR marked ready for review <url>`: `sync_merge_label` (bqlib/models.py). In trunk mode a note follows the URL.
+- `merge label -> ready-to-merge on <url>`: `sync_merge_label` too.
 - `queued by bqueue add|release`: `cmd_add` and `cmd_release` (bqlib/cli.py). This item added the line. An add with
   `--hold` writes none; the row's lane wait starts at its release.
 - `state/<id>/pr-closed-at`: GitHub's closedAt. `prune_worktrees` (bqlib/scheduler.py) stores it once the PR is merged or closed.
@@ -96,18 +96,18 @@ The cost rows are those of `costs/all.tsv` whose time is in the same window (the
 
 ## Limits (read these before comparing with the hand audit)
 
-- **The clean line comes once CI is green, not when the reviews turn clean.** The runner writes `PR marked ready for review`
-  and `merge label -> ready-to-merge` only after CI on the head reads green. In plan-A, two-tier and manual mode both lines
-  come in the same second: CI wait reads 0, and the CI time (the full run for a money or gate PR) counts as review. In trunk
-  mode the PR leaves draft once the light run is green, which starts the full run: CI wait is then that full run. No runner
-  line marks the moment the reviews turn clean (see the follow-up below).
-- **A PR closed without a merge also gets a `pr-closed-at`.** It holds GitHub's closedAt either way. A PR closed unmerged
-  after ready-to-merge would count as merged. The runner logs no merge line; the report never calls gh.
-- **A merge shows up to an hour late.** `prune_worktrees` writes `pr-closed-at` at most once an hour, or when T3 runs
-  `bqueue worktrees`. It does so only while the item's worktree exists.
-- **Queue-add lines exist from this item on.** An older item starts its lane wait at its first `waiting - ` line. An older
-  item claimed at its first poll has no waiting line, and so no lane wait.
-- **The kept logs bound the look-back.** Only `log_keep` (5) old files of `log_rotate_mb` (20 MB) are kept by `rotate_log`.
+- **Clean line:** the clean line comes once CI is green, not when the reviews turn clean. The runner writes `PR marked
+  ready for review` and `merge label -> ready-to-merge` after CI on the head reads green. In plan-A, two-tier and manual
+  mode both lines come in the same second: CI wait reads 0, and the CI time (the full run for a money or gate PR) counts as
+  review. In trunk mode the PR leaves draft once the light run is green, which starts the full run: CI wait is then that full
+  run. No runner line marks the moment the reviews turn clean (see the follow-up below).
+- **Closed PRs:** a PR closed without a merge also gets a `pr-closed-at`, as it holds GitHub's closedAt either way. A PR
+  closed unmerged after ready-to-merge would count as merged. The runner logs no merge line; the report never calls gh.
+- **Late merges:** a merge shows up to an hour late. `prune_worktrees` writes `pr-closed-at` at most once an hour, or when
+  T3 runs `bqueue worktrees`. It does so only while the item's worktree exists.
+- **Old items:** queue-add lines exist from this item on. An older item starts its lane wait at the first `waiting - ` line
+  it has. An older item claimed at its first poll has no waiting line, and so no lane wait.
+- **Look-back:** the kept logs bound it. Only `log_keep` (5) old files of `log_rotate_mb` (20 MB) are kept by `rotate_log`.
   A start older than the oldest kept line is not found, and that stage is missing.
 
 ## Notes for T3
@@ -121,6 +121,6 @@ The cost rows are those of `costs/all.tsv` whose time is in the same window (the
   only adds one log line per queued row.
 - Follow-up worth queueing: `_run_item` logs one line at the moment the combined review verdict is clean. Review and CI
   wait then split exactly in every CI mode.
-- Rollback: stop using the command. To drop the new log line as well, remove the two `log(...)` calls in `cmd_add` and
+- Rollback: stop using the command. To drop the new log line as well, remove the two `log` calls in `cmd_add` and
   `cmd_release`.
 - Tests: `python3 -I tests/test_stage_report.py`.
