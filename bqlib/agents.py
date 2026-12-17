@@ -2,17 +2,17 @@
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex
-from bqlib.common import DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, REVIEWS, TERMINAL, _IS_RUNNER, now_s
+from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, boost_effort, log, plain_under_home, relhome, scrub, ss_redact
 from bqlib.state import (LOCK, fix_rounds_used, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
     set_pause, sget, sset, status)
-from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, scope_areas,
-    sync_md)
+from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, queue_row,
+    scope_areas, sync_md, write_rows)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
     is_dirty, kill_group, merge_main_hold, post_agent_text, sandbox_cmd, sh, stop_unit)
-from bqlib.overlap import base_of
+from bqlib.overlap import base_of, file_in_area, is_glob, lit
 from bqlib.models import (fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, is_limit_error, is_overload, money_item,
-    oc_model_arg, open_pr, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label, wait_pause)
+    oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label, wait_pause)
 
 def agent_mode_for(it):
     """New items only: never an adopted worktree, only Claude-runner items, only those the rollout settings name."""
@@ -728,7 +728,8 @@ AREAS_NEEDED_RE = re.compile(r"^[ \t>*`-]*AREAS-NEEDED[ \t]+(\S+)[ \t]+(\S+)[ \t
 def areas_needed_note(id, text, limit=300):
     """queue-49: the no-changes note for an implement run that stopped early with `AREAS-NEEDED <id> <path> <reason>` lines
     (templates v2): 'areas needed: <path> (<reason>); ...', at most `limit` characters. Only lines for this item's id count;
-    "" when there is none. The note only reports: the runner never widens an item's areas by itself."""
+    "" when there is none. The note only reports: the runner never widens an item's areas from these lines (queue-55 widens
+    them only for a review's test-file `DECISION widen-areas` lines, auto_test_areas)."""
     parts = []
     for rid, path, reason in AREAS_NEEDED_RE.findall(text or ""):
         if rid.strip("`") != id: continue
@@ -889,6 +890,179 @@ def new_review_file(id, rnd, ri):
 FIX_BATCH_NOTE = ("Batched fix round (queue-30, BLOOM CI load): this one round addresses every blocking and high finding of every reviewer "
                   "of this review round below, all in one push; there is no separate round per reviewer, and every push costs a CI run. Do not "
                   "merge the trunk into the branch unless the PR is conflicting.")
+
+# ---------- owner-decision shortcut, tests only (queue-55, T3 16 Dec 2026 13:40 under Charlie's delegation) ----------
+# BLOOM #308 stopped at blocking=0 owner-decision=1 only because the item's own test file was outside its areas; T3 then widened
+# the row and queued a continuation by hand. That answer never changes (Charlie: never trade quality for speed, add the test), so
+# the runner gives it now. When every owner item of a review round is a `DECISION widen-areas` line naming test files of the
+# item's own package, the paths join the item's areas in queue.tsv (backup first; one line in logs/runner.log and in
+# state/<id>/auto-decision), the commit-scope areas are republished as after any queue.tsv change (sync_md), and the fix round of
+# that review adds the tests on the same PR. The fix-round cap, a clean fresh review of the new head and CI still decide the label.
+# Everything else keeps today's stop (needs-owner-decision): another DECISION kind, an owner item without its DECISION line, a
+# test path of another package or under docs/, scripts/ or .github/, a P4 money path or item, no fix round left, a reviewed
+# head git cannot name, and a queue.tsv row the runner cannot read or rewrite exactly. Off switch: settings auto_test_areas =
+# false (only JSON true, or no key, keeps it on).
+AUTO_TEST_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)+")   # no dot folder, glob, comma, tab or space
+AUTO_TEST_SHAPES = (re.compile(r"tests/test_[A-Za-z0-9_]+\.py"),               # tests/test_*.py, in the repo's tests/ folder
+                    re.compile(r"[^/]+/[^/]+/test/[^/]+\.test\.(?:ts|mjs)"))   # <a>/<b>/test/*.test.ts (so *.synthetic.test.ts), *.test.mjs
+AUTO_TEST_DENY = ("docs", "scripts", ".github")   # folders the runner never widens to, test-shaped files included
+DECISION_LINE_RE = re.compile(r"^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,3}[.)])[ \t]+)?((?:\*\*|__|`)*)[ \t]*DECISION\b(.*)$", re.M)
+DECISION_KIND_RE = re.compile(r"[ \t]+([A-Za-z][A-Za-z-]*)(.*)$")
+DECISION_END_RE = re.compile(r"\s[-–—](?=\s|$)|:(?=\s|$)|\s\(|;|\*\*")   # where the reason starts on an unmarked line
+def auto_test_on():
+    """settings.auto_test_areas: on while the key is missing or exactly JSON true. Any other value (false, 0, "off", a typo)
+    keeps the owner-decision stop of before."""
+    return SETTINGS.get("auto_test_areas", True) is True
+def auto_test_package(a):
+    """The package folder of a path or area: the first two segments of the folder it is in (an area ending with / is a folder
+    itself; a glob counts by its literal folder). apps/web for apps/web/test/a.test.ts and for apps/web/src/, tests for
+    tests/test_x.py. "" for a file at the repo root or a malformed area, which never matches a test path."""
+    a = str(a or "").strip()
+    a = a[2:] if a.startswith("./") else a
+    if is_glob(a): a = lit(a)[:lit(a).rfind("/") + 1]
+    parts = a.split("/")[:-1]
+    if not parts or any(x in ("", ".", "..") for x in parts): return ""
+    return "/".join(parts[:2])
+def auto_test_refusal(p, pkgs):
+    """Why the runner does not add path p (named by a review's widen-areas line) to the item's areas by itself; "" when it does.
+    pkgs: the package folders of the item's declared areas (auto_test_package)."""
+    if len(p) > 200: return "not a plain repo-relative file path"
+    deny = [s for s in p.split("/")[:-1] if s in AUTO_TEST_DENY]
+    if deny: return f"under {deny[0]}/, which the runner never widens to by itself"
+    if not AUTO_TEST_PATH_RE.fullmatch(p): return "not a plain repo-relative file path"
+    if not any(r.fullmatch(p) for r in AUTO_TEST_SHAPES): return "not a test file (tests/test_*.py, <a>/<b>/test/*.test.ts or *.test.mjs)"
+    if auto_test_package(p) not in pkgs: return f"its package {auto_test_package(p)}/ holds none of the item's areas"
+    if p4_money_areas(p): return "a P4 money path (owner M10: the tests of money code count as money)"
+    return ""
+def decision_paths(deco, tail):
+    """The path words of one `DECISION widen-areas <paths>` line, [] when none can be read. They end where the code span or bold
+    mark the line opened with closes (it must close), else at the first reason separator (`: `, ` - `, ` (`, `;`, `**`).
+    Commas and spaces separate paths. Backticks, quotes and a sentence's last full stop around a path are dropped."""
+    if not tail[:1].isspace(): return []
+    if deco:
+        end = tail.find("`" if "`" in deco else deco[:2])
+        if end < 0: return []
+    else:
+        m = DECISION_END_RE.search(tail); end = m.start() if m else len(tail)
+    out = []
+    for w in re.split(r"[\s,]+", tail[:end]):
+        w = w.strip("`'\"*").rstrip(".;:")
+        w = w[2:] if w.startswith("./") else w
+        if w: out.append(w)
+    return out
+def review_decisions(text):
+    """The DECISION lines of one review (templates/review.md, "Needs Charlie's decision") as [(kind, paths)]: one per line that
+    starts with DECISION after list, quote, bold or code marks. A table row or prose does not count. kind is "?" when none can be
+    read; paths is decision_paths() for a widen-areas line and [] for any other kind."""
+    out = []
+    for m in DECISION_LINE_RE.finditer(text or ""):
+        k = DECISION_KIND_RE.match(m.group(2))
+        kind = k.group(1) if k else "?"
+        out.append((kind, decision_paths(m.group(1), k.group(2)) if kind == "widen-areas" else []))
+    return out
+def auto_test_decision(it, reviewed):
+    """(paths, "") when the runner may decide the owner items of a review round by itself, else ([], why). reviewed holds one (verdict,
+    review text) per reviewer of the round, in reviewer order. Each reviewer's owner-decision count must equal its DECISION lines,
+    so an owner item written as prose keeps the stop; each line must be `widen-areas`, and each path must pass auto_test_refusal
+    against the item's declared areas. An item whose own areas are P4 money code never qualifies (owner M10). The paths come
+    back once each, in the order the reviews name them."""
+    if p4_money_areas(it.get("areas")): return [], "the item's own areas are P4 money code (owner 9 Dec P4 and M10): its scope stays with Charlie"
+    pkgs = {auto_test_package(a) for a in declared_areas(it)} - {""}
+    paths = []
+    for n, (v, text) in enumerate(reviewed, 1):
+        lines = review_decisions(text)
+        if len(lines) != v[2]: return [], f"reviewer {n} counts {v[2]} owner item(s) but lists {len(lines)} DECISION line(s)"
+        for kind, ps in lines:
+            if kind != "widen-areas": return [], f"reviewer {n} lists a DECISION {kind[:40]} line"
+            if not ps: return [], f"reviewer {n} lists a DECISION widen-areas line with no readable path"
+            for p in ps:
+                why = auto_test_refusal(p, pkgs)
+                if why: return [], f"reviewer {n} names {p[:120]}: {why}"
+                if p not in paths: paths.append(p)
+    return (paths, "") if paths else ([], "no reviewer lists a DECISION line")
+def widen_test_areas(it, paths, ctx):
+    """Adds `paths` to the item's areas in queue.tsv, with queue_row and write_rows of tsv.py. That column of that line is the
+    only change: the line must be the row queue_row read, its id must be in queue.tsv once, and its areas must be the ones the
+    item started with. A path an area already holds is not added again. So a restart after the write changes nothing.
+    Before the write queue.tsv is backed up (queue.tsv.bak-<time>-auto-test-areas) and read again, and it is read once more
+    after it. Then sync_md() republishes the commit-scope areas, and one line goes to logs/runner.log and
+    state/<id>/auto-decision. Returns (areas, line), or (None, why): queue.tsv is unchanged then, unless the read after the
+    write found another change (logged; the backup stays)."""
+    id = it["id"]; add = []; bak = ""; pub = ""
+    try:
+        with LOCK:   # one worker at a time rewrites queue.tsv in this runner
+            row = queue_row(id)
+            if not row: return None, "its row is in neither queue.tsv nor queue-held.tsv"
+            rd = lambda: open(QUEUE_TSV, encoding="utf-8", newline="").read()   # exact bytes: no newline translation
+            old = rd()
+            lines = old.split("\n"); n = int(row.get("_line") or 0); ci = COLS.index("areas")
+            f = lines[n - 1].split("\t") if 0 < n <= len(lines) else []
+            if len(f) <= ci or f[0] != id or f[ci] != row["areas"]: return None, f"queue.tsv line {n} is not its row (a held row, or the file changed)"
+            if sum(1 for x in lines if x.split("\t", 1)[0] == id) != 1: return None, "its id is in queue.tsv more than once"
+            if row["areas"] != it.get("areas"): return None, "the row's areas changed since the item started"
+            have = declared_areas(row)
+            add = [p for p in paths if not any(file_in_area(p, a) for a in have)]
+            if add:
+                f[ci] = f[ci] + "," + ",".join(add)
+                new = "\n".join(lines[:n - 1] + ["\t".join(f)] + lines[n:])
+                stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S"); bak = f"{QUEUE_TSV}.bak-{stamp}-auto-test-areas"; k = 1
+                while os.path.lexists(bak): bak = f"{QUEUE_TSV}.bak-{stamp}-auto-test-areas~{k}"; k += 1
+                shutil.copy2(QUEUE_TSV, bak)
+                if open(bak, encoding="utf-8", newline="").read() != old: return None, f"the backup {relhome(bak)} does not match queue.tsv"
+                if rd() != old: return None, f"queue.tsv changed while the runner rewrote it (backup {relhome(bak)})"
+                write_rows(QUEUE_TSV, new)
+                if rd() != new:
+                    log(f"{id}: WARNING: queue.tsv changed again right after the queue-55 write (backup {relhome(bak)}); T3 checks the row")
+                    return None, f"queue.tsv does not hold the new row right after the write (backup {relhome(bak)})"
+            areas = f[ci]
+        if add:
+            try: sync_md(); pub = "commit-scope areas republished"
+            except Exception as e: pub = f"commit-scope areas not republished here ({type(e).__name__}); the runner loop writes them within one poll"
+        kept = [p for p in paths if p not in add]
+        line = (f"queue-55 auto-decision, {ctx}: every owner item was a test-file widen-areas line; "
+                + (f"added {', '.join(add)} to its areas in queue.tsv (backup {relhome(bak)}), {pub}" if add else "queue.tsv unchanged")
+                + (f"; already in its areas: {', '.join(kept)}" if kept else ""))
+        log(f"{id}: {line}")
+        with open(os.path.join(sdir(id), "auto-decision"), "a", encoding="utf-8") as fh: fh.write(f"{now_s()}\t{scrub(line)}\n")
+        return areas, line
+    except Exception as e:
+        return None, f"{type(e).__name__}: {str(e)[:160]}"
+def auto_test_areas(it, rnd, rounds, head, reviewed):
+    """Runs when a review round has owner items (each verdict as in auto_test_decision). Returns the test paths the runner decided:
+    they are then in queue.tsv, in the commit-scope areas and in it["areas"]. Returns [] for today's stop; the reason is logged
+    unless settings auto_test_areas is off. head is the reviewed commit (reviewed-sha); one that is no commit id also stops."""
+    id = it["id"]
+    if not auto_test_on(): return []
+    paths, why = auto_test_decision(it, reviewed)
+    if paths and (rnd + 1 > rounds or fix_rounds_used(id) > rnd + 1):   # the cap check of the fix round itself (_run_item)
+        paths, why = [], f"no fix round left ({fix_rounds_used(id)} of {rounds} used)"
+    if paths and not re.fullmatch(r"(?:dirty:)?[0-9a-f]{40}", str(head)):   # git could not name the reviewed commit: unknown state
+        paths, why = [], "the reviewed head is unknown (git rev-parse gave no commit id)"
+    if paths:
+        areas, why = widen_test_areas(it, paths, f"review round {rnd} at {str(head)[:12]}, fix round {rnd + 1} of {rounds} adds the tests")
+        if areas is not None:
+            it["areas"] = areas   # the scheduler keeps this dict for the running item, so its overlap checks see the paths now
+            return paths
+    log(f"{id}: queue-55: review round {rnd}: the owner item(s) stay with Charlie, as before ({why})")
+    return []
+def auto_test_pending(it, pend):
+    """For a fix round a restart interrupted (fix-pending.json): (paths, "") when it was started for the runner's decision,
+    ([], "") when it was not, ([], why) when its record cannot be read or the item's areas no longer hold its paths (an edit by
+    hand). The runner then stops for the owner and does not run that round."""
+    a = pend.get("auto_test_areas")
+    if a is None: return [], ""
+    if not (isinstance(a, list) and a and all(isinstance(p, str) and AUTO_TEST_PATH_RE.fullmatch(p) for p in a)):
+        return [], "the interrupted fix round's record has no readable test path"
+    gone = [p for p in a if not any(file_in_area(p, x) for x in declared_areas(it))]
+    return ([], f"the item's areas no longer hold {', '.join(gone)[:200]}") if gone else (a, "")
+def auto_test_note(paths):
+    """The runner note of the fix round that adds the tests: after FIX_BATCH_NOTE, before the review findings."""
+    return (f"Runner note (queue-55, T3 16 Dec 2026): every owner item of this review asks to widen the areas to test files of this item's own package ({', '.join(paths)}). "
+            "That decision is always yes. "
+            "The runner has added these files to the item's areas in queue.tsv and in the commit-scope areas, so they are in scope now. "
+            "This round adds those tests, with the cases the review lists for them, and fixes every blocking and high finding below as usual. "
+            "Point 3 of your rules does not apply to these `DECISION widen-areas` lines: the runner has decided them, and no other owner item is open. "
+            "In those files, add or extend tests only; never delete, skip or loosen an existing check.")
 def run_item(it):
     id = it["id"]
     try: _run_item(it)
@@ -977,12 +1151,16 @@ def _run_item(it):
     if start_rnd or pend: log(f"{id}: continuing at review round {start_rnd} ({used} of {rounds} fix round(s) used)" + (f"; fix round {pend.get('round')} was in progress" if pend else ""))
     for rnd in range(start_rnd, rounds + 1):
         sset(id, "review-round", rnd)
-        before = None
+        before = None; auto = []   # queue-55: the test paths with which the runner decided this round's owner items (fix-pending.json keeps them)
         if pend and pend.get("round") == rnd + 1 and rnd < rounds:   # the review of this round was finished; its fix was interrupted
             text = pend.get("text", ""); verdict = tuple(pend.get("verdict", (1, 0, 0))); before = pend.get("before"); last_review = text
             blocking, high, owner_dec = verdict
+            auto, why = auto_test_pending(it, pend)
+            if why:
+                setstatus(id, "done-blocked", f"needs Charlie's decision on {owner_dec} item(s) (scope/gate/waiver; see the round-{rnd} review comment); "
+                          f"no fix round run; queue-55: {why}"); return
         else:
-            texts = []; verdicts = []; seat_ok = False
+            texts = []; verdicts = []; seat_ok = False; reviewed = []
             rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
             sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
             rev_runners = reviewers_for(it, runner)
@@ -1000,7 +1178,7 @@ def _run_item(it):
                         if rf and os.path.isfile(rf):
                             posted = post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in saved.get("tags", []) for x in (".json", ".err")])
                             save_verdict(id, rnd, rsha, ri, dict(saved, posted=True if posted else "withheld"))
-                    texts.append(f"## Reviewer {ri+1}: {saved.get('model') or rev_runner['model']}\n\n{text}"); verdicts.append(v)
+                    texts.append(f"## Reviewer {ri+1}: {saved.get('model') or rev_runner['model']}\n\n{text}"); verdicts.append(v); reviewed.append((ri, v, text))
                     continue
                 v = None; text = ""; rtags = []
                 if vnote is None: vnote = vc_review_note(it, wt, base, rsha)   # queue-51: once per round, for every reviewer of this head
@@ -1027,7 +1205,7 @@ def _run_item(it):
                 # queue-08: a review whose file or transcript had a secret-shaped hit is never posted to GitHub
                 posted = post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in rtags for x in (".json", ".err")])
                 if v: save_verdict(id, rnd, rsha, ri, dict(entry, posted=True if posted else "withheld"))
-                texts.append(f"## Reviewer {ri+1}: {rev_runner['model']}\n\n{text}"); verdicts.append(v)
+                texts.append(f"## Reviewer {ri+1}: {rev_runner['model']}\n\n{text}"); verdicts.append(v); reviewed.append((ri, v, text))
             texts = [t for _, t in sorted(zip(done_ri, texts))]   # back in reviewer order for the fix prompt
             text = "\n\n".join(texts) if len(texts) > 1 else (texts[0].split("\n\n", 1)[1] if texts else ""); last_review = text
             if any(v is None for v in verdicts):
@@ -1037,19 +1215,26 @@ def _run_item(it):
             if blocking == 0 and high == 0 and owner_dec == 0:
                 if seat_ok and re.fullmatch(r"[0-9a-f]{40}", rsha): sset(id, "fable-reviewed-sha", rsha)   # read by the label step (bq7-005)
                 setstatus(id, "done", f"clean after review round {rnd}"); return
-            if blocking == 0 and owner_dec > 0:  # only Charlie can clear these; a fix round cannot (glitch 2026-12-08: rf-venue-quotes burned 2 rounds)
+            if owner_dec > 0:   # queue-55: test-file widen-areas lines only: the runner widens the areas, the fix round below adds the tests
+                auto = auto_test_areas(it, rnd, rounds, rsha, [(v, t) for _ri, v, t in sorted(reviewed, key=lambda x: x[0])])
+                if auto: item_prompt, impl_t, rev_t, fix_t, research_t = build_prompts(it, base, wt, branch, runner)   # the new areas
+            if blocking == 0 and owner_dec > 0 and not auto:  # only Charlie can clear these, unless queue-55 decided them above; a fix round cannot (glitch 2026-12-08: rf-venue-quotes burned 2 rounds)
                 setstatus(id, "done-blocked", f"needs Charlie's decision on {owner_dec} item(s) (scope/gate/waiver; see the round-{rnd} review comment); no fix round run"
                           + (f"; residual-high={high}" if high else "")); return
             if rnd == rounds: break
         pend = None
         if rnd + 1 > rounds or fix_rounds_used(id) > rnd + 1:   # queue-02: never past the per-item cap (cannot happen after the floor above; fail closed)
             setstatus(id, "done-blocked", f"fix-round cap reached ({fix_rounds_used(id)} of {rounds} used); review still blocking (blocking={blocking} high={high} owner-decision={owner_dec}); PR left draft"); return
-        setstatus(id, f"fix-{rnd+1}"); log(f"{id}: fix round {rnd+1} of {rounds} (blocking={blocking} high={high})")
-        fprompt = fix_t + f"\n\nFix round {rnd+1} of {rounds}.\n\n{FIX_BATCH_NOTE}\n\n# REVIEW FINDINGS TO FIX\n\n{text}\n\n---\n\n# ITEM PROMPT\n\n{item_prompt}"
+        setstatus(id, f"fix-{rnd+1}", f"queue-55: the runner decided the owner item(s) of the review: {', '.join(auto)[:200]} joined the areas (test files only); fix round {rnd+1} adds the tests"
+                  if auto else None)
+        log(f"{id}: fix round {rnd+1} of {rounds} (blocking={blocking} high={high})")
+        fprompt = fix_t + f"\n\nFix round {rnd+1} of {rounds}.\n\n{FIX_BATCH_NOTE}\n\n" + (auto_test_note(auto) + "\n\n" if auto else "") + \
+                  f"# REVIEW FINDINGS TO FIX\n\n{text}\n\n---\n\n# ITEM PROMPT\n\n{item_prompt}"
         if before is None: before = commits_ahead(wt, base)
         # fix-pending first, then the count: a restart in between finds the record and finishes this same fix round
         tmp = P("state", id, "fix-pending.json.tmp")
-        with open(tmp, "w") as f: json.dump({"round": rnd + 1, "verdict": list(verdict), "before": before, "text": text}, f)
+        with open(tmp, "w") as f: json.dump({"round": rnd + 1, "verdict": list(verdict), "before": before, "text": text,
+                                             **({"auto_test_areas": auto} if auto else {})}, f)
         os.replace(tmp, P("state", id, "fix-pending.json"))
         if fix_rounds_used(id) < rnd + 1: sset(id, "fix-rounds", rnd + 1)
         with vc_watch(it, wt, base):
