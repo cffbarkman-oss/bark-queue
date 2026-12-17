@@ -211,6 +211,12 @@
     "_since": "2026-12-09T17:35+01:00",
     "_note": "owner M11 (9 Dec night): priority = Fable only for P4 re-reviews and money/wallet/on-chain/authority items"
   },
+  "verified_cache": {
+    "enabled": true,
+    "version": 1,
+    "keep": 200,
+    "_note": "queue-51 (T3 t321, load t320): the runner runs the full check once per (repo, commit, tree, origin/<trunk> tip as base, node major, command, version) in the bqv sandbox and publishes it read-only under /srv/bark-queue/verified/<repo>/<key>/; reviewers get a runner line naming the folder, implement and fix rounds read it with `bqueue verified <id>`. enabled=false is the old flow (every agent runs the check itself). Bump version to invalidate every result. keep = newest result folders per repo. docs/howto.d/queue-51-verified-tree-cache.md"
+  },
   "fragment_areas": {
     "BLOOM": [
       {
@@ -229,5 +235,7 @@
       }
     ],
     "_note": "queue-31 (T3 12 Dec 2026 19:50): while active_when exists on origin/<trunk> of the repo checkout (cached 5 min), an item's areas carry its own fragment instead of the shared file (overlap, fan-in, plan-check, never_parallel_files), its gate-11 row adds the fragment, and its prompts say to write the fragment, never the shared file. Without this key the runner uses the same two rows built in (bqlib/tsv.py FRAGMENT_AREAS_DEFAULT). docs/howto.d/queue-31-fragment-areas.md"
-  }
+  },
+  "auto_test_areas": true,
+  "_auto_test_areas_note": "queue-55 (T3 16 Dec 2026 13:40, under Charlie's delegation): when every owner item of a review is a DECISION widen-areas line naming test files of the item's own package (tests/test_*.py, <a>/<b>/test/*.test.ts or *.test.mjs), the runner adds them to the item's areas in queue.tsv (backup, one line in logs/runner.log and state/<id>/auto-decision), republishes the commit-scope areas and runs the fix round that adds the tests. Any other owner item keeps the needs-owner-decision stop, and so does a P4 money path or item. false turns it off; only true, or a missing key, keeps it on. docs/howto.d/queue-55-auto-test-areas.md"
 }

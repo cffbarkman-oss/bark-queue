@@ -7,13 +7,13 @@ from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, pac
 from bqlib.state import pause_until, report_dir, sget, sset, status
 from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, find_prompt, kind_of, parse_tsv, retry_item, rewrite_subjects, sync_md,
     write_rows)
-from bqlib.github import (AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, _ci_ts, ci_full_run_state, ci_run_full_pass,
+from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, _ci_ts, ci_full_run_state, ci_run_full_pass,
     ci_run_two_tier, ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
 from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
 from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label, validate_rows
-from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config
+from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_find, vc_inputs
 from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_usage
-from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note
+from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note, supply_low_line
 
 def cmd_ci_load(a):
     repo = a.repo; r = REPOS.get(repo)
@@ -160,6 +160,8 @@ def cmd_status(a):
     except Exception as e:
         print(f"(merge-now list unavailable: {str(e)[:120]})")
     if os.path.exists(P("state", "stall-alert")): print("!! " + open(P("state", "stall-alert")).read().strip() + "\n")
+    supply = supply_low_line()   # queue-54: read from the file each time, so it is current between runner passes
+    if supply: print("!! " + supply + "\n")
     live = [(it["id"], status(it["id"])) for it in items if status(it["id"]) and status(it["id"]) not in TERMINAL]
     if live:   # queue-03: read from state/ now, so it is current even between two runner passes (or with no runner)
         print("## In progress now (phase, reviewer, waiting reason)\n")
@@ -391,6 +393,51 @@ def cmd_dispatch_full(a):
     print(f"dispatched ci.yml on {d['branch']} (head {d['head'][:8]})" + (f"; recorded in state/{id}/dispatch-{d['head'][:12]}" if id else ""))
     return 0
 
+def verified_lookup(id, wt=None):
+    """queue-51: (code, line) for item `id`'s worktree as it is now. 0 `done <folder>` (the runner's published check of exactly this
+    clean commit, node and command); 3 `running`/`queued` (the runner's check of it has not finished; a `running` record older than
+    the check time-out is left from a runner that died and counts as none); 1 `none: <why>` (no usable result: run the full check
+    yourself). Review fix round 2: the check is the head's whatever origin/<trunk> tip it was pinned to when it started (vc_find:
+    still on origin/<trunk> and not older than the fork point), so a moved tip does not turn a running or published check into
+    `none`; the line names that base. Read-only: computes the inputs the way the runner does and writes nothing, so it also works
+    inside the agent sandbox, where state/ is hidden (the worktree then defaults to the item's own under /srv)."""
+    it = next((x for x in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV) if x["id"] == id), None)
+    if not it: return 1, f"none: unknown item {id}"
+    repo = REPOS.get(it["repo"])
+    if not repo: return 1, f"none: unknown repo {it['repo']}"
+    trunk = (repo.get("trunk") or "main") if it.get("base") in ("@trunk", "-", "", None) else it["base"]
+    wt = os.path.abspath(wt or sget(id, "wt-started") or f"{AGENT_ROOT}/wt/bq-{id}")
+    c = vc_cfg()
+    inp, why = vc_inputs(it["repo"], wt, trunk, c)
+    if not inp: return 1, f"none: {why}; run the full check yourself"
+    f = vc_find(inp, wt, c)
+    key, base, s = (f["key"], f["base"], f["status"]) if f else (inp["key"], inp["base"], {})
+    d = vc_dir(inp["repo"], key, c["root"])
+    now = "" if base == inp["base"] else f", now {inp['base'][:12]}"
+    tail = (f"(commit {inp['head']}, tree {inp['tree'][:12]}, base BARK_BASE_REF=BARK_COMMIT_SCOPE_BASE={base} = origin/{inp['trunk']} "
+            f"when the check started{now}, node {inp['node']}, key {key[:12]}; holds while HEAD prints this commit and the tree is clean)")
+    if f and f["state"] == "done":
+        try: rc = open(os.path.join(d, "exit-code"), encoding="utf-8").read().strip()
+        except OSError: rc = "?"
+        return 0, f"done {d} check exit code {rc}: read check.txt, exit-code and gate-summary.json there {tail}"
+    if f and f["state"] == "pending": return 3, f"{s['state']} {d} since {s.get('at', '?')} {tail}"
+    if f and f["state"] == "stale":
+        return 1, f"none: the runner's {s['state']} record from {s.get('at', '?')} is stale (its runner is gone); run the full check yourself {tail}"
+    if f and f["state"] == "ended":
+        return 1, f"none: the runner's check for this commit ended without a usable result ({s.get('why') or s.get('state')}); run the full check yourself {tail}"
+    return 1, f"none: the runner has no check for this commit yet {tail}"
+def cmd_verified(a):
+    """`bqueue verified <id> [--wt PATH] [--wait S]`: prints the status and folder of the runner's check for the item's current
+    HEAD (verified_lookup). --wait S: while it is queued or running, and for up to settle_s + two polls when the runner has not
+    picked up a fresh commit yet, look again every 20 s for at most S seconds. Exit code 0 done, 1 none, 3 still running."""
+    end = time.time() + max(0, a.wait); c = vc_cfg(); grace = time.time() + c["settle_s"] + 2 * c["poll_s"] + 30
+    while True:
+        code, line = verified_lookup(a.id, a.wt)
+        pending = code == 1 and "has no check for this commit yet" in line and time.time() < grace
+        if not (code == 3 or pending) or time.time() >= end: break
+        time.sleep(min(20, max(1, end - time.time())))
+    print(line); sys.exit(code)
+
 def main():
     ap = argparse.ArgumentParser(prog="bqueue"); sp = ap.add_subparsers(dest="c", required=True)
     s = sp.add_parser("add"); s.add_argument("tsv"); s.add_argument("--hold", action="store_true")
@@ -431,6 +478,9 @@ def main():
     s = sp.add_parser("worktrees", help="worktree prune plan; --apply removes the clean ones that are due")
     s.add_argument("--apply", action="store_true"); s.add_argument("--all", action="store_true", help="also list worktrees kept for a plain reason")
     s.set_defaults(f=cmd_worktrees)
+    s = sp.add_parser("verified", help="the runner's one full check for the item's current HEAD (queue-51): done <folder> / running / none; read-only")
+    s.add_argument("id"); s.add_argument("--wt", default=None, help="worktree (default: the item's)")
+    s.add_argument("--wait", type=int, default=0, help="seconds to wait while the runner's check is queued or running"); s.set_defaults(f=cmd_verified)
     s = sp.add_parser("secret-clear"); s.add_argument("id"); s.add_argument("--note", default=""); s.set_defaults(f=cmd_secret_clear)
     s = sp.add_parser("agent-flags"); s.add_argument("role", choices=["implement", "review", "fix", "research"])
     s.add_argument("--id", default="probe"); s.add_argument("--wt", default="/home/bark/code/wt/bq-probe"); s.set_defaults(f=cmd_agent_flags)

@@ -1,18 +1,19 @@
 """bqlib/models.py: resolve_model, routing, money_item, reviewers_for, fable pacing and effort; plus the merge-signal cycle (setstatus, sync_merge_label, the CI gates) that needs them.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, json, re, time, subprocess, threading, fnmatch, datetime, urllib.request
+import os, json, re, time, subprocess, threading, fnmatch, datetime, urllib.request, hashlib, importlib.util
 from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, boost_effort, boost_until, log,
     pace_boost_until, pace_cfg, pace_state, scrub)
 from bqlib.state import pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
 from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, overlap_areas, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
-from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
+from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, _ci_head_runs, _ci_pick_run, _ci_ts, ci_full_names, ci_run_full_pass,
+    ci_withdraw_before_push, full_ci_in_progress, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
     cancel_superseded, ci_full_gate, ci_full_tag, ci_full_words, ci_mode, ci_ordinary_run_state, ci_read_layout, ci_policy_repo, ci_request_block_note, ci_request_ok,
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
     later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, _pr_files_cache, pr_info,
     rerun_failed_once, sandbox_cmd, sh, stop_unit, unknown_red_lines, waiver_tag)
-from bqlib.overlap import any_overlap, file_in_area
+from bqlib.overlap import any_overlap, base_of, file_in_area
 
 def setstatus(id, st, note=None):
     if st in TERMINAL: st, note = secret_gate(id, st, note)   # queue-08: the item's files are scanned before it can end
@@ -738,7 +739,7 @@ def ci_policy_gate(id, it, url, head, have):
     if mode == "trunk":
         # before the request: the light CI read decides, then the label step makes the request (out of draft) and holds in-progress;
         # after it: 8/8 from the run that leaving draft started (t252 M1), never the light-run answer
-        if done: return ci_full_gate(id, url, head, "trunk mode", mode)
+        if done: return stale_merge_gate(id, it, url, head, *ci_full_gate(id, url, head, "trunk mode", mode))
         if not ci_request_ok(id, head): return "in-progress", ci_request_block_note(id, head, mode)
         return "ready-to-merge", None
     # plan-a, and two-tier (queue-45, t296): the same rules; only the CI read of a two-tier run differs (per run, not per mode)
@@ -752,6 +753,11 @@ def ci_policy_gate(id, it, url, head, have):
             return "needs-attention", f"CI on {head[:8]} failed: {', '.join(st)} ({rule})"
         return "in-progress", None
     if "full-ci" not in have:
+        if done and (sget(id, STALE_MERGE_KEY) or "").split(" ", 1)[0] == head:
+            # queue-56: the runner took full-ci off for its own main merge at this head and the push failed (or GitHub still shows
+            # this head): needs-attention with the same note as while the label was on; any other answer waits as below
+            w, n = stale_merge_gate(id, it, url, head, *ci_full_gate(id, url, head, "t247", mode))
+            if w == "needs-attention": return w, n
         if done: return "in-progress", f"full-ci was requested once on {head[:8]} and the label is gone; not requested twice (T3 looks; queue-30)"
         if not ci_request_ok(id, head): return "in-progress", ci_request_block_note(id, head, mode)
         light = ci_unexpected_failures(id, url, head)
@@ -772,14 +778,178 @@ def ci_policy_gate(id, it, url, head, have):
             sset(id, "ci-full-dispatch-branch", br)
             log(f"{id}: the ci.yml at {head[:8]} predates plan A: the full-ci label starts no run; the runner dispatches ci.yml once on "
                 f"{br or 'the PR branch'} after the label time ({at}) unless a CI run on the head exists by then (t266, queue-30e)")
-            return ci_full_gate(id, url, head, "t247", mode)
+            return stale_merge_gate(id, it, url, head, *ci_full_gate(id, url, head, "t247", mode))
         return "in-progress", f"full CI requested at {head[:8]}; ready-to-merge waits for {ci_full_words(id, head, mode)} from the run the request started (t247, t252 M1)"
     if not done:
         # the label came from an earlier head: the push of this head already ran the full layout; nothing to request. Any CI run on
         # the head counts: ci_full_run_state takes the newest whose jobs really ran, so a light run's idle legs never count
         sset(id, "ci-full-sha", head); sset(id, "ci-full-at", "any"); sdel(id, "ci-full-needed")
         log(f"{id}: {url} carries full-ci from an earlier head; the full run of {head[:8]} needs no new request (queue-30)")
-    return ci_full_gate(id, url, head, "t247", mode)
+    return stale_merge_gate(id, it, url, head, *ci_full_gate(id, url, head, "t247", mode))
+
+# ---------- queue-56 (T3 16 Dec 2026 14:25; Charlie t261u): one plain main merge for a PR whose full CI failed only on stale aggregate registers ----------
+# BLOOM #308: a PR branched from a main with stale aggregate registers fails its full run on gates (22)/(24) with only the
+# staleness forms; once the refresh PR lands on main, a plain merge of main into the branch is then all such a PR needs. The runner now does
+# that merge itself, at most once per reviewed head. It promotes nothing: the merge is a new head, so the label stays
+# needs-attention by the reviewed-sha rule of sync_merge_label, and the new head needs a clean review and its own full run.
+def _load_regstale():
+    """hooks/regstale.py of this checkout (the classifier hooks/registers-stale.sh runs), or None when it cannot be loaded (the
+    CI read then answers unknown, so the PR keeps today's needs-attention)."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks", "regstale.py")
+        spec = importlib.util.spec_from_file_location("bq_regstale", path)
+        mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        return mod if callable(getattr(mod, "verdict", None)) else None
+    except Exception: return None
+REGSTALE = _load_regstale()
+STALE_MERGE_KEY = "stale-merge-main"            # "<reviewed head> <note suffix>": written before the first git change, so never twice at a head
+STALE_VERDICT_KEY = "stale-merge-main-verdict"  # "<run id> <jobs fingerprint> <stale-only|not> <regstale note>": a finished run's verdict
+STALE_WAIT_KEY = "stale-merge-main-wait"        # "<head> <why>": the last wait reason logged, so a wait logs one line, not one line per loop
+def regstale_run_verdict(slug, rid):
+    """("stale-only" | "not" | "unknown", note) for CI run `rid` of `slug`, as `python3 -I hooks/regstale.py <slug> <rid>`
+    answers: the same two read-only `gh run view` calls with the same time-outs, then the same verdict(). A gh error, an
+    unreadable jobs list, a classifier exception or a missing classifier is "unknown"."""
+    if REGSTALE is None: return "unknown", "hooks/regstale.py could not be loaded"
+    rid = str(rid)
+    if not rid.isdigit(): return "unknown", "bad run id"
+    try:
+        j = sh(["gh", "run", "view", rid, "-R", slug, "--json", "jobs"], timeout=120)
+        lg = sh(["gh", "run", "view", rid, "-R", slug, "--log-failed"], timeout=300)
+    except (OSError, subprocess.SubprocessError) as e: return "unknown", "gh error: " + type(e).__name__
+    if j.returncode or lg.returncode: return "unknown", "gh failed"
+    try: jobs = json.loads(j.stdout).get("jobs")
+    except Exception: return "unknown", "unreadable jobs"
+    try: v, note = REGSTALE.verdict(jobs, lg.stdout or "")
+    except Exception as e: return "unknown", "classifier error: " + type(e).__name__
+    return ("stale-only" if v == "stale-only" else "not"), " ".join(str(note).split())[:300]
+def stale_merge_run(id, url, head):
+    """(run id, jobs fingerprint) of the run ci_full_run_state reads at `head` (the same request time, filter and _ci_pick_run
+    choice), only when that run is finished and failed; None otherwise or on a gh error. The fingerprint changes when the run's
+    jobs change (a re-run of failed jobs keeps the run id), so a cached verdict never applies to another attempt."""
+    at = sget(id, "ci-full-at") or ""; since = None if at in ("", "any") else _ci_ts(at)
+    if at not in ("", "any") and since is None: return None
+    got = _ci_head_runs(url, head, since)
+    if got is None: return None
+    runs, run_jobs = got
+    pick = _ci_pick_run(runs, run_jobs, lambda js: [n for n in ci_full_names(js) if n != CI_TIER_RESULT], lambda js: ci_run_full_pass(js))
+    if not pick or pick[0] is None: return None
+    x, jobs = pick
+    if x.get("status") != "completed" or x.get("conclusion") != "failure" or not str(x.get("databaseId") or "").isdigit(): return None
+    return str(x["databaseId"]), hashlib.sha256(json.dumps(jobs, sort_keys=True, default=str).encode()).hexdigest()[:16]
+def _stale_wait(id, head, why):
+    if sget(id, STALE_WAIT_KEY) != f"{head} {why}":
+        sset(id, STALE_WAIT_KEY, f"{head} {why}"); log(f"{id}: queue-56: main merge for the stale-only full run on {head[:8]} waits: {why}")
+def stale_merge_main_once(id, it, head, base, slug, rid):
+    """The one plain merge of origin/<base> into the PR branch, in the item's own worktree (state files wt-started and branch). Returns
+    (outcome, text): "wait" (nothing changed or recorded; tried again on a later loop), "refused" (nothing pushed; recorded,
+    so never tried again at this head) or "pushed". Refused, with any merge aborted: the worktree is gone, on another branch,
+    dirty, or not at the reviewed head; origin/<branch> is not the reviewed head; main is already in the branch; the merge
+    conflicts, changes nothing, or changes anything under .github/; the commit or the push fails. Never a rebase, a rewrite
+    of pushed work or a force-push; after a failed push the worktree is moved back to the reviewed head (git reset --keep)."""
+    wt, branch = sget(id, "wt-started") or "", sget(id, "branch") or ""
+    if wt and any(x["id"] != id and sget(x["id"], "wt-started") == wt and status(x["id"]) not in TERMINAL for x in parse_tsv(QUEUE_TSV)):
+        return "wait", f"another unfinished item works in {wt}"
+    busy = full_ci_in_progress(id, slug, head)
+    if busy is None: return "wait", "gh cannot tell whether a full CI run is still going on the head"
+    if busy: return "wait", f"full CI run {busy} is still going on the head"
+    if not wt or not os.path.isdir(wt): return "refused", f"the item's worktree ({wt or 'none recorded'}) is gone"
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", branch) or ".." in branch: return "refused", f"no usable branch recorded ({branch or 'none'})"
+    cur = git(wt, "symbolic-ref", "-q", "--short", "HEAD")
+    if cur.returncode or cur.stdout.strip() != branch:
+        return "refused", f"the worktree has {cur.stdout.strip() or 'a detached HEAD'} checked out, not {branch}"
+    st = git(wt, "status", "--porcelain")
+    if st.returncode: return "refused", "git status failed in the worktree"
+    if st.stdout.strip(): return "refused", "the worktree is dirty (uncommitted or untracked files)"
+    f = git(wt, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", f"+refs/heads/{base}:refs/remotes/origin/{base}")
+    if f.returncode: return "wait", f"git fetch origin {branch} {base} failed ({' '.join(f.stderr.split())[:120] or 'rc ' + str(f.returncode)})"
+    def rev(ref):
+        r = git(wt, "rev-parse", "--verify", "-q", ref + "^{commit}")
+        return r.stdout.strip() if r.returncode == 0 else ""
+    local, remote, main_sha = rev("HEAD"), rev(f"refs/remotes/origin/{branch}"), rev(f"refs/remotes/origin/{base}")
+    if not main_sha: return "refused", f"origin/{base} cannot be read in the worktree"
+    if local != head or remote != head:
+        return "refused", f"the worktree ({local[:8] or '?'}) or origin/{branch} ({remote[:8] or '?'}) is not at the reviewed head {head[:8]}"
+    if git(wt, "merge-base", "--is-ancestor", main_sha, head).returncode == 0:
+        return "refused", f"origin/{base} ({main_sha[:8]}) is already in the branch, so a merge would refresh nothing"
+    sset(id, STALE_MERGE_KEY, f"{head} main merge of origin/{base} ({main_sha[:8]}) started {now_s()} and did not finish; "
+                              "it is never tried twice at a head: T3 looks at the worktree (queue-56)")   # before any change
+    def undo(why):
+        a = git(wt, "merge", "--abort"); back = rev("HEAD") == head and not git(wt, "status", "--porcelain").stdout.strip()
+        return "refused", f"{why}; merge aborted ({'worktree back at ' + head[:8] if a.returncode == 0 and back else 'the abort failed: T3 looks at ' + wt})"
+    m = git(wt, "merge", "--no-ff", "--no-commit", "-q", f"origin/{base}")
+    if m.returncode:
+        first = next((l.strip() for l in (m.stdout + "\n" + m.stderr).splitlines() if l.strip()), f"rc {m.returncode}")
+        return undo(f"merging origin/{base} ({main_sha[:8]}) conflicts ({first[:120]})")
+    if rev("MERGE_HEAD") != main_sha: return undo(f"the merge did not take origin/{base} ({main_sha[:8]})")
+    # --no-renames: a file moved out of .github/ is listed by its old path too; -z: raw paths, never C-quoted (core.quotePath).
+    # A raw name that is not UTF-8 cannot be decoded: the list is unreadable then, and the merge is refused.
+    try: ch = git(wt, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD")
+    except Exception as e: return undo(f"the merge's changed files cannot be listed ({type(e).__name__})")
+    if ch.returncode: return undo("the merge's changed files cannot be listed")
+    files = [x for x in ch.stdout.split("\0") if x]
+    wf = [x for x in files if x == ".github" or x.startswith(".github/")]
+    if wf: return undo(f"the merge changes {', '.join(wf[:3])}{' ...' if len(wf) > 3 else ''} under .github/")
+    if not files: return undo(f"merging origin/{base} ({main_sha[:8]}) changes no file")
+    c = git(wt, "commit", "-q", "--no-edit")
+    if c.returncode: return undo(f"git commit of the merge failed ({' '.join((c.stderr or c.stdout).split())[:120]})")
+    new = rev("HEAD")
+    parents = git(wt, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()
+    if not new or parents != [new, head, main_sha]:
+        git(wt, "reset", "-q", "--keep", head)
+        return "refused", f"the merge commit's parents are not exactly {head[:8]} and {main_sha[:8]}; it was dropped, and nothing was pushed to origin"
+    try: ci_withdraw_before_push(id, it)   # as push() does: the new head runs the light layout, never a full run before its review
+    except Exception as e:
+        git(wt, "reset", "-q", "--keep", head)
+        return "refused", f"the full-CI request could not be withdrawn before the push ({type(e).__name__}); the merge was dropped and nothing was pushed"
+    p = sh(["git", "-C", wt, "push", "origin", f"HEAD:refs/heads/{branch}"])
+    if p.returncode:
+        k = git(wt, "reset", "-q", "--keep", head)
+        return "refused", (f"git push failed ({' '.join(p.stderr.split())[:120]}); "
+                           + (f"the worktree is back at {head[:8]}" if k.returncode == 0 else f"the merge commit {new[:8]} stays unpushed in {wt}: T3 looks"))
+    log(f"{id}: queue-56: full CI run {rid} on {head[:8]} failed only on the stale aggregate registers; merged origin/{base} ({main_sha[:8]}) "
+        f"into {branch} once and pushed {new[:8]}; the new head needs a clean review and its own full CI run")
+    return "pushed", (f"the runner merged origin/{base} ({main_sha[:8]}) into the PR branch once and pushed {new[:8]}: the new head needs "
+                      f"a clean review and its own full CI run before ready-to-merge (queue-56)")
+def stale_merge_gate(id, it, url, head, want, note):
+    """queue-56: the full-CI answer (want, note) of ci_full_gate, passed on unchanged unless it is needs-attention for a BLOOM PR
+    on the trunk whose reviews are clean on `head` (ci_request_ok) and whose failed full run hooks/regstale.py classifies
+    stale-only. Unknown or any other verdict keeps today's needs-attention exactly. A stale-only PR stays needs-attention
+    whatever happens: it waits while MAIN-RED or REGISTERS-STALE exists (the refresh PR has not landed), then
+    stale_merge_main_once merges main at most once per reviewed head (state stale-merge-main). The new head is not reviewed,
+    so the reviewed-sha rule, the full-CI rules and the required checks decide it as they would decide any push."""
+    if want != "needs-attention" or DRY or not it or it.get("repo") != "BLOOM" or "BLOOM" not in REPOS: return want, note
+    repo = REPOS["BLOOM"]; slug, base = str(repo.get("slug") or ""), base_of(it)
+    if base != (repo.get("trunk") or "main") or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug): return want, note
+    if not ci_request_ok(id, head): return want, note
+    rec = (sget(id, STALE_MERGE_KEY) or "").split(" ", 1)
+    if rec[0] == head: return want, f"{note}; {rec[1] if len(rec) > 1 else 'main merge already tried at this head (queue-56)'}"
+    run = stale_merge_run(id, url, head)
+    if run is None: return want, note
+    rid, fp = run
+    c = (sget(id, STALE_VERDICT_KEY) or "").split(" ", 3)
+    if c[:2] == [rid, fp] and len(c) >= 3 and c[2] in ("stale-only", "not"): v, vnote = c[2], (c[3] if len(c) > 3 else "")
+    else:
+        v, vnote = regstale_run_verdict(slug, rid)
+        if v != "unknown": sset(id, STALE_VERDICT_KEY, f"{rid} {fp} {v} {vnote}")   # a finished run's verdict; unknown is asked again
+    if v != "stale-only": return want, note
+    tag = f"full run {rid} failed only on stale aggregate registers (hooks/regstale.py: {vnote})"
+    if main_red() or os.path.exists(P("REGISTERS-STALE")):
+        why = "main is red (MAIN-RED)" if main_red() else "main's registers are stale (REGISTERS-STALE): the refresh PR has not landed"
+        _stale_wait(id, head, why)
+        return want, f"{note}; {tag}: the runner merges main into the branch once main is no longer red ({why}; queue-56)"
+    if not _IS_RUNNER[0]:   # only the runner process merges or pushes, as with the CI dispatch and the later gates; never `bqueue labels` or a CLI setstatus
+        return want, f"{note}; {tag}: the main merge waits for the runner's label sync (only the runner process merges; queue-56)"
+    out, text = stale_merge_main_once(id, it, head, base, slug, rid)
+    if out == "wait":
+        _stale_wait(id, head, text)
+        return want, f"{note}; {tag}: the main merge waits ({text}; queue-56)"
+    sdel(id, STALE_WAIT_KEY)
+    if out == "refused":
+        log(f"{id}: queue-56: main merge for the stale-only full run {rid} on {head[:8]} refused: {text}; needs-attention kept, nothing pushed")
+        suffix = f"{tag}, but the main merge was refused: {text}. T3 merges main by hand (queue-56)"
+    else: suffix = f"{tag}: {text}"
+    sset(id, STALE_MERGE_KEY, f"{head} {suffix}")
+    return want, f"{note}; {suffix}"
 
 # ---------- CLI ----------
 def validate_rows(rows, existing_ids, src_dir, strict=True):

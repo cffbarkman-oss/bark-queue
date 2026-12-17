@@ -11,9 +11,9 @@ from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_re
 from bqlib.overlap import blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first
 from bqlib.models import fable_pace_mode, fable_rank, item_provider, label_owners, opencode_usage_note, resolve_model, setstatus, sync_merge_label
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
-from bqlib.scheduler import (STALL_STATE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
+from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
     host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
-    prune_worktrees, requeue_interrupted, unknown_repo_reasons, write_heartbeat)
+    prune_worktrees, requeue_interrupted, supply_low_tick, unknown_repo_reasons, write_heartbeat)
 
 def pace_status_note():
     """' (paced 3-10[, last-day xhigh boost])' for the STATUS.md slots line, '' while pacing is off."""
@@ -46,6 +46,13 @@ def registers_stale_status_line():
     except Exception: at = "?"
     return (f"**Registers stale on main** since {at} (queue-51): only the index and counts gates fail, verified by "
             "hooks/registers-stale.sh. T3: open the refresh PR with ~/bin/t3-registers-refresh.sh; after 6 h it is MAIN-RED.")
+def supply_low_line():
+    """queue-54: the SUPPLY-LOW line (the runner's supply_low_tick writes it in the queue home), or None when the file is absent.
+    Read fresh on every call, so `bqueue status` is current between runner passes; whatever the file holds comes back as one line."""
+    try:
+        with open(SUPPLY_LOW_FILE, encoding="utf-8", errors="replace") as f: text = f.read()
+    except OSError: return None
+    return " ".join(text.split()) or "SUPPLY-LOW (the file is there but empty)"
 
 # ---------- bqueue ci-load (queue-30 task 6): from gh run list / gh run view / gh pr list only (no gh api) ----------
 def _ts(s):
@@ -183,7 +190,11 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None)
     except Exception as e: red = f"**P0: main red** (details unavailable: {str(e)[:80]})"
     try: stale = registers_stale_status_line()   # queue-51
     except Exception: stale = None
-    L = ["# Bark queue status", ""] + ([red, ""] if red else []) + ([stale, ""] if stale else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}{pace_status_note()}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
+    try: supply = supply_low_line()   # queue-54: shown while the file is there, whoever reads it
+    except Exception as e: supply = f"SUPPLY-LOW (the file could not be read: {type(e).__name__})"
+    supply = (f"**P1:** {supply} (queue-54: T3 queues rows that can run now or clears the top reasons; the runner removes this line "
+              "once each pool it lists has as many runnable rows as free-or-soon lanes)") if supply else None
+    L = ["# Bark queue status", ""] + ([red, ""] if red else []) + ([stale, ""] if stale else []) + ([supply, ""] if supply else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}{pace_status_note()}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
          "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
          f"- Global: {reason or 'running'}",
          f"- Host: {host_line()}",
@@ -334,6 +345,8 @@ def _loop_once(workers, running):
             resync_labels(items)
         try: write_heartbeat(); check_stall(items, ready_free if not reason else [], held_by_host, reason)
         except Exception as e: log(f"stall check failed: {type(e).__name__}: {str(e)[:100]}")
+        try: supply_low_tick(pending, workers, running, reason, held_by_host, {"claude": claude_load_high, "haiku": claude_load_high, "opencode": load_high})   # queue-54: reads this pass's decisions, changes none
+        except Exception as e: log(f"supply-low check failed (nothing recorded for this pass; the next pass counts again): {type(e).__name__}: {str(e)[:100]}")
         try: fan_lines = fan_in_status_lines(fan, alerts, items, running, prs_by_repo, fctx)
         except Exception as e: fan_lines = (f"- Blockers: (unavailable: {str(e)[:120]})", [])
         try: plan_line = plan_status_tick(items, running, prs_by_repo, fan, fctx) if fctx else None   # queue-29: hourly, counts only
