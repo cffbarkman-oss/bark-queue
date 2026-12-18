@@ -354,7 +354,7 @@ def _loop_once(workers, running):
                 full = pool_used[pool] >= cap or pool in started   # one start per pool per loop, so the load reading stays true (bq2-006)
                 pick = pool_pick(it, pools_on) if pools_on else None   # queue-60: (Claude pool, pause reason, lane reason)
                 if pick and pick[1]: r = pick[1]
-                elif not pick and time.time() < pause_until(pool):
+                elif (not pick or pool == "opencode") and time.time() < pause_until(pool):   # queue-60: pool_pick gives OpenCode no pause
                     r = f"{pool} usage-limit pause until " + datetime.datetime.fromtimestamp(pause_until(pool)).astimezone().strftime("%H:%M %Z")
                 elif pool == "opencode" and load_high:
                     r = f"server load high ({load_per_cpu():.1f} per CPU); holding OpenCode starts so Claude work keeps its speed"

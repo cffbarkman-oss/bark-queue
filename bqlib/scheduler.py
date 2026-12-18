@@ -394,6 +394,8 @@ def pool_pick(it, view, now=None):
     It is used while several Claude pools run; `view` is pool_view's.
     - A live Claude session keeps the item on its pool.
       Sessions are per account (state/<id>/pool).
+      With no record it is the first pool.
+      One-pool mode writes none, so older sessions are there.
     - Else the candidates are the usable pools (pool_usable).
       A second pool needs an item in the sandbox (pool_sandbox_ok).
     - A Claude-lane item takes an open pool with free lanes.
@@ -406,7 +408,8 @@ def pool_pick(it, view, now=None):
     - Open candidates but all full: lane_reason (LANE_WAIT).
       That holds only when nothing else holds the item."""
     now = now or time.time(); lane = item_provider(it); order = list(view)
-    rec = pool_named((sget(it["id"], "pool") or "").strip())
+    name = (sget(it["id"], "pool") or "").strip()
+    rec = pool_named(name) if name else first_pool()
     locked = bool(rec) and pool_session_live(it["id"])
     cands = [view[rec["name"]]] if locked else [v for v in view.values() if v["usable"] and (not v["pool"].get("config_dir") or pool_sandbox_ok(it))]
     cands = cands or [view[order[0]]]

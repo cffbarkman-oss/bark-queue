@@ -70,6 +70,8 @@ Add `claude_pools` to `settings.json`:
 - That file is only written while several pools run.
 - A resumed item keeps its pool: sessions are per account.
 - It waits for that pool's lane or reset.
+- A session with no pool file started in one-pool mode.
+- So it stays on the first pool.
 - Haiku and OpenCode items hold no Claude lane.
 - They still record a pool for their Claude calls.
 
@@ -79,6 +81,7 @@ Add `claude_pools` to `settings.json`:
 - The first pool keeps `state/pause-until` and `state/pause-fable`.
 - Another pool uses `state/pause-until-<name>` and `state/pause-fable-<name>`.
 - New items keep starting on pools that are not paused.
+- An OpenCode pause (`state/pause-opencode`) works as before.
 - The Opus stand-in for Fable (`opus_for_fable_while_out`) is per pool.
 - It counts only on a pool whose Fable is out.
 
@@ -106,6 +109,13 @@ Add `claude_pools` to `settings.json`:
 - The same goes for the pool's `/usage` unit.
 - That unit loads no token file.
 - It also unsets the token names.
+- Every sandboxed agent can reach a second pool's folder.
+- So agents are denied its login file, `.credentials.json`.
+- Each such pool gets a `Read` rule for it.
+- A `Bash` rule denies commands that name the file.
+- These are text rules, as in queue-08, not a sandbox.
+- The rest of the folder stays open to agents.
+- With one pool the deny list is unchanged.
 
 ## What STATUS.md and the commands show
 

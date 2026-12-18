@@ -3,8 +3,8 @@
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex
 from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, TERMINAL, _IS_RUNNER, now_s
-from bqlib.settings import (REPOS, SECRET_NOTE, SETTINGS, boost_effort, current_pool, first_pool, log, multi_pool, plain_under_home, pool_note,
-    pool_rescope, pool_scope, relhome, scrub, ss_redact)
+from bqlib.settings import (REPOS, SECRET_NOTE, SETTINGS, boost_effort, claude_pools, current_pool, first_pool, log, multi_pool, plain_under_home,
+    pool_note, pool_rescope, pool_scope, relhome, scrub, ss_redact)
 from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
     set_pause, sget, sset, status)
 from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, parse_tsv,
@@ -78,6 +78,8 @@ def claude_perms(role, id, wt, report=None):
                 list(DENY_COMMON) + (["Edit", "Write"] if role == "review" else []), [HOME, CONTEXT_PACK])
     allow = ["Read", "Grep", "Glob", "Bash"]
     deny = list(DENY_COMMON) + list(DENY_SECRETS) + list(DENY_WRAPPED) + [f"Edit({rule_path(CONTEXT_PACK)}/**)"]
+    # queue-60: agents can reach a second pool's folder, so its login file is denied (multi-pool only).
+    if multi_pool(): deny += [f"Read({rule_path(p['config_dir'])}/.credentials.json)" for p in claude_pools()[1:]] + ["Bash(*.credentials.json*)"]
     if role == "review": deny += ["Edit", "Write", "NotebookEdit"]
     else: allow.append(f"Edit({rule_path('/tmp' if in_agent_root(wt) else item_tmpdir(id))}/**)")   # sandboxed agents have a private /tmp
     if role == "research":

@@ -23,6 +23,7 @@ Groups:
  (8) Fable per pool: its pause, Opus stand-in and paced mode.
  (9) Agent calls on pool 2 get only the folder path.
      Off the sandbox they never start.
+     Every agent is denied its login file; the rest stays open.
  (10) No credential content is ever read.
      Nothing under the config_dir is opened, listed or read.
      A canary never leaks."""
@@ -259,6 +260,11 @@ bq.supply_low_tick([row("q1")], {}, {}, None, (), {}, now=time.time())
 sl = entry(jload(bq.P("state", bq.SUPPLY_STATE)), "claude")
 check("supply-low holds while every pool is paused", sl.get("held") == "claude usage-limit pause")
 drop(bq.pause_file("claude", pool("pool1")))
+bq.set_pause(NOW + 3600, "opencode"); write_queue([row("lim-oc2", model="go-review"), row("lim-cl2")]); loop(2)
+check("an OpenCode pause still holds OpenCode starts", "lim-oc2" not in started
+      and (bq.sget("lim-oc2", "waiting") or "").startswith("opencode usage-limit pause until"))
+check("it holds no Claude start", started == ["lim-cl2"])
+free_lanes(); drop(bq.P("state", "pause-opencode"))
 
 # ---- (4) a resumed item keeps its pool ----
 GROUP[0] = "4"
@@ -283,6 +289,14 @@ check("run_item runs the item on its recorded pool", seen[:1] == ["pool2"])
 check("a pool no longer configured falls back to pool 1", seen[1:] == ["pool1"] and bq.current_pool()["name"] == "pool1")
 bq.sdel("res-a", "session-implement")
 check("without a live session the pool may change", bq.pool_pick(row("res-a"), bq.pool_view({}))[0]["name"] == "pool1")
+# an unrecorded session started in one-pool mode, on pool 1
+reading("pool2", 4, 10)   # pool 2 has the most left again (90% against 60%)
+write_queue([row("res-e"), row("res-f")]); bq.sset("res-e", "session-implement", "66666666-7777-8888-9999-000000000000")
+check("an unrecorded live session stays on pool 1", bq.pool_pick(row("res-e"), bq.pool_view({}))[0]["name"] == "pool1")
+loop(2)
+check("the loop records pool 1 for it", "res-e" in started and bq.sget("res-e", "pool") == "pool1")
+check("a new item takes pool 2, which has more left", "res-f" in started and bq.sget("res-f", "pool") == "pool2")
+free_lanes()
 
 # ---- (5) both pools' lanes summed, capped at pace.max_slots (8) ----
 GROUP[0] = "5"
@@ -451,6 +465,22 @@ try:
     p_in = bq.pool_pick(row("sb-a"), bq.pool_view({}))[0]["name"]
 finally: bq.DRY = True; bq.agent_mode_for = real_amf
 check("pool 2 only takes items that run in the sandbox", (p_out, p_in) == ("pool1", "pool2"))
+# pool 2's login file is denied to every agent
+LOGIN = POOL2_DIR + "/.credentials.json"
+def shell_denied(rules, cmd):
+    """The Bash rule form with `*`, modelled as in tests/test_guardrails.py."""
+    return any(re.fullmatch(".*".join(re.escape(x) for x in r[5:-1].split("*")), cmd, re.S)
+               for r in rules if r.startswith("Bash(") and "*" in r and not r.endswith(":*)"))
+WT9 = "/srv/bark-work/wt/bq-ag-a"
+settings(); d_one = bq.claude_perms("implement", "ag-a", WT9)[1]
+settings(claude_pools=TWO); d_two = bq.claude_perms("implement", "ag-a", WT9)[1]
+with bq.pool_scope(pool("pool2")): d_rev = bq.claude_perms("review", "ag-a", WT9)[1]
+NEW = [f"Read(/{LOGIN})", "Bash(*.credentials.json*)"]
+check("one pool adds no login-file rule", not any("credentials" in r for r in d_one))
+check("two pools add the two login-file rules only", sorted(d_two) == sorted(d_one + NEW) and all(r in d_rev for r in NEW))
+check("a shell read of it is denied", shell_denied(d_two, f"cat {LOGIN}") and shell_denied(d_rev, "base64 ~/.claude-pool2/.credentials.json"))
+check("its other files stay readable", [r for r in d_two if POOL2_DIR in r] == [f"Read(/{LOGIN})"]
+      and not shell_denied(d_two, f"cat {POOL2_DIR}/projects/p/memory/MEMORY.md"))
 
 # ---- (10) no credential content is ever read ----
 GROUP[0] = "10"
