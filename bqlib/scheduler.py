@@ -14,6 +14,7 @@ from bqlib.github import AGENT_ROOT, agent_repo_path, git, in_agent_root, last_o
 from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
     plan_counts, plan_total)
 from bqlib.models import fable_mode, fable_only, fable_wait, item_provider, opencode_ready, resolve_model
+from bqlib.refill import refill_tick
 from bqlib.agents import CLAUDE, agent_mode_for, sweep_effort_grants
 
 _USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
@@ -836,6 +837,7 @@ def supply_low_tick(pending, workers, running, reason=None, held_by_host=(), loa
     if not alerted and any(o.get("alerted") for o in old.values()):
         log(f"supply-low: cleared: {again or 'no pool is low'}; {relhome(SUPPLY_LOW_FILE)} removed (queue-54)")
     elif again: log(f"supply-low: {again}; SUPPLY-LOW still lists {', '.join(alerted)}")
+    refill_tick(new["claude"], now)   # queue-61 (owner 17 Dec Q2 A): rows from T3-approved plan files while the Claude pool is alerted
     return line
 
 def requeue_interrupted(items):

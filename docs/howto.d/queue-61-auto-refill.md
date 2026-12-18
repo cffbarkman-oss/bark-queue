@@ -1,0 +1,138 @@
+# Auto-refill from T3-approved plan files (queue-61)
+
+Source: owner decision Q2 A, 17 Dec 2026.
+Code: `bqlib/refill.py`, run at the end of `supply_low_tick`.
+`bqueue add` and the refill share `add_check` and `append_rows`.
+Probes: `tests/test_auto_refill.py`.
+
+## Why
+
+On 17 Dec the lanes ran dry from 21:09 to 22:37.
+Nobody added rows in that time (SUPPLY-LOW, queue-54).
+The queue still never invents work (owner 7 Dec 20:18).
+It adds only rows that T3 drafted and approved in a plan file.
+
+## How T3 approves a plan file
+
+A plan is `reports/<date>/plan-NN-rows.tsv`.
+Its prompts are in `plan-NN-prompts/<id>.md`.
+Read the rows and the prompts first.
+Then approve, as the last step:
+
+    cd /home/bark/code/bark-queue/reports/<date>
+    sha256sum plan-NN-rows.tsv | cut -d' ' -f1 > plan-NN-rows.tsv.approved
+    chmod 644 plan-NN-rows.tsv.approved
+
+The `chmod` is needed.
+`reports/` gives `bark-agent` write access to every new file (ACL).
+The runner reads only approval files that its own user owns.
+Nobody else may be able to write them.
+Otherwise a sandboxed agent could approve its own plan.
+
+An approval covers the plan as it is at that moment:
+
+- The approval file's first line must be the TSV's sha256.
+- A TSV changed after the approval is ignored.
+- The runner then logs both hashes.
+- A prompt changed after the approval voids the whole plan.
+- The same goes for a change to the prompt folder.
+- To approve again after an edit, rerun the three commands.
+- To withdraw an approval, delete the `.approved` file.
+
+## Switch it on and off
+
+The code default is off.
+T3 switches it on in the live `settings.json` after the deploy:
+
+    "auto_refill": {"enabled": true, "max_per_day": 20, "plan_glob": "reports/*/plan-*-rows.tsv"}
+
+- Off: set `"enabled": false`, or delete the key.
+- The runner reads settings every pass; no restart is needed.
+- A malformed value means off; the runner logs why once.
+- `max_per_day` is a whole number from 0 to 20.
+- `plan_glob` is a relative pattern ending in `-rows.tsv`.
+- Unknown keys are malformed; keys starting with `_` are notes.
+
+Check the plans before SUPPLY-LOW fires: `bqueue auto-refill`.
+It only reads; it lists what would happen to each row.
+
+## What the runner does
+
+The refill runs at the end of each pass, after the supply check.
+It adds rows only while the Claude pool shows SUPPLY-LOW.
+That pass must also have counted the pool.
+A held pass adds nothing: STOP, a usage-limit pause, the legacy load guard.
+
+Plans are read in path order, and rows in file order.
+For each row:
+
+1. An id known to the runner is skipped for good.
+   That means `queue.tsv`, `queue-held.tsv` or a `state/<id>/` folder.
+2. Hard refusals come first; T3 adds those rows by hand.
+3. Then the checks of `bqueue add` run (`add_check`).
+4. Then the planning gate runs as for `bqueue add`.
+   It never runs with `--plan-override`.
+5. A passing row is appended as `bqueue add` appends it.
+
+Hard refusals:
+
+- Areas that `MONEY_RE` matches.
+- Money areas by the owner's P4 list (`p4_money_areas`).
+- A row line naming fees, custody, mainnet or legal.
+- A row line naming `.github/` or `ci.yml`.
+- A kind other than `code` or `research`.
+- A Fable or hard-tier model, as model or review_model.
+- A row for another pool than Claude.
+- A `prompt_file` other than `<id>.md`, or a missing prompt.
+- A `prompts/<id>.md` that already holds other text.
+
+The P4 refusal goes past the item prompt on purpose.
+Q2 A says never money rows and never Fable rows.
+P4 is the owner's own list of money code (9 Dec).
+M10 gives such a PR a Fable review seat.
+That holds whenever review_same_model is off.
+
+A refused row is logged with its reason.
+`state/auto-refill.json` keeps it, and it waits until the next day.
+When the planning gate cannot finish, nothing is refused.
+That happens on an unknown PR list.
+The pass stops, and the row is tried again at the next pass.
+
+Caps: at most 5 rows a pass, and `max_per_day` a day.
+The day is the local day in Europe/Stockholm.
+`state/auto-refill.json` counts each added row with its plan and sha256.
+
+Each added row gets two runner log lines:
+
+    <id>: queued by bqueue auto-refill
+    auto-refill: <id> added from <plan> as row <n> of max_per_day <max> on <day> with sha256 <hash> (queue-61)
+
+`bqueue stages` starts the row's lane wait at the first line.
+
+## Strictness
+
+- The refill parses and appends the very bytes it hashed.
+- Prompts are read once, then checked unchanged since the approval.
+- No file is read through a symlink.
+- A FIFO never blocks the runner.
+- A broken `state/auto-refill.json` stops the refill.
+- The day's count is unknown then.
+- An error in a pass is logged once.
+- It never stops the runner loop.
+
+## Limits
+
+- A drained queue stops the runner before the supply check.
+- So the refill cannot fire then.
+- `bqueue add` and `bqueue start` still work.
+- The fan-in admission warnings of `bqueue add` are not run.
+- They refuse nothing, and they read PR files through gh.
+- That gh call would fall outside the loop's budget.
+- Rows of one plan are checked one at a time.
+- So a row may depend only on rows before it.
+
+## Rollback
+
+Set `auto_refill.enabled` to false.
+Rows already added stay in `queue.tsv`.
+Remove them by hand if needed.
