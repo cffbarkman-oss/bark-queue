@@ -62,9 +62,18 @@ SELFTEST_OK_RE = re.compile(r"^  ok   \S")
 PERF_RE = re.compile(r"^perf-budgets: ")   # check-all prints perf-budgets' report after its ok line
 CHECK_STEP = "Run npm run check"           # the gates job step that runs check-all (run 49713948386: step 9)
 NPM_PREAMBLE_RE = re.compile(r"^> (?:[\w@./-]+@[\w.+-]+ check|node scripts/check-all\.mjs)$")
-# queue-63 (T3 18 Dec): BLOOM ci-21 (scripts/check-all.mjs planStarts) writes exactly one stderr line naming the gate start order
-# before the first gate. Only its two exact forms are accepted, and only before the first gate; anything else stays "not".
-START_ORDER_RE = re.compile(r"^start order: (?:manifest order \([^()]*\)|pool-safe longest first by \S+ \(\d+ of \d+ timed\), exclusive last)$")
+# queue-63 (T3 18 Dec 2026, run 50278360075): a pooled check-all run (BLOOM ci-21) writes one stderr note naming the gate start
+# order before the first gate. BLOOM scripts/check-all.mjs builds it in startOrder, previousSummary and recordedGateTimes
+# (lines 338-407 on main 24f66d1b) and writes it at line 518. START_ORDER_RE is exactly the set of notes its command line
+# prints: it reads only dist/gate-summary.json (never the synthetic summary), an unreadable file names its Node error code (or
+# "error"), and the longest-first form has at least one timed gate. gate_blocks accepts at most one such note, and only before
+# the first gate.
+_SUMMARY = r"dist/gate-summary\.json"
+_NO_TIMES = (r"no previous " + _SUMMARY + r"|no selected pool-safe gate has a time in " + _SUMMARY +
+             r"|previous " + _SUMMARY + r" (?:is oversized or not a regular file|is unreadable \((?:[A-Z][A-Z0-9_]*|error)\)"
+             r"|is not JSON|does not match the gate summary schema)")
+START_ORDER_RE = re.compile(r"^start order: (?:manifest order \((?:" + _NO_TIMES + r")\)|pool-safe longest first by "
+                            + _SUMMARY + r" \([1-9][0-9]* of [1-9][0-9]* timed\), exclusive last)$")
 PROCESS_DONE_RE = re.compile(r"^##\[error\]Process completed with exit code \d+\.$")
 
 # queue-56b: BLOOM's PR-mode forms. Each aggregate has the labels BLOOM gives it: scripts/index.mjs pullRequestIndexProblems
@@ -141,10 +150,11 @@ def failed_gates(log_text, job=None):
 def gate_blocks(lines):
     """(blocks, why): the detail lines check-all printed under each 'FAIL <gate> (Nms)' line, up to the next status line or the
     final 'failed:' line. why is non-empty when a line outside a FAIL block is not check-all's own (an 'ok' line, perf-budgets'
-    report), the runner's (its '##[group]' echo of the step as the first lines, its '##[error]Process completed with exit code
-    N.' after the final line) or npm's ('> <pkg> check', '> node scripts/check-all.mjs' before the first gate), or a gate fails
-    twice. Blank lines are ignored."""
-    blocks, cur, started, done, group = {}, None, False, False, bool(lines) and lines[0].startswith("##[group]")
+    report, one START_ORDER_RE note before the first gate), the runner's (its '##[group]' echo of the step as the first lines,
+    its '##[error]Process completed with exit code N.' after the final line) or npm's ('> <pkg> check', '> node
+    scripts/check-all.mjs' before the first gate), or a gate fails twice. Blank lines are ignored."""
+    blocks, cur, started, done, ordered = {}, None, False, False, False
+    group = bool(lines) and lines[0].startswith("##[group]")
     for i, line in enumerate(lines):
         if group:                               # the runner's echo of the step's script, shell and env: not BLOOM output
             if i and line == "##[endgroup]": group = False
@@ -163,7 +173,8 @@ def gate_blocks(lines):
         if cur is not None: blocks[cur].append(line); continue
         if not line: continue
         if started and not PERF_RE.match(line): return {}, "unexpected line between passing gates: " + line[:80]
-        if not started and not (NPM_PREAMBLE_RE.match(line) or START_ORDER_RE.match(line)): return {}, "unexpected line before the first gate: " + line[:80]
+        if not started and not ordered and START_ORDER_RE.match(line): ordered = True; continue   # check-all prints one per run
+        if not started and not NPM_PREAMBLE_RE.match(line): return {}, "unexpected line before the first gate: " + line[:80]
     if group: return {}, "the runner's ##[group] never ends"
     return blocks, ""
 
