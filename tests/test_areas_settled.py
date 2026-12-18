@@ -8,7 +8,8 @@ older than the pr file, an unparseable one). (2) A missing, old or unreadable sa
 whose PR closed long ago still drop them, so the file never grows back over the limit. (3) The setting (0 = off, wider
 window). (4) Declared areas never change. (5) bqlib.github.open_prs saves each full read and its seen times through a temp
 name of the process; a failed read saves nothing. (6) A live row that can carry a row's commits keeps that row's
-registers: the same PR, a superseded-PR marker in its title, its queue branch; along a chain of continuations too."""
+registers: the same PR, a superseded-PR marker in its title, its queue branch; along a chain of continuations too. And the
+other way: a row that worked on a live row's branch (or the branch of an id with no row) keeps them, PR or not."""
 import os, sys, tempfile, importlib.util, json, shutil, atexit, subprocess, time, datetime
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BQ_PY = os.path.join(ROOT, "bqueue.py")
@@ -86,7 +87,8 @@ reset()
 cases = {"live": None, "new-done": ("done", 1, U + "1", 1), "old-merged": ("done", 5, U + "2", 5),
          "old-open": ("done-blocked", 5, U + "3"), "old-nopr": ("no-changes", 5), "old-failed": ("failed", 9, U + "4", 9),
          "old-nostatus-end": (None, 9), "late-merge": ("done", 5, U + "5"), "late-closed": ("done", 5, U + "6", 1),
-         "reopened": ("done", 5, U + "7", 4), "reclosed": ("done", 5, U + "8", 4), "repointed": ("done", 5, U + "9", 4)}
+         "reopened": ("done", 5, U + "7", 4), "reclosed": ("done", 5, U + "8", 4), "repointed": ("done", 5, U + "9", 4),
+         "new-nopr": ("failed", 1), "noend": ("done", None, U + "11", 9)}
 for k, v in cases.items():
     if v: state(k, *v)
 state("bad-closed", "done", 5, U + "10", closed_raw="soon")
@@ -109,6 +111,8 @@ check("1 closed 4 days ago, listed again (reopened): keeps them", r["reopened"] 
 check("1 seen open yesterday, after its recorded close: keeps them", r["reclosed"] == FULL)
 check("1 pr-closed-at older than the pr file: keeps them", r["repointed"] == FULL)
 check("1 an unparseable pr-closed-at keeps them", r["bad-closed"] == FULL)
+check("1 a failed row with no PR that ended 1 day ago keeps them (end-age guard)", r["new-nopr"] == FULL)
+check("1 a done row with no end file keeps them, though its PR closed 9 days ago", r["noend"] == FULL)
 saved([U + "3", U + "7"], seen={U + "8": time.time() - 4 * DAY})
 check("1 last seen open 4 days ago: reclosed row drops them", areas_rows()["reclosed"] == BARE)
 # a repo whose list is never read (bark-recon after t226) changes nothing for BLOOM
@@ -204,6 +208,19 @@ os.makedirs(os.path.join(STATE, "fix4"), exist_ok=True); open(os.path.join(STATE
 check("6 a live row whose state branch is its queue branch keeps them", areas_rows([row("orig4"), row("fix4")])["orig4"] == FULL)
 state("fix4", "done", 9, U + "502", 9)
 check("6 once that row is settled too, the original drops them", areas_rows([row("orig4"), row("fix4")])["orig4"] == BARE)
+# the other way (review round 1): a row with no PR of its own whose commits sit on a live row's branch, as gates-04e's on #234
+state("orig-r", "done-blocked", 9, U + "234"); saved([U + "234"])
+state("cont-c", "failed", 5); open(os.path.join(STATE, "cont-c", "branch"), "w").write("queue/orig-r-2026-12-14\n")
+state("cont-d", "failed", 5)
+B2 = [row("orig-r"), row("cont-c"), row("cont-d", adopt="/srv/wt/bq-orig-r|queue/orig-r-2026-12-14")]
+r = areas_rows(B2)
+check("6 a no-PR row whose state branch is a live row's branch keeps them", r["cont-c"] == FULL and r["orig-r"] == FULL)
+check("6 a no-PR row that adopts a live row's branch keeps them", r["cont-d"] == FULL)
+state("cont-g", "failed", 5); open(os.path.join(STATE, "cont-g", "branch"), "w").write("queue/gone-2026-12-01\n")
+check("6 a no-PR row on the branch of an id with no row keeps them", areas_rows(B2 + [row("cont-g")])["cont-g"] == FULL)
+state("orig-r", "done", 9, U + "234", 9); saved([])
+r = areas_rows(B2)
+check("6 both no-PR rows drop them once the live row is settled", r["cont-c"] == r["cont-d"] == r["orig-r"] == BARE)
 if fails:
     print("FAIL:\n  " + "\n  ".join(fails)); sys.exit(1)
 print("ok: settled rows drop implicit areas (queue-62)")

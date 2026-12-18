@@ -196,6 +196,8 @@ def item_implicit_areas(it):
 #    was reopened and closed again). A PR in the last saved list of any repo, at any age, keeps the row.
 #  - and no row that is not settled can carry its commits into a run: none has the same PR, names its PR as superseded in its
 #    title (supersedes_of, as in "Continuation on BLOOM #190"), or works on its queue/<id>-<date> branch (adopt or state branch).
+#    The branch link runs both ways: a row that worked on the queue branch of a row that is not settled (or of an id with no
+#    row) keeps them too, PR or not. Example: gates-04e failed its push with no PR, and its commit reached #234 by hand.
 # Every unknown keeps the registers: no pr-closed-at, one older than the pr file (it may be an earlier PR's), an unparseable
 # time. A missing, old or unreadable saved list only loses the open evidence: a row whose PR closed long ago settles anyway
 # (review round 0: an hour-old list used to bring back every BLOOM row's registers, 1,057,935 bytes). Setting 0 turns it off.
@@ -271,7 +273,7 @@ def settled_alone(it, open_urls, seen, now=None):
     if closed is None: return False
     return now - max(closed, seen.get(pr, closed)) > win
 PR_KEY_RE = re.compile(r"^https://github\.com/[A-Za-z0-9._-]+/([A-Za-z0-9._-]+)/pull/(\d+)/?$")
-def _pr_key(url):
+def _settled_pr_key(url):
     """(repo name, PR number) of a github.com pull request URL, the name case-folded; None for anything else."""
     m = PR_KEY_RE.match((url or "").strip())
     return (m.group(1).casefold(), int(m.group(2))) if m else None
@@ -290,13 +292,14 @@ def _carried_ids(it):
     return out
 def settled_rows(rows, now=None):
     """The ids of the rows whose implicit areas write_areas_file leaves out (see the queue-62 note above). Each one is settled
-    alone, and no row outside the set has its PR, names its PR as superseded, or works on its queue branch. Repeated until
-    nothing changes, so every row of a chain of continuations keeps its registers while one is live."""
+    alone, and no row outside the set has its PR, names its PR as superseded, or works on its queue branch. Nor does it work
+    on the queue branch of a row outside the set, or of an id with no row. Repeated until nothing changes, so every row of a
+    chain of continuations keeps its registers while one is live."""
     now = time.time() if now is None else now
     open_urls, seen = open_pr_lists({it.get("repo") for it in rows})
     cand = {it["id"] for it in rows if settled_alone(it, open_urls, seen, now)}
     if not cand: return cand
-    prk = {it["id"]: _pr_key(sget(it["id"], "pr")) for it in rows}
+    prk = {it["id"]: _settled_pr_key(sget(it["id"], "pr")) for it in rows}
     carries = {}
     for it in rows:
         keys = {(_repo_name(r if r is not None else it.get("repo")), n) for r, n in supersedes_of(it)}
@@ -306,7 +309,8 @@ def settled_rows(rows, now=None):
         live_prs, live_ids = set(), set()
         for i, (keys, ids) in carries.items():
             if i not in cand: live_prs |= keys; live_ids |= ids
-        drop = {i for i in cand if i in live_ids or (prk.get(i) is not None and prk[i] in live_prs)}
+        # kept: a live row works on its branch, it works on the branch of a live row (or of an id with no row), or its PR is live
+        drop = {i for i in cand if i in live_ids or carries[i][1] - cand or (prk.get(i) is not None and prk[i] in live_prs)}
         if not drop: return cand
         cand -= drop
 def deps_of(it): return [a.strip() for a in it["depends"].split(",") if a.strip() and a.strip() != "-"]

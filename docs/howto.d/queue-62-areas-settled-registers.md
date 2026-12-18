@@ -14,7 +14,10 @@ while the row is settled (`settled_rows` in `bqlib/tsv.py`):
   was reopened and closed again). A PR in the last saved list of any repo keeps the row, at any age of that list;
 - no row that is not settled can carry its commits: none has the same PR, names its PR as superseded in its title
   (`Continuation on BLOOM #190`, `Recreate #190`), or works on its `queue/<id>-<date>` branch (the adopt column or
-  `state/<id>/branch`). This is repeated until nothing changes, so a chain of continuations keeps every row on it.
+  `state/<id>/branch`);
+- and it works on the `queue/<id>-<date>` branch of no row that is not settled, nor of an id that is no longer a row. A row
+  with no PR of its own still counts: `gates-04e-ci-optional-file` failed its push, and its commit reached #234 by a push
+  made by hand. This is repeated until nothing changes, so a chain of continuations keeps every row on it.
 
 Every unknown keeps the registers: a close that `prune_worktrees` has not recorded yet (it runs hourly, and only for queue.tsv rows
 whose worktree still exists), a `pr-closed-at` older than the `pr` file (it may belong to an earlier PR of the row), an
