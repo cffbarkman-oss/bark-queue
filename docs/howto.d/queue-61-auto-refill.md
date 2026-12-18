@@ -17,10 +17,10 @@ It adds only rows that T3 drafted and approved in a plan file.
 A plan is `reports/<date>/plan-NN-rows.tsv`.
 Its prompts are in `plan-NN-prompts/<id>.md`.
 Read the rows and the prompts first.
-Then approve, as the last step:
+As the last step, approve in `/home/bark/code/bark-queue/reports/<date>`:
 
-    cd /home/bark/code/bark-queue/reports/<date>
     sha256sum plan-NN-rows.tsv | cut -d' ' -f1 > plan-NN-rows.tsv.approved
+    (cd plan-NN-prompts && sha256sum -- *.md) >> plan-NN-rows.tsv.approved
     chmod 644 plan-NN-rows.tsv.approved
 
 The `chmod` is needed.
@@ -29,9 +29,18 @@ The runner reads only approval files that its own user owns.
 Nobody else may be able to write them.
 Otherwise a sandboxed agent could approve its own plan.
 
+The second `sha256sum` adds one line per prompt.
+An agent can rename an approval file, as `reports/` has no sticky bit.
+It could then move next to a copy of the plan.
+That copy could sit beside other prompts.
+The prompt lines stop this.
+A row runs only the prompt bytes that T3 approved.
+
 An approval covers the plan as it is at that moment:
 
 - The approval file's first line must be the TSV's sha256.
+- Later lines are `sha256sum` lines, one per prompt.
+- An approval with no prompt lines is not read.
 - A TSV changed after the approval is ignored.
 - The runner then logs both hashes.
 - A prompt changed after the approval voids the whole plan.
@@ -80,10 +89,17 @@ Hard refusals:
 - Money areas by the owner's P4 list (`p4_money_areas`).
 - A row line naming fees, custody, mainnet or legal.
 - A row line naming `.github/` or `ci.yml`.
+- An area that covers a workflow or legal file.
+  These are `.github/workflows/`, `docs/bark/legal/` and `LICENSE`.
+  The legal brief in `docs/bark/recon-import/` counts too.
+  A parent or glob area covers them: `.github`, `docs`, `.github*`.
+  So does `.`, the whole repo.
 - A kind other than `code` or `research`.
 - A Fable or hard-tier model, as model or review_model.
 - A row for another pool than Claude.
 - A `prompt_file` other than `<id>.md`, or a missing prompt.
+- A prompt with no line in the approval file.
+- A prompt whose bytes differ from that line.
 - A `prompts/<id>.md` that already holds other text.
 
 The P4 refusal goes past the item prompt on purpose.
@@ -113,6 +129,7 @@ Each added row gets two runner log lines:
 
 - The refill parses and appends the very bytes it hashed.
 - Prompts are read once, then checked unchanged since the approval.
+- Their bytes must match their sha256 in the approval file.
 - No file is read through a symlink.
 - A FIFO never blocks the runner.
 - A broken `state/auto-refill.json` stops the refill.

@@ -9,8 +9,8 @@ from zoneinfo import ZoneInfo
 from bqlib.common import HELD_TSV, HOME, P, PROMPTS, QUEUE_TSV, STATE
 from bqlib.settings import SETTINGS, log, plain_under_home, relhome
 from bqlib.state import LOCK, path_inside
-from bqlib.tsv import HEADER, find_prompt, parse_tsv, sync_md, write_rows
-from bqlib.overlap import plan_gate
+from bqlib.tsv import HEADER, declared_areas, find_prompt, parse_tsv, sync_md, write_rows
+from bqlib.overlap import area_overlap, plan_gate
 from bqlib.models import MONEY_RE, item_provider, p4_money_areas, resolve_model, validate_rows
 
 # ---------- `bqueue add` checks and append, shared with the refill ----------
@@ -63,6 +63,9 @@ def append_rows(rows, lines, src_dir, dest, via="add"):
 # The refill parses and appends the very bytes it hashed.
 # A prompt changed after the approval voids the plan.
 # T3 then approves it again.
+# An agent can also rename an approval file: reports/ has no sticky bit.
+# So the approval lists the sha256 of each prompt too.
+# A row runs only the prompt bytes that T3 approved.
 # Plans are read in path order, and rows in file order.
 REFILL_DEFAULTS = {"enabled": False, "max_per_day": 20, "plan_glob": "reports/*/plan-*-rows.tsv"}   # off until T3 turns it on
 REFILL_MAX_DAY = 20        # owner Q2 A: at most 20 rows a local day,
@@ -71,10 +74,16 @@ REFILL_TZ = "Europe/Stockholm"   # the day the cap counts in
 REFILL_STATE = "auto-refill.json"   # under state/: rows added (plan file, sha256) and refused, per day
 REFILL_KEEP_DAYS = 14
 REFILL_MAX_BYTES = 4 * 1024 * 1024   # a plan file or prompt larger than this is not read
+REFILL_APPROVAL_MAX = 1024 * 1024    # an approval file: the plan's sha256, then one line per prompt
 # Hard refusals (Q2 A: never rows touching money, fees, custody, mainnet, legal or workflows): text the row's own line names
 REFILL_NAMES_RE = re.compile(r"\bfees?\b|custod|mainnet|\blegal|docs/bark/legal|\.github/|\bci\.ya?ml\b", re.I)
+# Q2 A: workflow and legal files, which no added row's area may cover.
+# An area covers files by prefix or glob (bqlib/overlap.py file_in_area).
+# So parent and glob areas cover them too (.github, docs/bark, .github*).
+REFILL_NEVER_AREAS = (".github/workflows/", "docs/bark/legal/", "docs/bark/recon-import/LEGAL-BRIEF.md", "LICENSE")
 REFILL_LINE_BAD = re.compile(r"[\x00-\x08\x0a-\x1f\x7f\x85\u2028\u2029]")   # one row, one line: tabs only
 REFILL_HASH_RE = re.compile(r"[0-9a-f]{64}")
+REFILL_SUM_RE = re.compile(r"([0-9a-fA-F]{64}) [ *]([^/\\]+)")   # a sha256sum line of one prompt: <sha256>  <id>.md
 _REFILL_SAID = {}
 def _refill_note(key, msg):
     """Log msg once while it stays the same for key.
@@ -157,21 +166,32 @@ def refill_plan(path):
 
     (None, why) when it is not read; why is None for a draft.
     A draft is a plan with no approval file.
-    plan = {path, sha256, data, approved_ns, approved, prompts, files}.
+    plan = {path, sha256, data, approved_ns, approved, prompts, files, sums}.
     data holds the exact bytes that were hashed.
-    files maps each name in the prompt folder to its lstat."""
+    files maps each name in the prompt folder to its lstat.
+    sums maps each prompt name in the approval to its sha256.
+    Line 1 of the approval file is the plan's bare sha256.
+    Every other line is a sha256sum line of one prompt."""
     if not path.endswith("-rows.tsv"): return None, "its name does not end in -rows.tsv"
     if not path_inside(path, HOME) or not plain_under_home(path): return None, "a folder on its path is a symlink or leaves the queue home"
     ap = path + ".approved"
     if not os.path.lexists(ap): return None, None
-    try: araw, ast, _a2 = _refill_read(ap, 4096)
+    try: araw, ast, _a2 = _refill_read(ap, REFILL_APPROVAL_MAX)
     except OSError as e: return None, f"approval file not readable ({_oserr(e)})"
     if ast.st_uid != os.geteuid(): return None, f"approval file owner uid {ast.st_uid} is not runner uid {os.geteuid()}"
     if ast.st_mode & 0o022:   # with an ACL these bits are its mask, so a named write entry (bark-agent's) shows here too
         return None, "approval file is writable by others (group, other or an ACL): chmod 644 it"
     if ast.st_mtime_ns > (time.time() + 60) * 1e9: return None, "approval file is dated in the future"   # file times: the real clock
-    want = araw.decode("utf-8", "replace").split("\n", 1)[0].strip().lower()
+    alines = araw.decode("utf-8", "replace").split("\n")
+    want = alines[0].strip().lower()
     if not REFILL_HASH_RE.fullmatch(want): return None, "the approval file does not start with a sha256 line"
+    sums = {}
+    for n, ln in enumerate(alines[1:], 2):
+        if not ln.strip(): continue
+        m = REFILL_SUM_RE.fullmatch(ln.rstrip("\r"))
+        if not m: return None, f"approval line {n} is no prompt sha256sum line"
+        sums[m.group(2)] = m.group(1).lower()
+    if not sums: return None, "the approval file lists no prompt sha256 lines"
     try: data, _st, _s2 = _refill_read(path)
     except OSError as e: return None, f"plan file not readable ({_oserr(e)})"
     sha = hashlib.sha256(data).hexdigest()
@@ -192,7 +212,19 @@ def refill_plan(path):
         if fst.st_ctime_ns > ast.st_mtime_ns: return None, f"{rel} changed after the approval: T3 approves the plan again"
         files[name] = fst
     approved = datetime.datetime.fromtimestamp(ast.st_mtime_ns / 1e9).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-    return {"path": path, "sha256": sha, "data": data, "approved_ns": ast.st_mtime_ns, "approved": approved, "prompts": pdir, "files": files}, None
+    return {"path": path, "sha256": sha, "data": data, "approved_ns": ast.st_mtime_ns, "approved": approved, "prompts": pdir, "files": files,
+            "sums": sums}, None
+def refill_covers(it):
+    """(area, path) for a declared area that covers a REFILL_NEVER_AREAS path, else None.
+
+    Each area is read as written and also loosely.
+    Loosely means ./, .., // and backslashes folded, in any case.
+    An area that folds to the repo root (., /) covers every path."""
+    for a in declared_areas(it):
+        n = os.path.normpath("/" + a.replace("\\", "/")).lstrip("/").lower()
+        for w in REFILL_NEVER_AREAS:
+            if not n or area_overlap(a, w) or area_overlap(n, w.lower()): return a, w
+    return None
 def refill_refusal(it, line):
     """Why the refill never adds this row, or None.
 
@@ -203,6 +235,7 @@ def refill_refusal(it, line):
     - areas that MONEY_RE matches;
     - money areas by the owner's P4 list (M10 gives those a Fable seat);
     - a line naming fees, custody, mainnet, legal or workflows;
+    - an area that covers a workflow or legal file (refill_covers);
     - another pool than Claude, whose low supply set this off;
     - a line with a control character;
     - a prompt_file other than <id>.md."""
@@ -219,6 +252,8 @@ def refill_refusal(it, line):
     if p4_money_areas(areas): return "its areas are money code by the owner's P4 list"
     m = REFILL_NAMES_RE.search(line)
     if m: return f"it names {m.group(0)} (fees, custody, mainnet, legal, workflows)"
+    hit = refill_covers(it)
+    if hit: return f"its area {hit[0]} covers {hit[1]}"
     pool = item_provider(it)
     if pool != "claude": return f"it runs in the {pool} pool, and only the Claude pool is low now"
     if REFILL_LINE_BAD.search(line): return "the row's line holds a control character"
@@ -229,6 +264,7 @@ def refill_prompt(plan, it):
 
     It is read once and checked unchanged since the approval.
     (None, why) when there is no such prompt (a refused row).
+    Also when the approval file lists no sha256 for it, or another one.
     Also when prompts/ already holds other text under its name.
     Raises OSError when the file changed while it was read.
     The plan is then left for this pass."""
@@ -238,6 +274,9 @@ def refill_prompt(plan, it):
     data, st, st2 = _refill_read(src)
     if (st.st_dev, st.st_ino) != (known.st_dev, known.st_ino) or max(st.st_ctime_ns, st2.st_ctime_ns) > plan["approved_ns"]:
         raise OSError(f"{rel} changed after the approval")
+    want = plan["sums"].get(name)
+    if want is None: return None, f"the approval lists no sha256 for {name}"
+    if hashlib.sha256(data).hexdigest() != want: return None, f"{rel} does not match its approved sha256"
     try:
         with open(os.path.join(PROMPTS, name), "rb") as f: cur = f.read()
     except FileNotFoundError: cur = None
@@ -395,7 +434,9 @@ def refill_report(now=None):
                 elif id in today["refused"]: s = f"refused today: {today['refused'][id]}"
                 else:
                     why = refill_refusal(it, raw[it["_line"]])
-                    if not why and f"{id}.md" not in plan["files"]: why = f"no prompt file {os.path.join(os.path.basename(plan['prompts']), id + '.md')}"
+                    if not why:   # the prompt checks of the tick; they only read files
+                        try: why = refill_prompt(plan, it)[1]
+                        except OSError as e: why = _oserr(e)
                     if not why: why = "; ".join(add_check([it], plan["prompts"])[0])
                     s = f"left for T3 by hand: {why}" if why else "candidate: the planning gate decides at add time"
                 out.append(f"  {id}\t{s}")

@@ -9,7 +9,7 @@ No gh, no network, no sleep: the tick takes its clock.
 Probes:
  (1) settings: off by default; a malformed value means off.
  (2) on: rows are added as `bqueue add` adds them.
- (3) approval: drafts, changed plans and bad approval files add nothing.
+ (3) approval: drafts, changed plans, bad or moved approvals add nothing.
  (4) hard refusals: money, fees, custody, mainnet, legal, workflows, Fable, hard-tier.
  (5) the checks and planning gate of `bqueue add` decide.
  (6) caps: 5 a pass, 20 a local day; no duplicates.
@@ -54,10 +54,13 @@ def row(id, areas=None, model="opus", kind="code", title="t", repo="r", depends=
     if review: r["review_model"] = review
     return r
 def line(r): return "\t".join(r[c] for c in COLS) + (("\t" + r["review_model"]) if "review_model" in r else "")
+def sums(pdir, skip=()):
+    """The lines that (cd plan-NN-prompts && sha256sum -- *.md) writes."""
+    return "".join(f"{sha_of(os.path.join(pdir, f))}  {f}\n" for f in sorted(os.listdir(pdir)) if f.endswith(".md") and f not in skip)
 def approve(tsv, mtime_ns=None, mode=0o644, text=None):
     ap = tsv + ".approved"
     if os.path.lexists(ap): os.remove(ap)
-    open(ap, "w").write(text if text is not None else hashlib.sha256(open(tsv, "rb").read()).hexdigest() + "\n")
+    open(ap, "w").write(text if text is not None else sha_of(tsv) + "\n" + sums(tsv[:-len("-rows.tsv")] + "-prompts"))
     os.chmod(ap, mode)
     t = time.time_ns() + 1_000_000_000 if mtime_ns is None else mtime_ns   # one second ahead: never older than its prompts
     os.utime(ap, ns=(t, t))
@@ -191,6 +194,33 @@ check("a plan reached through a symlinked folder adds nothing", tick() == [] and
 shutil.rmtree(elsewhere)
 reset(); p = plan("a", [row("pf-1")]); approve(p, mtime_ns=time.time_ns() - 600 * 10**9)
 check("a prompt folder changed after the approval voids the plan", tick() == [] and said("plan-a-prompts changed after the approval") == 1)
+# Later approval lines: one sha256sum line per prompt (r0 review).
+reset(); p = plan("a", [row("ps-1")])
+approve(p, text=sha_of(p) + "\n")
+check("an approval with no prompt sha256 lines adds nothing", tick() == [] and ids() == [] and said("lists no prompt sha256 lines") == 1)
+approve(p, text=sha_of(p) + "\n" + "0" * 64 + "  sub/ps-1.md\n")
+check("a malformed prompt line in the approval adds nothing", tick() == [] and said("approval line 2 is no prompt sha256sum line") == 1)
+reset(); p = plan("a", [row("ps-1"), row("ps-2")])
+approve(p, text=sha_of(p) + "\n" + sums(p[:-len("-rows.tsv")] + "-prompts", skip=("ps-2.md",)))
+check("a prompt the approval does not list is refused", tick() == ["ps-1"] and "the approval lists no sha256 for ps-2.md" in today()["refused"].get("ps-2", ""))
+reset(); p = plan("a", [row("big-1")], approved=False)
+for i in range(60): open(os.path.join(p[:-len("-rows.tsv")] + "-prompts", f"spare-{i:02d}-{'x' * 40}.md"), "w").write("spare\n")
+approve(p)
+check("an approval file over 4 KiB is read", os.path.getsize(p + ".approved") > 4096 and tick() == ["big-1"])
+reset(); p = plan("a", [row("cmd-1")], approved=False)
+HOWTO = ["sha256sum plan-a-rows.tsv | cut -d' ' -f1 > plan-a-rows.tsv.approved",
+         "(cd plan-a-prompts && sha256sum -- *.md) >> plan-a-rows.tsv.approved", "chmod 644 plan-a-rows.tsv.approved"]
+r = subprocess.run(["sh", "-c", " && ".join(HOWTO)], cwd=DAY, capture_output=True, text=True, timeout=60)
+check("the howto approval commands give an approval the refill reads", r.returncode == 0 and tick() == ["cmd-1"])
+# The transplant: a decoy folder made before the approval, then a byte copy of the plan and the approval renamed onto it.
+reset(); p = plan("a", [row("tp-1")], approved=False)
+os.makedirs(os.path.join(DAY, "plan-b-prompts")); open(os.path.join(DAY, "plan-b-prompts", "tp-1.md"), "w").write("a prompt T3 never read\n")
+approve(p)
+pb = os.path.join(DAY, "plan-b-rows.tsv"); shutil.copyfile(p, pb); os.rename(p + ".approved", pb + ".approved")
+DECOY = "plan-b-prompts/tp-1.md does not match its approved sha256"
+check("the report flags the decoy prompt", "tp-1\tleft for T3 by hand: " + DECOY in "\n".join(bq.refill_report(NOW)))
+check("a renamed approval never runs another folder's prompt", tick() == [] and ids() == [] and not os.path.exists(os.path.join(home, "prompts", "tp-1.md")))
+check("the decoy row is refused with its reason", today()["refused"].get("tp-1") == DECOY)
 
 # ---- (4) hard refusals, before the gate ----
 GROUP = "4"
@@ -200,18 +230,25 @@ HARD = [row("money-row", areas="packages/wallet/send.ts"), row("p4-row", areas="
         row("legal-row", areas="docs/bark/legal/terms.md"), row("wf-row", areas=".github/workflows/ci.yml"), row("ci-row", title="touch ci.yml"),
         row("fab-row", model="fable"), row("fab2-row", model="claude:fable"), row("rvf-row", review="fable"), row("hard-row", model="hard"),
         row("vol-row", model="volume"), row("go-row", model="go"), row("aud-row", kind="audit"), row("dash-row", kind="-"),
-        row("pf-row", prompt="other.md"), row("np-row"), row("ctl-row", title="a\x0bb")]
+        row("pf-row", prompt="other.md"), row("np-row"), row("ctl-row", title="a\x0bb"),
+        row("gh-row", areas=".github"), row("bark-row", areas="docs/bark"), row("ghg-row", areas=".github*"), row("dot-row", areas="./.github"),
+        row("root-row", areas="."), row("case-row", areas=".GitHub"), row("lic-row", areas="LICENSE"), row("brief-row", areas="docs/bark/recon-import/"),
+        row("bs-row", areas=".github\\workflows")]
 gate = []; _pg = bq.plan_gate
 bq.plan_gate = lambda rows, sd, override=None, verb="add": (gate.append([r["id"] for r in rows]), _pg(rows, sd, override, verb))[1]
-plan("a", HARD + [row("good-row")], missing=("np-row",))
-check("only the clean row is added", tick() == ["good-row"] and ids() == ["good-row"])
-check("the planning gate never saw a hard-refused row", gate == [["good-row"]])
+plan("a", HARD + [row("good-row"), row("near-row", areas="docs/bark-notes.md,src/github.ts")], missing=("np-row",))
+check("only the clean rows are added", tick() == ["good-row", "near-row"] and ids() == ["good-row", "near-row"])
+check("the planning gate never saw a hard-refused row", gate == [["good-row"], ["near-row"]])
 ref = today()["refused"]
 WHY = {"money-row": "match MONEY_RE", "p4-row": "owner's P4 list", "tbl-row": "names fee", "cust-row": "names custod", "main-row": "names mainnet",
        "legal-row": "names legal", "wf-row": "names .github/", "ci-row": "names ci.yml", "fab-row": "model fable is a Fable",
        "fab2-row": "model claude:fable is a Fable", "rvf-row": "review_model fable is a Fable", "hard-row": "model hard is a Fable or hard-tier",
        "vol-row": "model volume is a Fable or hard-tier", "go-row": "runs in the opencode pool", "aud-row": "kind audit is not", "dash-row": "kind - is not",
-       "pf-row": "prompt_file is not pf-row.md", "np-row": "no prompt file plan-a-prompts/np-row.md", "ctl-row": "control character"}
+       "pf-row": "prompt_file is not pf-row.md", "np-row": "no prompt file plan-a-prompts/np-row.md", "ctl-row": "control character",
+       "gh-row": "area .github covers .github/workflows/", "bark-row": "area docs/bark covers docs/bark/legal/",
+       "ghg-row": "area .github* covers .github/workflows/", "dot-row": "area ./.github covers .github/workflows/",
+       "root-row": "area . covers .github/workflows/", "case-row": "area .GitHub covers .github/workflows/", "lic-row": "area LICENSE covers LICENSE",
+       "brief-row": "area docs/bark/recon-import/ covers docs/bark/recon-import/LEGAL-BRIEF.md", "bs-row": "covers .github/workflows/"}
 for i, w in WHY.items(): check(f"{i} refused: {w}", w in ref.get(i, ""))
 check("each refusal is logged once with its reason", all(said(f"auto-refill: {i} from reports/2026-12-18/plan-a-rows.tsv refused: ") == 1 for i in WHY))
 LOG.clear(); gate.clear()
