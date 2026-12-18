@@ -7,7 +7,7 @@ from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, pac
 from bqlib.state import acquire_runner_lock, pause_until, sget, sset, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
 from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
-    merge_signal_for, open_prs, pr_info)
+    merge_signal_for, open_prs, owner_ok, pr_info)
 from bqlib.overlap import blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first
 from bqlib.models import fable_pace_mode, fable_rank, item_provider, label_owners, opencode_usage_note, resolve_model, setstatus, sync_merge_label
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
@@ -217,15 +217,19 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None)
     except Exception as e:
         L += [f"(merge-now list unavailable: {str(e)[:120]})", ""]
     owner_of = {sget(it["id"], "pr"): it["id"] for it in items if sget(it["id"], "pr")}
-    ask = [(it["id"], sget(it["id"], "pr")) for it in items if sget(it["id"], "pr") and owner_of.get(sget(it["id"], "pr")) == it["id"] and not sget(it["id"], "owner-approved") and not sget(it["id"], "cleared")
+    # queue-17 (rev-bq-05 bq5-010): an approval counts here only when owner_ok() accepts it, as for the label. An undated or
+    # future-dated owner-approved file no longer takes the PR off this list while its label stays needs-owner-decision.
+    ask = [(it["id"], sget(it["id"], "pr")) for it in items if sget(it["id"], "pr") and owner_of.get(sget(it["id"], "pr")) == it["id"] and not owner_ok(it["id"]) and not sget(it["id"], "cleared")
            and merge_signal_for(status(it["id"]) or "queued", sget(it["id"], "note") or "") == "needs-owner-decision"]
     if ask: L += ["## Waiting for Charlie's decision (labeled `needs-owner-decision`; the question is in the PR's review comment)", ""] + [f"- {i}: {u}" for i, u in ask] + [""]
     L += ["| ID | Status | Model | PR | Note |", "|---|---|---|---|---|"]
     for it in items:
         id = it["id"]; st = status(id) or "queued"
         note = status_note(id, st); lim = 120 if st in TERMINAL or st == "queued" else 320
-        if sget(id, "owner-approved"): note = "owner-approved: " + (sget(id, "owner-approved") or "").splitlines()[0][:90]
+        oa = (sget(id, "owner-approved") or "").strip(); oa_ok = bool(oa) and owner_ok(id)
+        if oa_ok: note = "owner-approved: " + oa.splitlines()[0][:90]
         elif sget(id, "cleared") and st == "done-blocked": note = "blocker cleared: " + (sget(id, "cleared") or "").splitlines()[0][:90]
+        if oa and not oa_ok: note = "owner-approved file ignored (undated, or dated after tomorrow). " + (note or "")
         L.append(f"| {id} | {st} | {model_label(it)} | {sget(id,'pr') or '-'} | {(note or '').replace('|', '/')[:lim]} |")
     open(P("STATUS.md.tmp"), "w").write("\n".join(L) + "\n"); os.replace(P("STATUS.md.tmp"), P("STATUS.md"))
 def run_loop():
