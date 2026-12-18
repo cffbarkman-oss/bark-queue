@@ -1,7 +1,7 @@
 """bqlib/tsv.py: queue.tsv and queue-held.tsv parsing, the QUEUE.md and areas mirrors, gate-11 subjects, row writing and retry.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, re, json, time, shutil, datetime, subprocess
+import os, re, json, math, time, shutil, datetime, subprocess, threading
 from bqlib.common import COLS, DRY, HELD_TSV, HOME, MD_BEGIN, MD_END, OPT_COLS, P, PROMPTS, QUEUE_MD, QUEUE_TSV, STATE, TERMINAL, now_s
 from bqlib.settings import REPOS, SETTINGS, log, scrub
 from bqlib.state import LOCK, RETRYABLE, RETRY_ARCHIVE, fix_rounds_used, sdir, sget, sset, status
@@ -184,43 +184,131 @@ def implicit_areas(repo):
 def item_implicit_areas(it):
     """implicit_areas() of the row's repo for a code row; [] for a research row (it commits no registers)."""
     return implicit_areas(it.get("repo")) if kind_of(it) != "research" else []
-# queue-62 (T3 18 Dec 2026 10:50): BLOOM's checker refuses an areas file over 1 MiB (scripts/check-commit-scope.mjs). The implicit
-# registers (queue-49, about 70 docs/registers.d files) on every code row pushed it to 1,052,265 bytes on 17 Dec 23:14, and every
-# CI run failed commit scope. CI checks only a pull request's own commits or one push's commits, so a row needs its implicit
-# registers only while its commits can still be checked: the row keeps them unless it is settled, that is finished (TERMINAL),
-# finished more than settings.implicit_areas_settled_days ago (default 3, so a merge's push run still finds them) and with no
-# PR that is open in the last full open-PR list of its repo. An unknown list keeps them (never a narrower live scope).
-# Declared areas, waivers and fragments never change. settings.implicit_areas_settled_days = 0 turns this off.
-OPEN_URLS_MAX_AGE = 3600
+# ---------- settled rows (queue-62, T3 18 Dec 2026 10:50; rule fixed after review round 0) ----------
+# BLOOM's checker refuses an areas file over 1 MiB (scripts/check-commit-scope.mjs). The implicit registers (queue-49, about 70
+# docs/registers.d files) on every code row pushed it to 1,052,265 bytes on 17 Dec 23:14, and every CI run failed commit scope.
+# CI checks a PR's own commits and a push's commits: the push run of a merge checks every commit of the merged PR (base
+# event.before), it can wait in the main concurrency group, and any run can be re-run later. So write_areas_file leaves a row's
+# implicit registers out (never its declared areas, waivers or fragment) only while the row is settled (settled_rows):
+#  - alone (settled_alone): its status is terminal and it ended more than settings.implicit_areas_settled_days ago (default 3),
+#    and it has no PR, or its PR closed more than that long ago. The close time is the later of GitHub's closedAt, which
+#    prune_worktrees records in state/<id>/pr-closed-at, and the last time a saved open-PR list showed the PR open (a PR that
+#    was reopened and closed again). A PR in the last saved list of any repo, at any age, keeps the row.
+#  - and no row that is not settled can carry its commits into a run: none has the same PR, names its PR as superseded in its
+#    title (supersedes_of, as in "Continuation on BLOOM #190"), or works on its queue/<id>-<date> branch (adopt or state branch).
+# Every unknown keeps the registers: no pr-closed-at, one older than the pr file (it may be an earlier PR's), an unparseable
+# time. A missing, old or unreadable saved list only loses the open evidence: a row whose PR closed long ago settles anyway
+# (review round 0: an hour-old list used to bring back every BLOOM row's registers, 1,057,935 bytes). Setting 0 turns it off.
+SEEN_KEEP_DAYS = 30   # how long a saved list keeps the last-seen-open time of a URL that left it (at least twice the window)
 AREAS_WARN_BYTES = 900_000
-def open_pr_urls(repos, now=None):
-    """{repo: {url} or None} of the open PRs of each repo, from the copy bqlib.github.open_prs saves after each full list read
-    (state/open-prs-<repo>.json, so bqueue add and release see the runner's last list). None for a repo whose copy is missing,
-    unreadable or over an hour old: that repo's rows keep every implicit area."""
+def settled_days():
+    """settings.implicit_areas_settled_days as a float (3 when it is missing or not a number). Zero, a negative value or NaN
+    turns settling off; infinity never settles a row."""
+    try: return float(SETTINGS.get("implicit_areas_settled_days", 3))
+    except (TypeError, ValueError, OverflowError): return 3.0
+def open_list_path(repo): return os.path.join(STATE, f"open-prs-{repo}.json")
+def save_open_pr_list(repo, urls, at=None):
+    """Called by bqlib.github.open_prs after each full read of the open PRs of a repo. Writes state/open-prs-<repo>.json as {"at": the
+    read time, "urls": the open PRs, "seen": {url: the last read time it was open}}; seen keeps the earlier entries of the copy
+    for SEEN_KEEP_DAYS (or twice the settled window, when that is longer). Written under a name of this process and thread,
+    then renamed, so a runner and a bqueue command never mix their writes."""
+    at = time.time() if at is None else at
+    path = open_list_path(repo)
+    try: old = json.load(open(path, encoding="utf-8")).get("seen")
+    except (OSError, ValueError, AttributeError, RecursionError): old = None
+    keep = max(SEEN_KEEP_DAYS, 2 * settled_days()) * 86400
+    if not math.isfinite(keep): keep = SEEN_KEEP_DAYS * 86400
+    seen = {u: t for u, t in (old.items() if isinstance(old, dict) else ())
+            if isinstance(u, str) and isinstance(t, (int, float)) and math.isfinite(t) and at - t < keep}
+    urls = sorted({u for u in urls if isinstance(u, str)})
+    seen.update((u, at) for u in urls)
+    os.makedirs(STATE, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f: json.dump({"at": at, "urls": urls, "seen": seen}, f)
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            try: os.remove(tmp)
+            except OSError: pass
+def open_pr_lists(repos):
+    """The saved open-PR lists of the repos, at any age: ({every URL that was open at its repo's last read}, {url: the last
+    read time it was open}). A missing or unreadable copy adds nothing. These only keep rows, never settle one."""
+    urls, seen = set(), {}
+    for r in sorted({x for x in repos if x}):
+        try: saved = json.load(open(open_list_path(r), encoding="utf-8"))
+        except (OSError, ValueError, RecursionError): continue
+        if not isinstance(saved, dict): continue
+        if isinstance(saved.get("urls"), list): urls |= {u for u in saved["urls"] if isinstance(u, str)}
+        s = saved.get("seen")
+        for u, t in (s.items() if isinstance(s, dict) else ()):
+            if isinstance(u, str) and isinstance(t, (int, float)) and math.isfinite(t): seen[u] = max(t, seen.get(u, t))
+    return urls, seen
+def pr_closed_at(id):
+    """GitHub's closedAt of the row's PR as prune_worktrees recorded it (state/<id>/pr-closed-at), in epoch seconds. None when it
+    is missing or unparseable, or older than state/<id>/pr: then it may be the close time of an earlier PR of the row."""
+    f = P("state", id, "pr-closed-at")
+    try:
+        t = datetime.datetime.fromisoformat(open(f, encoding="utf-8").read().strip().replace("Z", "+00:00")).timestamp()
+        if os.path.getmtime(f) < os.path.getmtime(P("state", id, "pr")): return None
+    except (OSError, ValueError, OverflowError): return None
+    return t if math.isfinite(t) else None
+def settled_alone(it, open_urls, seen, now=None):
+    """The row's own half of settled (the queue-62 note above): terminal, it ended more than the window ago, and it has no PR
+    or its PR closed more than the window ago and is not in a saved open-PR list. Every unknown answer is False."""
+    win = settled_days() * 86400
+    if not win > 0: return False   # 0 or negative turns it off; NaN never compares true, so it is off too
     now = time.time() if now is None else now
-    out = {}
-    for r in repos:
-        if not r: continue
-        try:
-            saved = json.load(open(os.path.join(STATE, f"open-prs-{r}.json")))
-            ok = now - float(saved["at"]) <= OPEN_URLS_MAX_AGE and isinstance(saved["urls"], list)
-            out[r] = {u for u in saved["urls"] if isinstance(u, str)} if ok else None
-        except (OSError, ValueError, KeyError, TypeError): out[r] = None
-    return out
-def implicit_settled(it, open_urls, now=None):
-    """True when write_areas_file may leave the row's implicit areas out (see the queue-62 note above)."""
-    try: days = float(SETTINGS.get("implicit_areas_settled_days", 3))
-    except (TypeError, ValueError): days = 3.0
-    urls = (open_urls or {}).get(it.get("repo"))
-    if days <= 0 or urls is None: return False
     id = it["id"]
     if status(id) not in TERMINAL: return False
-    end = os.path.join(sdir(id), "end")
-    try: age = ((time.time() if now is None else now) - os.path.getmtime(end)) / 86400
+    try: ended = os.path.getmtime(P("state", id, "end"))
     except OSError: return False
-    if age <= days: return False
+    if not now - ended > win: return False
     pr = (sget(id, "pr") or "").strip()
-    return not pr or pr not in urls
+    if not pr: return True
+    if pr in open_urls: return False
+    closed = pr_closed_at(id)
+    if closed is None: return False
+    return now - max(closed, seen.get(pr, closed)) > win
+PR_KEY_RE = re.compile(r"^https://github\.com/[A-Za-z0-9._-]+/([A-Za-z0-9._-]+)/pull/(\d+)/?$")
+def _pr_key(url):
+    """(repo name, PR number) of a github.com pull request URL, the name case-folded; None for anything else."""
+    m = PR_KEY_RE.match((url or "").strip())
+    return (m.group(1).casefold(), int(m.group(2))) if m else None
+def _repo_name(repo):
+    """The GitHub name of a repos.json repo (the last part of its slug), or of a name or owner/name written in a title."""
+    r = REPOS.get(repo) if isinstance(repo, str) else None
+    slug = r.get("slug") if isinstance(r, dict) else None
+    return str(slug or repo or "").rsplit("/", 1)[-1].casefold()
+def _carried_ids(it):
+    """The other rows whose queue/<id>-<date> branch this row works on: its adopt branch and its state/<id>/branch."""
+    adopt = str(it.get("adopt") or "")
+    out = set()
+    for b in (adopt.split("|", 1)[1] if "|" in adopt else "", sget(it["id"], "branch") or ""):
+        m = ADOPT_QUEUE_BRANCH_RE.match(b.strip())
+        if m and m.group(1) != it["id"]: out.add(m.group(1))
+    return out
+def settled_rows(rows, now=None):
+    """The ids of the rows whose implicit areas write_areas_file leaves out (see the queue-62 note above). Each one is settled
+    alone, and no row outside the set has its PR, names its PR as superseded, or works on its queue branch. Repeated until
+    nothing changes, so every row of a chain of continuations keeps its registers while one is live."""
+    now = time.time() if now is None else now
+    open_urls, seen = open_pr_lists({it.get("repo") for it in rows})
+    cand = {it["id"] for it in rows if settled_alone(it, open_urls, seen, now)}
+    if not cand: return cand
+    prk = {it["id"]: _pr_key(sget(it["id"], "pr")) for it in rows}
+    carries = {}
+    for it in rows:
+        keys = {(_repo_name(r if r is not None else it.get("repo")), n) for r, n in supersedes_of(it)}
+        if prk.get(it["id"]): keys.add(prk[it["id"]])
+        carries[it["id"]] = (keys, _carried_ids(it))
+    while True:
+        live_prs, live_ids = set(), set()
+        for i, (keys, ids) in carries.items():
+            if i not in cand: live_prs |= keys; live_ids |= ids
+        drop = {i for i in cand if i in live_ids or (prk.get(i) is not None and prk[i] in live_prs)}
+        if not drop: return cand
+        cand -= drop
 def deps_of(it): return [a.strip() for a in it["depends"].split(",") if a.strip() and a.strip() != "-"]
 # ---------- superseded-PR markers in the title (queue-53, T3 16 Dec 2026 13:40) ----------
 # A recreate or continuation row names the closed PR it replaces in its title, so an item that depends on the replaced item can
@@ -253,11 +341,11 @@ def write_areas_file():
             extra += [f for _s, f, _m in item_fragments(it) if f not in it["areas"].split(",") and f not in extra]
             # queue-49: the repo's generated registers, last, for every code row of that repo (this file only, never it["areas"])
             declared = {_norm_area(a.strip()) for a in it["areas"].split(",")}
-            if not implicit_settled(it, open_urls):
+            if it["id"] not in settled:   # queue-62: CI can no longer check a settled row's commits
                 extra += [p for p in item_implicit_areas(it) if p not in declared and p not in extra]
             return ",".join([a for a in it["areas"].split(",") if a and a != "-"] + extra) or it["areas"]
         all_rows = parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)
-        open_urls = open_pr_urls({it.get("repo") for it in all_rows})
+        settled = settled_rows(all_rows)
         rows = ["#id\tareas"] + [f"{it['id']}\t{areas_row(it)}" for it in all_rows]
         known = {r.split("\t", 1)[0] for r in rows}
         # owner 9 Dec P2: while #14 waits, its review(<lane>) commits get rows (lane id -> that lane's review tests + docs/review/)

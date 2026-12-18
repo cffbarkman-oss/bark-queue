@@ -5,7 +5,7 @@ import zlib, os, json, re, time, subprocess, datetime, signal, glob
 from bqlib.common import DRY, ETHERSCAN_ENV, HOME, P, QUEUE_TSV, _IS_RUNNER, now_s
 from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, log, relhome, scrub
 from bqlib.state import report_dir, sdel, sdir, secret_hit_files, secret_sweep, sget, sset, status
-from bqlib.tsv import parse_tsv
+from bqlib.tsv import parse_tsv, save_open_pr_list
 
 def post_agent_text(id, url, path, sources=()):
     """The one way agent-written text (a review, the implementer's summary) reaches GitHub. The file is scanned first; it is
@@ -151,6 +151,7 @@ def open_prs(repo):
     try: listed = json.loads(r.stdout)
     except ValueError:
         log(f"gh pr list for {repo} returned unreadable output (counted as unknown)"); return None
+    read_at = time.time()   # queue-62: the PRs of this list were open when it was read (saved below)
     out = []
     for pr in listed:
         key = (repo, pr["number"], pr["headRefOid"])
@@ -162,10 +163,8 @@ def open_prs(repo):
         out.append({"number": pr["number"], "url": pr["url"], "base": pr["baseRefName"], "head": pr["headRefName"], "files": files,
                     "labels": [l.get("name") for l in (pr.get("labels") or [])]})
     _prcache[repo] = (time.time(), out)
-    try:   # queue-62: the areas writer in other processes reads this copy (bqlib/tsv.py open_pr_urls)
-        tmp = P("state", f"open-prs-{repo}.json.tmp"); json.dump({"at": time.time(), "urls": sorted(p["url"] for p in out)}, open(tmp, "w"))
-        os.replace(tmp, P("state", f"open-prs-{repo}.json"))
-    except (OSError, KeyError, TypeError): pass
+    try: save_open_pr_list(repo, [p["url"] for p in out], read_at)   # queue-62: read by the areas writer of every process
+    except (OSError, KeyError, TypeError, ValueError): pass
     return out
 def pr_merged(url):
     """True only when GitHub said MERGED. A merged PR stays merged, so True is kept; any other answer (open, closed, gh
