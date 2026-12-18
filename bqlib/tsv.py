@@ -194,24 +194,25 @@ def item_implicit_areas(it):
 OPEN_URLS_MAX_AGE = 3600
 AREAS_WARN_BYTES = 900_000
 def open_pr_urls(repos, now=None):
-    """{url} of the open PRs of repos, from the copy bqlib.github.open_prs saves after each full list read
-    (state/open-prs-<repo>.json, so bqueue add and release see the runner's last list). None when a repo's copy is missing,
-    unreadable or over an hour old (the caller then keeps every row's implicit areas)."""
+    """{repo: {url} or None} of the open PRs of each repo, from the copy bqlib.github.open_prs saves after each full list read
+    (state/open-prs-<repo>.json, so bqueue add and release see the runner's last list). None for a repo whose copy is missing,
+    unreadable or over an hour old: that repo's rows keep every implicit area."""
     now = time.time() if now is None else now
-    out = set()
+    out = {}
     for r in repos:
         if not r: continue
         try:
             saved = json.load(open(os.path.join(STATE, f"open-prs-{r}.json")))
-            if now - float(saved["at"]) > OPEN_URLS_MAX_AGE or not isinstance(saved["urls"], list): return None
-        except (OSError, ValueError, KeyError, TypeError): return None
-        out |= {u for u in saved["urls"] if isinstance(u, str)}
+            ok = now - float(saved["at"]) <= OPEN_URLS_MAX_AGE and isinstance(saved["urls"], list)
+            out[r] = {u for u in saved["urls"] if isinstance(u, str)} if ok else None
+        except (OSError, ValueError, KeyError, TypeError): out[r] = None
     return out
 def implicit_settled(it, open_urls, now=None):
     """True when write_areas_file may leave the row's implicit areas out (see the queue-62 note above)."""
     try: days = float(SETTINGS.get("implicit_areas_settled_days", 3))
     except (TypeError, ValueError): days = 3.0
-    if days <= 0 or open_urls is None: return False
+    urls = (open_urls or {}).get(it.get("repo"))
+    if days <= 0 or urls is None: return False
     id = it["id"]
     if status(id) not in TERMINAL: return False
     end = os.path.join(sdir(id), "end")
@@ -219,7 +220,7 @@ def implicit_settled(it, open_urls, now=None):
     except OSError: return False
     if age <= days: return False
     pr = (sget(id, "pr") or "").strip()
-    return not pr or pr not in open_urls
+    return not pr or pr not in urls
 def deps_of(it): return [a.strip() for a in it["depends"].split(",") if a.strip() and a.strip() != "-"]
 # ---------- superseded-PR markers in the title (queue-53, T3 16 Dec 2026 13:40) ----------
 # A recreate or continuation row names the closed PR it replaces in its title, so an item that depends on the replaced item can

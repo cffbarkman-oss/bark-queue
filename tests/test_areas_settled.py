@@ -88,6 +88,10 @@ check("1 an old no-changes row with no PR drops them", r["old-nopr"] == "package
 check("1 an old failed row with a closed PR drops them", r["old-failed"] == "packages/a/")
 check("1 a row with no terminal status keeps them", r["old-nostatus-end"] == FULL)
 check("1 a research row is unchanged", r["old-research"] == "docs/x.md")
+# a repo whose list is never read (bark-recon after t226) does not make BLOOM's list unknown
+write_queue([row(k) for k in ids] + [row("recon-old", "packages/r/", repo="bark-recon")]); state("recon-old", "done", 9, "https://github.com/o/bark-recon/pull/9")
+check("1 an unread list of another repo does not block BLOOM's rows", areas_rows()["old-merged"] == "packages/a/")
+write_queue([row(k) for k in ids] + [row("old-research", "docs/x.md", kind="research")])
 # (2) a missing or stale saved list keeps everything
 unsaved("BLOOM")
 check("2 no saved PR list keeps every row's registers", areas_rows()["old-merged"] == FULL)
