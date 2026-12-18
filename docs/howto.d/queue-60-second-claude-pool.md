@@ -81,6 +81,21 @@ Add `claude_pools` to `settings.json`:
 - The first pool keeps `state/pause-until` and `state/pause-fable`.
 - Another pool uses `state/pause-until-<name>` and `state/pause-fable-<name>`.
 - New items keep starting on pools that are not paused.
+- With several pools, no row sleeps on a paused pool.
+- Its worker ends; the row goes back to the queue.
+- So does a Fable-only row whose pool lost Fable.
+- Its lane is free at once for other rows.
+- Its session and `state/<id>/pool` stay: it waits for that pool.
+- With no session there, it may start on another pool.
+- While it waits, no new row on its areas starts.
+- `state/<id>/parked` marks such a row until it runs again.
+- A limit with no reset time waits in the worker.
+- So `max_unknown_limit_retries` still ends such a row.
+- `rate_limit_max_retries` now counts within each run of a row.
+- Each return to the queue waits for a reset first.
+- OpenCode rows and a single pool wait as before.
+- A pause file is now written whole: a temp file, then a rename.
+- Before, rows hitting one limit at once could misread it.
 - An OpenCode pause (`state/pause-opencode`) works as before.
 - The Opus stand-in for Fable (`opus_for_fable_while_out`) is per pool.
 - It counts only on a pool whose Fable is out.

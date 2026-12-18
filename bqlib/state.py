@@ -124,10 +124,16 @@ def pause_until(provider="claude", pool=None):
     except Exception: return 0.0
 def set_pause(epoch, provider="claude", pool=None):
     """Pause `provider` until `epoch`; a pause is never shortened.
-    A limit pauses only the Claude pool that hit it."""
+    A limit pauses only the Claude pool that hit it.
+    queue-60: the file is written whole, a temp file and then a rename.
+    Rows that hit one limit together set it at once.
+    An in-place write let a worker read the empty file as no pause."""
     with LOCK:
         os.makedirs(STATE, exist_ok=True)
-        if epoch > pause_until(provider, pool): open(pause_file(provider, pool), "w").write(f"{epoch}\n")
+        if epoch > pause_until(provider, pool):
+            f = pause_file(provider, pool); tmp = f"{f}.tmp{os.getpid()}"
+            with open(tmp, "w") as fh: fh.write(f"{epoch}\n")
+            os.replace(tmp, f)
 def item_pool(id):
     """queue-60: the Claude pool item `id` runs on.
     It is the pool recorded in state/<id>/pool, while still configured.

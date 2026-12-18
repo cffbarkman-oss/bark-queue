@@ -12,8 +12,9 @@ from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragme
 from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
     is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, sandbox_cmd, sh, stop_unit)
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
-from bqlib.models import (fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, is_limit_error, is_overload, money_item,
-    oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label, wait_pause)
+from bqlib.models import (fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload,
+    money_item, oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
+    wait_pause)
 
 def agent_mode_for(it):
     """New items only: never an adopted worktree, only Claude-runner items, only those the rollout settings name."""
@@ -295,6 +296,20 @@ def pool_limit_log(id, provider, until, fable=False):
     if provider != "claude" or not multi_pool(): return
     name = current_pool()["name"]
     log(f"{id}: Fable out on Claude pool {name} until {until}" if fable else f"{id}: Claude pool {name} is paused until {until}")
+class PoolPaused(Exception):
+    """queue-60: the item's Claude pool is paused (pool_hand_back).
+    Its worker ends; run_item puts the row back in the queue."""
+def pool_hand_back(id, kind):
+    """queue-60: with several Claude pools, a row never sleeps on a paused pool.
+    A worker that sleeps holds its lane all that time.
+    The total cap counts it, so the other pool could starve.
+    So this raises PoolPaused before the wait instead.
+    kind is "claude" (the pool's pause) or "fable" (its Fable pause).
+    Rows on a Claude or Haiku lane do this (impl_pool_of).
+    With one pool, or for an OpenCode row, the worker waits as before."""
+    if not (multi_pool() and time.time() < pause_until(kind) and impl_pool_of(id) == "claude"): return
+    at = datetime.datetime.fromtimestamp(pause_until(kind)).astimezone().strftime("%H:%M %Z"); name = current_pool()["name"]
+    raise PoolPaused(f"Claude pool {name} is paused until {at}" if kind == "claude" else f"Fable is out on the Claude pool {name} until {at}")
 def read_result(json_out):
     try: raw = open(json_out, encoding="utf-8", errors="replace").read()
     except Exception: return {}
@@ -412,6 +427,9 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
     provider = provider_of(runner); skey = f"session-{tag}"; prev_st = None; unknown_n = 0; overload_n = 0
     for attempt in range(SETTINGS["rate_limit_max_retries"]):
         sset(id, "phase", phase_text(tag, runner))
+        # queue-60: with several pools the row gives back its lane rather than wait here.
+        # A limit with no reset time still waits, so max_unknown_limit_retries still ends it.
+        if not unknown_n and provider == "claude": pool_hand_back(id, "claude")
         wait_pause(id, provider, phase_label(tag))
         if prev_st:  # back from a usage-limit pause: show the real phase again, not "rate-limited"
             setstatus(id, prev_st, "resumed after the usage-limit pause"); prev_st = None
@@ -423,7 +441,9 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             sid = str(uuid.uuid4()); sset(id, skey, sid)
         if resuming: log(f"{id}: resuming the interrupted {tag} session {sid[:8]} (it keeps its memory)")
         eff = runner
-        if fable_only(id) and not fable_standin(): wait_pause(id, "fable", phase_label(tag))   # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on)
+        if fable_only(id) and not fable_standin():   # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on)
+            if not unknown_n and provider == "claude": pool_hand_back(id, "fable")   # queue-60: as above, for its pool's Fable pause
+            wait_pause(id, "fable", phase_label(tag))
         if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and (not fable_only(id) or fable_standin()):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
@@ -1342,9 +1362,10 @@ def auto_test_note(paths):
             "Point 3 of your rules does not apply to these `DECISION widen-areas` lines: the runner has decided them, and no other owner item is open. "
             "In those files, add or extend tests only; never delete, skip or loosen an existing check.")
 def run_item(it):
-    id = it["id"]
+    id = it["id"]; back = None
     try:
         with pool_scope(item_pool(id)): _run_item(it)   # queue-60: every agent call of the item runs on its Claude pool (state/<id>/pool)
+    except PoolPaused as e: back = str(e)   # queue-60: the row goes back to the queue (end of finally)
     except Exception as e:
         log(f"{id}: worker crashed: {e}")
         setstatus(id, "failed", f"worker error: {str(e)[:200]}")
@@ -1359,12 +1380,19 @@ def run_item(it):
                 try: os.remove(f)
                 except Exception: pass
         sset(id, "end", now_s()); sync_md()
+        if back:
+            # queue-60: the row frees its lane and waits in the queue, as after a restart (requeue_interrupted).
+            # Its session and state/<id>/pool stay; pool_pick keeps it on that pool.
+            # state/<id>/parked keeps its areas from new rows (_loop_once).
+            # The status goes last: the worker writes nothing after it.
+            # So a new start cannot race the old worker.
+            sset(id, "parked", back); log(f"{id}: back in the queue with no lane held: {back}"); sdel(id, "status")
 def _run_item(it):
     id = it["id"]; repo = REPOS[it["repo"]]
     base = repo["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
     runner = resolve_model(it["model"])
     resume = os.path.exists(P("state", id, "wt-started"))
-    sdel(id, "phase"); sset(id, "waiting", "")   # queue-03: no phase or wait reason left from a run the runner lost (restart)
+    sdel(id, "phase"); sdel(id, "parked"); sset(id, "waiting", "")   # queue-03: no phase or wait reason left from a run the runner lost (restart); queue-60: running again
     setstatus(id, "preparing"); sset(id, "start", now_s())
     try: wt, branch = prepare_wt(it, base, resume)
     except StartAborted as e:   # queue-09: a reused worktree that is stale in a way the runner must not fix by itself

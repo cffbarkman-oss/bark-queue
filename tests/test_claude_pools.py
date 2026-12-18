@@ -14,6 +14,8 @@ Groups:
      The agent unit, pause file, texts, STATUS.md and CLI stay.
  (3) A usage limit on pool 2 pauses only pool 2.
      Pool 1 keeps starting items.
+     Rows on the paused pool give back their lanes.
+     They wait in the queue and keep their areas.
  (4) A resumed item keeps the pool its session started on.
  (5) Both pools' lanes are summed and capped at pace.max_slots (8).
      Each pool keeps to its own lanes.
@@ -116,8 +118,8 @@ started = []; RELEASE = threading.Event()
 def fake_run_item(it):
     started.append(it["id"]); RELEASE.wait(60)   # the item holds its lane until the probe lets it go
 workers, running = {}, {}
-def loop(n=1):
-    bq.run_item = fake_run_item; bq.time.sleep = lambda s: None
+def loop(n=1, run=None):
+    bq.run_item = run or fake_run_item; bq.time.sleep = lambda s: None
     try:
         for _ in range(n): bq._loop_once(workers, running)
     finally: bq.run_item = REAL_RUN_ITEM; bq.time.sleep = REAL_SLEEP
@@ -203,6 +205,12 @@ write_queue([row("one-a"), row("one-b", model="haiku")]); loop()
 w = bq.sget("one-a", "waiting") or ""
 check("the pause wait text is the old one", re.fullmatch(r"claude usage-limit pause until \d\d:\d\d \S+", w) is not None)
 check("Haiku waits on the same pause", (bq.sget("one-b", "waiting") or "").startswith("haiku usage-limit pause until"))
+waits = []; real_wp = bq.wait_pause; bq.wait_pause = lambda id=None, provider="claude", what=None: waits.append(provider)
+os.makedirs(bq.P("dry-wt", "one-a"), exist_ok=True)
+try: ok1 = bq.run_agent("one-a", "implement", bq.resolve_model("opus"), bq.P("dry-wt", "one-a"), "do it", "implement", "resume")
+except bq.PoolPaused: ok1 = (None, "given back")
+finally: bq.wait_pause = real_wp
+check("a call on the paused pool waits in its worker", waits == ["claude"] and ok1[0] is True)
 drop(bq.P("state", "pause-until")); drop(bq.P("state", "pause-fable"))
 settings(claude_slots=1, pace={"enabled": False}); write_queue([row("one-a")]); loop()
 check("one item starts, logged as before", started == ["one-a"] and any(l.endswith(" one-a: claimed and started (claude pool)") for l in logtext().splitlines()))
@@ -265,6 +273,88 @@ check("an OpenCode pause still holds OpenCode starts", "lim-oc2" not in started
       and (bq.sget("lim-oc2", "waiting") or "").startswith("opencode usage-limit pause until"))
 check("it holds no Claude start", started == ["lim-cl2"])
 free_lanes(); drop(bq.P("state", "pause-opencode"))
+# Rows on a paused pool give back their lanes (review r1).
+# Lanes are 8 and 8, so the total cap of 8 is the bound.
+# Each row runs the real worker; the stub's limit stops it.
+reset_state(); reading("pool1", 8, 40); reading("pool2", 8, 10); settings(claude_pools=TWO, rate_limit_max_retries=3)
+GB = [f"gb-rl-{i}" for i in range(1, 9)]; GATE = {i: threading.Event() for i in GB}
+def gated(it): started.append(it["id"]); GATE[it["id"]].wait(60); REAL_RUN_ITEM(it)   # the real worker, once all 8 hold a lane
+write_queue([row(i) for i in GB]); loop(8, gated)
+check("pool 2, with the most left, takes all 8 lanes", started == GB and all(bq.sget(i, "pool") == "pool2" for i in GB))
+th = {i: workers[i] for i in GB if i in workers}
+for i in GB:   # one at a time: each row hits the limit itself
+    drop(bq.pause_file("claude", pool("pool2"))); GATE[i].set(); t = th.get(i)
+    if t: t.join(15)
+    if t is None or t.is_alive(): break   # before the fix it sleeps in wait_pause
+for e in GATE.values(): e.set()
+check("each hits the limit, and its worker ends", len(th) == 8 and not any(t.is_alive() for t in th.values()))
+check("each row is back in the queue", all(bq.status(i) is None and bq.sget(i, "parked") for i in GB))
+check("each keeps its session and its pool", all(bq.sget(i, "session-implement") and bq.sget(i, "pool") == "pool2" for i in GB))
+check("the log says it holds no lane", "gb-rl-1: back in the queue with no lane held: " "Claude pool pool2 is paused until " in logtext())
+NEW = [f"gb-new-{i}" for i in range(1, 5)]; started.clear()
+write_queue([row(i) for i in GB + NEW] + [row("gb-ov", areas="packages/gb-rl-1/")]); loop(5)
+check("pool 1 starts new rows on the freed lanes", started == NEW and all(bq.sget(i, "pool") == "pool1" for i in NEW))
+WAIT_GB = r"claude usage-limit pause until \d\d:\d\d \S+ \(session: pool2\)"
+check("the rows given back wait for pool 2", all(re.fullmatch(WAIT_GB, bq.sget(i, "waiting") or "") for i in GB))
+check("a new row that overlaps one of them waits", "gb-ov" not in started and bq.sget("gb-ov", "waiting") == "areas overlap running item gb-rl-1")
+bq.sset("gb-x", "pool", "pool2"); write_queue([row("gb-x")])   # it finds pool 2 paused at its first call
+t = threading.Thread(target=REAL_RUN_ITEM, args=(row("gb-x"),), daemon=True); t.start(); t.join(15)
+check("a row that finds its pool paused goes back too", not t.is_alive() and bq.status("gb-x") is None and not bq.sget("gb-x", "session-implement"))
+loop()
+check("with no session there, it moves to the open pool", "gb-x" in started and bq.sget("gb-x", "pool") == "pool1")
+for i in GB: workers.pop(i, None); running.pop(i, None)   # before the fix they still sleep in wait_pause
+free_lanes(); drop(bq.pause_file("claude", pool("pool2")))
+write_queue([row(i) for i in GB]); loop(8)
+check("once pool 2 reopens, they start there again", started == GB and all(bq.sget(i, "pool") == "pool2" for i in GB))
+free_lanes()
+for i in ("gb-pa", "gb-pb"):   # two given-back rows whose areas overlap: neither waits for the other
+    bq.sset(i, "pool", "pool1"); bq.sset(i, "session-implement", "77777777-8888-9999-0000-111111111111"); bq.sset(i, "parked", "probe")
+write_queue([row(i, areas="packages/gb-shared/") for i in ("gb-pa", "gb-pb")]); loop(2)
+check("of two that overlap, the first starts again", started == ["gb-pa"] and bq.sget("gb-pb", "waiting") == "areas overlap running item gb-pa")
+free_lanes()
+bq.sset("gb-cl", "parked", "probe"); bq.sset("gb-cl", "pool", "pool1"); write_queue([row("gb-cl")]); REAL_RUN_ITEM(row("gb-cl"))
+check("a row that runs again is no longer marked", bq.sget("gb-cl", "parked") is None and bq.status("gb-cl") in bq.TERMINAL)
+# A Fable-only row on pool 2 that loses Fable gives back its lane too.
+settings(claude_pools=TWO, rate_limit_max_retries=3, fable_only=["rev-fable-*"])
+FD = "rev-fable-rl-d"; write_queue([row(FD, model="fable")]); bq.sset(FD, "pool", "pool2")
+t = threading.Thread(target=REAL_RUN_ITEM, args=(row(FD, model="fable"),), daemon=True); t.start(); t.join(15)
+check("a Fable-only row that loses Fable goes back", not t.is_alive() and bq.status(FD) is None)
+check("only pool 2's Fable is out", bq.pause_until("fable", pool("pool2")) > time.time() and bq.pause_until("fable", pool("pool1")) == 0
+      and (bq.sget(FD, "parked") or "").startswith("Fable is out on the Claude pool pool2 until "))
+loop()
+check("it waits for Fable in the queue", FD not in started and (bq.sget(FD, "waiting") or "").startswith("waiting for Fable"))
+free_lanes(); drop(bq.pause_file("fable", pool("pool2")))
+# The old wait in the worker stays in two cases (wait_pause records it here).
+waits = []; real_dry, real_wp = bq.dry_agent, bq.wait_pause
+def no_reset(id, role, json_out, attempt):   # a limit message with no reset time in it
+    json.dump({"is_error": True, "api_error": "usage_limit_reached", "result": "Usage limit reached."}, open(json_out, "w")); return 0
+def on_pool2(id, role="implement", tag="implement"):
+    w = bq.P("dry-wt", id); os.makedirs(w, exist_ok=True)
+    try:
+        with bq.pool_scope(pool("pool2")): return bq.run_agent(id, role, bq.resolve_model("opus"), w, "do it", tag, "resume")
+    except bq.PoolPaused as e: return ("given back", str(e))
+settings(claude_pools=TWO, rate_limit_max_retries=5, max_unknown_limit_retries=1); write_queue([row("gb-nr"), row("gb-oc", model="volume")])
+bq.dry_agent = no_reset; bq.wait_pause = lambda id=None, provider="claude", what=None: waits.append(provider)
+try: res = on_pool2("gb-nr")
+finally: bq.dry_agent = real_dry
+check("a limit with no reset time waits in the worker", waits == ["claude", "claude"] and res[0] is False and "without a reset time" in res[1])
+waits.clear()
+try: res = on_pool2("gb-oc", "review", "review0")   # pool 2 is still paused by that limit
+finally: bq.wait_pause = real_wp
+check("an OpenCode row's Claude call waits in its worker", waits == ["claude"] and res[0] is True)
+# A pause that another thread rewrites is never read as none.
+bq.set_pause(time.time() + 3600, "claude", pool("pool2")); stop = threading.Event(); misses = []
+def rewrite():
+    while not stop.is_set(): bq.set_pause(time.time() + 3600, "claude", pool("pool2"))
+def reread():
+    while not stop.is_set():
+        if bq.pause_until("claude", pool("pool2")) == 0: misses.append(1)
+ts = [threading.Thread(target=f, daemon=True) for f in (rewrite, rewrite, reread, reread)]
+for x in ts: x.start()
+time.sleep(0.5); stop.set()
+for x in ts: x.join(5)
+check("a pause being rewritten is always read whole", not misses)
+bq.set_pause(NOW + 3600, "claude", pool("pool2")); settings(claude_pools=TWO)   # group (4) starts with pool 2 paused
 
 # ---- (4) a resumed item keeps its pool ----
 GROUP[0] = "4"

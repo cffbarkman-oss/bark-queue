@@ -348,6 +348,9 @@ def _loop_once(workers, running):
             opencode_usage_note()
             started = set()
             pools_on = pool_view(running) if multi_pool() else None   # queue-60: several Claude pools (None: one pool, as before)
+            # queue-60: rows a paused pool gave back (run_item) hold no lane but keep their areas, as their sleeping worker did.
+            # A new row that overlaps one waits; the rows given back skip each other, so none waits on itself.
+            parked = {it["id"]: it for it in pending if sget(it["id"], "parked")} if pools_on else {}
             for it in pending:
                 pool = item_provider(it)
                 cap = SETTINGS.get(f"{pool}_slots", SETTINGS["claude_slots"])
@@ -366,7 +369,8 @@ def _loop_once(workers, running):
                     r = brake_why
                 else:
                     if not full: adopt_own_pr(it, prs_by_repo.get(it["repo"]))
-                    with pool_scope(pick[0] if pick else None): r = item_reason(it, items, running, prs_by_repo)   # queue-60: on the pool it would run on
+                    claims = {**running, **parked} if parked and it["id"] not in parked else running   # queue-60: see parked above
+                    with pool_scope(pick[0] if pick else None): r = item_reason(it, items, claims, prs_by_repo)   # queue-60: on the pool it would run on
                 if not r and full: r = f"ready: waiting for a free {pool} lane ({cap} in use)"   # audit 2026-12-08: stale reasons stayed in the status
                 if not r and pick and pick[2]: r = pick[2]   # queue-60: the Claude pools it can use are full, though the total is not
                 if not r:
