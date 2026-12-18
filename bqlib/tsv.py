@@ -1,7 +1,7 @@
 """bqlib/tsv.py: queue.tsv and queue-held.tsv parsing, the QUEUE.md and areas mirrors, gate-11 subjects, row writing and retry.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, re, time, shutil, datetime, subprocess
+import os, re, json, time, shutil, datetime, subprocess
 from bqlib.common import COLS, DRY, HELD_TSV, HOME, MD_BEGIN, MD_END, OPT_COLS, P, PROMPTS, QUEUE_MD, QUEUE_TSV, STATE, TERMINAL, now_s
 from bqlib.settings import REPOS, SETTINGS, log, scrub
 from bqlib.state import LOCK, RETRYABLE, RETRY_ARCHIVE, fix_rounds_used, sdir, sget, sset, status
@@ -53,7 +53,7 @@ def _git_has(root, ref, path):
     if not root or not os.path.isdir(root): return None
     try:
         r = subprocess.run(["git", "-C", root, "cat-file", "-e", f"{ref}:{path}"], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=20)
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace", timeout=20)
     except (OSError, subprocess.SubprocessError): return None
     if r.returncode == 0: return True
     # cat-file -e exits 128 with "Not a valid object name" / "path ... does not exist" for a missing path; other errors are unknown
@@ -155,7 +155,7 @@ def _git_blob(root, ref, path):
     if not root or not os.path.isdir(root): return None
     try:
         r = subprocess.run(["git", "-C", root, "cat-file", "-t", f"{ref}:{path}"], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", timeout=20)
     except (OSError, subprocess.SubprocessError): return None
     if r.returncode == 0: return r.stdout.strip() == "blob"
     return False if re.search(r"does not exist|not a valid object name|invalid object name", r.stderr or "", re.I) else None
@@ -184,6 +184,42 @@ def implicit_areas(repo):
 def item_implicit_areas(it):
     """implicit_areas() of the row's repo for a code row; [] for a research row (it commits no registers)."""
     return implicit_areas(it.get("repo")) if kind_of(it) != "research" else []
+# queue-62 (T3 18 Dec 2026 10:50): BLOOM's checker refuses an areas file over 1 MiB (scripts/check-commit-scope.mjs). The implicit
+# registers (queue-49, about 70 docs/registers.d files) on every code row pushed it to 1,052,265 bytes on 17 Dec 23:14, and every
+# CI run failed commit scope. CI checks only a pull request's own commits or one push's commits, so a row needs its implicit
+# registers only while its commits can still be checked: the row keeps them unless it is settled, that is finished (TERMINAL),
+# finished more than settings.implicit_areas_settled_days ago (default 3, so a merge's push run still finds them) and with no
+# PR that is open in the last full open-PR list of its repo. An unknown list keeps them (never a narrower live scope).
+# Declared areas, waivers and fragments never change. settings.implicit_areas_settled_days = 0 turns this off.
+OPEN_URLS_MAX_AGE = 3600
+AREAS_WARN_BYTES = 900_000
+def open_pr_urls(repos, now=None):
+    """{url} of the open PRs of repos, from the copy bqlib.github.open_prs saves after each full list read
+    (state/open-prs-<repo>.json, so bqueue add and release see the runner's last list). None when a repo's copy is missing,
+    unreadable or over an hour old (the caller then keeps every row's implicit areas)."""
+    now = time.time() if now is None else now
+    out = set()
+    for r in repos:
+        if not r: continue
+        try:
+            saved = json.load(open(os.path.join(STATE, f"open-prs-{r}.json")))
+            if now - float(saved["at"]) > OPEN_URLS_MAX_AGE or not isinstance(saved["urls"], list): return None
+        except (OSError, ValueError, KeyError, TypeError): return None
+        out |= {u for u in saved["urls"] if isinstance(u, str)}
+    return out
+def implicit_settled(it, open_urls, now=None):
+    """True when write_areas_file may leave the row's implicit areas out (see the queue-62 note above)."""
+    try: days = float(SETTINGS.get("implicit_areas_settled_days", 3))
+    except (TypeError, ValueError): days = 3.0
+    if days <= 0 or open_urls is None: return False
+    id = it["id"]
+    if status(id) not in TERMINAL: return False
+    end = os.path.join(sdir(id), "end")
+    try: age = ((time.time() if now is None else now) - os.path.getmtime(end)) / 86400
+    except OSError: return False
+    if age <= days: return False
+    pr = (sget(id, "pr") or "").strip()
+    return not pr or pr not in open_urls
 def deps_of(it): return [a.strip() for a in it["depends"].split(",") if a.strip() and a.strip() != "-"]
 # ---------- superseded-PR markers in the title (queue-53, T3 16 Dec 2026 13:40) ----------
 # A recreate or continuation row names the closed PR it replaces in its title, so an item that depends on the replaced item can
@@ -216,14 +252,20 @@ def write_areas_file():
             extra += [f for _s, f, _m in item_fragments(it) if f not in it["areas"].split(",") and f not in extra]
             # queue-49: the repo's generated registers, last, for every code row of that repo (this file only, never it["areas"])
             declared = {_norm_area(a.strip()) for a in it["areas"].split(",")}
-            extra += [p for p in item_implicit_areas(it) if p not in declared and p not in extra]
+            if not implicit_settled(it, open_urls):
+                extra += [p for p in item_implicit_areas(it) if p not in declared and p not in extra]
             return ",".join([a for a in it["areas"].split(",") if a and a != "-"] + extra) or it["areas"]
-        rows = ["#id\tareas"] + [f"{it['id']}\t{areas_row(it)}" for it in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)]
+        all_rows = parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)
+        open_urls = open_pr_urls({it.get("repo") for it in all_rows})
+        rows = ["#id\tareas"] + [f"{it['id']}\t{areas_row(it)}" for it in all_rows]
         known = {r.split("\t", 1)[0] for r in rows}
         # owner 9 Dec P2: while #14 waits, its review(<lane>) commits get rows (lane id -> that lane's review tests + docs/review/)
         rows += [f"{lane}\t{areas}" for lane, areas in SETTINGS.get("extra_area_rows", {}).items() if lane not in known]
         os.makedirs(STATE, exist_ok=True); tmp = P("state", "commit-scope-areas.tsv.tmp")
         text = "\n".join(rows) + "\n"
+        # queue-62: BLOOM's checker refuses a file over 1 MiB; warn well before that (one line per write while it lasts)
+        if len(text.encode()) > AREAS_WARN_BYTES:
+            log(f"WARNING: commit-scope-areas.tsv is {len(text.encode())} bytes; BLOOM's commit-scope gate refuses over 1048576 (queue-62)")
         open(tmp, "w").write(text); os.replace(tmp, P("state", "commit-scope-areas.tsv"))
         # CI runs as user bark-ci (9 Dec 2026), which can read but not write this copy. The runner
         # services set BARK_COMMIT_SCOPE_AREAS_FILE to it. A copy that differs from what the runner

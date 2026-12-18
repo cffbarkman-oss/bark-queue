@@ -162,6 +162,10 @@ def open_prs(repo):
         out.append({"number": pr["number"], "url": pr["url"], "base": pr["baseRefName"], "head": pr["headRefName"], "files": files,
                     "labels": [l.get("name") for l in (pr.get("labels") or [])]})
     _prcache[repo] = (time.time(), out)
+    try:   # queue-62: the areas writer in other processes reads this copy (bqlib/tsv.py open_pr_urls)
+        tmp = P("state", f"open-prs-{repo}.json.tmp"); json.dump({"at": time.time(), "urls": sorted(p["url"] for p in out)}, open(tmp, "w"))
+        os.replace(tmp, P("state", f"open-prs-{repo}.json"))
+    except (OSError, KeyError, TypeError): pass
     return out
 def pr_merged(url):
     """True only when GitHub said MERGED. A merged PR stays merged, so True is kept; any other answer (open, closed, gh
