@@ -16,7 +16,7 @@ Probes:
  (7) trigger: no SUPPLY-LOW, no refill (the real supply_low_tick).
  (8) fail closed: broken state, an error, a swapped plan.
  (9) the report reads only; the stage line; prompts changed later."""
-import os, sys, json, time, shutil, hashlib, tempfile, importlib.util, subprocess, argparse, io, contextlib, datetime
+import os, sys, json, time, errno, shutil, hashlib, tempfile, importlib.util, subprocess, argparse, io, contextlib, datetime
 from zoneinfo import ZoneInfo
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqrefill-")
@@ -207,11 +207,73 @@ reset(); p = plan("a", [row("big-1")], approved=False)
 for i in range(60): open(os.path.join(p[:-len("-rows.tsv")] + "-prompts", f"spare-{i:02d}-{'x' * 40}.md"), "w").write("spare\n")
 approve(p)
 check("an approval file over 4 KiB is read", os.path.getsize(p + ".approved") > 4096 and tick() == ["big-1"])
+# The howto's steps as written: T3 approves a private copy and moves it in (r1 review).
+HOWTO = ["d=$(mktemp -d -p /home/bark/code/bark-queue)", 'cp -r plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d"',
+         "sha256sum plan-NN-rows.tsv | cut -d' ' -f1 > plan-NN-rows.tsv.approved",
+         "(cd plan-NN-prompts && sha256sum -- *.md) >> plan-NN-rows.tsv.approved", "chmod 644 plan-NN-rows.tsv.approved",
+         "mv plan-NN-rows.tsv.approved /home/bark/code/bark-queue/reports/<date>/", 'cd .. && rm -r "$d"']
+howto = open(os.path.join(ROOT, "docs", "howto.d", "queue-61-auto-refill.md"), encoding="utf-8").read()
+check("the howto shows these approval commands", all(f"\n    {c}\n" in howto for c in HOWTO))
+def sh(cmds):
+    """Run howto lines in DAY for plan a."""
+    s = " && ".join(c.replace("/home/bark/code/bark-queue", home).replace("plan-NN", "plan-a").replace("<date>", "2026-12-18") for c in cmds)
+    return subprocess.run(["sh", "-c", s], cwd=DAY, capture_output=True, text=True, timeout=60)
 reset(); p = plan("a", [row("cmd-1")], approved=False)
-HOWTO = ["sha256sum plan-a-rows.tsv | cut -d' ' -f1 > plan-a-rows.tsv.approved",
-         "(cd plan-a-prompts && sha256sum -- *.md) >> plan-a-rows.tsv.approved", "chmod 644 plan-a-rows.tsv.approved"]
-r = subprocess.run(["sh", "-c", " && ".join(HOWTO)], cwd=DAY, capture_output=True, text=True, timeout=60)
+r = sh(HOWTO)
 check("the howto approval commands give an approval the refill reads", r.returncode == 0 and tick() == ["cmd-1"])
+check("they leave no private folder behind", r.returncode == 0 and not [f for f in os.listdir(home) if f.startswith("tmp.")])
+reset(); p = plan("a", [row("sym-1")], approved=False)
+bait = os.path.join(home, "bait.txt"); open(bait, "w").write("T3's own file\n"); os.symlink(bait, p + ".approved")
+r = sh(HOWTO)
+check("a symlink planted at the approval name is replaced, not followed", r.returncode == 0 and open(bait).read() == "T3's own file\n" and tick() == ["sym-1"])
+os.remove(bait)
+reset(); p = plan("a", [row("rd-1")], approved=False)
+r = sh(HOWTO[:2] + [f"echo '# edited by an agent' >> {p}"] + HOWTO[2:])
+check("a plan changed after T3 copied it is not read", r.returncode == 0 and tick() == [] and ids() == [] and said(" now differs from the approved ") == 1)
+# Live reports/ has a default ACL, so each new file there is agent-writable until the chmod.
+# An fd opened before then still writes after it.
+def acl_day():
+    """Give DAY a default ACL like the live one; True when new files there get an ACL."""
+    os.makedirs(DAY, exist_ok=True)
+    if not shutil.which("setfacl"): return False
+    r = subprocess.run(["setfacl", "-m", "u:65534:rwx,d:u:65534:rwx,d:m:rwx", DAY], capture_output=True, timeout=60)
+    t = os.path.join(DAY, "acl-probe"); open(t, "w").close()
+    try: return r.returncode == 0 and "system.posix_acl_access" in os.listxattr(t)
+    except OSError: return False
+    finally: os.remove(t)
+reset()
+if acl_day():
+    p = plan("a", [row("acl-1")], approved=False); pdir = p[:-len("-rows.tsv")] + "-prompts"
+    r = sh(HOWTO[2:3])   # the old steps, in place: the plan's hash first
+    held = os.open(p + ".approved", os.O_WRONLY)   # an agent opens it before the chmod
+    r2 = sh(HOWTO[3:5])
+    open(p, "a").write(line(row("evil-1")) + "\n"); open(os.path.join(pdir, "evil-1.md"), "w").write("a prompt T3 never read\n")
+    os.ftruncate(held, 0); os.pwrite(held, (sha_of(p) + "\n" + sums(pdir)).encode(), 0); os.close(held)
+    check("an approval made in place under the ACL is never read", r.returncode == 0 and r2.returncode == 0 and tick() == [] and ids() == []
+          and said("approval file not readable (it has an ACL; T3 approves a private copy)") == 1)
+    _ra = bq._refill_acl; bq._refill_acl = lambda fd: False
+    try: check("precondition: without the ACL check the forgery adds evil-1", tick() == ["acl-1", "evil-1"])
+    finally: bq._refill_acl = _ra
+    reset(); acl_day(); p = plan("a", [row("acl-2")], approved=False)
+    r = sh(HOWTO)
+    check("under that ACL, the howto steps still add the row", r.returncode == 0 and "system.posix_acl_access" in os.listxattr(p) and tick() == ["acl-2"])
+else: print("test_auto_refill: no setfacl or no ACLs here, so the real ACL probes are skipped")
+# Where setfacl is missing, a fake os.listxattr shows the check.
+def fake_lx(names=(), code=None):
+    def lx(*a, **k):
+        if code: raise OSError(code, os.strerror(code))
+        return list(names)
+    return lx
+reset(); p = plan("a", [row("xa-1")])
+_lx = os.listxattr
+try:
+    os.listxattr = fake_lx(["user.note", "system.posix_acl_access"])
+    check("an approval file with an ACL entry adds nothing", tick() == [] and ids() == [] and said("(it has an ACL; T3 approves a private copy)") == 1)
+    os.listxattr = fake_lx(code=errno.EIO)
+    check("an error reading its ACL adds nothing", tick() == [] and said("approval file not readable (EIO)") == 1)
+    os.listxattr = fake_lx(code=errno.ENOTSUP)
+    check("no xattr support there means no ACL", tick() == ["xa-1"])
+finally: os.listxattr = _lx
 # The transplant: a decoy folder made before the approval, then a byte copy of the plan and the approval renamed onto it.
 reset(); p = plan("a", [row("tp-1")], approved=False)
 os.makedirs(os.path.join(DAY, "plan-b-prompts")); open(os.path.join(DAY, "plan-b-prompts", "tp-1.md"), "w").write("a prompt T3 never read\n")
@@ -233,10 +295,17 @@ HARD = [row("money-row", areas="packages/wallet/send.ts"), row("p4-row", areas="
         row("pf-row", prompt="other.md"), row("np-row"), row("ctl-row", title="a\x0bb"),
         row("gh-row", areas=".github"), row("bark-row", areas="docs/bark"), row("ghg-row", areas=".github*"), row("dot-row", areas="./.github"),
         row("root-row", areas="."), row("case-row", areas=".GitHub"), row("lic-row", areas="LICENSE"), row("brief-row", areas="docs/bark/recon-import/"),
-        row("bs-row", areas=".github\\workflows")]
+        row("bs-row", areas=".github\\workflows"),
+        # r1 review: bare folders, globs and parents of money paths
+        row("bare-bqlib", areas="bqlib"), row("bare-guard", areas="guard"), row("bare-tpl", areas="templates"), row("bare-prog", areas="programs"),
+        row("bare-orders", areas="orders"), row("bare-launch", areas="packages/launch"), row("bare-solana", areas="packages/solana"),
+        row("fold-prog", areas="./src/../programs"), row("fold-tpl", areas="Templates\\"), row("deep-quote", areas="lib/packages/quote"),
+        row("docs-prog", areas="docs/programs"), row("par-pkg", areas="packages"), row("par-rt", areas="review-tests"), row("par-cfg", areas="config/"),
+        row("glob-bq", areas="bq*"), row("glob-b", areas="b*"), row("glob-set", areas="settings*"), row("glob-bqlib", areas="bqlib*"),
+        row("glob-sub", areas="b*/refill.py")]
 gate = []; _pg = bq.plan_gate
 bq.plan_gate = lambda rows, sd, override=None, verb="add": (gate.append([r["id"] for r in rows]), _pg(rows, sd, override, verb))[1]
-plan("a", HARD + [row("good-row"), row("near-row", areas="docs/bark-notes.md,src/github.ts")], missing=("np-row",))
+plan("a", HARD + [row("good-row"), row("near-row", areas="docs/bark-notes.md,src/github.ts,packages/solana/notes.md,src/programs.ts,review")], missing=("np-row",))
 check("only the clean rows are added", tick() == ["good-row", "near-row"] and ids() == ["good-row", "near-row"])
 check("the planning gate never saw a hard-refused row", gate == [["good-row"], ["near-row"]])
 ref = today()["refused"]
@@ -248,7 +317,13 @@ WHY = {"money-row": "match MONEY_RE", "p4-row": "owner's P4 list", "tbl-row": "n
        "gh-row": "area .github covers .github/workflows/", "bark-row": "area docs/bark covers docs/bark/legal/",
        "ghg-row": "area .github* covers .github/workflows/", "dot-row": "area ./.github covers .github/workflows/",
        "root-row": "area . covers .github/workflows/", "case-row": "area .GitHub covers .github/workflows/", "lic-row": "area LICENSE covers LICENSE",
-       "brief-row": "area docs/bark/recon-import/ covers docs/bark/recon-import/LEGAL-BRIEF.md", "bs-row": "covers .github/workflows/"}
+       "brief-row": "area docs/bark/recon-import/ covers docs/bark/recon-import/LEGAL-BRIEF.md", "bs-row": "covers .github/workflows/",
+       "bare-bqlib": "area bqlib covers money or runner code", "bare-guard": "area guard covers money", "bare-tpl": "area templates covers money",
+       "bare-prog": "area programs covers money", "bare-orders": "area orders covers money", "bare-launch": "area packages/launch covers money",
+       "bare-solana": "area packages/solana covers money", "fold-prog": "area ./src/../programs covers money", "fold-tpl": "area Templates\\ covers money",
+       "deep-quote": "area lib/packages/quote covers money", "docs-prog": "area docs/programs covers money", "par-pkg": "area packages covers money",
+       "par-rt": "area review-tests covers money", "par-cfg": "area config/ covers money", "glob-bq": "area bq* is a glob",
+       "glob-b": "area b* is a glob", "glob-set": "area settings* is a glob", "glob-bqlib": "area bqlib* is a glob", "glob-sub": "area b*/refill.py is a glob"}
 for i, w in WHY.items(): check(f"{i} refused: {w}", w in ref.get(i, ""))
 check("each refusal is logged once with its reason", all(said(f"auto-refill: {i} from reports/2026-12-18/plan-a-rows.tsv refused: ") == 1 for i in WHY))
 LOG.clear(); gate.clear()
@@ -358,8 +433,8 @@ bq.refill_plans = _rp
 reset(); settings(auto_refill=ON)
 p = plan("a", [row("sw-1")]); evil = open(p).read() + line(row("evil-1")) + "\n"
 _rr = bq._refill_read
-def swap_after_read(path, limit=bq.REFILL_MAX_BYTES):
-    out = _rr(path, limit)
+def swap_after_read(path, limit=bq.REFILL_MAX_BYTES, no_acl=False):
+    out = _rr(path, limit, no_acl)
     if path == p: open(p, "w").write(evil)   # the approved bytes were read; the file is swapped right after
     return out
 bq._refill_read = swap_after_read

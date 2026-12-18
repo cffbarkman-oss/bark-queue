@@ -10,8 +10,8 @@ from bqlib.common import HELD_TSV, HOME, P, PROMPTS, QUEUE_TSV, STATE
 from bqlib.settings import SETTINGS, log, plain_under_home, relhome
 from bqlib.state import LOCK, path_inside
 from bqlib.tsv import HEADER, declared_areas, find_prompt, parse_tsv, sync_md, write_rows
-from bqlib.overlap import area_overlap, plan_gate
-from bqlib.models import MONEY_RE, item_provider, p4_money_areas, resolve_model, validate_rows
+from bqlib.overlap import area_overlap, is_glob, plan_gate
+from bqlib.models import MONEY_RE, P4_RE, item_provider, p4_money_areas, resolve_model, validate_rows
 
 # ---------- `bqueue add` checks and append, shared with the refill ----------
 def add_check(rows, src_dir):
@@ -60,6 +60,11 @@ def append_rows(rows, lines, src_dir, dest, via="add"):
 # That holds for each file T3 writes there, too.
 # So only an approval file of the runner's own user counts.
 # Nobody else may be able to write it.
+# A file made in reports/ stays agent-writable until T3's chmod.
+# An fd opened before then can still write later (r1 review).
+# Every file made in reports/ gets the folder's ACL.
+# So an approval file with an ACL is refused.
+# T3 makes it in a private folder and moves it in (the howto).
 # The refill parses and appends the very bytes it hashed.
 # A prompt changed after the approval voids the plan.
 # T3 then approves it again.
@@ -81,6 +86,10 @@ REFILL_NAMES_RE = re.compile(r"\bfees?\b|custod|mainnet|\blegal|docs/bark/legal|
 # An area covers files by prefix or glob (bqlib/overlap.py file_in_area).
 # So parent and glob areas cover them too (.github, docs/bark, .github*).
 REFILL_NEVER_AREAS = (".github/workflows/", "docs/bark/legal/", "docs/bark/recon-import/LEGAL-BRIEF.md", "LICENSE")
+# r1 review: the fixed paths named in MONEY_RE and P4 (packages/solana/).
+# A parent area such as packages covers them (refill_money).
+REFILL_MONEY_PATHS = tuple(sorted({p.lower() for rx in (MONEY_RE, P4_RE) for p in (a.replace("\\b", "").replace("\\.", ".") for a in rx.pattern.split("|"))
+                                   if "/" in p and not re.search(r"[\\?*+()\[\]{}^$]", p)}))
 REFILL_LINE_BAD = re.compile(r"[\x00-\x08\x0a-\x1f\x7f\x85\u2028\u2029]")   # one row, one line: tabs only
 REFILL_HASH_RE = re.compile(r"[0-9a-f]{64}")
 REFILL_SUM_RE = re.compile(r"([0-9a-fA-F]{64}) [ *]([^/\\]+)")   # a sha256sum line of one prompt: <sha256>  <id>.md
@@ -149,13 +158,22 @@ def _oserr(e):
     """A short reason for an OSError: symlink, its errno name, or our own text."""
     if e.errno == errno.ELOOP: return "symlink"
     return errno.errorcode.get(e.errno, str(e.errno)) if e.errno else str(e)
-def _refill_read(path, limit=REFILL_MAX_BYTES):
-    """(bytes, stat before, stat after) of a plain file, never through a symlink and never blocking on a FIFO."""
+def _refill_acl(fd):
+    """True when the open file has a POSIX ACL. ENOTSUP (no xattrs) means none."""
+    try: return "system.posix_acl_access" in os.listxattr(fd)
+    except OSError as e:
+        if e.errno in (errno.ENOTSUP, errno.EOPNOTSUPP): return False
+        raise
+def _refill_read(path, limit=REFILL_MAX_BYTES, no_acl=False):
+    """(bytes, stat before, stat after) of a plain file, never through a symlink and never blocking on a FIFO.
+
+    no_acl (the approval file): a file with a POSIX ACL is refused (r1 review)."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as f:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode): raise OSError("not a plain file")
         if st.st_size > limit: raise OSError(f"larger than {limit} bytes")
+        if no_acl and _refill_acl(f.fileno()): raise OSError("it has an ACL; T3 approves a private copy")
         data = f.read(limit + 1)
         return data, st, os.fstat(f.fileno())
 def refill_plans(cfg):
@@ -171,12 +189,13 @@ def refill_plan(path):
     files maps each name in the prompt folder to its lstat.
     sums maps each prompt name in the approval to its sha256.
     Line 1 of the approval file is the plan's bare sha256.
-    Every other line is a sha256sum line of one prompt."""
+    Every other line is a sha256sum line of one prompt.
+    An approval file with an ACL is not read (_refill_read)."""
     if not path.endswith("-rows.tsv"): return None, "its name does not end in -rows.tsv"
     if not path_inside(path, HOME) or not plain_under_home(path): return None, "a folder on its path is a symlink or leaves the queue home"
     ap = path + ".approved"
     if not os.path.lexists(ap): return None, None
-    try: araw, ast, _a2 = _refill_read(ap, REFILL_APPROVAL_MAX)
+    try: araw, ast, _a2 = _refill_read(ap, REFILL_APPROVAL_MAX, no_acl=True)
     except OSError as e: return None, f"approval file not readable ({_oserr(e)})"
     if ast.st_uid != os.geteuid(): return None, f"approval file owner uid {ast.st_uid} is not runner uid {os.geteuid()}"
     if ast.st_mode & 0o022:   # with an ACL these bits are its mask, so a named write entry (bark-agent's) shows here too
@@ -214,6 +233,9 @@ def refill_plan(path):
     approved = datetime.datetime.fromtimestamp(ast.st_mtime_ns / 1e9).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     return {"path": path, "sha256": sha, "data": data, "approved_ns": ast.st_mtime_ns, "approved": approved, "prompts": pdir, "files": files,
             "sums": sums}, None
+def _refill_fold(a):
+    """An area read loosely: ./, .., // and backslashes folded, in lower case."""
+    return os.path.normpath("/" + a.replace("\\", "/")).lstrip("/").lower()
 def refill_covers(it):
     """(area, path) for a declared area that covers a REFILL_NEVER_AREAS path, else None.
 
@@ -221,9 +243,25 @@ def refill_covers(it):
     Loosely means ./, .., // and backslashes folded, in any case.
     An area that folds to the repo root (., /) covers every path."""
     for a in declared_areas(it):
-        n = os.path.normpath("/" + a.replace("\\", "/")).lstrip("/").lower()
+        n = _refill_fold(a)
         for w in REFILL_NEVER_AREAS:
             if not n or area_overlap(a, w) or area_overlap(n, w.lower()): return a, w
+    return None
+def refill_money(it):
+    """Why a declared area covers money or runner code, else None (r1 review).
+
+    MONEY_RE and P4 name folders with a slash: bqlib/, programs/.
+    A bare bqlib area covers that folder too (file_in_area).
+    So each area is folded as in refill_covers.
+    A folded area with no dot in its last part gets a slash.
+    A parent of a path in REFILL_MONEY_PATHS covers it too.
+    A glob may cover any file, so it is refused."""
+    for a in declared_areas(it):
+        if is_glob(a): return f"its area {a} is a glob, which may cover any file"
+        n = _refill_fold(a)
+        f = n if "." in os.path.basename(n) else n + "/"
+        if MONEY_RE.search(f) or p4_money_areas(f) or any(p.startswith(n + "/") for p in REFILL_MONEY_PATHS):
+            return f"its area {a} covers money or runner code"
     return None
 def refill_refusal(it, line):
     """Why the refill never adds this row, or None.
@@ -236,6 +274,7 @@ def refill_refusal(it, line):
     - money areas by the owner's P4 list (M10 gives those a Fable seat);
     - a line naming fees, custody, mainnet, legal or workflows;
     - an area that covers a workflow or legal file (refill_covers);
+    - a glob area or a money or runner area (refill_money);
     - another pool than Claude, whose low supply set this off;
     - a line with a control character;
     - a prompt_file other than <id>.md."""
@@ -254,6 +293,8 @@ def refill_refusal(it, line):
     if m: return f"it names {m.group(0)} (fees, custody, mainnet, legal, workflows)"
     hit = refill_covers(it)
     if hit: return f"its area {hit[0]} covers {hit[1]}"
+    why = refill_money(it)
+    if why: return why
     pool = item_provider(it)
     if pool != "claude": return f"it runs in the {pool} pool, and only the Claude pool is low now"
     if REFILL_LINE_BAD.search(line): return "the row's line holds a control character"

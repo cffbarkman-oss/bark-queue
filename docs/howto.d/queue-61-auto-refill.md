@@ -16,18 +16,40 @@ It adds only rows that T3 drafted and approved in a plan file.
 
 A plan is `reports/<date>/plan-NN-rows.tsv`.
 Its prompts are in `plan-NN-prompts/<id>.md`.
-Read the rows and the prompts first.
-As the last step, approve in `/home/bark/code/bark-queue/reports/<date>`:
+T3 reads and approves a private copy of the two.
+Start in `/home/bark/code/bark-queue/reports/<date>`:
 
+    d=$(mktemp -d -p /home/bark/code/bark-queue)
+    cp -r plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d"
+    # read the copies here, then run:
     sha256sum plan-NN-rows.tsv | cut -d' ' -f1 > plan-NN-rows.tsv.approved
     (cd plan-NN-prompts && sha256sum -- *.md) >> plan-NN-rows.tsv.approved
     chmod 644 plan-NN-rows.tsv.approved
+    mv plan-NN-rows.tsv.approved /home/bark/code/bark-queue/reports/<date>/
+    # then clean up:
+    cd .. && rm -r "$d"
 
-The `chmod` is needed.
-`reports/` gives `bark-agent` write access to every new file (ACL).
-The runner reads only approval files that its own user owns.
-Nobody else may be able to write them.
-Otherwise a sandboxed agent could approve its own plan.
+Why a private copy (r1 review):
+
+- `reports/` gives `bark-agent` write access to every new file (ACL).
+- Agents draft the plans, so a plan could change while T3 reads it.
+- The copy makes the hashes cover the bytes T3 read.
+- An approval file made in `reports/` gets that ACL too.
+- An agent could open it before the `chmod`, and keep the fd open.
+- It could then write the hashes of its own plan.
+- Only T3 can enter the `mktemp -d` folder, and it has no ACL.
+- `mv` within one file system only renames the file.
+- A planted symlink at that name is replaced, not followed.
+
+The runner reads only an approval file that:
+
+- its own user owns;
+- nobody else can write (the `chmod 644`);
+- has no ACL.
+
+Every file made in `reports/` has that ACL.
+So an approval made in place there is not read.
+Nor is one moved in from another file system, as `mv` copies it then.
 
 The second `sha256sum` adds one line per prompt.
 An agent can rename an approval file, as `reports/` has no sticky bit.
@@ -45,7 +67,7 @@ An approval covers the plan as it is at that moment:
 - The runner then logs both hashes.
 - A prompt changed after the approval voids the whole plan.
 - The same goes for a change to the prompt folder.
-- To approve again after an edit, rerun the three commands.
+- To approve again after an edit, rerun the commands above.
 - To withdraw an approval, delete the `.approved` file.
 
 ## Switch it on and off
@@ -94,6 +116,10 @@ Hard refusals:
   The legal brief in `docs/bark/recon-import/` counts too.
   A parent or glob area covers them: `.github`, `docs`, `.github*`.
   So does `.`, the whole repo.
+- An area that is a glob, such as `bq*`.
+- An area that covers money or runner code once folded.
+  A bare `bqlib` covers the folder `bqlib/`, as `file_in_area` reads it.
+  A parent such as `packages` covers `packages/solana/`.
 - A kind other than `code` or `research`.
 - A Fable or hard-tier model, as model or review_model.
 - A row for another pool than Claude.
@@ -131,6 +157,7 @@ Each added row gets two runner log lines:
 - Prompts are read once, then checked unchanged since the approval.
 - Their bytes must match their sha256 in the approval file.
 - No file is read through a symlink.
+- An approval file with an ACL is not read.
 - A FIFO never blocks the runner.
 - A broken `state/auto-refill.json` stops the refill.
 - The day's count is unknown then.
