@@ -201,6 +201,28 @@ def edit(old, new, count=1):
     return as_job(t) + as_job(t, "gates (24)")
 
 
+# queue-63: every "start order:" note that BLOOM scripts/check-all.mjs (main 24f66d1b: startOrder, previousSummary,
+# recordedGateTimes) prints on its command line; an unreadable summary names its Node error code, or "error" when the error has none
+START_NOTES = ("manifest order (no previous dist/gate-summary.json)",
+               "manifest order (previous dist/gate-summary.json is oversized or not a regular file)",
+               "manifest order (previous dist/gate-summary.json is unreadable (EACCES))",
+               "manifest order (previous dist/gate-summary.json is unreadable (error))",
+               "manifest order (previous dist/gate-summary.json is not JSON)",
+               "manifest order (previous dist/gate-summary.json does not match the gate summary schema)",
+               "manifest order (no selected pool-safe gate has a time in dist/gate-summary.json)",
+               "pool-safe longest first by dist/gate-summary.json (61 of 74 timed), exclusive last")
+FIRST_GATE = "2026-12-16T03:58:03.0482423Z ok   test-reporter-pinned (670ms)\n"
+SECOND_GATE = "2026-12-16T03:58:03.5064988Z ok   test-reporter-pinned selftests (457ms)\n"
+
+
+def start_order(*notes, before=FIRST_GATE, then=""):
+    """The 160a0bed fixture with timestamped "start order: <note>" lines (and the line `then`, if given) inserted right before
+    `before`. Run 50278360075 shows where CI prints a pooled run's note: after npm's lines and their blank line, right before
+    the first gate."""
+    lines = ["start order: " + n for n in notes] + ([then] if then else [])
+    return edit(before, "".join(before[:29] + l + "\n" for l in lines) + before)
+
+
 def put(path, text):
     with open(path, "w") as f: f.write(text)
 
@@ -339,6 +361,30 @@ class Real160a0bed(unittest.TestCase):
         self.assertNot(edit("> node scripts/check-all.mjs\n", "> node scripts/check-all.mjs\nError: cannot find module\n"),
                        "before the first gate")
         self.assertNot(edit("##[endgroup]\n", "##[endgroup]\nnode: warning\n"), "before the first gate")
+
+    def test_ci21_start_order_line(self):   # queue-63: a pooled check-all run (BLOOM ci-21) prints one note before the first gate
+        self.assertEqual(len(START_NOTES), 8)
+        for note in START_NOTES:
+            v, why = verdict(RED, start_order(note))
+            self.assertEqual(v, "stale-only", note + ": " + why)
+            self.assertEqual(why, "failed gates: counts, index, map, selftest, unit tests (aggregate staleness only)")
+
+    def test_ci21_notes_check_all_never_prints(self):   # free reasons, other files, nothing timed, a leading zero, an empty error code
+        for note in ("anything else", "manifest order (x)", "manifest order ()",
+                     "manifest order (no previous dist/gate-summary.json) and more",
+                     "manifest order (no previous dist/gate-summary.synthetic.json)",
+                     "manifest order (previous dist/gate-summary.json is unreadable ())",
+                     "pool-safe longest first by other.json (1 of 2 timed), exclusive last",
+                     "pool-safe longest first by dist/gate-summary.synthetic.json (1 of 2 timed), exclusive last",
+                     "pool-safe longest first by dist/gate-summary.json (0 of 2 timed), exclusive last",
+                     "pool-safe longest first by dist/gate-summary.json (01 of 2 timed), exclusive last"):
+            self.assertNot(start_order(note), "before the first gate: start order: " + note[:20])
+
+    def test_ci21_one_note_only_before_the_first_gate(self):
+        self.assertNot(start_order(START_NOTES[0], START_NOTES[0]), "before the first gate: start order: manifest order")
+        self.assertNot(start_order(START_NOTES[0], START_NOTES[-1]), "before the first gate: start order: pool-safe")
+        self.assertNot(start_order(START_NOTES[-1], before=SECOND_GATE), "between passing gates: start order: pool-safe")
+        self.assertNot(start_order(START_NOTES[0], then="Error: y"), "before the first gate: Error: y")
 
     def test_output_before_the_runner_group(self):
         self.assertNot(edit("\ufeff2026-12-16T03:58:02.2530746Z ##[group]", "2026-12-16T03:58:02.2Z stray\n2026-12-16T03:58:02.2530746Z ##[group]"),
