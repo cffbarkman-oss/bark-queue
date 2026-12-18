@@ -340,6 +340,17 @@ class Real160a0bed(unittest.TestCase):
                        "before the first gate")
         self.assertNot(edit("##[endgroup]\n", "##[endgroup]\nnode: warning\n"), "before the first gate")
 
+    def test_ci21_start_order_line(self):   # queue-63: BLOOM ci-21 writes one "start order:" line before the first gate
+        for note in ("manifest order (no previous dist/gate-summary.json)",
+                     "manifest order (no selected pool-safe gate has a time in dist/gate-summary.json)",
+                     "pool-safe longest first by dist/gate-summary.json (61 of 74 timed), exclusive last"):
+            log = edit("> node scripts/check-all.mjs\n", "> node scripts/check-all.mjs\nstart order: " + note + "\n")
+            self.assertEqual(verdict(RED, log)[0], "stale-only", note)
+        self.assertNot(edit("> node scripts/check-all.mjs\n", "> node scripts/check-all.mjs\nstart order: anything else\n"),
+                       "before the first gate")
+        self.assertNot(edit("> node scripts/check-all.mjs\n", "> node scripts/check-all.mjs\nstart order: manifest order (x)\nError: y\n"),
+                       "before the first gate")
+
     def test_output_before_the_runner_group(self):
         self.assertNot(edit("\ufeff2026-12-16T03:58:02.2530746Z ##[group]", "2026-12-16T03:58:02.2Z stray\n2026-12-16T03:58:02.2530746Z ##[group]"),
                        "before the first gate")

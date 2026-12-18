@@ -62,6 +62,9 @@ SELFTEST_OK_RE = re.compile(r"^  ok   \S")
 PERF_RE = re.compile(r"^perf-budgets: ")   # check-all prints perf-budgets' report after its ok line
 CHECK_STEP = "Run npm run check"           # the gates job step that runs check-all (run 49713948386: step 9)
 NPM_PREAMBLE_RE = re.compile(r"^> (?:[\w@./-]+@[\w.+-]+ check|node scripts/check-all\.mjs)$")
+# queue-63 (T3 18 Dec): BLOOM ci-21 (scripts/check-all.mjs planStarts) writes exactly one stderr line naming the gate start order
+# before the first gate. Only its two exact forms are accepted, and only before the first gate; anything else stays "not".
+START_ORDER_RE = re.compile(r"^start order: (?:manifest order \([^()]*\)|pool-safe longest first by \S+ \(\d+ of \d+ timed\), exclusive last)$")
 PROCESS_DONE_RE = re.compile(r"^##\[error\]Process completed with exit code \d+\.$")
 
 # queue-56b: BLOOM's PR-mode forms. Each aggregate has the labels BLOOM gives it: scripts/index.mjs pullRequestIndexProblems
@@ -160,7 +163,7 @@ def gate_blocks(lines):
         if cur is not None: blocks[cur].append(line); continue
         if not line: continue
         if started and not PERF_RE.match(line): return {}, "unexpected line between passing gates: " + line[:80]
-        if not started and not NPM_PREAMBLE_RE.match(line): return {}, "unexpected line before the first gate: " + line[:80]
+        if not started and not (NPM_PREAMBLE_RE.match(line) or START_ORDER_RE.match(line)): return {}, "unexpected line before the first gate: " + line[:80]
     if group: return {}, "the runner's ##[group] never ends"
     return blocks, ""
 
