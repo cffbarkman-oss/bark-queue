@@ -3,8 +3,9 @@
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex
 from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, TERMINAL, _IS_RUNNER, now_s
-from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, boost_effort, log, plain_under_home, relhome, scrub, ss_redact
-from bqlib.state import (LOCK, fix_rounds_used, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
+from bqlib.settings import (REPOS, SECRET_NOTE, SETTINGS, boost_effort, current_pool, first_pool, log, multi_pool, plain_under_home, pool_note,
+    pool_rescope, pool_scope, relhome, scrub, ss_redact)
+from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
     set_pause, sget, sset, status)
 from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, parse_tsv,
     queue_row, scope_areas, sync_md, write_rows)
@@ -213,9 +214,14 @@ def feed_stdin(p, text):
     except Exception: pass
 def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None):
     """stdin_text (queue-21): one line written to the agent's stdin, then closed (the effort-grant nonce the claude wrapper reads)."""
+    # queue-60: a Claude call is one with use_token.
+    # On a second pool it runs only in the bark-agent sandbox.
+    # There the pool's config_dir replaces the token file (sandbox_cmd).
+    # Anywhere else it does not start (pool_off_sandbox).
     cpus = agent_cpus(id)
+    cdir = current_pool().get("config_dir") if use_token else None
     if id and in_agent_root(wt):   # B1: the agent runs as bark-agent in its sandbox; tokens come from its own files
-        cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id))
+        cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id), **({"claude_dir": cdir} if cdir else {}))
         if cpus: cmd = cmd[:cmd.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + cmd[cmd.index("--"):]
         pf = P("state", id, "agent.pid")
         with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
@@ -231,6 +237,7 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
             finally:
                 try: os.remove(pf)
                 except Exception: pass
+    if cdir: return pool_off_sandbox(id, json_out)
     env = dict(os.environ); env.update(env_extra or {})
     if id and P("guard") not in env.get("PATH", "").split(":"):   # read-only gh for every agent (9 Dec); OpenCode has guard/ (gh + git) instead
         if os.path.isfile(P("guard", "ro", "gh")): env["PATH"] = P("guard", "ro") + ":" + env.get("PATH", "")
@@ -259,6 +266,33 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
             if pf:
                 try: os.remove(pf)
                 except Exception: pass
+def pool_off_sandbox(id, json_out):
+    """queue-60: this fails closed.
+    A second pool's login is in the agent home.
+    Only the sandbox reaches that home.
+    Run as bark, Claude would load the first pool's token.
+    That would bill the wrong account.
+    So the call fails with a reason instead.
+    pool_fit_wt keeps this from happening."""
+    why = f"Claude pool {current_pool()['name']} runs only in the bark-agent sandbox"
+    with open(json_out, "w") as out: json.dump({"is_error": True, "result": why}, out)
+    with open(json_out[:-5] + ".err", "w") as err: err.write(why + "\n")
+    log(f"{id}: {why}"); return 1
+def pool_fit_wt(id, wt):
+    """queue-60: an item on a second pool needs the agent root.
+    Outside it, its agents would run as bark.
+    So it moves to the first pool before any agent call.
+    The move is recorded in state/<id>/pool.
+    Dry runs start no agent, so they keep their pool."""
+    p = current_pool()
+    if DRY or not p.get("config_dir") or in_agent_root(wt): return
+    first = first_pool(); pool_rescope(first); sset(id, "pool", first["name"])
+    log(f"{id}: Claude pool {p['name']} -> {first['name']} (worktree outside the sandbox)")
+def pool_limit_log(id, provider, until, fable=False):
+    """queue-60: with several pools, log which Claude pool a limit paused."""
+    if provider != "claude" or not multi_pool(): return
+    name = current_pool()["name"]
+    log(f"{id}: Fable out on Claude pool {name} until {until}" if fable else f"{id}: Claude pool {name} is paused until {until}")
 def read_result(json_out):
     try: raw = open(json_out, encoding="utf-8", errors="replace").read()
     except Exception: return {}
@@ -356,7 +390,7 @@ def phase_label(tag):
     return f"fix round {m.group(1)}" if m else str(tag)
 def phase_text(tag, eff):
     return f"{phase_label(tag)} on {eff.get('model')} ({effective_effort(eff)}, {eff_pool(eff)} pool)" + \
-           ({"fable": ", Fable-limit fallback", "fable-pace": ", Fable paced (M11)"}.get(eff.get("fallback"), ""))
+           ({"fable": ", Fable-limit fallback", "fable-pace": ", Fable paced (M11)"}.get(eff.get("fallback"), "")) + pool_note(eff_pool(eff))
 LAST_EFF = {}  # item id -> the runner entry its last agent call actually used (differs from the item's model during the Fable fallback)
 RESUME_PROMPT = ("You were interrupted before you finished (a usage limit or a runner restart). Your instructions have not changed. "
                  "Run `git status` and `git diff` to see what is already in the worktree, then continue the task from where you stopped "
@@ -468,11 +502,11 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             ep = (ep + 120) if ep and not d.get("__fake_reset_epoch") else (ep or time.time() + 1800)
             until = datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z') + ("" if known else " (reset time not given; trying again in 30 minutes)")
             if provider == "claude" and "fable" in str(eff.get("model")):
-                set_pause(ep, "fable")
+                set_pause(ep, "fable"); pool_limit_log(id, provider, until, fable=True)
                 if fable_only(id) and not fable_standin(): log(f"{id}: Fable limit hit during {tag}; this item waits for Fable until {until}"); continue
                 log(f"{id}: Fable limit hit during {tag}; switching Fable work to opus (high) until {until}")
                 continue
-            set_pause(ep, provider)
+            set_pause(ep, provider); pool_limit_log(id, provider, until)
             log(f"{id}: {provider} usage limit hit during {tag}; pausing the {provider} pool until {until} ({(text or err_text)[:90]})")
             st0 = status(id)
             if st0 and st0 != "rate-limited": prev_st = st0
@@ -1307,7 +1341,8 @@ def auto_test_note(paths):
             "In those files, add or extend tests only; never delete, skip or loosen an existing check.")
 def run_item(it):
     id = it["id"]
-    try: _run_item(it)
+    try:
+        with pool_scope(item_pool(id)): _run_item(it)   # queue-60: every agent call of the item runs on its Claude pool (state/<id>/pool)
     except Exception as e:
         log(f"{id}: worker crashed: {e}")
         setstatus(id, "failed", f"worker error: {str(e)[:200]}")
@@ -1332,7 +1367,7 @@ def _run_item(it):
     try: wt, branch = prepare_wt(it, base, resume)
     except StartAborted as e:   # queue-09: a reused worktree that is stale in a way the runner must not fix by itself
         setstatus(id, "failed", f"start aborted (reused worktree, nothing changed): {str(e)[:300]}"); return
-    sset(id, "wt-started", wt)
+    sset(id, "wt-started", wt); pool_fit_wt(id, wt)
     item_prompt, impl_t, rev_t, fix_t, research_t = build_prompts(it, base, wt, branch, runner)
     if kind_of(it) == "research":
         return run_research(it, base, wt, runner, item_prompt, research_t, resume)

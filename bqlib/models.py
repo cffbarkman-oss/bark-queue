@@ -4,7 +4,7 @@ Moved out of bqueue.py unchanged (queue-33); the module map and the layering rul
 import os, json, re, time, subprocess, threading, fnmatch, datetime, urllib.request, hashlib, importlib.util
 from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, boost_effort, boost_until, log,
-    pace_boost_until, pace_cfg, pace_state, scrub)
+    claude_pools, pace_boost_until, pace_cfg, pace_state, pool_note, scrub)
 from bqlib.state import pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
 from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, overlap_areas, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
 from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, _ci_head_runs, _ci_pick_run, _ci_ts, ci_full_names, ci_run_full_pass,
@@ -91,7 +91,7 @@ def wait_pause(id=None, provider="claude", what=None):
                 ip = impl_pool_of(id)
                 extra = (f" (the item's implementer is in the {ip} pool; only this {provider} step waits and resumes by itself at the reset)"
                          if ip and ip != pool_of_provider(provider) else "")
-            msg = (f"{what}: " if what else "") + f"{provider} usage limit until " + \
+            msg = (f"{what}: " if what else "") + f"{provider} usage limit{pool_note(provider)} until " + \
                   datetime.datetime.fromtimestamp(pause_until(provider)).astimezone().strftime("%H:%M %Z") + extra
             if sget(id, "waiting") != msg: sset(id, "waiting", msg)
             shown = True
@@ -217,20 +217,25 @@ def money_item(id, areas=None, head=None):
     if files is None:
         log(f"{id}: P4: changed files unknown; treated as money (fail closed)"); return True
     return p4_money_areas(",".join(files))
-def fable_pace_mode():
+def fable_pace_mode(pool=None):
     """Owner 9 Dec M11: 'priority' = Fable is ahead of its line to the reset or inside the ~15% reserve: only P4 re-reviews
     (fable_only) and money/wallet/on-chain/authority items use Fable. queue-21: the runner's pacer keeps the mode in
     state/usage-pace.json. A settings.fable_pace.mode that T3 wrote by hand (no `_by: pace`) overrides it; the one the retired
     hooks/pace.py left behind (`_by: pace`) is ignored while the runner paces."""
+    # queue-60: each Claude pool has its own Fable allowance.
+    # So the paced mode is the pool's (default: this thread's).
     fp = SETTINGS.get("fable_pace") or {}
     if fp.get("mode") and fp.get("_by") != "pace": return str(fp["mode"])
     if pace_cfg()["enabled"]:
-        st = pace_state()
+        st = pace_state(pool)
         try: fr = float(st.get("fable_reset") or 0)
         except Exception: fr = 0
         if fr and time.time() >= fr: return "all"   # queue-38: the Fable weekly reset ends priority mode, also before the next step reads /usage
         return str(st.get("fable_mode") or "all")
     return str(fp.get("mode") or "all")
+def fable_priority_any():
+    """queue-60: the scheduler orders Fable work (fable_rank) while any Claude pool's Fable mode is priority (one pool: its mode)."""
+    return any(fable_pace_mode(p) == "priority" for p in claude_pools())
 def fable_mode(u, now, prev=None):
     """Owner M11 (9 Dec night): pace Fable to its own weekly reset with a ~15% reserve until the last day (hooks/pace.py rule).
     queue-38 (rf7-006): a 2-point hysteresis on the line. From `all` (or no `prev`), priority starts only above line + 5; from
@@ -278,7 +283,7 @@ def fable_rank(it):
     0 = a fable_only row (P4 re-review), 1 = a Fable row that fable_reserve_item keeps on Fable, 2 = everything else. All 2 while
     the mode is `all`. It never calls gh (fetch=False): a row whose PR files are not cached yet ranks 1 (fail closed); run_agent
     still makes the full check when the row starts."""
-    if fable_pace_mode() != "priority": return 2
+    if not fable_priority_any(): return 2
     if fable_only(it["id"]): return 0
     if "fable" not in str((resolve_model(it.get("model", "")) or {}).get("model", it.get("model", ""))): return 2
     try: return 1 if fable_reserve_item(it["id"], it.get("areas"), fetch=False) else 2

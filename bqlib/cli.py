@@ -2,9 +2,10 @@
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import os, re, sys, json, time, subprocess, shutil, datetime, fcntl, argparse, getpass, calendar, decimal, fractions
-from bqlib.common import DRY, HELD_TSV, HOME, P, PAUSEFILE, PROMPTS, QUEUE_TSV, STATE, STOPFILE, TERMINAL, now_s
-from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, pace_lanes, pace_state, relhome
-from bqlib.state import pause_until, report_dir, sget, sset, status
+from bqlib.common import DRY, HELD_TSV, HOME, P, PROMPTS, QUEUE_TSV, STATE, STOPFILE, TERMINAL, now_s
+from bqlib.settings import (REPOS, SETTINGS, claude_pools, first_pool, log, multi_pool, pace_boost_until, pace_cfg, pace_lanes, pace_state, paced_total,
+    pool_lanes, relhome)
+from bqlib.state import pause_file, pause_until, report_dir, sget, sset, status
 from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, find_prompt, kind_of, parse_tsv, retry_item, rewrite_subjects, sync_md,
     write_rows)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, _ci_ts, ci_full_run_state, ci_run_full_pass,
@@ -12,7 +13,7 @@ from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING,
 from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
 from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label, validate_rows
 from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_find, vc_inputs
-from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_usage
+from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_pool_usage, read_usage
 from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note, supply_low_line
 
 def cmd_ci_load(a):
@@ -153,7 +154,9 @@ def cmd_status(a):
     items = parse_tsv(QUEUE_TSV)
     counts = {}
     for it in items: counts[status(it["id"]) or "queued"] = counts.get(status(it["id"]) or "queued", 0) + 1
-    print("counts:", counts, "| held:", len(parse_tsv(HELD_TSV)), "| STOP:", os.path.exists(STOPFILE), "| pause-until:", datetime.datetime.fromtimestamp(pause_until()).astimezone().strftime("%F %H:%M %Z") if pause_until() > time.time() else "-")
+    print("counts:", counts, "| held:", len(parse_tsv(HELD_TSV)), "| STOP:", os.path.exists(STOPFILE), "| pause-until:", datetime.datetime.fromtimestamp(pause_until()).astimezone().strftime("%F %H:%M %Z") if pause_until() > time.time() else "-",
+          *(["| Claude pools:", ", ".join(f"{p['name']} " + (datetime.datetime.fromtimestamp(pause_until("claude", p)).astimezone().strftime("paused until %F %H:%M %Z")
+                                                             if pause_until("claude", p) > time.time() else "-") for p in claude_pools())] if multi_pool() else []))   # queue-60
     try:
         ready = ready_items(items)
         if ready:
@@ -201,16 +204,26 @@ def cmd_health(a):
     print("guard settings:", json.dumps(host_cfg()))
 def cmd_pace(a):
     """queue-21: the usage pacer's bounds and state; --dry reads /usage and prints the step it would take; --step takes it now."""
-    c = pace_cfg(); st = pace_state()
+    # queue-60: the main lines are the first Claude pool's.
+    # Each other pool gets one line; --dry and --step cover it.
+    c = pace_cfg(); st = pace_state(); others = claude_pools()[1:]
     print("pace settings:", json.dumps(c))
     print(f"lanes now: {pace_lanes(SETTINGS.get('claude_slots')) if c['enabled'] else SETTINGS.get('claude_slots')}"
-          + ("" if c["enabled"] else " (pacing off: settings claude_slots)"))
+          + ("" if c["enabled"] else " (pacing off: settings claude_slots)")
+          + (f" in pool {first_pool()['name']}; {paced_total()} in all Claude pools (at most {c['max_slots']})" if others and c["enabled"] else ""))
     pb = pace_boost_until()
     print("last-day boost:", datetime.datetime.fromtimestamp(pb).astimezone().strftime("%F %H:%M %Z") if pb else "off")
     print("fable mode:", fable_pace_mode(), "| last step:", st.get("last_why", "none"))
+    for p in others:
+        pb = pace_boost_until(None, p)
+        print(f"pool {p['name']}: lanes {pool_lanes(p)} | last-day boost: " + (datetime.datetime.fromtimestamp(pb).astimezone().strftime("%F %H:%M %Z") if pb else "off")
+              + f" | fable mode: {fable_pace_mode(p)} | last step: {pace_state(p).get('last_why', 'none')}")
     if a.dry or a.step:
         r = pace_apply(read_usage(), time.time(), dry=a.dry)
         print(("would do: " if a.dry else "did: ") + str(r.get("why")))
+        for p in others:
+            r = pace_apply(read_pool_usage(p), time.time(), dry=a.dry, pool=p)
+            print(f"pool {p['name']} " + ("would do: " if a.dry else "did: ") + str(r.get("why")) + (f" ({r.get('reason')})" if r.get("why") == "unreadable" else ""))
 def cmd_pause(a):
     h, m = a.hhmm.split(":"); n = datetime.datetime.now().astimezone()
     t = n.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
@@ -219,13 +232,21 @@ def cmd_pause(a):
     # sets. It holds new Claude starts and every Claude agent call of running items (also a Claude reviewer of an OpenCode
     # item) until then; OpenCode starts and calls go on. `bqueue stop` (the STOP file) is the switch that holds every pool.
     # A later pause already set (a usage-limit reset) is kept, so this never shortens it.
+    # queue-60: every Claude pool, or with --pool NAME only that one (its own state/pause-until-<name>); one pool reads as before.
     os.makedirs(STATE, exist_ok=True)
-    cur = pause_until("claude")
-    if cur > t.timestamp():
-        print("Claude pool already paused until", datetime.datetime.fromtimestamp(cur).astimezone().strftime("%F %H:%M %Z"), "(later; kept)"); return
-    open(PAUSEFILE, "w").write(f"{t.timestamp()}\n")
-    print("Claude pool paused (no new Claude starts, running Claude items wait before their next agent call) until", t.strftime("%F %H:%M %Z"),
-          "| OpenCode keeps running; `bqueue stop` holds every pool")
+    pools = claude_pools()
+    want = getattr(a, "pool", "") or ""
+    if want:
+        pools = [p for p in pools if p["name"] == want]
+        if not pools: print(f"no Claude pool named {want} (settings claude_pools: {','.join(p['name'] for p in claude_pools())})"); return 1
+    for p in pools:
+        name = f"Claude pool {p['name']}" if multi_pool() else "Claude pool"
+        cur = pause_until("claude", p)
+        if cur > t.timestamp():
+            print(f"{name} already paused until", datetime.datetime.fromtimestamp(cur).astimezone().strftime("%F %H:%M %Z"), "(later; kept)"); continue
+        open(pause_file("claude", p), "w").write(f"{t.timestamp()}\n")
+        print(f"{name} " "paused (no new Claude starts, " "running Claude items wait before their next agent call) until", t.strftime("%F %H:%M %Z"),
+              "| OpenCode keeps running; `bqueue stop` holds every pool")
 def cmd_watchdog(a):
     """Cron, every 5 minutes and at boot: start the runner if it is not running while unfinished items wait (audit 2026-12-08:
     a crash or a reboot left the queue idle until someone noticed). Never starts while STOP exists; never adds prompts."""
@@ -707,6 +728,7 @@ def main():
     sp.add_parser("stop").set_defaults(f=lambda a: (open(STOPFILE, "w").write(now_s() + "\n"), print("STOP set: no new starts; running items finish")))
     sp.add_parser("resume").set_defaults(f=lambda a: (os.path.exists(STOPFILE) and os.remove(STOPFILE), print("STOP removed")))
     s = sp.add_parser("pause", help="Claude pool only (Haiku included); OpenCode keeps running; `stop` holds everything"); s.add_argument("hhmm"); s.set_defaults(f=cmd_pause)
+    s.add_argument("--pool", default="", help="queue-60: pause only this Claude pool (settings claude_pools name); default: every Claude pool")
     s = sp.add_parser("retry", help="queue a failed or no-changes item again (owner Q3 8 Dec 2026); branch and PR are kept")
     s.add_argument("id"); s.add_argument("--by", default="", help="who asked (default: the login)"); s.add_argument("--note", default="", help="why")
     s.set_defaults(f=cmd_retry)

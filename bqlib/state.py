@@ -4,7 +4,7 @@ Moved out of bqueue.py unchanged (queue-33); the module map and the layering rul
 import os, sys, json, re, time, threading, datetime, fcntl, glob
 from zoneinfo import ZoneInfo
 from bqlib.common import P, STATE, TERMINAL_OK, _IS_RUNNER, now_s
-from bqlib.settings import SECRET_NOTE, SETTINGS, log, plain_under_home, relhome, scrub, ss_scan_file
+from bqlib.settings import SECRET_NOTE, SETTINGS, current_pool, first_pool, log, plain_under_home, pool_named, relhome, scrub, ss_scan_file
 
 LOCK = threading.RLock()
 def sdir(id): d = P("state", id); os.makedirs(d, exist_ok=True); return d
@@ -110,16 +110,30 @@ def parse_reset(text):
     if tomorrow: t += datetime.timedelta(days=1)
     while t <= n: t += datetime.timedelta(days=1)
     return t.timestamp()
-def pause_file(provider):
-    return P("state", "pause-until") if provider == "claude" else P("state", f"pause-{provider}")
-def pause_until(provider="claude"):
+def pause_file(provider, pool=None):
+    """queue-60: Claude and Fable pauses are per Claude pool.
+    The default pool is this thread's (current_pool).
+    The first pool keeps state/pause-until and state/pause-fable.
+    Another pool has state/pause-until-<name> and state/pause-fable-<name>."""
+    p = (pool or current_pool()) if provider in ("claude", "fable") else None
+    tail = f"-{p['name']}" if p and p.get("config_dir") else ""
+    return P("state", "pause-until" + tail) if provider == "claude" else P("state", f"pause-{provider}{tail}")
+def pause_until(provider="claude", pool=None):
     if provider == "haiku": provider = "claude"   # Haiku shares the Claude account limits
-    try: return float(open(pause_file(provider)).read().strip())
+    try: return float(open(pause_file(provider, pool)).read().strip())
     except Exception: return 0.0
-def set_pause(epoch, provider="claude"):
+def set_pause(epoch, provider="claude", pool=None):
+    """Pause `provider` until `epoch`; a pause is never shortened.
+    A limit pauses only the Claude pool that hit it."""
     with LOCK:
         os.makedirs(STATE, exist_ok=True)
-        if epoch > pause_until(provider): open(pause_file(provider), "w").write(f"{epoch}\n")
+        if epoch > pause_until(provider, pool): open(pause_file(provider, pool), "w").write(f"{epoch}\n")
+def item_pool(id):
+    """queue-60: the Claude pool item `id` runs on.
+    It is the pool recorded in state/<id>/pool, while still configured.
+    Else it is the first pool.
+    With one pool nothing is recorded."""
+    return pool_named((sget(id, "pool") or "").strip()) or first_pool()
 def path_inside(p, root):
     p, root = os.path.abspath(str(p)), os.path.abspath(str(root))
     return p == root or p.startswith(root.rstrip("/") + "/")

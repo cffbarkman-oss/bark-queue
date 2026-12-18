@@ -1,7 +1,7 @@
 """bqlib/settings.py: SETTINGS, REPOS, MODELS, config loading, boost and pace readers; log() and the secret-shape scrub it applies (both read SETTINGS).
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, json, re, time, threading, datetime, fcntl, unicodedata, stat
+import os, json, re, time, threading, datetime, fcntl, unicodedata, stat, contextlib
 from bqlib.common import DRY, HOME, LOGS, P, _IS_RUNNER, now_s
 
 def load_json(name, default):
@@ -65,7 +65,8 @@ def reload_settings():
         for k in [k for k in SETTINGS if k not in fresh]: SETTINGS.pop(k, None)
     u = boost_until()
     if u: SETTINGS.update({k: v for k, v in SETTINGS["boost"].items() if k in BOOST_KEYS})
-    if pace_cfg()["enabled"]: SETTINGS["claude_slots"] = pace_lanes(SETTINGS.get("claude_slots"))   # queue-21: lanes from state/
+    PACE_BASE[0] = SETTINGS.get("claude_slots")   # queue-60: where a pool's pacing starts (pace_start_slots)
+    if pace_cfg()["enabled"]: SETTINGS["claude_slots"] = paced_total(SETTINGS.get("claude_slots"))   # queue-21: lanes from state/; queue-60: all pools
     if DRY or HOME != "/home/bark/code/bark-queue": return
     try:   # queue-21: xhigh is granted per agent run (write_effort_grant); the old global boost file let every process use xhigh
         if os.path.exists(EFFORT_BOOST_FILE): os.remove(EFFORT_BOOST_FILE); log(f"removed {EFFORT_BOOST_FILE}: effort is granted per agent run now (queue-21)")
@@ -392,13 +393,26 @@ def pace_cfg():
     return {"enabled": c.get("enabled") is True, "min_slots": lo, "max_slots": hi, "minutes": max(5, num(c.get("minutes"), 30)),
             "critical_xhigh": c.get("critical_xhigh", True) is not False}
 def pace_file(): return P("state", "usage-pace.json")
-def pace_state():
+def pace_doc():
     try:
         d = json.load(open(pace_file()))
         return d if isinstance(d, dict) else {}
     except Exception: return {}
-def pace_save(st):
+def pace_state(pool=None):
+    """queue-60: the pacing state of one Claude pool.
+    The default pool is this thread's (current_pool).
+    The first pool's state is the file's top level, as before.
+    Another pool's is its own entry under "pools", in that form."""
+    p = pool or current_pool(); d = pace_doc()
+    if not p.get("config_dir"): return d
+    e = d["pools"].get(p["name"]) if isinstance(d.get("pools"), dict) else None
+    return dict(e) if isinstance(e, dict) else {}
+def pace_save(st, pool=None):
     os.makedirs(P("state"), exist_ok=True)
+    p = pool or current_pool()
+    if p.get("config_dir"):   # queue-60: only this pool's entry changes
+        d = pace_doc(); ps = d["pools"] if isinstance(d.get("pools"), dict) else {}
+        ps[p["name"]] = st; d["pools"] = ps; st = d
     tmp = pace_file() + f".tmp{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f: json.dump(st, f, indent=1)
     os.replace(tmp, pace_file())
@@ -421,7 +435,7 @@ def pace_lanes(base=None):
     A T3 boost's claude_slots seeds the count first (pace_seed_boost); only the runner process saves that seed, other callers
     (`bqueue status`) see the same count without writing state."""
     c = pace_cfg()
-    with PACE_LOCK:
+    with PACE_LOCK, pool_scope(first_pool()):   # queue-60: always the first pool's count
         st = pace_state()
         if pace_seed_boost(st):
             if _IS_RUNNER[0] and not DRY:
@@ -429,10 +443,11 @@ def pace_lanes(base=None):
     try: n = int(st.get("lanes", base if base is not None else SETTINGS.get("claude_slots", 3)))
     except Exception: n = int(base or 3)
     return max(c["min_slots"], min(c["max_slots"], n))
-def pace_boost_until(now=None):
+def pace_boost_until(now=None, pool=None):
     """End (epoch) of the pacer's last-day boost, 0 when none is active. Only while pacing is on."""
+    # queue-60: one Claude pool's boost (default: this thread's pool).
     if not pace_cfg()["enabled"]: return 0
-    try: u = float(pace_state().get("boost_until") or 0)
+    try: u = float(pace_state(pool).get("boost_until") or 0)
     except Exception: return 0
     return u if (now or time.time()) < u else 0
 def pace_log(msg):
@@ -441,3 +456,142 @@ def pace_log(msg):
         os.makedirs(LOGS, exist_ok=True)
         with open(os.path.join(LOGS, "pace.log"), "a", encoding="utf-8") as f: f.write(f"{now_s()} {msg}\n")
     except Exception: pass
+
+# ---------- Claude pools (queue-60, owner 17 Dec 2026 B1 A) ----------
+# A second Claude account is a second Claude pool.
+# Each pool has its own pause files and /usage pacing entry.
+# Each pool also has its own paced lanes.
+# All pools together get at most pace.max_slots lanes (owner: 8).
+# settings claude_pools is a list of {"name", "config_dir"}.
+# The first entry is today's pool, with no config_dir.
+# Its agents load their own token, as before.
+# Each other entry names a CLAUDE_CONFIG_DIR folder in the agent home.
+# Its account is logged in there.
+# The runner never opens anything in that folder.
+# It only passes the path to the agent unit and /usage.
+# See docs/howto.d/queue-60-second-claude-pool.md.
+POOL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,23}")
+POOL_DIR_NAME_RE = re.compile(r"\.claude-[a-z0-9][a-z0-9-]{0,39}")   # the config_dir folder's own name, e.g. .claude-pool2
+POOL_DIR_ROOT = "/home/bark-agent"   # the one home the agent unit binds (github.py sandbox_cmd); tests point it at a scratch folder
+POOL_KEYS = ("name", "config_dir")   # plus "_note"-style keys, which are ignored as everywhere in settings.json
+DEFAULT_POOL_NAME = "pool1"
+# A token in the environment beats a config dir login.
+# So a second pool's unit unsets these names.
+# Their values are never read.
+CLAUDE_TOKEN_VARS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+PACE_BASE = [None]   # settings claude_slots (with a T3 boost's) before reload_settings put the paced total there
+_POOLS = {"v": (None, None, "")}   # (settings value as JSON, checked pools, fault): one tuple, swapped whole
+_POOLS_WARNED = set()
+_POOL_CTX = threading.local()
+def pool_dir_fault(d):
+    """The reason `d` cannot be a second pool's config_dir.
+    It is "" when `d` can be one.
+    It must be a folder directly inside POOL_DIR_ROOT, the agent home.
+    That is the one home the agent unit binds.
+    Its name must be .claude-<a-z, 0-9, ->.
+    So .claude (the first pool's), .config and .ssh cannot be named.
+    Nor can a path with a // or .. part.
+    Only the text is checked: nothing in the folder is opened."""
+    root = POOL_DIR_ROOT.rstrip("/")
+    if isinstance(d, str) and d.startswith(root + "/") and POOL_DIR_NAME_RE.fullmatch(d[len(root) + 1:]): return ""
+    return f"must be {root}/.claude-<a-z0-9->, as {root}/.claude-pool2"
+def pools_check(raw):
+    """(pools, why) for settings claude_pools.
+    pools is a list of {"name", "config_dir"}.
+    The first pool's config_dir is None.
+    why is "" when the list is valid.
+    Absent: one pool, today's.
+    Any fault keeps only the first pool, as before queue-60.
+    That is fail closed.
+    It keeps that pool's name if valid, else pool1."""
+    first = raw[0] if isinstance(raw, list) and raw and isinstance(raw[0], dict) else {}
+    n0 = first.get("name")
+    keep = [{"name": n0 if isinstance(n0, str) and POOL_NAME_RE.fullmatch(n0) else DEFAULT_POOL_NAME, "config_dir": None}]
+    if raw is None: return keep, ""
+    if not isinstance(raw, list) or not raw: return keep, "it must be a list of pool entries"
+    out, names, dirs = [], set(), set()
+    for i, e in enumerate(raw, 1):
+        if not isinstance(e, dict): return keep, "one of the entries is not an object"
+        extra = sorted(str(k) for k in e if k not in POOL_KEYS and not str(k).startswith("_"))
+        if extra: return keep, f"an entry has a key other than name or config_dir: {','.join(extra)[:80]}"
+        n, d = e.get("name"), e.get("config_dir")
+        if not (isinstance(n, str) and POOL_NAME_RE.fullmatch(n)): return keep, "pool names must match [a-z0-9][a-z0-9-]{0,23}"
+        if n in names: return keep, "two of the pools have the same name"
+        if i == 1:
+            if d is not None: return keep, "the first pool takes no config_dir; its agents keep their token"
+        else:
+            why = pool_dir_fault(d)
+            if why: return keep, f"pool {n}: config_dir {why}"
+            if d in dirs: return keep, f"pool {n} uses the config_dir of another pool"
+            dirs.add(d)
+        names.add(n); out.append({"name": n, "config_dir": d})
+    return out, ""
+def claude_pools():
+    """The Claude pools in settings order, checked by pools_check.
+    The check is cached per settings value.
+    A faulty list keeps only the first pool.
+    The fault is logged once and shown in STATUS.md (pools_fault)."""
+    raw = SETTINGS.get("claude_pools")
+    try: key = json.dumps(raw, sort_keys=True)
+    except Exception: key = repr(raw)
+    k, pools, why = _POOLS["v"]
+    if k != key:
+        pools, why = pools_check(raw); _POOLS["v"] = (key, pools, why)
+        if why and why not in _POOLS_WARNED:
+            _POOLS_WARNED.add(why); log("settings claude_pools ignored " f"({why}); " "only the first Claude pool runs")
+    return [dict(p) for p in pools]
+def pools_fault(): claude_pools(); return _POOLS["v"][2]
+def multi_pool(): return len(claude_pools()) > 1
+def first_pool(): return claude_pools()[0]
+def pool_named(name): return next((p for p in claude_pools() if p["name"] == name), None)
+def current_pool():
+    """The Claude pool this thread's agent calls run on.
+    It is the one pool_scope set, else the first pool.
+    run_item sets the item's pool.
+    An agent call reads this pool's pause files and pacing state.
+    The last-day boost and the Fable mode are this pool's too."""
+    p = getattr(_POOL_CTX, "pool", None)
+    return dict(p) if p else first_pool()
+@contextlib.contextmanager
+def pool_scope(pool):
+    """Run the block on `pool`, a claude_pools entry.
+    None means the first pool.
+    The thread's pool comes back after the block."""
+    prev = getattr(_POOL_CTX, "pool", None); _POOL_CTX.pool = dict(pool) if pool else None
+    try: yield
+    finally: _POOL_CTX.pool = prev
+def pool_rescope(pool):
+    """Move the rest of this thread's open pool_scope to `pool`.
+    run_item does this when the item cannot use its pool."""
+    _POOL_CTX.pool = dict(pool) if pool else None
+def pool_note(provider="claude"):
+    """" (pool <name>)" for texts while several pools run.
+    It names this thread's Claude pool.
+    With one pool it is "": every text stays as before."""
+    return f" (pool {current_pool()['name']})" if provider in ("claude", "fable", "haiku") and multi_pool() else ""
+def pace_start_slots():
+    """Where a pool's pacing starts when its state has no lanes.
+    That is settings claude_slots.
+    With several pools, reload_settings put their paced total there.
+    So the value from before, PACE_BASE, is used then."""
+    return PACE_BASE[0] if multi_pool() and PACE_BASE[0] is not None else SETTINGS.get("claude_slots", 3)
+def pool_lanes(pool):
+    """One pool's paced lane count, inside pace.min_slots/max_slots.
+    The first pool's is pace_lanes, with a T3 boost's seed.
+    Another pool's is its own entry's `lanes`.
+    That is 0 until its first good /usage reading.
+    So it takes no item before then."""
+    if not pool.get("config_dir"): return pace_lanes(pace_start_slots())
+    c = pace_cfg()
+    try: n = int(pace_state(pool).get("lanes") or 0)
+    except Exception: n = 0
+    return max(c["min_slots"], min(c["max_slots"], n)) if n > 0 else 0
+def paced_total(base=None):
+    """The Claude lane cap while pacing is on.
+    One pool: pace_lanes(base), as before.
+    Several: the sum of every pool's paced lanes (pool_lanes).
+    The sum is at most pace.max_slots.
+    Owner B1 A: up to 8 Claude lanes across both pools."""
+    pools = claude_pools()
+    if len(pools) == 1: return pace_lanes(base)
+    return min(pace_cfg()["max_slots"], sum(pool_lanes(p) for p in pools))
