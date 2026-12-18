@@ -6,14 +6,15 @@ import os, json, re, time, math, subprocess, threading, fnmatch, datetime
 from zoneinfo import ZoneInfo
 from bqlib.common import DRY, P, PROMPTS, STATE, STOPFILE, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import (FABLE_WARN_EVERY, PACE_CUT_WAIT_BOUNDS, PACE_CUT_WAIT_DEFAULT, PACE_FAST, PACE_LOCK, PACE_SESSION_GUARD, PACE_SLOW,
-    PACE_STEP, REPOS, SETTINGS, boost_until, log, pace_cfg, pace_log, pace_save, pace_seed_boost, pace_state, relhome, scrub)
-from bqlib.state import pause_until, sdir, sget, sset, status
+    PACE_STEP, REPOS, SETTINGS, boost_until, claude_pools, current_pool, first_pool, log, multi_pool, pace_cfg, pace_log, pace_save, pace_seed_boost,
+    pace_start_slots, pace_state, pool_lanes, pool_named, pool_scope, relhome, scrub)
+from bqlib.state import item_pool, pause_until, sdir, sget, sset, status
 from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
-from bqlib.github import AGENT_ROOT, agent_repo_path, git, in_agent_root, last_open_prs, sh
+from bqlib.github import AGENT_ROOT, agent_repo_path, git, in_agent_root, last_open_prs, sandbox_cmd, sh, stop_unit
 from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
     plan_counts, plan_total)
-from bqlib.models import fable_mode, fable_wait, item_provider, opencode_ready, resolve_model
-from bqlib.agents import CLAUDE, sweep_effort_grants
+from bqlib.models import fable_mode, fable_only, fable_wait, item_provider, opencode_ready, resolve_model
+from bqlib.agents import CLAUDE, agent_mode_for, sweep_effort_grants
 
 _USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
 def usage_reset(text, now=None):
@@ -126,10 +127,13 @@ def _fable_bookkeeping(st, u, now, dry):
         st["fable_warned"] = now
         if not dry:
             since = datetime.datetime.fromtimestamp(float(st["fable_unread_since"])).astimezone().strftime("%a %H:%M")
-            pace_log(f"pace: WARNING: the /usage Fable line (\"Current week (Fable)\") cannot be read since {since}; Fable mode stays "
+            pace_log(f"{pace_tag()}: WARNING: the /usage Fable line (\"Current week (Fable)\") " f"cannot be read since {since}; Fable mode stays "
                      f"{st.get('fable_mode') or 'all'} (it goes back to all at the stored Fable reset, if one is known)")
     return why, changed
-def pace_apply(u, now=None, dry=False, agents=None):
+def pace_apply(u, now=None, dry=False, agents=None, pool=None):
+    """pace_step for one Claude pool (queue-60; default: the first pool): its /usage reading `u`, its state entry, its lanes."""
+    with pool_scope(pool or first_pool()): return pace_step(u, now, dry, agents)
+def pace_step(u, now=None, dry=False, agents=None):
     """One pacing step on a /usage reading `u` (parse_usage). Updates state/usage-pace.json and returns it, with `why` and `changed`
     (dry=True: decides and returns, writes and logs nothing; `bqueue pace --dry`).
     The lane rule, the rounding error band and the last-day boost are those of hooks/pace.py (logs/pace.log keeps the line).
@@ -138,7 +142,10 @@ def pace_apply(u, now=None, dry=False, agents=None):
     run. The burn is judged per item holding a lane, so those items do not make the next step cut again; samples without the
     count (older state, or no count given) judge it per lane as before. After a cut, no further cut until one median item
     duration (median_item_minutes) has passed. Floor (pace.min_slots / pace_min_slots), 3-lane step and 5-hour guard unchanged."""
-    now = now or time.time(); c = pace_cfg()
+    # queue-60: it runs on the pool pace_apply scoped (current_pool).
+    # It uses that pool's state entry, memory (pace_mem) and tag (pace_tag).
+    # A T3 boost (seed, end) belongs to the first pool only.
+    now = now or time.time(); c = pace_cfg(); mem = pace_mem(); tag = pace_tag(); first = not current_pool().get("config_dir")
     with PACE_LOCK:
         st = pace_state()
         if not u or not u.get("reset"):
@@ -146,12 +153,14 @@ def pace_apply(u, now=None, dry=False, agents=None):
             # The Fable weekly reset still ends priority mode: fable_pace_mode reads the stored reset time.
             # queue-21b: the one log line says what was read and why it gave no reading; a bad reading never moves the lanes.
             reason = (u or {}).get("error") or ("no reading" if not u else f"the weekly line has no reset time (week {u.get('week')}%)")
-            kept = max(c["min_slots"], min(c["max_slots"], int(st.get("lanes") or SETTINGS.get("claude_slots", 3))))
+            kept = max(c["min_slots"], min(c["max_slots"], int(st.get("lanes") or pace_start_slots())))
             if not dry:
-                _pace["unreadable_since"] = _pace.get("unreadable_since") or now; _pace["unreadable_why"] = reason
-                pace_log(f"pace: /usage unreadable: {reason}; read: {USAGE_CMD_TEXT}; Claude lanes {kept} kept (no change)")
+                mem["unreadable_since"] = mem.get("unreadable_since") or now; mem["unreadable_why"] = reason
+                if not first:   # queue-60: kept in a second pool's own entry too, so a runner restart does not hand it new items
+                    st["unreadable_since"] = st.get("unreadable_since") or now; st["unreadable_why"] = reason; pace_save(st)
+                pace_log(f"{tag}: " f"/usage unreadable: {reason}; read: {usage_cmd_text()}; Claude lanes {kept} kept (no change)")
             return dict(st, why="unreadable", reason=reason, changed=False)
-        if not dry: _pace["unreadable_since"] = None; _pace["unreadable_why"] = None
+        if not dry: mem["unreadable_since"] = None; mem["unreadable_why"] = None; st.pop("unreadable_since", None); st.pop("unreadable_why", None)
         samples = [s for s in st.get("samples", []) if isinstance(s, list) and len(s) >= 2 and now - s[0] < 6 * 3600]
         new_week = bool(samples and u["week"] < samples[-1][1] - 5) or \
                    bool(st.get("reset") and abs(float(st["reset"]) - u["reset"]) > 3600 and now >= float(st["reset"]) - 300)
@@ -159,9 +168,9 @@ def pace_apply(u, now=None, dry=False, agents=None):
             samples = []; st.pop("last_change", None); st.pop("boost_until", None)
         samples.append([now, u["week"], u.get("session"), None if agents is None else round(float(agents), 2)])
         st["samples"] = samples[-16:]; st["reset"] = u["reset"]
-        seeded = pace_seed_boost(st, now)   # a new T3 boost's claude_slots: the lanes start there, the burn is judged from now
+        seeded = pace_seed_boost(st, now) if first else False   # first pool only (queue-60): a new T3 boost seeds the lanes; burn is judged from now
         hours_left = max((u["reset"] - now) / 3600, 0.25)
-        bu = boost_until()   # owner 10 Dec t179u/t189u: during T3's boost the target is the boost end, not the weekly reset
+        bu = boost_until() if first else 0   # owner 10 Dec t179u/t189u: during T3's boost the target is the boost end, not the weekly reset
         if bu: hours_left = max(min(hours_left, (bu - now) / 3600), 0.25)
         need = max(100 - u["week"], 0) / hours_left
         # burn since the last lane change only (a cut is judged on the new lane count), over at least 60 minutes
@@ -179,7 +188,7 @@ def pace_apply(u, now=None, dry=False, agents=None):
         err = 1.0 / span_h if span_h else None
         too_fast = rate is not None and rate - err > PACE_FAST * need
         too_slow = rate is not None and rate + err < PACE_SLOW * need
-        slots = max(c["min_slots"], min(c["max_slots"], int(st.get("lanes") or SETTINGS.get("claude_slots", 3))))
+        slots = max(c["min_slots"], min(c["max_slots"], int(st.get("lanes") or pace_start_slots())))
         new = slots
         session = u.get("session") or 0
         why = f"week {u['week']}%, 5h {u.get('session')}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + \
@@ -220,52 +229,202 @@ def pace_apply(u, now=None, dry=False, agents=None):
         if fmode and st.get("fable_mode") != fmode:
             st["fable_mode"] = fmode; st["fable_since"] = now_s(); changed = True
         st["last_tick"] = now; st["last_why"] = why
-        line = f"pace: {why}; Claude lanes {slots} -> {new}" + ("" if changed else " (no change)")
+        line = f"{tag}: {why}; Claude lanes {slots} -> {new}" + ("" if changed else " (no change)")
         if dry: return dict(st, why=line, changed=changed)
         pace_save(st)
     pace_log(line)
     return dict(st, why=line, changed=changed)
-_pace = {"thread": None, "last": 0.0, "acc": None, "unreadable_since": None, "unreadable_why": None}
+_pace = {"thread": None, "last": 0.0, "acc": None, "unreadable_since": None, "unreadable_why": None, "pool": {}}
+def pace_mem():
+    """queue-60: the runner's pacing memory of this thread's Claude pool.
+    For the first pool it is _pace itself, as before.
+    Another pool has its own record in _pace["pool"].
+    It holds the lanes-held average and any /usage read failure."""
+    p = current_pool()
+    if not p.get("config_dir"): return _pace
+    return _pace["pool"].setdefault(p["name"], {"acc": None, "unreadable_since": None, "unreadable_why": None})
+def pace_tag():
+    """The pace.log tag of this thread's Claude pool: "pace" with one pool (as before), "pace <name>" while several run."""
+    return f"pace {current_pool()['name']}" if multi_pool() else "pace"
+USAGE_POOL_CMD_TEXT = "claude --setting-sources user -p /usage as bark-agent in its sandbox, CLAUDE_CONFIG_DIR = the pool's config_dir (no token)"
+def usage_cmd_text(): return USAGE_POOL_CMD_TEXT if current_pool().get("config_dir") else USAGE_CMD_TEXT
+def read_pool_usage(pool, now=None):
+    """queue-60: /usage of a second Claude pool, in read_usage's shape.
+    The pool's login is in its config_dir in the agent home.
+    The runner user cannot read that home.
+    So the call runs as bark-agent in the sandbox (sandbox_cmd).
+    The folder goes in as CLAUDE_CONFIG_DIR; the token names are unset.
+    Nothing in that folder is read here, only the call's output."""
+    name = pool["name"]
+    try: cmd = sandbox_cmd(f"usage-{name}", "/tmp", usage_cmd(), "bqa", claude_dir=pool["config_dir"])
+    except Exception as e: return {"error": f"the sandbox call failed to build ({type(e).__name__}: {usage_excerpt(str(e), 120)})"}
+    try: r = subprocess.run(cmd, cwd="/", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        try: stop_unit(f"bqa-usage-{name}")
+        except Exception: pass
+        return {"error": "the call timed out after 120 s"}
+    except Exception as e: return {"error": f"the call failed ({type(e).__name__}: {usage_excerpt(str(e), 120)})"}
+    out = (r.stdout or "") + (r.stderr or "")
+    u = parse_usage(out, now)
+    if u and u.get("reset"): return u
+    return {"error": usage_unreadable(out, r.returncode)}
 def claude_lanes_held(workers, running):
     """queue-38 (rf7-007): Claude-pool items holding a lane now, counted as the loop counts pool_used["claude"] against the cap.
     An item holds its lane for its whole run, also between agent calls (a non-Claude review, a limit pause, push and gates);
     a Claude reviewer on an OpenCode or Haiku item holds no Claude lane and does not count."""
     return sum(1 for i in workers if i in running and item_provider(running[i]) == "claude")
+def pool_lanes_held(workers, running):
+    """queue-60: claude_lanes_held per Claude pool ({name: n}, by the pool each item runs on, item_pool); None with one pool."""
+    if not multi_pool(): return None
+    out = {p["name"]: 0 for p in claude_pools()}
+    for i in workers:
+        if i in running and item_provider(running[i]) == "claude":
+            n = item_pool(i)["name"]; out[n] = out.get(n, 0) + 1
+    return out
 def pace_note_agents(n, now=None):
     """queue-38: add the Claude lanes-held count `n` to the time-weighted average since the last step (one call per loop)."""
-    now = now or time.time(); a = _pace["acc"]
-    if a is None: _pace["acc"] = [0.0, 0.0, now, n]; return
+    # queue-60: the average of this thread's Claude pool (pace_mem).
+    now = now or time.time(); m = pace_mem(); a = m["acc"]
+    if a is None: m["acc"] = [0.0, 0.0, now, n]; return
     dt = max(0.0, now - a[2]); a[0] += a[3] * dt; a[1] += dt; a[2] = now; a[3] = n
 def pace_take_agents(now=None, n=None):
     """The average Claude lanes held since the last step (the current count when no time has passed), and restart it. `n`: the
     count now (default: the last one noted). None when nothing was ever noted (the step then judges per lane)."""
-    now = now or time.time()
-    if n is None and _pace["acc"] is None: return None
-    pace_note_agents(_pace["acc"][3] if n is None else n, now); a = _pace["acc"]
+    now = now or time.time(); m = pace_mem()
+    if n is None and m["acc"] is None: return None
+    pace_note_agents(m["acc"][3] if n is None else n, now); a = m["acc"]
     avg = a[0] / a[1] if a[1] > 0 else float(a[3])
-    _pace["acc"] = [0.0, 0.0, now, a[3]]
+    m["acc"] = [0.0, 0.0, now, a[3]]
     return avg
-def pace_tick(now=None, held=None):
+def pace_tick(now=None, held=None, pools_held=None):
     """Called every runner loop: once per pace.minutes, read /usage and take one pacing step in the background (the /usage call can
     take up to 2 minutes). Only the runner process, never a dry run. True when a step started.
     queue-38: `held` (claude_lanes_held, from the loop) is sampled on every call for the step's burn per lane held."""
+    # queue-60: with several Claude pools, `pools_held` (pool_lanes_held) feeds each pool's average.
+    # The step then reads and paces every pool in turn.
+    # The first goes as before; the others go through read_pool_usage.
     now = now or time.time(); c = pace_cfg()
     if DRY or not c["enabled"] or not _IS_RUNNER[0]: return False
-    if held is not None: pace_note_agents(held, now)
+    others = claude_pools()[1:]
+    if pools_held is not None:
+        for p in claude_pools():
+            with pool_scope(p): pace_note_agents(pools_held.get(p["name"], 0), now)
+    elif held is not None: pace_note_agents(held, now)
     if (_pace["thread"] and _pace["thread"].is_alive()): return False
     if not _pace["last"]:   # after a restart, keep the 30-minute rhythm from the last step in state
-        try: _pace["last"] = float(pace_state().get("last_tick") or 0)
+        try: _pace["last"] = float(pace_state(first_pool()).get("last_tick") or 0)
         except Exception: pass
     if now - _pace["last"] < c["minutes"] * 60: return False
     _pace["last"] = now
     agents = pace_take_agents(now)
+    more = []
+    for p in others:
+        with pool_scope(p): more.append((p, pace_take_agents(now)))
     def run():
         try: pace_apply(read_usage(), time.time(), agents=agents)
-        except Exception as e: pace_log(f"pace: step failed ({type(e).__name__}: {str(e)[:120]}); no change")
+        except Exception as e: pace_log(f"{pace_tag()}: step failed ({type(e).__name__}: {str(e)[:120]}); no change")
+        for p, n in more:   # queue-60: each other Claude pool, on its own reading, state entry and lanes
+            try: pace_apply(read_pool_usage(p), time.time(), agents=n, pool=p)
+            except Exception as e: pace_log(f"pace {p['name']}: " f"step failed ({type(e).__name__}: {str(e)[:120]}); no change")
         try: sweep_effort_grants()
         except Exception: pass
     th = threading.Thread(target=run, daemon=True, name="usage-pace"); _pace["thread"] = th; th.start()
     return True
+
+# ---------- Claude pools (queue-60): where a queued item starts ----------
+def pool_usable(pool):
+    """(usable, why): may new items start on this Claude pool?
+    The first pool always may.
+    A second pool needs pacing on and a good /usage reading.
+    Its state entry must have lanes, from one good reading.
+    And the runner's last read of it must not have failed.
+    A good reading also proves that its login works.
+    So a pool not logged in never gets an item."""
+    if not pool.get("config_dir"): return True, ""
+    if not pace_cfg()["enabled"]: return False, "pacing is off (settings pace.enabled), so its /usage is never read"
+    with pool_scope(pool): m = pace_mem()
+    st = pace_state(pool)
+    if m.get("unreadable_since") or st.get("unreadable_since"):
+        return False, "its last /usage read failed: " + str(m.get("unreadable_why") or st.get("unreadable_why") or "no reason")[:100]
+    if not st.get("lanes"): return False, "no good /usage reading yet (is its account logged in?)"
+    return True, ""
+def pool_left(pool):
+    """Allowance left on a Claude pool, in %.
+    It is 100 minus the higher of week and 5-hour use.
+    Both come from the last /usage sample in its state entry.
+    It is -1 when there is none."""
+    s = [x for x in pace_state(pool).get("samples") or [] if isinstance(x, list) and len(x) >= 2]
+    if not s: return -1
+    try: return max(0, 100 - max(int(s[-1][1]), int((s[-1][2] if len(s[-1]) > 2 else 0) or 0)))
+    except Exception: return -1
+def pool_view(running, now=None):
+    """queue-60: the Claude pools as one scheduling pass sees them.
+    It maps each name, in settings order, to a dict.
+    pool: the claude_pools entry.
+    lanes: its paced lanes (pool_lanes), or the whole cap without pacing.
+    used: Claude-lane items running on it (item_pool).
+    paused: the end of its Claude pause, 0 when none.
+    usable and why: pool_usable; left: pool_left."""
+    now = now or time.time(); on = pace_cfg()["enabled"]; out = {}
+    for p in claude_pools():
+        ok, why = pool_usable(p); pu = pause_until("claude", p)
+        out[p["name"]] = {"pool": p, "lanes": pool_lanes(p) if on else int(SETTINGS["claude_slots"]), "used": 0,
+                          "paused": pu if pu > now else 0, "usable": ok, "why": why, "left": pool_left(p)}
+    for i, it in running.items():
+        n = item_pool(i)["name"]
+        if item_provider(it) == "claude" and n in out: out[n]["used"] += 1
+    return out
+def pool_sandbox_ok(it):
+    """queue-60: do the item's agents run in the bark-agent sandbox?
+    Only there is a second pool's account reachable.
+    True when its worktree is in the agent root already.
+    Or when agent_mode_for puts a new worktree there.
+    A dry run starts no agent, so every item counts."""
+    if DRY: return True
+    wt = sget(it["id"], "wt-started")
+    return in_agent_root(wt) if wt else bool(agent_mode_for(it))
+def pool_session_live(id):
+    """Has the item an unfinished Claude phase?
+    Its session id is kept in state/<id>/session-<tag> (run_agent).
+    That session lives in the account it started on."""
+    try: return any(n.startswith("session-") for n in os.listdir(P("state", id)))
+    except OSError: return False
+def pool_pick(it, view, now=None):
+    """queue-60: (pool, pause_reason, lane_reason) for a queued item.
+    It is used while several Claude pools run; `view` is pool_view's.
+    - A live Claude session keeps the item on its pool.
+      Sessions are per account (state/<id>/pool).
+      With no record it is the first pool.
+      One-pool mode writes none, so older sessions are there.
+    - Else the candidates are the usable pools (pool_usable).
+      A second pool needs an item in the sandbox (pool_sandbox_ok).
+    - A Claude-lane item takes an open pool with free lanes.
+      A Fable row prefers a pool where Fable is in.
+      Then the most allowance left wins (pool_left).
+      Then the fewest lanes in use, then the settings order.
+    - All candidates paused: a Claude or Haiku item waits (pause_reason).
+      An OpenCode item never waits for a Claude pool.
+      Its Claude reviewer waits in run_agent if it must.
+    - Open candidates but all full: lane_reason (LANE_WAIT).
+      That holds only when nothing else holds the item."""
+    now = now or time.time(); lane = item_provider(it); order = list(view)
+    name = (sget(it["id"], "pool") or "").strip()
+    rec = pool_named(name) if name else first_pool()
+    locked = bool(rec) and pool_session_live(it["id"])
+    cands = [view[rec["name"]]] if locked else [v for v in view.values() if v["usable"] and (not v["pool"].get("config_dir") or pool_sandbox_ok(it))]
+    cands = cands or [view[order[0]]]
+    fable = fable_only(it["id"]) or "fable" in str((resolve_model(it.get("model", "")) or {}).get("model", it.get("model", "")))
+    rank = lambda v: (0 if fable and pause_until("fable", v["pool"]) > now else 1, v["left"], -v["used"], -order.index(v["pool"]["name"]))
+    opened = [v for v in cands if not v["paused"]]
+    if not opened:
+        first_free = min(cands, key=lambda v: v["paused"])
+        if lane == "opencode": return first_free["pool"], None, None
+        why = f"session: {first_free['pool']['name']}" if locked else "paused: " + ",".join(v["pool"]["name"] for v in cands)
+        return first_free["pool"], f"{lane} usage-limit pause until " + datetime.datetime.fromtimestamp(first_free["paused"]).astimezone().strftime("%H:%M %Z") + f" ({why})", None
+    if lane != "claude": return max(opened, key=rank)["pool"], None, None
+    free = [v for v in opened if v["used"] < v["lanes"]]
+    if free: return max(free, key=rank)["pool"], None, None
+    return max(opened, key=rank)["pool"], None, f"{LANE_WAIT} claude lane (" + ", ".join(f"{v['pool']['name']}: {v['used']} of {v['lanes']}" for v in opened) + ")"
 
 # ---------- scheduler ----------
 def gate_reason():
@@ -633,11 +792,14 @@ def supply_low_tick(pending, workers, running, reason=None, held_by_host=(), loa
     host = set(held_by_host or ()); new = {}
     for p in SUPPLY_POOLS:
         o = old[p]
-        held = (f"global hold: {reason}" if reason else f"{p} usage-limit pause" if pause_until(p) > now
+        # queue-60: while several Claude pools run, only the open ones (usable, not paused) can start a Claude or Haiku row
+        opened = [v for v in pool_view(running, now).values() if v["usable"] and not v["paused"]] if p != "opencode" and multi_pool() else None
+        held = (f"global hold: {reason}" if reason else f"{p} usage-limit pause" if (not opened if opened is not None else pause_until(p) > now)
                 else "legacy load guard" if (load_held or {}).get(p) else None)
         if held: new[p] = dict(o, held=held); continue   # nothing evaluated: clock, alert and last count stay
         mine = [it for it in queued if item_provider(it) == p]
         busy = [i for i in workers if i in running and item_provider(running[i]) == p]
+        if opened is not None and p == "claude": busy = [i for i in busy if item_pool(i)["name"] in {v["pool"]["name"] for v in opened}]
         if not (mine or busy or o.get("since") is not None or o.get("active")): new[p] = {}; continue   # not fed: nothing to run dry
         runnable, reasons = 0, {}
         for it in mine:
@@ -645,6 +807,7 @@ def supply_low_tick(pending, workers, running, reason=None, held_by_host=(), loa
             if it["id"] in host or w.startswith(LANE_WAIT): runnable += 1
             else: k = supply_reason_key(w); reasons[k] = reasons.get(k, 0) + 1
         cap = max(0, int(SETTINGS.get(f"{p}_slots", SETTINGS["claude_slots"])))   # the loop's own cap
+        if opened is not None and p == "claude": cap = min(cap, sum(v["lanes"] for v in opened))   # queue-60: lanes a row can take now
         soon = sum(1 for i in busy if supply_last_stage(i, running[i]))
         lanes = max(0, cap - (len(busy) - soon))
         since = min(o["since"], now) if o.get("since") is not None else now

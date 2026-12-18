@@ -3,7 +3,8 @@
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import os, time, threading, datetime, glob
 from bqlib.common import DRY, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, now_s
-from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, pace_state, relhome, reload_settings
+from bqlib.settings import (REPOS, SETTINGS, claude_pools, log, multi_pool, pace_boost_until, pace_cfg, pace_state, pool_scope, pools_fault, relhome,
+    reload_settings)
 from bqlib.state import acquire_runner_lock, pause_until, sget, sset, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
 from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
@@ -13,12 +14,15 @@ from bqlib.models import fable_pace_mode, fable_rank, item_provider, label_owner
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
 from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
     host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
-    prune_worktrees, requeue_interrupted, supply_low_tick, unknown_repo_reasons, write_heartbeat)
+    pool_lanes_held, pool_pick, pool_view, prune_worktrees, requeue_interrupted, supply_low_tick, unknown_repo_reasons, write_heartbeat)
+from bqlib.models import fable_priority_any   # queue-60
 
 def pace_status_note():
     """' (paced 3-10[, last-day xhigh boost])' for the STATUS.md slots line, '' while pacing is off."""
     c = pace_cfg()
     if not c["enabled"]: return ""
+    if multi_pool():   # queue-60: bounds per pool; the Claude slots are their capped sum
+        rng = f"{c['min_slots']}-{c['max_slots']}"; return f" (paced {rng} per Claude pool, at most {c['max_slots']} in total)"
     return f" (paced {c['min_slots']}-{c['max_slots']}" + (", last-day xhigh boost" if pace_boost_until() else "") + ")"
 def fable_warning_line():
     """queue-38 (rf7-006): the STATUS.md warning while the pacer cannot read the /usage Fable line (state fable_unread_since)."""
@@ -29,6 +33,40 @@ def fable_warning_line():
     except Exception: at = str(since)
     return (f"- **WARNING: Fable pacing blind** - the /usage Fable line cannot be read since {at}; Fable mode stays "
             f"`{fable_pace_mode()}` until it is readable again or the stored Fable reset passes. Check `bqueue pace --dry`.")
+def pool_pauses_line(now=None):
+    """The STATUS.md line of the pauses in force, or none.
+    queue-60: with several Claude pools it names the paused ones.
+    Their times are on the Claude pools line below.
+    With one pool the line reads as before."""
+    now = now or time.time(); at = lambda t: datetime.datetime.fromtimestamp(t).astimezone().strftime("%a %d %b %H:%M %Z")
+    parts = [f"{p} until " + at(pause_until(p)) for p in ("claude", "opencode") if pause_until(p) > now]
+    if multi_pool():
+        names = [p["name"] for p in claude_pools() if pause_until("claude", p) > now]
+        parts = ([f"claude {','.join(names)} (see below)"] if names else []) + [x for x in parts if x.startswith("opencode")]
+    return "- Pool pauses: " + ("; ".join(parts) if parts else "none")
+def claude_pools_lines(items=(), workers=(), now=None):
+    """queue-60: the STATUS.md lines of the Claude pools.
+    With several pools, one line gives each pool's lanes and pause.
+    It also gives week and 5-hour use from the last reading.
+    It names any Fable pause or boost too.
+    And it says why new items do not go there.
+    With one pool there is no such line, as before.
+    A settings claude_pools that is not valid adds a warning."""
+    now = now or time.time(); out = []
+    at = lambda t: datetime.datetime.fromtimestamp(t).astimezone().strftime("%a %d %b %H:%M %Z")
+    bad = pools_fault()
+    if bad: out.append("- **WARNING: settings claude_pools ignored** " f"({bad}); " "only the first Claude pool runs (queue-60)")
+    if not multi_pool(): return out
+    view = pool_view({it["id"]: it for it in items if it["id"] in workers}, now); parts = []
+    for name, v in view.items():
+        s = [x for x in pace_state(v["pool"]).get("samples") or [] if isinstance(x, list) and len(x) >= 3]
+        use = f"week {s[-1][1]}% (5-hour {s[-1][2] if s[-1][2] is not None else '?'}%)" if s else "week ?% (no /usage reading yet)"
+        bits = [f"{v['used']} of {v['lanes']} lanes in use", use, f"paused until {at(v['paused'])}" if v["paused"] else "no pause"]
+        if pause_until("fable", v["pool"]) > now: bits.append(f"Fable out until {at(pause_until('fable', v['pool']))}")
+        if pace_boost_until(now, v["pool"]): bits.append("last-day xhigh boost")
+        if not v["usable"]: bits.append(f"no new items ({v['why']})")
+        parts.append(f"{name}: " + ", ".join(bits))
+    return out + ["- Claude pools: " + "; ".join(parts)]
 def main_red_status_line():
     if not main_red(): return None
     runs = main_red_runs()
@@ -236,7 +274,7 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None,
     supply = (f"**P1:** {supply} (queue-54: T3 queues rows that can run now or clears the top reasons; the runner removes this line "
               "once each pool it lists has as many runnable rows as free-or-soon lanes)") if supply else None
     L = ["# Bark queue status", ""] + ([red, ""] if red else []) + ([stale, ""] if stale else []) + ([supply, ""] if supply else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}{pace_status_note()}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
-         "- Pool pauses: " + "; ".join(f"{p} until " + datetime.datetime.fromtimestamp(pause_until(p)).astimezone().strftime("%a %d %b %H:%M %Z") for p in ("claude", "opencode") if pause_until(p) > time.time()) if any(pause_until(p) > time.time() for p in ("claude", "opencode")) else "- Pool pauses: none",
+         pool_pauses_line(),
          f"- Global: {reason or 'running'}",
          f"- Host: {host_line()}",
          f"- Last start: {max(0, int((time.time() - last_start_ts()) // 60))} min ago" + (f"; **{STALL_STATE['alert']}**" if STALL_STATE.get("alert") else ""),
@@ -245,6 +283,8 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None,
     try: fw = fable_warning_line()
     except Exception as e: fw = f"- **WARNING: Fable pacing state unreadable** ({type(e).__name__})"
     if fw: L.append(fw)
+    try: L += claude_pools_lines(items, workers)   # queue-60: the Claude pools line while several run, and any warning
+    except Exception as e: L.append(f"- Claude pools: (unavailable: {type(e).__name__}: {str(e)[:100]})")
     if fan_lines: L.append(fan_lines[0])
     if plan_line: L.append(plan_line)
     L += [f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
@@ -308,7 +348,7 @@ def _loop_once(workers, running):
         except Exception as e: log(f"trunk baseline start failed: {str(e)[:150]}")
         try: main_red_tick()   # queue-30 (t248): MAIN-RED log line per hour and its report once per failing main commit
         except Exception as e: log(f"main-red check failed: {str(e)[:150]}")
-        try: pace_tick(held=claude_lanes_held(workers, running))   # queue-21: usage pacing every pace.minutes, in the background
+        try: pace_tick(held=claude_lanes_held(workers, running), pools_held=pool_lanes_held(workers, running))   # queue-21: usage pacing every pace.minutes, in the background
         except Exception as e: log(f"pace step start failed: {str(e)[:150]}")
         pending = [it for it in items if status(it["id"]) is None]
         if not pending and not workers:
@@ -352,7 +392,7 @@ def _loop_once(workers, running):
         # that keep Fable (money_item / settings.fable_paths); every other row keeps the order below. fable_rank is 2 for all in `all`.
         frank = {}
         try:
-            if fable_pace_mode() == "priority": frank = {it["id"]: fable_rank(it) for it in pending}
+            if fable_priority_any(): frank = {it["id"]: fable_rank(it) for it in pending}   # queue-60: any Claude pool's Fable mode
         except Exception as e: log(f"Fable priority order failed (file order): {type(e).__name__}: {str(e)[:150]}")
         pending.sort(key=lambda x: (frank.get(x["id"], 2),
                                     0 if mfirst.get(x["id"], (0, None))[0] else 1,
@@ -361,11 +401,17 @@ def _loop_once(workers, running):
         if not reason:
             opencode_usage_note()
             started = set()
+            pools_on = pool_view(running) if multi_pool() else None   # queue-60: several Claude pools (None: one pool, as before)
+            # queue-60: rows a paused pool gave back (run_item) hold no lane but keep their areas, as their sleeping worker did.
+            # A new row that overlaps one waits; the rows given back skip each other, so none waits on itself.
+            parked = {it["id"]: it for it in pending if sget(it["id"], "parked")} if pools_on else {}
             for it in pending:
                 pool = item_provider(it)
                 cap = SETTINGS.get(f"{pool}_slots", SETTINGS["claude_slots"])
                 full = pool_used[pool] >= cap or pool in started   # one start per pool per loop, so the load reading stays true (bq2-006)
-                if time.time() < pause_until(pool):
+                pick = pool_pick(it, pools_on) if pools_on else None   # queue-60: (Claude pool, pause reason, lane reason)
+                if pick and pick[1]: r = pick[1]
+                elif (not pick or pool == "opencode") and time.time() < pause_until(pool):   # queue-60: pool_pick gives OpenCode no pause
                     r = f"{pool} usage-limit pause until " + datetime.datetime.fromtimestamp(pause_until(pool)).astimezone().strftime("%H:%M %Z")
                 elif pool == "opencode" and load_high:
                     r = f"server load high ({load_per_cpu():.1f} per CPU); holding OpenCode starts so Claude work keeps its speed"
@@ -377,8 +423,10 @@ def _loop_once(workers, running):
                     r = brake_why
                 else:
                     if not full: adopt_own_pr(it, prs_by_repo.get(it["repo"]))
-                    r = item_reason(it, items, running, prs_by_repo)
+                    claims = {**running, **parked} if parked and it["id"] not in parked else running   # queue-60: see parked above
+                    with pool_scope(pick[0] if pick else None): r = item_reason(it, items, claims, prs_by_repo)   # queue-60: on the pool it would run on
                 if not r and full: r = f"ready: waiting for a free {pool} lane ({cap} in use)"   # audit 2026-12-08: stale reasons stayed in the status
+                if not r and pick and pick[2]: r = pick[2]   # queue-60: the Claude pools it can use are full, though the total is not
                 if not r:
                     ready_free.append(it["id"])
                     r = host_hold_reason(pool)   # load guard v2: only an item that is otherwise ready can be held, and only as a throttle
@@ -387,8 +435,11 @@ def _loop_once(workers, running):
                     if sget(it["id"], "waiting") != r: sset(it["id"], "waiting", r); log(f"{it['id']}: waiting - {r}")
                     continue
                 sset(it["id"], "waiting", ""); sset(it["id"], "claimed", f"queue-runner {now_s()}")
+                if pick:   # queue-60: run_item runs the item on this pool, resumes too
+                    sset(it["id"], "pool", pick[0]["name"])
+                    if pool == "claude": pools_on[pick[0]["name"]]["used"] += 1
                 bf = first.get(it["id"], (0, None)); mf = mfirst.get(it["id"], (0, None))
-                setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool)"
+                setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool" + (f"; Claude pool {pick[0]['name']}" if pick else "") + ")"
                                                     + (f"; blocker-first: clears {blocker_label(bf[1])}, which holds {bf[0]} queued item(s)" if bf[0] else "")
                                                     + (f"; merge-first: works on {blocker_label(mf[1])}, which holds {mf[0]} queued item(s)" if mf[0] else ""))
                 t = threading.Thread(target=run_item, args=(it,), daemon=True); workers[it["id"]] = t; running[it["id"]] = it; t.start()

@@ -3,7 +3,7 @@
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import zlib, os, json, re, time, subprocess, datetime, signal, glob, shlex
 from bqlib.common import DRY, ETHERSCAN_ENV, HOME, P, QUEUE_TSV, _IS_RUNNER, now_s
-from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, log, relhome, scrub
+from bqlib.settings import CLAUDE_TOKEN_VARS, REPOS, SECRET_NOTE, SETTINGS, log, pool_dir_fault, relhome, scrub
 from bqlib.state import report_dir, sdel, sdir, secret_hit_files, secret_sweep, sget, sset, status
 from bqlib.tsv import parse_tsv, save_open_pr_list
 
@@ -36,8 +36,14 @@ def agent_repo_path(repo_name): return f"{AGENT_ROOT}/repos/{repo_name}"
 def agent_git_cmd(args, env=None):
     return ["sudo", "-n", "-u", AGENT_USER, "-H"] + (["env"] + [f"{k}={v}" for k, v in (env or {}).items()] if env else []) + [AGENT_GIT] + list(args)
 def agent_tmpdir(id): return f"{AGENT_ROOT}/tmp/{id}"
-def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False):
+def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None):
     """cmd wrapped as a transient system service running as bark-agent (see above). Unit: <prefix>-<id>.service."""
+    # queue-60: claude_dir is a second Claude pool's config_dir.
+    # It replaces the token file: the unit gets only that path.
+    # The path goes in as CLAUDE_CONFIG_DIR; the token names are unset.
+    # So Claude uses the account logged in there.
+    # Nothing in the folder is read.
+    if claude_dir is not None and pool_dir_fault(claude_dir): raise ValueError("not a Claude pool config_dir: " + pool_dir_fault(claude_dir))
     cfg = SETTINGS.get("agent_user", {})
     tdir = agent_tmpdir(id)
     subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", AGENT_USER, "-g", AGENT_USER, tdir], cwd="/", capture_output=True)
@@ -50,8 +56,9 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False):
              "BindReadOnlyPaths=" + " ".join(ro),
              f"TemporaryFileSystem={HOME}/state {HOME}/logs",
              f"Environment=HOME=/home/{AGENT_USER} USER={AGENT_USER} PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}",
-             f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/claude.env", f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/github.env",
+             *([f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/claude.env"] if claude_dir is None else []), f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/github.env",
              "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120)] + cfg.get("extra_properties", [])
+    if claude_dir is not None: props += ["Environment=CLAUDE_CONFIG_DIR=" + claude_dir, "UnsetEnvironment=" + " ".join(CLAUDE_TOKEN_VARS)]
     if etherscan and os.path.exists(ETHERSCAN_ENV): props.append("EnvironmentFile=" + ETHERSCAN_ENV)
     it_ = next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
     if cfg.get("programs_enabled") and it_ and cfg.get("exclude_areas_re") and re.search(cfg["exclude_areas_re"], it_.get("areas", "")):

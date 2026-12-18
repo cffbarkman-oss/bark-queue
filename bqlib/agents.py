@@ -3,16 +3,18 @@
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex
 from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, TERMINAL, _IS_RUNNER, now_s
-from bqlib.settings import REPOS, SECRET_NOTE, SETTINGS, boost_effort, log, plain_under_home, relhome, scrub, ss_redact
-from bqlib.state import (LOCK, fix_rounds_used, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
+from bqlib.settings import (REPOS, SECRET_NOTE, SETTINGS, boost_effort, claude_pools, current_pool, first_pool, log, multi_pool, plain_under_home,
+    pool_note, pool_rescope, pool_scope, relhome, scrub, ss_redact)
+from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
     set_pause, sget, sset, status)
 from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, parse_tsv,
     queue_row, scope_areas, sync_md, write_rows)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
     is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, sandbox_cmd, sh, stop_unit)
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
-from bqlib.models import (fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, is_limit_error, is_overload, money_item,
-    oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label, wait_pause)
+from bqlib.models import (fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload,
+    money_item, oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
+    wait_pause)
 
 def agent_mode_for(it):
     """New items only: never an adopted worktree, only Claude-runner items, only those the rollout settings name."""
@@ -77,6 +79,8 @@ def claude_perms(role, id, wt, report=None):
                 list(DENY_COMMON) + (["Edit", "Write"] if role == "review" else []), [HOME, CONTEXT_PACK])
     allow = ["Read", "Grep", "Glob", "Bash"]
     deny = list(DENY_COMMON) + list(DENY_SECRETS) + list(DENY_WRAPPED) + [f"Edit({rule_path(CONTEXT_PACK)}/**)"]
+    # queue-60: agents can reach a second pool's folder, so its login file is denied (multi-pool only).
+    if multi_pool(): deny += [f"Read({rule_path(p['config_dir'])}/.credentials.json)" for p in claude_pools()[1:]] + ["Bash(*.credentials.json*)"]
     if role == "review": deny += ["Edit", "Write", "NotebookEdit"]
     else: allow.append(f"Edit({rule_path('/tmp' if in_agent_root(wt) else item_tmpdir(id))}/**)")   # sandboxed agents have a private /tmp
     if role == "research":
@@ -213,9 +217,14 @@ def feed_stdin(p, text):
     except Exception: pass
 def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None):
     """stdin_text (queue-21): one line written to the agent's stdin, then closed (the effort-grant nonce the claude wrapper reads)."""
+    # queue-60: a Claude call is one with use_token.
+    # On a second pool it runs only in the bark-agent sandbox.
+    # There the pool's config_dir replaces the token file (sandbox_cmd).
+    # Anywhere else it does not start (pool_off_sandbox).
     cpus = agent_cpus(id)
+    cdir = current_pool().get("config_dir") if use_token else None
     if id and in_agent_root(wt):   # B1: the agent runs as bark-agent in its sandbox; tokens come from its own files
-        cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id))
+        cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id), **({"claude_dir": cdir} if cdir else {}))
         if cpus: cmd = cmd[:cmd.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + cmd[cmd.index("--"):]
         pf = P("state", id, "agent.pid")
         with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
@@ -231,6 +240,7 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
             finally:
                 try: os.remove(pf)
                 except Exception: pass
+    if cdir: return pool_off_sandbox(id, json_out)
     env = dict(os.environ); env.update(env_extra or {})
     if id and P("guard") not in env.get("PATH", "").split(":"):   # read-only gh for every agent (9 Dec); OpenCode has guard/ (gh + git) instead
         if os.path.isfile(P("guard", "ro", "gh")): env["PATH"] = P("guard", "ro") + ":" + env.get("PATH", "")
@@ -259,6 +269,47 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
             if pf:
                 try: os.remove(pf)
                 except Exception: pass
+def pool_off_sandbox(id, json_out):
+    """queue-60: this fails closed.
+    A second pool's login is in the agent home.
+    Only the sandbox reaches that home.
+    Run as bark, Claude would load the first pool's token.
+    That would bill the wrong account.
+    So the call fails with a reason instead.
+    pool_fit_wt keeps this from happening."""
+    why = f"Claude pool {current_pool()['name']} runs only in the bark-agent sandbox"
+    with open(json_out, "w") as out: json.dump({"is_error": True, "result": why}, out)
+    with open(json_out[:-5] + ".err", "w") as err: err.write(why + "\n")
+    log(f"{id}: {why}"); return 1
+def pool_fit_wt(id, wt):
+    """queue-60: an item on a second pool needs the agent root.
+    Outside it, its agents would run as bark.
+    So it moves to the first pool before any agent call.
+    The move is recorded in state/<id>/pool.
+    Dry runs start no agent, so they keep their pool."""
+    p = current_pool()
+    if DRY or not p.get("config_dir") or in_agent_root(wt): return
+    first = first_pool(); pool_rescope(first); sset(id, "pool", first["name"])
+    log(f"{id}: Claude pool {p['name']} -> {first['name']} (worktree outside the sandbox)")
+def pool_limit_log(id, provider, until, fable=False):
+    """queue-60: with several pools, log which Claude pool a limit paused."""
+    if provider != "claude" or not multi_pool(): return
+    name = current_pool()["name"]
+    log(f"{id}: Fable out on Claude pool {name} until {until}" if fable else f"{id}: Claude pool {name} is paused until {until}")
+class PoolPaused(Exception):
+    """queue-60: the item's Claude pool is paused (pool_hand_back).
+    Its worker ends; run_item puts the row back in the queue."""
+def pool_hand_back(id, kind):
+    """queue-60: with several Claude pools, a row never sleeps on a paused pool.
+    A worker that sleeps holds its lane all that time.
+    The total cap counts it, so the other pool could starve.
+    So this raises PoolPaused before the wait instead.
+    kind is "claude" (the pool's pause) or "fable" (its Fable pause).
+    Rows on a Claude or Haiku lane do this (impl_pool_of).
+    With one pool, or for an OpenCode row, the worker waits as before."""
+    if not (multi_pool() and time.time() < pause_until(kind) and impl_pool_of(id) == "claude"): return
+    at = datetime.datetime.fromtimestamp(pause_until(kind)).astimezone().strftime("%H:%M %Z"); name = current_pool()["name"]
+    raise PoolPaused(f"Claude pool {name} is paused until {at}" if kind == "claude" else f"Fable is out on the Claude pool {name} until {at}")
 def read_result(json_out):
     try: raw = open(json_out, encoding="utf-8", errors="replace").read()
     except Exception: return {}
@@ -356,7 +407,7 @@ def phase_label(tag):
     return f"fix round {m.group(1)}" if m else str(tag)
 def phase_text(tag, eff):
     return f"{phase_label(tag)} on {eff.get('model')} ({effective_effort(eff)}, {eff_pool(eff)} pool)" + \
-           ({"fable": ", Fable-limit fallback", "fable-pace": ", Fable paced (M11)"}.get(eff.get("fallback"), ""))
+           ({"fable": ", Fable-limit fallback", "fable-pace": ", Fable paced (M11)"}.get(eff.get("fallback"), "")) + pool_note(eff_pool(eff))
 LAST_EFF = {}  # item id -> the runner entry its last agent call actually used (differs from the item's model during the Fable fallback)
 RESUME_PROMPT = ("You were interrupted before you finished (a usage limit or a runner restart). Your instructions have not changed. "
                  "Run `git status` and `git diff` to see what is already in the worktree, then continue the task from where you stopped "
@@ -376,6 +427,9 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
     provider = provider_of(runner); skey = f"session-{tag}"; prev_st = None; unknown_n = 0; overload_n = 0
     for attempt in range(SETTINGS["rate_limit_max_retries"]):
         sset(id, "phase", phase_text(tag, runner))
+        # queue-60: with several pools the row gives back its lane rather than wait here.
+        # A limit with no reset time still waits, so max_unknown_limit_retries still ends it.
+        if not unknown_n and provider == "claude": pool_hand_back(id, "claude")
         wait_pause(id, provider, phase_label(tag))
         if prev_st:  # back from a usage-limit pause: show the real phase again, not "rate-limited"
             setstatus(id, prev_st, "resumed after the usage-limit pause"); prev_st = None
@@ -387,7 +441,9 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             sid = str(uuid.uuid4()); sset(id, skey, sid)
         if resuming: log(f"{id}: resuming the interrupted {tag} session {sid[:8]} (it keeps its memory)")
         eff = runner
-        if fable_only(id) and not fable_standin(): wait_pause(id, "fable", phase_label(tag))   # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on)
+        if fable_only(id) and not fable_standin():   # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on)
+            if not unknown_n and provider == "claude": pool_hand_back(id, "fable")   # queue-60: as above, for its pool's Fable pause
+            wait_pause(id, "fable", phase_label(tag))
         if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and (not fable_only(id) or fable_standin()):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
@@ -468,11 +524,11 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             ep = (ep + 120) if ep and not d.get("__fake_reset_epoch") else (ep or time.time() + 1800)
             until = datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z') + ("" if known else " (reset time not given; trying again in 30 minutes)")
             if provider == "claude" and "fable" in str(eff.get("model")):
-                set_pause(ep, "fable")
+                set_pause(ep, "fable"); pool_limit_log(id, provider, until, fable=True)
                 if fable_only(id) and not fable_standin(): log(f"{id}: Fable limit hit during {tag}; this item waits for Fable until {until}"); continue
                 log(f"{id}: Fable limit hit during {tag}; switching Fable work to opus (high) until {until}")
                 continue
-            set_pause(ep, provider)
+            set_pause(ep, provider); pool_limit_log(id, provider, until)
             log(f"{id}: {provider} usage limit hit during {tag}; pausing the {provider} pool until {until} ({(text or err_text)[:90]})")
             st0 = status(id)
             if st0 and st0 != "rate-limited": prev_st = st0
@@ -1306,8 +1362,10 @@ def auto_test_note(paths):
             "Point 3 of your rules does not apply to these `DECISION widen-areas` lines: the runner has decided them, and no other owner item is open. "
             "In those files, add or extend tests only; never delete, skip or loosen an existing check.")
 def run_item(it):
-    id = it["id"]
-    try: _run_item(it)
+    id = it["id"]; back = None
+    try:
+        with pool_scope(item_pool(id)): _run_item(it)   # queue-60: every agent call of the item runs on its Claude pool (state/<id>/pool)
+    except PoolPaused as e: back = str(e)   # queue-60: the row goes back to the queue (end of finally)
     except Exception as e:
         log(f"{id}: worker crashed: {e}")
         setstatus(id, "failed", f"worker error: {str(e)[:200]}")
@@ -1322,17 +1380,24 @@ def run_item(it):
                 try: os.remove(f)
                 except Exception: pass
         sset(id, "end", now_s()); sync_md()
+        if back:
+            # queue-60: the row frees its lane and waits in the queue, as after a restart (requeue_interrupted).
+            # Its session and state/<id>/pool stay; pool_pick keeps it on that pool.
+            # state/<id>/parked keeps its areas from new rows (_loop_once).
+            # The status goes last: the worker writes nothing after it.
+            # So a new start cannot race the old worker.
+            sset(id, "parked", back); log(f"{id}: back in the queue with no lane held: {back}"); sdel(id, "status")
 def _run_item(it):
     id = it["id"]; repo = REPOS[it["repo"]]
     base = repo["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
     runner = resolve_model(it["model"])
     resume = os.path.exists(P("state", id, "wt-started"))
-    sdel(id, "phase"); sset(id, "waiting", "")   # queue-03: no phase or wait reason left from a run the runner lost (restart)
+    sdel(id, "phase"); sdel(id, "parked"); sset(id, "waiting", "")   # queue-03: no phase or wait reason left from a run the runner lost (restart); queue-60: running again
     setstatus(id, "preparing"); sset(id, "start", now_s())
     try: wt, branch = prepare_wt(it, base, resume)
     except StartAborted as e:   # queue-09: a reused worktree that is stale in a way the runner must not fix by itself
         setstatus(id, "failed", f"start aborted (reused worktree, nothing changed): {str(e)[:300]}"); return
-    sset(id, "wt-started", wt)
+    sset(id, "wt-started", wt); pool_fit_wt(id, wt)
     item_prompt, impl_t, rev_t, fix_t, research_t = build_prompts(it, base, wt, branch, runner)
     if kind_of(it) == "research":
         return run_research(it, base, wt, runner, item_prompt, research_t, resume)
