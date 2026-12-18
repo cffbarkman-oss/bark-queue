@@ -7,8 +7,8 @@ from bqlib.settings import REPOS, SETTINGS, log, pace_boost_until, pace_cfg, pac
 from bqlib.state import acquire_runner_lock, pause_until, sget, sset, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
 from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
-    merge_signal_for, open_prs, owner_ok, pr_info)
-from bqlib.overlap import blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first
+    _merged, merge_signal_for, open_prs, owner_ok, pr_info)
+from bqlib.overlap import _pr_state, blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first, pr_ref_of
 from bqlib.models import fable_pace_mode, fable_rank, item_provider, label_owners, opencode_usage_note, resolve_model, setstatus, sync_merge_label
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
 from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
@@ -133,6 +133,45 @@ def ready_items(items):
                 out.append((id, url, info))
     return out
 _final_prs = set()
+
+# ---------- queue-59: the decision list drops closed and merged PRs ----------
+# T3 audit, 17 Dec 2026: the list showed 11 BLOOM PRs that were closed.
+# A recreate or continuation of each had merged.
+# A PR now leaves it once GitHub says CLOSED or MERGED.
+# Only answers the runner already holds count, so no gh call is added.
+# Display only: labels, merge signals, the brake and gates are unchanged.
+def _pr_key(url):
+    """(owner/repo casefolded, number) for a github.com PR URL; else the text.
+    Case or a trailing slash never splits one PR in two."""
+    ref = pr_ref_of(url)
+    return (ref[0].casefold(), ref[1]) if ref else str(url or "").strip()
+def open_pr_keys(prs_by_repo):
+    """The _pr_key of each PR that this pass's open-PR lists name.
+    prs_by_repo is {repo: list or None}, as the brake gets it.
+    An unknown list (None) adds nothing; nor does an entry without a URL."""
+    out = set()
+    for ps in prs_by_repo.values() if isinstance(prs_by_repo, dict) else ():
+        for p in ps if isinstance(ps, list) else ():
+            u = p.get("url") if isinstance(p, dict) else None
+            if isinstance(u, str): out.add(_pr_key(u))
+    return out
+def pr_known_closed(url, open_keys=frozenset()):
+    """True when the runner holds a GitHub answer: url's PR is CLOSED or MERGED.
+    Three records count, and calls the runner makes anyway fill them.
+    _final_prs: pr_info saw it not open (label resync, merge-now list).
+    _pr_state: the queue-53 successor walk's answers, of any age.
+    _merged: the MERGED answers of pr_merged.
+    A fresh OPEN answer beats them all: the PR was reopened.
+    Fresh means open_keys names it (this pass's lists).
+    Or _pr_state says OPEN within pr_merged_ttl_seconds, as pr_state trusts it.
+    No answer, or an error here, is unknown, so the PR stays listed.
+    Better a stale line than a hidden question."""
+    try:
+        hit = _pr_state.get(url); st = hit[1] if hit else None
+        if _pr_key(url) in open_keys or (st == "OPEN" and time.time() - hit[0] < int(SETTINGS.get("pr_merged_ttl_seconds", 120))):
+            return False
+        return url in _final_prs or st in ("CLOSED", "MERGED") or _merged.get(url) is True
+    except Exception: return False
 def host_line():
     h = _HOST["snap"]; hd = _HOST["hold"]
     f = lambda v, u="": "n/a" if v is None else f"{v:.0f}{u}"
@@ -183,9 +222,11 @@ def status_note(id, st):
     if w: parts.append("WAITING: " + w)
     if n: parts.append(n)
     return "; ".join(parts)
-def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None):
+def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None, prs_by_repo=None):
     """fan_lines (queue-26): (the "- Blockers:" header line, the "Waiting for Charlie / T3" fan-in alert section lines).
-    plan_line (queue-29): the hourly plan-check counts line."""
+    plan_line (queue-29): the hourly plan-check counts line.
+    prs_by_repo (queue-59): this pass's open-PR lists, as the brake gets them.
+    A PR they name stays on Charlie's decision list (pr_known_closed)."""
     try: red = main_red_status_line()   # queue-30 (t248): a red main is the first thing in STATUS.md
     except Exception as e: red = f"**P0: main red** (details unavailable: {str(e)[:80]})"
     try: stale = registers_stale_status_line()   # queue-51
@@ -221,7 +262,16 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None)
     # future-dated owner-approved file no longer takes the PR off this list while its label stays needs-owner-decision.
     ask = [(it["id"], sget(it["id"], "pr")) for it in items if sget(it["id"], "pr") and owner_of.get(sget(it["id"], "pr")) == it["id"] and not owner_ok(it["id"]) and not sget(it["id"], "cleared")
            and merge_signal_for(status(it["id"]) or "queued", sget(it["id"], "note") or "") == "needs-owner-decision"]
-    if ask: L += ["## Waiting for Charlie's decision (labeled `needs-owner-decision`; the question is in the PR's review comment)", ""] + [f"- {i}: {u}" for i, u in ask] + [""]
+    # queue-59: a PR known CLOSED or MERGED leaves the list (pr_known_closed).
+    # One line counts them; their rows stay in the table below.
+    # With nothing hidden the section reads exactly as before.
+    open_keys = open_pr_keys(prs_by_repo)
+    shown = [(i, u) for i, u in ask if not pr_known_closed(u, open_keys)]
+    hidden = len(ask) - len(shown)
+    if shown or hidden:
+        L += ["## Waiting for Charlie's decision (labeled `needs-owner-decision`; "
+              "the question is in the PR's review comment)", ""] + [f"- {i}: {u}" for i, u in shown] + ([""] if shown else [])
+        if hidden: L += [f"{hidden} closed or merged PR(s) with an unanswered question are hidden.", ""]
     L += ["| ID | Status | Model | PR | Note |", "|---|---|---|---|---|"]
     for it in items:
         id = it["id"]; st = status(id) or "queued"
@@ -355,7 +405,7 @@ def _loop_once(workers, running):
         except Exception as e: fan_lines = (f"- Blockers: (unavailable: {str(e)[:120]})", [])
         try: plan_line = plan_status_tick(items, running, prs_by_repo, fan, fctx) if fctx else None   # queue-29: hourly, counts only
         except Exception as e: plan_line = f"- Plan check: (unavailable: {type(e).__name__}: {str(e)[:120]})"
-        render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap), fan_lines, plan_line); sync_md()
+        render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap), fan_lines, plan_line, prs_by_repo=prs_by_repo); sync_md()
         return False
 _resync = [0.0]
 def resync_labels(items):
