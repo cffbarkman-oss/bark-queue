@@ -15,6 +15,7 @@ from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, de
     plan_counts, plan_total)
 from bqlib.models import fable_mode, fable_only, fable_wait, item_provider, opencode_ready, resolve_model
 from bqlib.refill import refill_tick
+from bqlib.mainred import diag_first
 from bqlib.agents import CLAUDE, agent_mode_for, bark_run_reason, sweep_effort_grants
 
 _USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
@@ -428,6 +429,18 @@ def pool_pick(it, view, now=None):
     return max(opened, key=rank)["pool"], None, f"{LANE_WAIT} claude lane (" + ", ".join(f"{v['pool']['name']}: {v['used']} of {v['lanes']}" for v in opened) + ")"
 
 # ---------- scheduler ----------
+def start_first_rank(items):
+    """{id: rank} of the rows that sort before every other row in the loop; the lowest rank goes first (queue-64).
+
+    Rank 0: the runner's own main-red diagnosis rows (bqlib/mainred.py diag_first).
+    Then settings start_first (T3 17 Dec: workflow fixes first), a list of ids, in list order.
+    A row not named here sorts after them, as before.
+    This is order only: dependencies and every start rule still apply."""
+    rank = {it["id"]: 0 for it in items if diag_first(it)}
+    sf = SETTINGS.get("start_first")
+    for k, id in enumerate(x for x in (sf if isinstance(sf, list) else []) if isinstance(x, str)):
+        rank.setdefault(id, 1 + k)
+    return rank
 def gate_reason():
     for pat in SETTINGS["wait_for_processes"]:
         if not DRY and subprocess.run(["pgrep", "-f", pat], capture_output=True).returncode == 0:

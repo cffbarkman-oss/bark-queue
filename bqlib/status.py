@@ -11,10 +11,11 @@ from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_re
     _merged, merge_signal_for, open_prs, owner_ok, pr_info)
 from bqlib.overlap import _pr_state, blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first, pr_ref_of
 from bqlib.models import fable_pace_mode, fable_rank, item_provider, label_owners, opencode_usage_note, resolve_model, setstatus, sync_merge_label
+from bqlib.mainred import diag_status_note, main_red_autodiagnose_tick
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
 from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
     host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
-    pool_lanes_held, pool_pick, pool_view, prune_worktrees, requeue_interrupted, supply_low_tick, unknown_repo_reasons, write_heartbeat)
+    pool_lanes_held, pool_pick, pool_view, prune_worktrees, requeue_interrupted, start_first_rank, supply_low_tick, unknown_repo_reasons, write_heartbeat)
 from bqlib.models import fable_priority_any   # queue-60
 
 def pace_status_note():
@@ -72,8 +73,10 @@ def main_red_status_line():
     runs = main_red_runs()
     first = f" First failing: {runs[0][0]} at {runs[0][1]} ({runs[0][2]}) {runs[0][3]}." if runs else ""
     rep = (glob.glob(P("reports", "*", f"main-red-{runs[0][1]}.md")) if runs else []) or [""]
+    try: diag = " " + diag_status_note()   # queue-64: the diagnosis row, done or due
+    except Exception as e: diag = f" Autodiagnosis state unavailable ({type(e).__name__}) (queue-64)."
     return (f"**P0: main red** - every push to main must be fully green; fix forward. No ready-to-merge, no full CI request.{first}"
-            + (f" Report: {relhome(rep[0])}" if rep[0] else ""))
+            + (f" Report: {relhome(rep[0])}" if rep[0] else "") + diag)
 
 def registers_stale_status_line():
     """queue-51: REGISTERS-STALE (hooks/main-watch.sh) - main's only red is stale aggregate registers; T3 opens the refresh PR."""
@@ -348,6 +351,9 @@ def _loop_once(workers, running):
         except Exception as e: log(f"trunk baseline start failed: {str(e)[:150]}")
         try: main_red_tick()   # queue-30 (t248): MAIN-RED log line per hour and its report once per failing main commit
         except Exception as e: log(f"main-red check failed: {str(e)[:150]}")
+        try:   # queue-64: a diagnosis row once main has been red for after_minutes; this pass can start it
+            if main_red_autodiagnose_tick(): items = parse_tsv(QUEUE_TSV)
+        except Exception as e: log(f"main-red autodiagnose failed: {type(e).__name__}: {str(e)[:150]}")
         try: pace_tick(held=claude_lanes_held(workers, running), pools_held=pool_lanes_held(workers, running))   # queue-21: usage pacing every pace.minutes, in the background
         except Exception as e: log(f"pace step start failed: {str(e)[:150]}")
         pending = [it for it in items if status(it["id"]) is None]
@@ -394,7 +400,10 @@ def _loop_once(workers, running):
         try:
             if fable_priority_any(): frank = {it["id"]: fable_rank(it) for it in pending}   # queue-60: any Claude pool's Fable mode
         except Exception as e: log(f"Fable priority order failed (file order): {type(e).__name__}: {str(e)[:150]}")
-        pending.sort(key=lambda x: (frank.get(x["id"], 2),
+        # queue-64: main-red diagnosis rows first, then settings start_first (T3 17 Dec), ahead of every rank below
+        try: sfirst = start_first_rank(pending)
+        except Exception as e: sfirst = {}; log(f"start-first order failed (left out): {type(e).__name__}: {str(e)[:150]}")
+        pending.sort(key=lambda x: (sfirst.get(x["id"], float("inf")), frank.get(x["id"], 2),
                                     0 if mfirst.get(x["id"], (0, None))[0] else 1,
                                     -first.get(x["id"], (0, None))[0],   # blocker-first; stable sort, so file order breaks ties
                                     0 if item_provider(x) in ("claude", "haiku") else tier_rank.get((resolve_model(x["model"]) or {}).get("tier"), 2)))
