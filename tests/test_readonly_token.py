@@ -59,12 +59,15 @@ def fake_as_agent(args, timeout=30):
     if AGENT_MODE["broken"]: return subprocess.CompletedProcess(args, 1, b"", b"sudo: a password is required")
     path = args[-1]; real = os.path.realpath(path)
     ok = bq.path_inside(real, AGHOME) or (AGENT_MODE["reads_runner"] and bq.path_inside(real, RUNNER))
+    if args[0] == "sh" and "find" in args[2]:   # the listing of the agent's config folder (agent_conf_files)
+        return REAL_RUN(args, capture_output=True) if ok else subprocess.CompletedProcess(args, 1, b"", b"Permission denied")
     if args[0] == "sh": return subprocess.CompletedProcess(args, 0, b"yes\n" if ok and os.access(real, os.R_OK) else b"no\n", b"")
     if not ok: return subprocess.CompletedProcess(args, 1, b"", b"Permission denied")
     return REAL_RUN(args, capture_output=True)
 bq.as_agent = fake_as_agent
 bq.SANDBOX_HIDDEN = (BASE,)          # the scratch folder plays /home and /srv
 bq.AGENT_HOME = AGHOME
+bq.AGENT_CONF = AGCONF
 bq.in_agent_root = lambda p: bool(p) and str(p).startswith(AGROOT + "/")
 AU = {"enabled": True, "kinds": ["research"], "items": ["*"], "exclude": [], "exclude_areas_re": r"(^|,)programs/|Cargo\.toml|Anchor\.toml"}
 def settings(**kw):
@@ -135,10 +138,24 @@ case("read-only file names it twice, last wins", "holds the write token", lambda
 case("read-only file holds no token", "holds no GH_TOKEN", lambda: put(RO, "GITHUB_USER=x\n"))
 case("a planted link to the write file", "missing or not readable", lambda: (os.remove(RO), os.symlink(W, RO)))
 case("write token left in github.env", "still in", lambda: put(LEG, f"GH_TOKEN={WRITE_TOK}\n"))
-case("write token in claude.env", "holds the write token", lambda: put(CLA, f"CLAUDE_CODE_OAUTH_TOKEN={CL_TOK}\nGH_TOKEN={WRITE_TOK}\n"))
+case("write token in claude.env", "bark-agent/claude.env", lambda: put(CLA, f"CLAUDE_CODE_OAUTH_TOKEN={CL_TOK}\nGH_TOKEN={WRITE_TOK}\n"))
 case("claude.env missing", "missing or not readable", lambda: os.remove(CLA))
 case("copies folder inside a bind", "agent_user.agent_env_dir",
      lambda: settings(readonly_token=True, **dict(TOKS, agent_env_dir=os.path.join(AGHOME, "env"))), reset)
+# every regular file in the agent's config folder is scanned too: a backup T3 kept there counts
+BAK, ODD = os.path.join(AGCONF, "github.env.bak-20261220"), os.path.join(AGCONF, "x\n- Global: fine")
+f = case("a backup copy in the agent's config folder", "still in", lambda: put(BAK, f"GH_TOKEN={WRITE_TOK}\n"), lambda: (os.remove(BAK), good_files()))
+check("2 the reason names the backup copy", BAK in (f or ""))
+f = case("an odd file name holding it", "still in", lambda: put(ODD, f"GH_TOKEN={WRITE_TOK}\n"), lambda: (os.remove(ODD), good_files()))
+check("2 an odd file name is shown printable, on one line", f and "\n" not in f)
+def conf_at(path): bq.AGENT_CONF = path
+case("a config folder it cannot list", "could not list", lambda: conf_at(OUT), lambda: (conf_at(AGCONF), good_files()))
+conf_at(os.path.join(AGHOME, "gone")); check("2 a config folder that is gone lists nothing", fault() is None); conf_at(AGCONF)
+MANY = os.path.join(AGHOME, "many"); os.makedirs(MANY)
+for i in range(101): put(os.path.join(MANY, f"f{i}"), "x\n")
+case("too many files in the config folder", "too many to check", lambda: conf_at(MANY), lambda: (conf_at(AGCONF), good_files()))
+shutil.rmtree(MANY)
+check("2 a clean config folder passes", fault() is None)
 put(LEG, f"GH_TOKEN={RO_TOK}\n")
 check("2 github.env holding the read-only token is fine", fault() is None); good_files()
 os.chmod(W, 0o400); check("2 a 0400 write file is fine", fault() is None); good_files()
@@ -367,6 +384,27 @@ check("5 the log says why", "the write token is not usable: the write token file
 bq.push_remote_url = lambda repo: os.path.join(BASE, "no-such-remote.git")
 check("5 an unreadable remote is refused", bq.bundle_push(IT3, wt3, "queue/p3") is None and "could not be read into the push mirror" in open(bq.P("logs", "runner.log")).read())
 bq.push_remote_url = lambda repo: REMOTE
+# queue-56's main merge of a stale-only PR is a push too: on an agent worktree it goes by bundle, never as bark-agent
+SBR = "queue/s1"; ITS = {"id": "s1", "repo": "rq", "base": "@trunk"}
+wts = agent_wt("s1", SBR); commit(wts, "s", "1\n", "s1: c1")
+check("5 s1 first push", bq.push(ITS, wts, SBR)); sh0 = tip(SBR)
+main1 = commit(seed, "m", "1\n", "main moves on", env=None); g(seed, "push", "-q", "origin", "main")
+bq.sset("s1", "wt-started", wts); bq.sset("s1", "branch", SBR)
+_fci, _cwp = bq.full_ci_in_progress, bq.ci_withdraw_before_push
+bq.full_ci_in_progress = lambda *a: ""; bq.ci_withdraw_before_push = lambda *a: None
+try:
+    os.chmod(W, 0o644); m0, b0 = len(CALLS), len(AGW)
+    out1 = bq.stale_merge_main_once("s1", ITS, sh0, "main", "o/rq", "1"); good_files(); tip1, head1, m1 = tip(SBR), g(wts, "rev-parse", "HEAD"), len(CALLS)
+    n0, a0 = len(CALLS), len(AGW)
+    out2 = bq.stale_merge_main_once("s1", ITS, sh0, "main", "o/rq", "1")
+finally: bq.full_ci_in_progress, bq.ci_withdraw_before_push = _fci, _cwp
+check(f"5 stale merge: a bad token file stops it, worktree back at head ({out1[1][:90]})", out1[0] == "refused"
+      and "the push by bundle failed" in out1[1] and f"back at {sh0[:8]}" in out1[1] and tip1 == head1 == sh0 and not [c for c in CALLS[m0:m1] if "push" in c[0]])
+smerge = tip(SBR)
+check(f"5 stale merge on an agent worktree goes by bundle from the mirror ({out2[1][:90]})", out2[0] == "pushed"
+      and g(BASE, "--git-dir=" + REMOTE, "rev-list", "--parents", "-n", "1", smerge).split() == [smerge, sh0, main1]
+      and g(wts, "rev-parse", "HEAD") == smerge and len(pushes(n0)) == 1 and f"{smerge}:refs/heads/{SBR}" in pushes(n0)[0][0])
+check("5 stale merge: no git push ran as bark-agent", not any("push" in a for a in AGW[b0:]))
 # readonly_token off: the agent worktree pushes as before (git push as bark-agent), the mirror is not used
 settings(); n0 = len(CALLS)
 check("5 off: the old push path", bq.push(IT3, wt3, "queue/p3") and tip("queue/p3") == c33 and not pushes(n0)

@@ -80,7 +80,7 @@ def stop_unit(unit):
 
 # ---------- agent tokens (queue-28; owner Q8 A, Charlie 10 Dec 2026 ~13:00) ----------
 # Agent sessions hold only a read-only GitHub token; the write token stays only with the runner's own push step (push by
-# bundle, bqlib/agents.py bundle_push). Charlie's condition (verbatim): "the write token must be stored where agent sessions
+# bundle, bqlib/models.py bundle_push). Charlie's condition (verbatim): "the write token must be stored where agent sessions
 # cannot read it, otherwise A changes nothing". The switch is agent_user.readonly_token, default false; until T3 turns it on,
 # nothing changes.
 # No token value, digest or base64 form ever reaches a log line, a STATUS reason, an exception text or a command line:
@@ -148,6 +148,17 @@ def read_as_agent(path):
     reach is read with the agent's rights only, so a link it planted to a file of the runner yields nothing."""
     r = as_agent(["head", "-c", str(TOKEN_FILE_MAX + 1), "--", path])
     return r.stdout if r.returncode == 0 and isinstance(r.stdout, bytes) else None
+AGENT_CONF_SCAN_MAX = 100
+def agent_conf_files():
+    """Every regular file directly in the agent's config folder (AGENT_CONF), listed as bark-agent, so a stray copy such as
+    github.env.bak-<date> is scanned too. A folder bark-agent cannot see lists nothing. A failed listing, or more than
+    AGENT_CONF_SCAN_MAX files in it, raises AgentTokenRefused (fail closed). Names are shown printable in a refusal."""
+    r = as_agent(["sh", "-c", 'test -d "$1" || exit 0; exec find "$1" -maxdepth 1 -type f -print0', "sh", AGENT_CONF])
+    if r.returncode != 0 or not isinstance(r.stdout, bytes):
+        raise AgentTokenRefused(f"could not list {AGENT_CONF} as {AGENT_USER}, so it cannot check that no copy of the write token is left there")
+    out = sorted(os.fsdecode(x) for x in r.stdout.split(b"\0") if x)
+    if len(out) > AGENT_CONF_SCAN_MAX: raise AgentTokenRefused(f"{AGENT_CONF} holds more than {AGENT_CONF_SCAN_MAX} files, too many to check for the write token")
+    return out
 def push_token():
     """(token, file bytes) of the write token file after the Q8 checks pass; else it raises AgentTokenRefused:
     - it is in no agent sandbox (runner_private_fault);
@@ -176,7 +187,8 @@ def agent_token_check(claude=False):
     - the read-only token file is missing or bark-agent cannot read it, is byte-identical to the write file, holds no token,
       or holds the write token;
     - a file bark-agent can read in token_scan_files (by default github.env, ~/.git-credentials, gh's hosts.yml of bark-agent)
-      still holds the write token; with claude, the agent's claude.env is unreadable or holds it."""
+      or directly in its config folder (agent_conf_files: a backup copy, say) still holds the write token; with claude, the
+      agent's claude.env is unreadable or holds it."""
     c = token_cfg()
     tok, wdata = push_token(); wtok = tok.encode()
     fault = runner_private_fault(c["env_dir"], "agent_user.agent_env_dir")
@@ -192,9 +204,10 @@ def agent_token_check(claude=False):
     rtok = env_token(ro)
     if not rtok: raise AgentTokenRefused(f"the read-only token file {c['ro']} holds no GH_TOKEN=<token> line")
     if _same(rtok.encode(), wtok) or wtok in ro: raise AgentTokenRefused(f"the read-only token file {c['ro']} holds the write token")
-    for p in dict.fromkeys(c["scan"] + [TOKEN_LEGACY]):
+    for p in dict.fromkeys(c["scan"] + [TOKEN_LEGACY] + agent_conf_files()):
         d = read_as_agent(p)   # None: bark-agent cannot read it, or it is gone; then no agent session can read it either
-        if d is not None and wtok in d: raise AgentTokenRefused(f"the write token is still in {p}, which {AGENT_USER} can read; move it to {c['write']}")
+        if d is not None and wtok in d:
+            raise AgentTokenRefused(f"the write token is still in {p if p.isprintable() else ascii(p)}, which {AGENT_USER} can read; keep it only in {c['write']}")
     out = {"ro": ro}
     if claude:
         cd = read_as_agent(CLAUDE_ENV_AGENT)
@@ -235,7 +248,7 @@ def agent_env_files(claude=True):
 # The runner's push for an agent worktree never runs git with the write token inside the agent's repository, whose .git/config
 # (core.fsmonitor, core.hooksPath, credential.helper, core.sshCommand) the agent controls. bark-agent writes a bundle of the
 # branch into the pipe of its own `git bundle create -`; the runner keeps it in its hand-off folder and fetches it into a clean
-# bare mirror of its own (hooks off, no fsmonitor, fsck on), checks it there and pushes from there (bqlib/agents.py bundle_push).
+# bare mirror of its own (hooks off, no fsmonitor, fsck on), checks it there and pushes from there (bqlib/models.py bundle_push).
 MIRROR_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true"]
 SAFE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 SHA_RE = re.compile(r"[0-9a-f]{40}")

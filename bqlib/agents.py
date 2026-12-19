@@ -9,12 +9,10 @@ from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_ins
     set_pause, sget, sset, status)
 from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, parse_tsv,
     queue_row, scope_areas, sync_md, write_rows)
-from bqlib.github import (AGENT_ROOT, AGENT_USER, SHA_RE, AgentTokenRefused, agent_bundle, agent_git_cmd, agent_repo_path, agent_tmpdir,
-    ci_withdraw_before_push, git, in_agent_root, is_dirty, kill_group, merge_main_hold, mirror_fetch, mirror_git, open_prs, post_agent_text,
-    push_auth_env, push_branch_ok, push_mirror, push_mirror_root, push_remote_url, push_token, redact_token, sandbox_cmd, sandbox_required, sh,
-    stop_unit, token_cfg)
+from bqlib.github import (AGENT_ROOT, AGENT_USER, AgentTokenRefused, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git,
+    in_agent_root, is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, sandbox_cmd, sandbox_required, sh, stop_unit, token_cfg)
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
-from bqlib.models import (fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload,
+from bqlib.models import (agent_track, bundle_push, fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload,
     money_item, oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
     wait_pause)
 
@@ -792,81 +790,6 @@ def push(it, wt, branch):
         sset(id, "pushed-sha", git(wt, "rev-parse", "HEAD").stdout.strip())
     sset(id, "run-base", sget(id, "pushed-sha"))   # queue-09: the next session of this run continues from this push
     return True
-def agent_track(wt, branch):
-    """After a push by bundle, the agent clone learns the new origin/<branch> and tracks it, as `git push -u` did (best effort:
-    the next push() fetches again). Both run as bark-agent with its read-only token."""
-    f = git(wt, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
-    if f.returncode == 0: git(wt, "branch", "-q", f"--set-upstream-to=origin/{branch}", branch)
-def bundle_push(it, wt, branch):
-    """queue-28 (owner Q8 A, point 2): push an agent worktree's branch without git ever running with the write token inside the
-    agent's repository. Returns the pushed SHA, or None (logged, nothing pushed). The steps:
-    (a) as bark-agent: HEAD, then `git bundle create` of origin/<branch>..<branch> (a new branch: from the agent's origin/<base>
-        when the runner's mirror holds that commit, else the full branch) into the runner's hand-off file (agent_bundle);
-    (b) as the runner, in its clean bare mirror of the repo (push_mirror): fetch the remote branch, `git bundle verify`, check the
-        bundle names exactly refs/heads/<branch> at that HEAD, `git fetch <bundle>` into a private ref;
-    (c) the fetched tip must be that HEAD (what push() and the review saw) and must descend from the remote tip: a fast-forward,
-        never a force-push;
-    (d) `git push <url> <tip>:refs/heads/<branch>` from the mirror, the write token only in that one process's environment
-        (push_auth_env), never in a config file or on the command line; GitHub refuses a non-fast-forward as well.
-    push() keeps its own checks before this one (the push repair with commit-tree and pushed-sha, the stale-tree refusal, the
-    merge-main hold, the CI request withdrawal), all as bark-agent in the worktree, as before."""
-    id, repo = it["id"], it.get("repo")
-    def refuse(why):
-        log(f"{id}: push refused: {why}; nothing was pushed (queue-28 push by bundle)"); return None
-    if repo not in REPOS: return refuse(f"unknown repo {str(repo)[:40]}")
-    if not push_branch_ok(branch): return refuse(f"branch name {str(branch)[:80]!r} is not a plain branch name")
-    if branch in {"main", "master", str(REPOS[repo].get("trunk") or "main")}: return refuse(f"{branch} is the trunk; the runner never pushes to it")
-    try: token = push_token()[0]
-    except AgentTokenRefused as e: return refuse(f"the write token is not usable: {e}")
-    inc, path, mirror = f"refs/bq-incoming/{branch}", None, None
-    try:
-        head = git(wt, "rev-parse", "--verify", "-q", "HEAD^{commit}").stdout.strip()   # as bark-agent
-        if not SHA_RE.fullmatch(head): return refuse("the worktree HEAD is unreadable")
-        mirror, url = push_mirror(repo), push_remote_url(repo)
-        remote, why = mirror_fetch(mirror, url, branch, f"refs/remotes/origin/{branch}")
-        if remote is None: return refuse(f"origin/{branch} could not be read into the push mirror ({why})")
-        if remote == head: return head   # already there (the old `git push` said "Everything up-to-date")
-        if remote:
-            if git(wt, "cat-file", "-e", f"{remote}^{{commit}}").returncode != 0:
-                return refuse(f"not a fast-forward: the worktree does not hold origin/{branch} ({remote[:8]}); the runner never force-pushes")
-            excl = [remote]
-        else:   # new branch: only its own commits when the mirror holds the agent's base commit, or else the whole branch
-            base = base_of(it); excl = []
-            mine = git(wt, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{base}^{{commit}}").stdout.strip()
-            btip = mirror_fetch(mirror, url, base, f"refs/remotes/origin/{base}")[0] if push_branch_ok(base) else None
-            if (SHA_RE.fullmatch(mine) and btip and mirror_git(mirror, "cat-file", "-e", f"{mine}^{{commit}}").returncode == 0
-                    and mirror_git(mirror, "merge-base", "--is-ancestor", mine, btip).returncode == 0): excl = [mine]
-        fd, path = tempfile.mkstemp(prefix=f"{id[:60]}-", suffix=".bundle", dir=os.path.join(push_mirror_root(), "handoff")); os.close(fd)
-        b = agent_bundle(wt, path, [f"refs/heads/{branch}"] + ["^" + x for x in excl])
-        if b.returncode != 0:
-            return refuse(f"git bundle create as {AGENT_USER} failed: {scrub(' '.join((b.stderr or b'').decode('utf-8', 'replace').split()))[:200] or 'rc ' + str(b.returncode)}")
-        v = mirror_git(mirror, "bundle", "verify", "-q", path)
-        if v.returncode != 0: return refuse(f"the bundle does not verify against the mirror: {scrub(' '.join(v.stderr.split()))[:200]}")
-        heads = [tuple(x.split(None, 1)) for x in mirror_git(mirror, "bundle", "list-heads", path).stdout.splitlines() if x.strip()]
-        if heads != [(head, f"refs/heads/{branch}")]:
-            return refuse(f"the bundle must carry only refs/heads/{branch} at the worktree HEAD {head[:8]}; it carries "
-                          + (", ".join(f"{r[:80]} {s[:8]}" for s, r in heads[:4]) or "nothing"))
-        f = mirror_git(mirror, "fetch", "-q", "--no-tags", "--no-write-fetch-head", path, f"+refs/heads/{branch}:{inc}")
-        if f.returncode != 0: return refuse(f"git fetch of the bundle failed: {scrub(' '.join(f.stderr.split()))[:200]}")
-        tip = mirror_git(mirror, "rev-parse", "--verify", "-q", f"{inc}^{{commit}}").stdout.strip()
-        if tip != head: return refuse(f"the fetched tip {tip[:8] or 'unreadable'} is not the worktree HEAD {head[:8]}")
-        if remote and mirror_git(mirror, "merge-base", "--is-ancestor", remote, tip).returncode != 0:
-            return refuse(f"not a fast-forward: {tip[:8]} does not descend from origin/{branch} {remote[:8]}; the runner never force-pushes")
-        p = mirror_git(mirror, "push", "-q", "--no-verify", url, f"{tip}:refs/heads/{branch}", env_extra=push_auth_env(token))
-        if p.returncode != 0:
-            log(f"{id}: push failed (push by bundle, from the mirror): {redact_token(' '.join(p.stderr.split()), token)[:300]}"); return None
-        mirror_git(mirror, "update-ref", f"refs/remotes/origin/{branch}", tip)
-        log(f"{id}: pushed {tip[:8]} to {branch} by bundle from the runner's mirror " + (f"(on top of {remote[:8]})" if remote else "(new branch)"))
-        return tip
-    except (OSError, subprocess.SubprocessError) as e:
-        return refuse(f"{type(e).__name__}: {redact_token(str(e), token)[:200]}")
-    finally:
-        try:
-            if path: os.remove(path)
-        except OSError: pass
-        try:
-            if mirror: mirror_git(mirror, "update-ref", "-d", inc, timeout=60)
-        except (OSError, subprocess.SubprocessError): pass
 
 # ---------- prompts ----------
 def tpl(name, **kw):
