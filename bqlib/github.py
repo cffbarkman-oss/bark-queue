@@ -639,17 +639,72 @@ def gate_section_lines(gate, text):
         if ln.startswith("##[") or CHECKALL_GATE_LINE_RE.match(ln): on = False; continue
         if ln.strip() and not CHECKALL_SKIP_RE.match(ln.strip()): out.append(ln.strip())
     return sorted(set(out))
-def unknown_red_lines(gate, text):
+def red_lines_of(gate, text):
+    """The red lines of one failed gate in a CI job log: gate_error_lines for protected-regions, gate_section_lines for any other."""
+    return gate_error_lines(text) if gate == "protected-regions" else gate_section_lines(gate, text)
+def unknown_red_lines(gate, text, lines=None):
     """Owner 9 Dec P12 / rev-bq-04 bq4-002: a PR whose protected-regions output shows a line the trunk does not is blocking.
-    settings.known_trunk_red_lines = {gate: [exact trunk lines]}. No list, or no readable line, fails closed."""
+    settings.known_trunk_red_lines = {gate: [exact trunk lines]}. No list, or no readable line, fails closed.
+    queue-18 (bq4-008): `lines` are the gate's red lines as parsed before (ci_job_read); without them they are read from `text`."""
     # queue-17 (rev-bq-05 bq5-009): each known gate is compared now. Any gate but protected-regions used to be masked whole.
     # Its lines are what check-all printed for it (gate_section_lines). A gate with no list of its own blocks.
     lists = SETTINGS.get("known_trunk_red_lines")
     mine = lists.get(gate) if isinstance(lists, dict) else None
     known = {x for x in mine if isinstance(x, str)} if isinstance(mine, list) else set()
-    lines = gate_error_lines(text) if gate == "protected-regions" else gate_section_lines(gate, text)
+    lines = red_lines_of(gate, text) if lines is None else lines
     if not lines: return [f"{gate}: no error lines found in the log to compare with the trunk"]
     return [f"{gate}: new red line not on the trunk: {l[:160]}" for l in lines if l not in known]
+# ---------- queue-18 (rev-bq-04 bq4-008): a failed job's log is downloaded and parsed once ----------
+# Before queue-18 every label sync downloaded the log of every failed job again while the later gates of the head ran (up to
+# 90 min, a resync every 10 min, up to 120 s per gh call). A finished job's log never changes (a re-run makes new job ids), so
+# its parse is kept in state/<id>/ci-job-<run>-<job>: the gate names check-all named, and each named gate's red lines. The
+# known-red lists and the waivers are applied after the read, so changing them never needs the log again.
+CI_JOB_CACHE_V = 1
+CI_JOB_CACHE_MAX = 256 * 1024   # characters of one parse; a bigger one is not kept (read again next time, never cut short)
+CI_JOB_KEY_RE = re.compile(r"ci-job-\d{1,20}-\d{1,20}")
+def ci_job_key(run_id, job_id): return f"ci-job-{run_id}-{job_id}"
+def ci_job_parse(text):
+    """{"v", "names", "lines"}: the gate names of check-all's `failed:` lines (in log order, as before) and each one's red lines."""
+    names = [n.strip() for x in GATE_FAILED_RE.findall(text or "") for n in x.split(",") if n.strip()]
+    return {"v": CI_JOB_CACHE_V, "names": names, "lines": {n: red_lines_of(n, text) for n in sorted(set(names))}}
+def ci_job_parse_ok(d):
+    """A kept parse is used only when its shape is exactly what ci_job_parse writes. Anything else is downloaded again."""
+    if not isinstance(d, dict) or d.get("v") != CI_JOB_CACHE_V: return False
+    names, lines = d.get("names"), d.get("lines")
+    if not isinstance(names, list) or not isinstance(lines, dict) or not all(isinstance(n, str) for n in names): return False
+    if set(lines) != set(names): return False
+    return all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in lines.values())
+def ci_job_read(id, slug, run_id, job_id):
+    """The parse of one finished job's log (ci_job_parse), from state/<id>/ci-job-<run>-<job> or else downloaded once.
+    None when the log cannot be read now (inconclusive, as before)."""
+    key = ci_job_key(run_id, job_id)
+    if CI_JOB_KEY_RE.fullmatch(key):
+        try: d = json.loads(sget(id, key) or "null")
+        except ValueError: d = None
+        if ci_job_parse_ok(d): return d
+    lg = sh(["gh", "api", "--allow-escape-sequences", f"repos/{slug}/actions/jobs/{job_id}/logs"], timeout=120)
+    if lg.returncode != 0: return None
+    d = ci_job_parse(lg.stdout)
+    text = json.dumps(d, sort_keys=True)
+    if CI_JOB_KEY_RE.fullmatch(key) and len(text) <= CI_JOB_CACHE_MAX: sset(id, key, text)
+    return d
+# ---------- queue-18 (rev-bq-04 bq4-001): a repo with no CI workflow ----------
+CI_NONE = "none"   # repos.json "ci": "none"
+CI_NO_CHECKS_RE = re.compile(r"\bno checks reported\b", re.I)
+def repo_ci_none(repo):
+    """True when repos.json sets "ci": "none" for `repo`: the repo has no CI workflow, so a PR head with no check at all is judged
+    by its clean review alone. Only the exact string "none" counts. A repo the CI-load rules cover (settings ci_policy_repos,
+    BLOOM by default) never does: its CI is required. Any other value, or a repo not in repos.json, reads CI as before."""
+    r = REPOS.get(repo) if isinstance(repo, str) else None
+    if not isinstance(r, dict) or r.get("ci") != CI_NONE: return False
+    return not ci_policy_repo({"repo": repo})
+def gh_no_checks(r):
+    """`gh pr checks --json ...` found no check at all on the PR: exit 1 with "no checks reported" (gh 2.106, rev-bq-04), or
+    exit 0 with an empty list. Any other answer (a gh error, bad JSON, checks) is not "no checks"."""
+    if r.returncode == 1: return bool(CI_NO_CHECKS_RE.search((r.stderr or "") + "\n" + (r.stdout or "")))
+    if r.returncode != 0: return False
+    try: return json.loads(r.stdout or "null") == []
+    except ValueError: return False
 def check_run_id(c):
     m = re.search(r"/actions/runs/(\d+)", c.get("link") or ""); return m.group(1) if m else ""
 def cancel_superseded(c, checks):

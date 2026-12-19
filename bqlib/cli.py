@@ -11,7 +11,7 @@ from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, kind_of, pars
 from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, _ci_ts, ci_full_run_state, ci_run_full_pass,
     ci_run_two_tier, ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
 from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
-from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label
+from bqlib.models import ci_recheck, fable_pace_mode, label_owners, setstatus, sync_merge_label
 from bqlib.refill import add_check, append_rows, refill_report
 from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_find, vc_inputs
 from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_pool_usage, read_usage
@@ -276,6 +276,15 @@ def cmd_labels(a):
         except Exception as e: res = f"error: {str(e)[:150]}"
         print(f"{id}\t{status(id) or 'queued'}\t{res}\t{sget(id, 'pr')}")
     for url, title in unlabeled_prs(): print(f"UNLABELED\t{url}\t{title}")
+def cmd_recheck(a):
+    """queue-18 (rev-bq-04 bq4-006): T3, after fixing what kept a PR from green (a host fault, a CI job re-run by hand): remove the
+    item's cached CI answers, so the next label sync reads CI on the PR head again and the runner may run the later gates again.
+    Nothing is posted to GitHub here; `bqueue labels` syncs the label at once."""
+    try: gone = ci_recheck(a.id)
+    except ValueError as e: print(f"bqueue recheck: {e}", file=sys.stderr); sys.exit(2)
+    if gone is None: print(f"{a.id}: no state folder; nothing to recheck", file=sys.stderr); sys.exit(1)
+    print(f"{a.id}: removed {len(gone)} cached CI answer file(s)" + (": " + ", ".join(gone) if gone else ""))
+    print(f"{a.id}: the next label sync reads CI on the head again: the runner's resync, or `bqueue labels` at once")
 def cmd_secret_clear(a):
     """T3, after reading the redacted files of an item blocked with "possible secret in transcript": the hit was a false alarm
     (or the secret has been rotated). Sets the marker aside and gives the item back the outcome it had before the block. The
@@ -739,6 +748,8 @@ def main():
     s.add_argument("id"); s.add_argument("--wt", default=None, help="worktree (default: the item's)")
     s.add_argument("--wait", type=int, default=0, help="seconds to wait while the runner's check is queued or running"); s.set_defaults(f=cmd_verified)
     s = sp.add_parser("secret-clear"); s.add_argument("id"); s.add_argument("--note", default=""); s.set_defaults(f=cmd_secret_clear)
+    s = sp.add_parser("recheck", help="drop the item's cached CI answers (ci-*, later-gates-*, job log parses); the next label sync reads CI again (queue-18)")
+    s.add_argument("id"); s.set_defaults(f=cmd_recheck)
     s = sp.add_parser("agent-flags"); s.add_argument("role", choices=["implement", "review", "fix", "research"])
     s.add_argument("--id", default="probe"); s.add_argument("--wt", default="/home/bark/code/wt/bq-probe"); s.set_defaults(f=cmd_agent_flags)
     s = sp.add_parser("opencode-config"); s.add_argument("--wt", default="/home/bark/code/wt/bq-probe"); s.set_defaults(f=cmd_opencode_config)
