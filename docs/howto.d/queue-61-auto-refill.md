@@ -20,7 +20,7 @@ T3 reads and approves a private copy of the two.
 Start in `/home/bark/code/bark-queue/reports/<date>`:
 
     d=$(mktemp -d -p /home/bark/code/bark-queue)
-    cp -r plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d"
+    test -z "$(find plan-NN-rows.tsv plan-NN-prompts ! -type f ! -type d)" && cp -rL plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d"
     # read the copies here, then run:
     sha256sum plan-NN-rows.tsv | cut -d' ' -f1 > plan-NN-rows.tsv.approved
     (cd plan-NN-prompts && sha256sum -- *.md) >> plan-NN-rows.tsv.approved
@@ -40,6 +40,25 @@ Why a private copy (r1 review):
 - Only T3 can enter the `mktemp -d` folder, and it has no ACL.
 - `mv` within one file system only renames the file.
 - A planted symlink at that name is replaced, not followed.
+
+Why no links get into the copy (r2 review):
+
+- A plain `cp -r` copies a link as a link.
+- T3 would then read and hash an agent's file through it.
+- The agent could swap that file's bytes between the read and the hash.
+- The approval would then list bytes T3 never read.
+- So the `find` refuses a plan that holds anything but plain files and folders.
+- That means a link, a FIFO, a socket or a device.
+- The runner never reads such a plan anyway.
+- `cp -L` is the second guard, for a link added after the `find`.
+- It copies the bytes the link points to into a plain private file.
+- T3 reads and hashes only those private bytes.
+- The `find` runs first, as `cp -L` follows a link to a folder anywhere.
+
+If that copy line fails or prints a name, stop.
+Nothing was copied, and the shell is still in `reports/<date>`.
+Remove the empty folder with `rm -r "$d"` and do not approve the plan.
+Ask the drafter for plain files only.
 
 The runner reads only an approval file that:
 

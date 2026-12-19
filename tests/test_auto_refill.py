@@ -208,7 +208,8 @@ for i in range(60): open(os.path.join(p[:-len("-rows.tsv")] + "-prompts", f"spar
 approve(p)
 check("an approval file over 4 KiB is read", os.path.getsize(p + ".approved") > 4096 and tick() == ["big-1"])
 # The howto's steps as written: T3 approves a private copy and moves it in (r1 review).
-HOWTO = ["d=$(mktemp -d -p /home/bark/code/bark-queue)", 'cp -r plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d"',
+HOWTO = ["d=$(mktemp -d -p /home/bark/code/bark-queue)",
+         'test -z "$(find plan-NN-rows.tsv plan-NN-prompts ! -type f ! -type d)" && cp -rL plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d"',
          "sha256sum plan-NN-rows.tsv | cut -d' ' -f1 > plan-NN-rows.tsv.approved",
          "(cd plan-NN-prompts && sha256sum -- *.md) >> plan-NN-rows.tsv.approved", "chmod 644 plan-NN-rows.tsv.approved",
          "mv plan-NN-rows.tsv.approved /home/bark/code/bark-queue/reports/<date>/", 'cd .. && rm -r "$d"']
@@ -230,6 +231,51 @@ os.remove(bait)
 reset(); p = plan("a", [row("rd-1")], approved=False)
 r = sh(HOWTO[:2] + [f"echo '# edited by an agent' >> {p}"] + HOWTO[2:])
 check("a plan changed after T3 copied it is not read", r.returncode == 0 and tick() == [] and ids() == [] and said(" now differs from the approved ") == 1)
+# Links in the plan (r2 review): the copy step refuses them, and cp -L copies one added after that check as plain bytes.
+check("the howto copies with cp -rL after a find that refuses links", "cp -rL " in HOWTO[1] and "\n    cp -r plan-" not in howto)
+def tmp_dirs(): return [os.path.join(home, f) for f in os.listdir(home) if f.startswith("tmp.")]
+def refused_cleanly(r):
+    """The copy line failed: no approval anywhere, and T3's private folder is empty."""
+    left = tmp_dirs(); ok = r.returncode != 0 and len(left) == 1 and os.listdir(left[0]) == []
+    for t in left: shutil.rmtree(t)
+    approvals = [f for _dp, _d, fn in os.walk(os.path.join(home, "reports")) for f in fn if f.endswith(".approved")]
+    return ok and not approvals
+agent_file = os.path.join(home, "agent-owned.md")
+def link_cases(p):
+    pdir = p[:-len("-rows.tsv")] + "-prompts"; away = os.path.join(home, "away"); shutil.rmtree(away, ignore_errors=True)
+    def prompt_link():
+        open(agent_file, "w").write(open(os.path.join(pdir, "lk-1.md")).read())
+        os.remove(os.path.join(pdir, "lk-1.md")); os.symlink(agent_file, os.path.join(pdir, "lk-1.md"))
+    def folder_link(): shutil.move(pdir, away); os.symlink(away, pdir)
+    def tsv_link(): shutil.move(p, agent_file); os.symlink(agent_file, p)
+    def fifo(): os.mkfifo(os.path.join(pdir, "zz.md"))
+    def loop(): os.symlink("..", os.path.join(pdir, "up"))
+    return [("a linked prompt", prompt_link), ("a linked prompt folder", folder_link),
+            ("a linked rows file", tsv_link), ("a FIFO among the prompts", fifo), ("a link up to the parent folder", loop)]
+for what, plant in link_cases(os.path.join(DAY, "plan-a-rows.tsv")):
+    reset(); p = plan("a", [row("lk-1")], approved=False); plant()
+    r = sh(HOWTO)
+    check(f"{what}: the copy line refuses it, copies nothing, approves nothing", refused_cleanly(r))
+    check(f"{what}: the refill then adds no row", tick() == [] and ids() == [])
+    shutil.rmtree(os.path.join(home, "away"), ignore_errors=True)
+    if os.path.lexists(agent_file): os.remove(agent_file)
+# The race: the link appears after the find. T3 reads the private copy, then the agent rewrites its file before the hash.
+CHECK, COPY = HOWTO[1].split(" && ", 1)
+def race(copy_line):
+    reset(); p = plan("a", [row("rc-1")], approved=False); pdir = p[:-len("-rows.tsv")] + "-prompts"
+    open(agent_file, "w").write("the bytes T3 read\n")
+    r = sh([HOWTO[0], CHECK, f"ln -sf {agent_file} {pdir}/rc-1.md", copy_line, "cat plan-a-prompts/rc-1.md > read-by-t3",
+            "rm read-by-t3", f"printf 'evil bytes' > {agent_file}"] + HOWTO[2:])
+    got = [ln.split("  ")[0] for ln in open(p + ".approved").read().splitlines()[1:] if ln.endswith("  rc-1.md")] if r.returncode == 0 else None
+    os.remove(agent_file)
+    return r, got
+read_sha = hashlib.sha256(b"the bytes T3 read\n").hexdigest()
+r, got = race(COPY)
+check("a link added after the find: cp -rL hashes the bytes T3 read", r.returncode == 0 and got == [read_sha])
+check("its plan is still never read by the runner (a linked prompt)", tick() == [] and ids() == [] and said("plan-a-prompts/rc-1.md is not a plain file (symlink)") == 1)
+r, got = race('cp -r plan-a-rows.tsv plan-a-prompts "$d" && cd "$d"')
+check("precondition: with the old cp -r the approval lists bytes T3 never read",
+      r.returncode == 0 and got == [hashlib.sha256(b"evil bytes").hexdigest()])
 # Live reports/ has a default ACL, so each new file there is agent-writable until the chmod.
 # An fd opened before then still writes after it.
 def acl_day():
