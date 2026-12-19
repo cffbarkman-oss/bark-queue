@@ -1,10 +1,10 @@
 """bqlib/github.py: gh and git wrappers, the bark-agent process wrappers, PR, label and CI reads, reruns, CI policy state and MAIN-RED.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import zlib, os, json, re, time, subprocess, datetime, signal, glob, shlex
+import zlib, os, json, re, time, subprocess, datetime, signal, glob, shlex, stat, hashlib, hmac, base64, tempfile
 from bqlib.common import DRY, ETHERSCAN_ENV, HOME, P, QUEUE_TSV, _IS_RUNNER, now_s
 from bqlib.settings import CLAUDE_TOKEN_VARS, REPOS, SECRET_NOTE, SETTINGS, log, pool_dir_fault, relhome, scrub
-from bqlib.state import report_dir, sdel, sdir, secret_hit_files, secret_sweep, sget, sset, status
+from bqlib.state import path_inside, report_dir, sdel, sdir, secret_hit_files, secret_sweep, sget, sset, status
 from bqlib.tsv import parse_tsv, save_open_pr_list
 
 def post_agent_text(id, url, path, sources=()):
@@ -36,6 +36,9 @@ def agent_repo_path(repo_name): return f"{AGENT_ROOT}/repos/{repo_name}"
 def agent_git_cmd(args, env=None):
     return ["sudo", "-n", "-u", AGENT_USER, "-H"] + (["env"] + [f"{k}={v}" for k, v in (env or {}).items()] if env else []) + [AGENT_GIT] + list(args)
 def agent_tmpdir(id): return f"{AGENT_ROOT}/tmp/{id}"
+SANDBOX_RO_DEFAULT = ["/home/bark/bark-context", "/home/bark/code/bark-queue", "/home/bark/code/BLOOM", "/home/bark/code/bark-recon",
+                      "-/home/bark/code/claude-review", "/home/bark/.npm-global", "/home/bark/.local/bin/claude", "-/srv/bark-queue"]
+PROGRAMS_RO_DEFAULT = ["/home/bark/.cargo", "/home/bark/.rustup", "/home/bark/.avm", "/home/bark/.local/share/solana", "/home/bark/.cache/solana"]
 def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None):
     """cmd wrapped as a transient system service running as bark-agent (see above). Unit: <prefix>-<id>.service."""
     # queue-60: claude_dir is a second Claude pool's config_dir.
@@ -45,31 +48,263 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None):
     # Nothing in the folder is read.
     if claude_dir is not None and pool_dir_fault(claude_dir): raise ValueError("not a Claude pool config_dir: " + pool_dir_fault(claude_dir))
     cfg = SETTINGS.get("agent_user", {})
+    # queue-28 (Q8 A): with agent_user.readonly_token on, a unit loads only the runner's checked copies of its token files
+    # (agent_env_files: the read-only GitHub token, never the write token); a failed check raises AgentTokenRefused, so no unit starts.
+    # Off (the default), the unit is the one from before, word for word.
+    if token_cfg()["on"]: envf = agent_env_files(claude=claude_dir is None)
+    else: envf = ([CLAUDE_ENV_AGENT] if claude_dir is None else []) + [TOKEN_LEGACY]
     tdir = agent_tmpdir(id)
     subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", AGENT_USER, "-g", AGENT_USER, tdir], cwd="/", capture_output=True)
-    ro = cfg.get("ro_paths", ["/home/bark/bark-context", "/home/bark/code/bark-queue", "/home/bark/code/BLOOM", "/home/bark/code/bark-recon",
-                              "-/home/bark/code/claude-review", "/home/bark/.npm-global", "/home/bark/.local/bin/claude", "-/srv/bark-queue"])
+    ro = cfg.get("ro_paths", SANDBOX_RO_DEFAULT)
     props = ["User=" + AGENT_USER, "Group=" + AGENT_USER, "WorkingDirectory=" + wt, "NoNewPrivileges=yes", "PrivateDevices=yes",
              "ProtectSystem=strict", "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes", "ProtectProc=invisible",
-             "TemporaryFileSystem=/home /srv",
+             "TemporaryFileSystem=" + " ".join(SANDBOX_HIDDEN),
              f"BindPaths=/home/{AGENT_USER} {AGENT_ROOT}/repos {AGENT_ROOT}/wt {tdir}:/tmp {HOME}/reports",
              "BindReadOnlyPaths=" + " ".join(ro),
              f"TemporaryFileSystem={HOME}/state {HOME}/logs",
              f"Environment=HOME=/home/{AGENT_USER} USER={AGENT_USER} PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}",
-             *([f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/claude.env"] if claude_dir is None else []), f"EnvironmentFile=/home/{AGENT_USER}/.config/{AGENT_USER}/github.env",
+             *["EnvironmentFile=" + p for p in envf],
              "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120)] + cfg.get("extra_properties", [])
     if claude_dir is not None: props += ["Environment=CLAUDE_CONFIG_DIR=" + claude_dir, "UnsetEnvironment=" + " ".join(CLAUDE_TOKEN_VARS)]
     if etherscan and os.path.exists(ETHERSCAN_ENV): props.append("EnvironmentFile=" + ETHERSCAN_ENV)
     it_ = next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
     if cfg.get("programs_enabled") and it_ and cfg.get("exclude_areas_re") and re.search(cfg["exclude_areas_re"], it_.get("areas", "")):
         pt = cfg.get("programs_toolchain", {})   # Rust/Solana/Anchor read-only from bark's install; CARGO_HOME is per item (/tmp is the item's own folder)
-        props += ["BindReadOnlyPaths=" + " ".join(pt.get("ro", ["/home/bark/.cargo", "/home/bark/.rustup", "/home/bark/.avm", "/home/bark/.local/share/solana", "/home/bark/.cache/solana"])),
+        props += ["BindReadOnlyPaths=" + " ".join(pt.get("ro", PROGRAMS_RO_DEFAULT)),
                   "Environment=" + " ".join(pt.get("env", ["RUSTUP_HOME=/home/bark/.rustup", "CARGO_HOME=/tmp/cargo-home", "PATH=/home/bark/.cargo/bin:/home/bark/.local/share/solana/install/active_release/bin:/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin"]))]
     out = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec", f"--unit={prefix}-{id}"]
     for pr in props: out += ["-p", pr]
     return out + ["--"] + list(cmd)
 def stop_unit(unit):
     subprocess.run(["sudo", "-n", "systemctl", "stop", unit if unit.endswith(".service") else unit + ".service"], cwd="/", capture_output=True, timeout=120)
+
+# ---------- agent tokens (queue-28; owner Q8 A, Charlie 10 Dec 2026 ~13:00) ----------
+# Agent sessions hold only a read-only GitHub token; the write token stays only with the runner's own push step (push by
+# bundle, bqlib/agents.py bundle_push). Charlie's condition (verbatim): "the write token must be stored where agent sessions
+# cannot read it, otherwise A changes nothing". The switch is agent_user.readonly_token, default false; until T3 turns it on,
+# nothing changes.
+# No token value, digest or base64 form ever reaches a log line, a STATUS reason, an exception text or a command line:
+# the texts below name paths only. Deploy and rollback: docs/howto.d/queue-28-readonly-agent-token.md.
+AGENT_HOME = f"/home/{AGENT_USER}"
+AGENT_CONF = f"{AGENT_HOME}/.config/{AGENT_USER}"
+CLAUDE_ENV_AGENT = f"{AGENT_CONF}/claude.env"
+TOKEN_LEGACY = f"{AGENT_CONF}/github.env"   # where the write token lived before Q8; bark-agent-git sources it
+TOKEN_RO_DEFAULT = f"{AGENT_CONF}/github-ro.env"
+TOKEN_WRITE_DEFAULT = "/home/bark/.config/bark/push-github.env"
+AGENT_ENV_DEFAULT = "/home/bark/.config/bark/agent-env"   # the runner's checked copies of the files a unit loads
+TOKEN_SCAN_DEFAULT = (TOKEN_LEGACY, f"{AGENT_HOME}/.git-credentials", f"{AGENT_HOME}/.config/gh/hosts.yml")
+SANDBOX_HIDDEN = ("/home", "/srv")   # TemporaryFileSystem= of every unit: below these, only the binds show through
+TOKEN_RE = re.compile(r"[A-Za-z0-9_]{20,255}")   # GitHub token alphabet; nothing that could end a header or a line
+TOKEN_FILE_MAX = 64 * 1024
+class AgentTokenRefused(RuntimeError):
+    """queue-28: a token file fails a Q8 check, so no agent unit starts (or the push stops). The text names paths, never values."""
+def token_cfg():
+    """The queue-28 settings under agent_user, with their defaults. Any true value of readonly_token counts as on."""
+    c = SETTINGS.get("agent_user") or {}
+    return {"on": bool(c.get("readonly_token")), "ro": str(c.get("token_ro_file") or TOKEN_RO_DEFAULT),
+            "write": str(c.get("token_write_file") or TOKEN_WRITE_DEFAULT), "env_dir": str(c.get("agent_env_dir") or AGENT_ENV_DEFAULT),
+            "scan": [str(p) for p in (c.get("token_scan_files") or TOKEN_SCAN_DEFAULT)]}
+def sandbox_required():
+    """queue-28 (Q8 A point 3): agent_user.require_sandbox. While on, no agent, setup or later-gate run starts as bark."""
+    return bool((SETTINGS.get("agent_user") or {}).get("require_sandbox"))
+def sandbox_bind_sources():
+    """Every host path an agent unit binds (sandbox_cmd): its BindPaths, the read-only list, the programs toolchain and the binds
+    in extra_properties, plus the queue home. A `-` (optional) prefix and a `:target` suffix are dropped."""
+    c = SETTINGS.get("agent_user") or {}
+    out = [AGENT_HOME, f"{AGENT_ROOT}/repos", f"{AGENT_ROOT}/wt", f"{AGENT_ROOT}/tmp", HOME, f"{HOME}/reports"]
+    out += list(c.get("ro_paths", SANDBOX_RO_DEFAULT)) + list((c.get("programs_toolchain") or {}).get("ro", PROGRAMS_RO_DEFAULT))
+    for p in c.get("extra_properties", []):
+        k, _, v = str(p).partition("=")
+        if k.strip() in ("BindPaths", "BindReadOnlyPaths"): out += v.split()
+    return [s for s in (str(e).lstrip("-+").split(":", 1)[0] for e in out) if s]
+def runner_private_fault(path, what):
+    """Why `path` is not a place no agent sandbox sees, or "": it must be absolute, below /home or /srv (which every unit hides)
+    and below no bind. Links are resolved first, so a link into a bind counts as in it."""
+    if not os.path.isabs(path): return f"{what} {path!r} is not an absolute path"
+    real = os.path.realpath(path)
+    if not any(path_inside(real, h) for h in SANDBOX_HIDDEN): return f"{what} {path} is outside {' and '.join(SANDBOX_HIDDEN)}, so agent sandboxes can see it"
+    bound = next((b for b in sandbox_bind_sources() if path_inside(real, os.path.realpath(b))), None)
+    return f"{what} {path} is inside {bound}, which agent sandboxes bind" if bound else ""
+def env_token(data, key="GH_TOKEN"):
+    """The value of the last `GH_TOKEN=` line of an environment file (systemd and sh both let the last one win), quotes dropped;
+    None if no such line exists or its value is not token-shaped: fail closed."""
+    val = None
+    for raw in (data or b"").decode("utf-8", "replace").splitlines():
+        line = raw.strip()
+        if line.startswith("export "): line = line[7:].lstrip()
+        k, eq, v = line.partition("=")
+        if eq and k.strip() == key:
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"": v = v[1:-1]
+            val = v
+    return val if val is not None and TOKEN_RE.fullmatch(val) else None
+def _same(a, b): return hmac.compare_digest(hashlib.sha256(a).digest(), hashlib.sha256(b).digest())
+def as_agent(args, timeout=30):
+    """A command as bark-agent through `sudo -n -u` (bytes out). It never raises: a failure comes back as returncode 1."""
+    try: return subprocess.run(["sudo", "-n", "-u", AGENT_USER, "--"] + [str(a) for a in args], cwd="/", capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e: return subprocess.CompletedProcess(args, 1, b"", type(e).__name__.encode())
+def read_as_agent(path):
+    """The bytes of `path` as bark-agent reads them (at most TOKEN_FILE_MAX + 1); None if it cannot read them. A file in the agent's
+    reach is read with the agent's rights only, so a link it planted to a file of the runner yields nothing."""
+    r = as_agent(["head", "-c", str(TOKEN_FILE_MAX + 1), "--", path])
+    return r.stdout if r.returncode == 0 and isinstance(r.stdout, bytes) else None
+def push_token():
+    """(token, file bytes) of the write token file after the Q8 checks pass; else it raises AgentTokenRefused:
+    - it is in no agent sandbox (runner_private_fault);
+    - a regular file, not a link, owned by the runner's user, with mode 0600 or stricter;
+    - its last GH_TOKEN line holds a token-shaped value."""
+    path = token_cfg()["write"]
+    fault = runner_private_fault(path, "the write token file")
+    if fault: raise AgentTokenRefused(fault)
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode): raise AgentTokenRefused(f"the write token file {path} is not a regular file (a link or a folder)")
+        if st.st_uid != os.getuid(): raise AgentTokenRefused(f"the write token file {path} is not owned by the runner's user")
+        if st.st_mode & 0o077: raise AgentTokenRefused(f"the write token file {path} has mode {oct(stat.S_IMODE(st.st_mode))}; it must be 0600")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f: data = f.read(TOKEN_FILE_MAX + 1)
+    except FileNotFoundError: raise AgentTokenRefused(f"the write token file {path} is missing") from None
+    except OSError as e: raise AgentTokenRefused(f"the write token file {path} cannot be read ({type(e).__name__})") from None
+    tok = env_token(data) if len(data) <= TOKEN_FILE_MAX else None
+    if not tok: raise AgentTokenRefused(f"the write token file {path} holds no GH_TOKEN=<token> line")
+    return tok, data
+def agent_token_check(claude=False):
+    """queue-28 point 1: the checks before any agent unit starts while readonly_token is on. Returns {"ro": bytes, "claude": bytes}
+    (claude only when asked) as bark-agent read them; raises AgentTokenRefused (paths only, never a value or digest) when:
+    - the write token file fails push_token (in a sandbox bind, a link, not 0600, no token);
+    - bark-agent can read the write token file on the host (bark-agent-git runs there unsandboxed);
+    - the read-only token file is missing or bark-agent cannot read it, is byte-identical to the write file, holds no token,
+      or holds the write token;
+    - a file bark-agent can read in token_scan_files (by default github.env, ~/.git-credentials, gh's hosts.yml of bark-agent)
+      still holds the write token; with claude, the agent's claude.env is unreadable or holds it."""
+    c = token_cfg()
+    tok, wdata = push_token(); wtok = tok.encode()
+    fault = runner_private_fault(c["env_dir"], "agent_user.agent_env_dir")
+    if fault: raise AgentTokenRefused(fault)
+    probe = as_agent(["sh", "-c", 'if test -r "$1"; then echo yes; else echo no; fi', "sh", c["write"]]).stdout
+    probe = probe.strip() if isinstance(probe, bytes) else b""
+    if probe == b"yes": raise AgentTokenRefused(f"{AGENT_USER} can read the write token file {c['write']}; it must be stored where agent sessions cannot read it")
+    if probe != b"no": raise AgentTokenRefused(f"could not check as {AGENT_USER} whether it can read the write token file (sudo -n -u {AGENT_USER} failed)")
+    ro = read_as_agent(c["ro"])
+    if ro is None: raise AgentTokenRefused(f"the read-only token file {c['ro']} is missing or not readable as {AGENT_USER}")
+    if len(ro) > TOKEN_FILE_MAX: raise AgentTokenRefused(f"the read-only token file {c['ro']} is larger than {TOKEN_FILE_MAX} bytes")
+    if _same(ro, wdata): raise AgentTokenRefused(f"the read-only token file {c['ro']} is byte-identical to the write token file {c['write']}")
+    rtok = env_token(ro)
+    if not rtok: raise AgentTokenRefused(f"the read-only token file {c['ro']} holds no GH_TOKEN=<token> line")
+    if _same(rtok.encode(), wtok) or wtok in ro: raise AgentTokenRefused(f"the read-only token file {c['ro']} holds the write token")
+    for p in dict.fromkeys(c["scan"] + [TOKEN_LEGACY]):
+        d = read_as_agent(p)   # None: bark-agent cannot read it, or it is gone; then no agent session can read it either
+        if d is not None and wtok in d: raise AgentTokenRefused(f"the write token is still in {p}, which {AGENT_USER} can read; move it to {c['write']}")
+    out = {"ro": ro}
+    if claude:
+        cd = read_as_agent(CLAUDE_ENV_AGENT)
+        if cd is None or len(cd) > TOKEN_FILE_MAX: raise AgentTokenRefused(f"{CLAUDE_ENV_AGENT} is missing or not readable as {AGENT_USER}")
+        if wtok in cd: raise AgentTokenRefused(f"{CLAUDE_ENV_AGENT} holds the write token")
+        out["claude"] = cd
+    return out
+def _write_private(path, data):
+    """Write `data` to `path` (mode 0600) through a fresh file and a rename, unless it already holds exactly that."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            if f.read(TOKEN_FILE_MAX + 2) == data: return path
+    except OSError: pass
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix="." + os.path.basename(path) + ".")
+    try:
+        with os.fdopen(fd, "wb") as f: f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try: os.remove(tmp)
+        except OSError: pass
+        raise
+    return path
+def agent_env_files(claude=True):
+    """queue-28: the EnvironmentFile= paths of an agent unit while readonly_token is on: the runner's own copies, in
+    agent_user.agent_env_dir (mode 700, in no sandbox), of the agent's claude.env (when the unit loads it) and of the read-only
+    token file, written from the bytes agent_token_check read as bark-agent. systemd reads EnvironmentFile= as root and follows
+    links; a file in the agent's home could be swapped for a link to the write token between the check and the start, so a
+    unit only ever loads a copy that passed the check. GitHub's token comes last, so its GH_TOKEN wins. Raises AgentTokenRefused."""
+    got = agent_token_check(claude=claude)
+    d = token_cfg()["env_dir"]
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True); os.chmod(d, 0o700)
+        return [_write_private(os.path.join(d, n), got[k]) for n, k in (("claude.env", "claude"), ("github-ro.env", "ro")) if k in got]
+    except OSError as e: raise AgentTokenRefused(f"the token copies in {d} cannot be written ({type(e).__name__})") from None
+
+# ---------- push by bundle (queue-28, Q8 A point 2) ----------
+# The runner's push for an agent worktree never runs git with the write token inside the agent's repository, whose .git/config
+# (core.fsmonitor, core.hooksPath, credential.helper, core.sshCommand) the agent controls. bark-agent writes a bundle of the
+# branch into the pipe of its own `git bundle create -`; the runner keeps it in its hand-off folder and fetches it into a clean
+# bare mirror of its own (hooks off, no fsmonitor, fsck on), checks it there and pushes from there (bqlib/agents.py bundle_push).
+MIRROR_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true"]
+SAFE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+def push_branch_ok(branch):
+    """A plain branch name the push may write: no leading dash, no `..`, no refs/ prefix and no lock suffix."""
+    b = str(branch or "")
+    return (bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}", b)) and ".." not in b and "//" not in b and not b.startswith("refs/")
+            and not b.endswith(("/", ".", ".lock")) and "/." not in b)
+def push_mirror_root(): return str((SETTINGS.get("agent_user") or {}).get("push_mirrors") or P("push-mirrors"))
+def push_remote_url(repo): return f"https://github.com/{REPOS[repo]['slug']}.git"
+def mirror_env(extra=None):
+    """The environment of a mirror git call: the runner's, minus every GIT_* variable (no GIT_DIR, trace or config from the
+    caller), no prompt, C messages; `extra` (the push's credential) last."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "SSH_ASKPASS"}
+    env.update(GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    env.update(extra or {})
+    return env
+def mirror_git(mirror, *args, env_extra=None, timeout=600):
+    """git in the runner's mirror only (`--git-dir`, never an agent path), with MIRROR_SAFE."""
+    return subprocess.run(["git", "--git-dir=" + mirror] + MIRROR_SAFE + [str(a) for a in args], cwd="/", env=mirror_env(env_extra),
+                          capture_output=True, text=True, timeout=timeout)
+def push_mirror(repo):
+    """The runner's bare mirror of `repo` (made on first use: `git init --bare` with no template, so no hook files; its own config
+    sets hooks off and no fsmonitor) and its hand-off folder. Both mode 700, inside push_mirror_root. Raises OSError."""
+    if not SAFE_NAME_RE.fullmatch(str(repo)): raise OSError(f"repo name {str(repo)[:40]!r} is not usable as a folder name")
+    root = push_mirror_root()
+    for d in (root, os.path.join(root, "handoff")):
+        os.makedirs(d, mode=0o700, exist_ok=True); os.chmod(d, 0o700)
+    m = os.path.join(root, f"{repo}.git")
+    if not os.path.isfile(os.path.join(m, "HEAD")):
+        r = subprocess.run(["git", "init", "-q", "--bare", "--template=", m], cwd="/", env=mirror_env(), capture_output=True, text=True, timeout=60)
+        if r.returncode != 0: raise OSError(f"git init --bare {m} failed: {' '.join(r.stderr.split())[:160]}")
+        for k, v in (("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"), ("fetch.fsckObjects", "true"), ("gc.autoDetach", "false")):
+            mirror_git(m, "config", k, v, timeout=60)
+        os.chmod(m, 0o700)
+    return m
+def mirror_fetch(mirror, url, branch, dest):
+    """Fetch refs/heads/<branch> of `url` into `dest` in the mirror. (sha, "") when it is there, ("", "") when the remote has no
+    such branch (a new branch), (None, why) when the remote could not be read (fail closed)."""
+    f = mirror_git(mirror, "fetch", "-q", "--no-tags", "--no-write-fetch-head", url, f"+refs/heads/{branch}:{dest}")
+    if f.returncode == 0:
+        sha = mirror_git(mirror, "rev-parse", "--verify", "-q", f"{dest}^{{commit}}").stdout.strip()
+        return (sha, "") if SHA_RE.fullmatch(sha) else (None, f"{dest} unreadable after the fetch")
+    if mirror_git(mirror, "ls-remote", "--exit-code", url, f"refs/heads/{branch}").returncode == 2:   # 2: reachable, no such ref
+        mirror_git(mirror, "update-ref", "-d", dest); return "", ""
+    return None, scrub(" ".join(f.stderr.split())[:200]) or f"rc {f.returncode}"
+PUSH_USER = "x-access-token"   # GitHub's user name for a token in HTTP basic auth
+def push_basic(token): return base64.b64encode(f"{PUSH_USER}:{token}".encode()).decode()
+def push_auth_env(token):
+    """The process environment that gives one `git push` the write token: an Authorization header for github.com only, through
+    GIT_CONFIG_COUNT (never a config file or the command line), every credential helper switched off, no askpass prompt."""
+    basic = push_basic(token)
+    return {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
+            "GIT_CONFIG_KEY_1": "http.https://github.com/.extraheader", "GIT_CONFIG_VALUE_1": "Authorization: Basic " + basic,
+            "GIT_ASKPASS": "/bin/false"}
+def redact_token(text, token):
+    """The text without the token or its header form, then scrubbed. Belt and braces: git prints neither."""
+    t = str(text or "")
+    if token:
+        for v in (token, push_basic(token)): t = t.replace(v, "<redacted>")
+    return scrub(t)
+def agent_bundle(wt, out_path, revs, timeout=900):
+    """As bark-agent (bark-agent-git, as for every git command on an agent worktree): `git bundle create -q - <revs>`, its
+    stdout written to the runner's own hand-off file `out_path`. bark-agent never gets a path in the runner's folders."""
+    args = ["-C", wt, "bundle", "create", "-q", "-"] + list(revs)
+    cmd = agent_git_cmd(args) if in_agent_root(wt) else ["git"] + args
+    with open(out_path, "wb") as f:
+        try: return subprocess.run(cmd, cwd="/", stdout=f, stderr=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired: return subprocess.CompletedProcess(cmd, 124, b"", f"timed out after {timeout} s".encode())
 GH_GLOBAL_ARG = ("-R", "--repo", "--hostname")
 def gh_refused(cmd):
     """queue-30 (T3 t239/t240): the runner never cancels a workflow run and never dispatches one. True for `gh run cancel`,

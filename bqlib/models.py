@@ -12,7 +12,7 @@ from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, 
     cancel_superseded, ci_full_gate, ci_full_tag, ci_full_words, ci_mode, ci_ordinary_run_state, ci_read_layout, ci_policy_repo, ci_request_block_note, ci_request_ok,
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
     later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, _pr_files_cache, pr_info,
-    rerun_failed_once, sandbox_cmd, sh, stop_unit, unknown_red_lines, waiver_tag,
+    rerun_failed_once, sandbox_cmd, sandbox_required, sh, stop_unit, unknown_red_lines, waiver_tag,
     AGENT_USER, LATER_NODE_MISMATCH, LATER_NODE_MISMATCH_RE, agent_repo_path, agent_tmpdir, known_red_tag, stray_files)
 from bqlib.overlap import any_overlap, base_of, file_in_area
 
@@ -551,6 +551,9 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
     src = later_gates_src(id)
     if not src: return ["later gates not verified: no worktree or clone for this item (run check-all --from by hand)"]
     src, sandboxed = src
+    if not sandboxed and sandbox_required():   # queue-28 (Q8 A point 3): no later-gate run as bark either; the result is inconclusive, so the label waits
+        later_say(id, head, f"waits for the sandbox: {src} is outside the bark-agent sandbox, so the gates would run as bark, and "
+                            "agent_user.require_sandbox is on (queue-28, Q8)"); return None
     if not later_gates_have(src, head): later_say(id, head, "head not in the clone yet"); return None
     show = git(src, "show", f"{head}:scripts/check-all.mjs")
     if show.returncode != 0: return ["later gates not verified: scripts/check-all.mjs not readable"]
