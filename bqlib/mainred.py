@@ -43,6 +43,7 @@ WATCH_OFFSET_RE = re.compile(r"([+-])(\d{2})(\d{2})")
 # What the prompt may quote from MAIN-RED: a workflow name, a conclusion and an Actions run URL of the repo
 RUN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()-]{0,79}")
 RUN_CONCLUSION_RE = re.compile(r"[a-z_]{1,32}")
+REPORT_DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"   # the reports/<date> folders of report_dir()
 _DIAG_SAID = {}
 
 def _diag_note(key, msg):
@@ -151,7 +152,8 @@ def diag_prompt(id, sha8, runs, slug, since, age_s):
     """The research prompt: the failing run URLs, the four kinds of red, and the fix to draft."""
     at = datetime.datetime.fromtimestamp(since).astimezone().strftime("%Y-%m-%d %H:%M %Z")
     lines, held = _run_lines(runs, slug)
-    rep = sorted(glob.glob(os.path.join(glob.escape(P("reports")), "*", f"main-red-{runs[0][1]}.md")))
+    # only the date folders of report_dir(): agents can write in reports/, and the folder name goes into the prompt
+    rep = sorted(glob.glob(os.path.join(glob.escape(P("reports")), REPORT_DATE_GLOB, f"main-red-{runs[0][1]}.md")))
     L = [f"# {id}: why is BLOOM main red at {sha8}, and what is the fix?", "",
          "The runner queued this row (queue-64; owner decision Q2 A, 18 Dec 2026).",
          f"BLOOM main has been red for {age_s // 60} minutes.",

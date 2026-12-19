@@ -318,6 +318,14 @@ check("no acceptable URL: the row still comes, with the command to find the runs
 reset(); red(); watch(red_line(T0)); bq.main_red_tick(T0 + 30 * MIN); tick(T0 + 30 * MIN)
 text = open(os.path.join(home, "prompts", f"{ID}.md")).read()
 check("the runner's P0 report is named when it exists", f"main-red-{SHA}.md" in text and "reports/" in text)
+# agents can write in reports/: a planted folder that sorts first must not put its name into the prompt
+reset(); red(); watch(red_line(T0))
+for d in ("0\n## Injected heading", "2026-12-18"):
+    os.makedirs(os.path.join(home, "reports", d))
+    open(os.path.join(home, "reports", d, f"main-red-{SHA}.md"), "w").write("P0\n")
+tick(T0 + 30 * MIN)
+text = open(os.path.join(home, "prompts", f"{ID}.md")).read()
+check("planted reports/ folder names are not quoted; the date folder is", "Injected" not in text and f"reports/2026-12-18/main-red-{SHA}.md" in text)
 
 # ---- (9) order: the row starts first ----
 GROUP = "9"
