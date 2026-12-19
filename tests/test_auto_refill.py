@@ -236,7 +236,8 @@ check("the howto copies with cp -rL after a find that refuses links", "cp -rL " 
 def tmp_dirs(): return [os.path.join(home, f) for f in os.listdir(home) if f.startswith("tmp.")]
 def refused_cleanly(r):
     """The copy line failed: no approval anywhere, and T3's private folder is empty."""
-    left = tmp_dirs(); ok = r is not None and r.returncode != 0 and len(left) == 1 and os.listdir(left[0]) == []
+    left = tmp_dirs()
+    ok = r is not None and r.returncode != 0 and len(left) == 1 and not os.listdir(left[0])
     for t in left: shutil.rmtree(t)
     approvals = [f for _dp, _d, fn in os.walk(os.path.join(home, "reports")) for f in fn if f.endswith(".approved")]
     return ok and not approvals
@@ -255,7 +256,7 @@ def link_cases(p):
 for what, plant in link_cases(os.path.join(DAY, "plan-a-rows.tsv")):
     reset(); p = plan("a", [row("lk-1")], approved=False); plant()
     try: r = sh(HOWTO)
-    except subprocess.TimeoutExpired:   # a copied FIFO blocks sha256sum: fail the check, and give the stuck reader its EOF
+    except subprocess.TimeoutExpired:   # a copied FIFO hangs sha256sum; unblock it
         r = None
         for t in tmp_dirs():
             for dp, _d, fn in os.walk(t):
