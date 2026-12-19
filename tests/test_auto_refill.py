@@ -208,16 +208,22 @@ for i in range(60): open(os.path.join(p[:-len("-rows.tsv")] + "-prompts", f"spar
 approve(p)
 check("an approval file over 4 KiB is read", os.path.getsize(p + ".approved") > 4096 and tick() == ["big-1"])
 # The howto's steps as written: T3 approves a private copy and moves it in (r1 review).
-HOWTO = ["d=$(mktemp -d -p /home/bark/code/bark-queue)",
-         'test -z "$(find plan-NN-rows.tsv plan-NN-prompts ! -type f ! -type d)" && cp -rL plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d"',
-         "sha256sum plan-NN-rows.tsv | cut -d' ' -f1 > plan-NN-rows.tsv.approved",
-         "(cd plan-NN-prompts && sha256sum -- *.md) >> plan-NN-rows.tsv.approved", "chmod 644 plan-NN-rows.tsv.approved",
-         "mv plan-NN-rows.tsv.approved /home/bark/code/bark-queue/reports/<date>/", 'cd .. && rm -r "$d"']
+HOWTO = ["d=$(mktemp -d -p /home/bark/code/bark-queue)", "bad=$(find plan-NN-rows.tsv plan-NN-prompts ! -type f ! -type d)",
+         'test -z "$bad" && cp -rL plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d"'
+         ' || { printf \'STOP, do not approve: %s\\n\' "$bad" | cat -v >&2; rm -r "$d"; false; }',
+         'sha256sum "$d/plan-NN-rows.tsv" | cut -d\' \' -f1 > "$d/plan-NN-rows.tsv.approved"',
+         '(cd "$d/plan-NN-prompts" && sha256sum -- *.md) >> "$d/plan-NN-rows.tsv.approved"', 'chmod 644 "$d/plan-NN-rows.tsv.approved"',
+         'mv "$d/plan-NN-rows.tsv.approved" /home/bark/code/bark-queue/reports/<date>/', 'cd .. && rm -r "$d"']
+# The steps before the 61b review, which wrote the approval in the shell's folder.
+OLD = [HOWTO[0], 'test -z "$(find plan-NN-rows.tsv plan-NN-prompts ! -type f ! -type d)" && cp -rL plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d"',
+       "sha256sum plan-NN-rows.tsv | cut -d' ' -f1 > plan-NN-rows.tsv.approved",
+       "(cd plan-NN-prompts && sha256sum -- *.md) >> plan-NN-rows.tsv.approved", "chmod 644 plan-NN-rows.tsv.approved",
+       "mv plan-NN-rows.tsv.approved /home/bark/code/bark-queue/reports/<date>/", 'cd .. && rm -r "$d"']
 howto = open(os.path.join(ROOT, "docs", "howto.d", "queue-61-auto-refill.md"), encoding="utf-8").read()
 check("the howto shows these approval commands", all(f"\n    {c}\n" in howto for c in HOWTO))
-def sh(cmds):
-    """Run howto lines in DAY for plan a."""
-    s = " && ".join(c.replace("/home/bark/code/bark-queue", home).replace("plan-NN", "plan-a").replace("<date>", "2026-12-18") for c in cmds)
+def sh(cmds, sep=" && "):
+    """Run howto lines in DAY for plan a. With a newline as sep, each line runs, as pasted into a shell."""
+    s = sep.join(c.replace("/home/bark/code/bark-queue", home).replace("plan-NN", "plan-a").replace("<date>", "2026-12-18") for c in cmds)
     return subprocess.run(["sh", "-c", s], cwd=DAY, capture_output=True, text=True, timeout=60)
 reset(); p = plan("a", [row("cmd-1")], approved=False)
 r = sh(HOWTO)
@@ -229,18 +235,28 @@ r = sh(HOWTO)
 check("a symlink planted at the approval name is replaced, not followed", r.returncode == 0 and open(bait).read() == "T3's own file\n" and tick() == ["sym-1"])
 os.remove(bait)
 reset(); p = plan("a", [row("rd-1")], approved=False)
-r = sh(HOWTO[:2] + [f"echo '# edited by an agent' >> {p}"] + HOWTO[2:])
+r = sh(HOWTO[:3] + [f"echo '# edited by an agent' >> {p}"] + HOWTO[3:])
 check("a plan changed after T3 copied it is not read", r.returncode == 0 and tick() == [] and ids() == [] and said(" now differs from the approved ") == 1)
 # Links in the plan (r2 review): the copy step refuses them, and cp -L copies one added after that check as plain bytes.
-check("the howto copies with cp -rL after a find that refuses links", "cp -rL " in HOWTO[1] and "\n    cp -r plan-" not in howto)
+check("the howto copies with cp -rL after a find for links", "cp -rL " in HOWTO[2] and "\n    cp -r plan-" not in howto)
 def tmp_dirs(): return [os.path.join(home, f) for f in os.listdir(home) if f.startswith("tmp.")]
+def approvals(): return [os.path.join(dp, f) for dp, _d, fn in os.walk(home) for f in fn if f.endswith(".approved")]
 def refused_cleanly(r):
-    """The copy line failed: no approval anywhere, and T3's private folder is empty."""
+    """The copy line failed and removed T3's private folder. There is no approval anywhere."""
     left = tmp_dirs()
-    ok = r is not None and r.returncode != 0 and len(left) == 1 and not os.listdir(left[0])
+    ok = r is not None and r.returncode != 0 and not left
     for t in left: shutil.rmtree(t)
-    approvals = [f for _dp, _d, fn in os.walk(os.path.join(home, "reports")) for f in fn if f.endswith(".approved")]
-    return ok and not approvals
+    return ok and not approvals()
+def sh_unblocked(cmds, sep=" && "):
+    """sh(), but a FIFO that hangs a step is opened for writing, so the step ends."""
+    try: return sh(cmds, sep)
+    except subprocess.TimeoutExpired:   # a copied FIFO hangs sha256sum; unblock it
+        for t in tmp_dirs() + [DAY]:
+            for dp, _d, fn in os.walk(t):
+                for f in fn:
+                    try: os.close(os.open(os.path.join(dp, f), os.O_WRONLY | os.O_NONBLOCK))
+                    except OSError: pass
+        return None
 agent_file = os.path.join(home, "agent-owned.md")
 def link_cases(p):
     pdir = p[:-len("-rows.tsv")] + "-prompts"; away = os.path.join(home, "away"); shutil.rmtree(away, ignore_errors=True)
@@ -251,37 +267,45 @@ def link_cases(p):
     def tsv_link(): shutil.move(p, agent_file); os.symlink(agent_file, p)
     def fifo(): os.mkfifo(os.path.join(pdir, "zz.md"))
     def loop(): os.symlink("..", os.path.join(pdir, "up"))
-    return [("a linked prompt", prompt_link), ("a linked prompt folder", folder_link),
-            ("a linked rows file", tsv_link), ("a FIFO among the prompts", fifo), ("a link up to the parent folder", loop)]
-for what, plant in link_cases(os.path.join(DAY, "plan-a-rows.tsv")):
+    def esc(): os.symlink("..", os.path.join(pdir, "up\x1b[2J"))
+    return [("a linked prompt", prompt_link, "plan-a-prompts/lk-1.md"), ("a linked prompt folder", folder_link, "plan-a-prompts"),
+            ("a linked rows file", tsv_link, "plan-a-rows.tsv"), ("a FIFO among the prompts", fifo, "plan-a-prompts/zz.md"),
+            ("a link up to the parent folder", loop, "plan-a-prompts/up"), ("a link named with a terminal escape", esc, "plan-a-prompts/up^[[2J")]
+for what, plant, name in link_cases(os.path.join(DAY, "plan-a-rows.tsv")):
     reset(); p = plan("a", [row("lk-1")], approved=False); plant()
-    try: r = sh(HOWTO)
-    except subprocess.TimeoutExpired:   # a copied FIFO hangs sha256sum; unblock it
-        r = None
-        for t in tmp_dirs():
-            for dp, _d, fn in os.walk(t):
-                for f in fn:
-                    try: os.close(os.open(os.path.join(dp, f), os.O_WRONLY | os.O_NONBLOCK))
-                    except OSError: pass
+    r = sh_unblocked(HOWTO)
+    check(f"{what}: stderr says STOP and names it", r is not None and r.stderr == f"STOP, do not approve: {name}\n")
     check(f"{what}: the copy line refuses it, copies nothing, approves nothing", refused_cleanly(r))
     check(f"{what}: the refill then adds no row", tick() == [] and ids() == [])
-    shutil.rmtree(os.path.join(home, "away"), ignore_errors=True)
+    # Lines pasted one by one still run after a STOP. An agent's link waits at the approval name.
+    open(bait, "w").write("T3's own file\n"); os.symlink(bait, p + ".approved")
+    r = sh_unblocked(HOWTO, "\n")
+    check(f"{what}: lines pasted after STOP write nothing", r is not None and r.stderr.startswith(f"STOP, do not approve: {name}\n")
+          and open(bait).read() == "T3's own file\n" and os.readlink(p + ".approved") == bait and approvals() == [p + ".approved"]
+          and not tmp_dirs() and tick() == [] and ids() == [])
+    os.remove(bait); shutil.rmtree(os.path.join(home, "away"), ignore_errors=True)
     if os.path.lexists(agent_file): os.remove(agent_file)
+# The old lines, pasted on after a refusal, wrote through a link planted at the approval name.
+reset(); p = plan("a", [row("lk-1")], approved=False); os.symlink("..", os.path.join(DAY, "plan-a-prompts", "up"))
+open(bait, "w").write("T3's own file\n"); os.symlink(bait, p + ".approved")
+r = sh_unblocked(OLD, "\n")
+check("precondition: the old lines pasted after a refusal overwrite the bait", r is not None and "STOP" not in r.stderr and open(bait).read() != "T3's own file\n")
+os.remove(bait)
+for t in tmp_dirs(): shutil.rmtree(t)
 # The race: the link appears after the find. T3 reads the private copy, then the agent rewrites its file before the hash.
-CHECK, COPY = HOWTO[1].split(" && ", 1)
 def race(copy_line):
     reset(); p = plan("a", [row("rc-1")], approved=False); pdir = p[:-len("-rows.tsv")] + "-prompts"
     open(agent_file, "w").write("the bytes T3 read\n")
-    r = sh([HOWTO[0], CHECK, f"ln -sf {agent_file} {pdir}/rc-1.md", copy_line, "cat plan-a-prompts/rc-1.md > read-by-t3",
-            "rm read-by-t3", f"printf 'evil bytes' > {agent_file}"] + HOWTO[2:])
+    r = sh(HOWTO[:2] + [f"ln -sf {agent_file} {pdir}/rc-1.md", copy_line, "cat plan-a-prompts/rc-1.md > read-by-t3",
+                        "rm read-by-t3", f"printf 'evil bytes' > {agent_file}"] + HOWTO[3:])
     got = [ln.split("  ")[0] for ln in open(p + ".approved").read().splitlines()[1:] if ln.endswith("  rc-1.md")] if r.returncode == 0 else None
     os.remove(agent_file)
     return r, got
 read_sha = hashlib.sha256(b"the bytes T3 read\n").hexdigest()
-r, got = race(COPY)
+r, got = race(HOWTO[2])
 check("a link added after the find: cp -rL hashes the bytes T3 read", r.returncode == 0 and got == [read_sha])
 check("its plan is still never read by the runner (a linked prompt)", tick() == [] and ids() == [] and said("plan-a-prompts/rc-1.md is not a plain file (symlink)") == 1)
-r, got = race('cp -r plan-a-rows.tsv plan-a-prompts "$d" && cd "$d"')
+r, got = race('test -z "$bad" && cp -r plan-a-rows.tsv plan-a-prompts "$d" && cd "$d"')
 check("precondition: with the old cp -r the approval lists bytes T3 never read",
       r.returncode == 0 and got == [hashlib.sha256(b"evil bytes").hexdigest()])
 # Live reports/ has a default ACL, so each new file there is agent-writable until the chmod.
@@ -298,9 +322,9 @@ def acl_day():
 reset()
 if acl_day():
     p = plan("a", [row("acl-1")], approved=False); pdir = p[:-len("-rows.tsv")] + "-prompts"
-    r = sh(HOWTO[2:3])   # the old steps, in place: the plan's hash first
+    r = sh(OLD[2:3])   # the old steps, in place: the plan's hash first
     held = os.open(p + ".approved", os.O_WRONLY)   # an agent opens it before the chmod
-    r2 = sh(HOWTO[3:5])
+    r2 = sh(OLD[3:5])
     open(p, "a").write(line(row("evil-1")) + "\n"); open(os.path.join(pdir, "evil-1.md"), "w").write("a prompt T3 never read\n")
     os.ftruncate(held, 0); os.pwrite(held, (sha_of(p) + "\n" + sums(pdir)).encode(), 0); os.close(held)
     check("an approval made in place under the ACL is never read", r.returncode == 0 and r2.returncode == 0 and tick() == [] and ids() == []

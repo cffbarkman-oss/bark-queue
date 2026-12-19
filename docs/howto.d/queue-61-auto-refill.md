@@ -20,12 +20,13 @@ T3 reads and approves a private copy of the two.
 Start in `/home/bark/code/bark-queue/reports/<date>`:
 
     d=$(mktemp -d -p /home/bark/code/bark-queue)
-    test -z "$(find plan-NN-rows.tsv plan-NN-prompts ! -type f ! -type d)" && cp -rL plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d"
+    bad=$(find plan-NN-rows.tsv plan-NN-prompts ! -type f ! -type d)
+    test -z "$bad" && cp -rL plan-NN-rows.tsv plan-NN-prompts "$d" && cd "$d" || { printf 'STOP, do not approve: %s\n' "$bad" | cat -v >&2; rm -r "$d"; false; }
     # read the copies here, then run:
-    sha256sum plan-NN-rows.tsv | cut -d' ' -f1 > plan-NN-rows.tsv.approved
-    (cd plan-NN-prompts && sha256sum -- *.md) >> plan-NN-rows.tsv.approved
-    chmod 644 plan-NN-rows.tsv.approved
-    mv plan-NN-rows.tsv.approved /home/bark/code/bark-queue/reports/<date>/
+    sha256sum "$d/plan-NN-rows.tsv" | cut -d' ' -f1 > "$d/plan-NN-rows.tsv.approved"
+    (cd "$d/plan-NN-prompts" && sha256sum -- *.md) >> "$d/plan-NN-rows.tsv.approved"
+    chmod 644 "$d/plan-NN-rows.tsv.approved"
+    mv "$d/plan-NN-rows.tsv.approved" /home/bark/code/bark-queue/reports/<date>/
     # then clean up:
     cd .. && rm -r "$d"
 
@@ -55,10 +56,23 @@ Why no links get into the copy (r2 review):
 - T3 reads and hashes only those private bytes.
 - The `find` runs first, as `cp -L` follows a link to a folder anywhere.
 
-If that copy line fails or prints a name, stop.
-Nothing was copied, and the shell is still in `reports/<date>`.
-Remove the empty folder with `rm -r "$d"` and do not approve the plan.
+If the copy line prints STOP, do not approve the plan.
+It names each link, FIFO or other odd entry it found.
+When `cp` failed instead, its own error comes first.
+`cat -v` shows any control character in a name as `^X`.
+So a name cannot drive T3's terminal.
+The line has removed the private folder `$d` by then.
+The shell is still in `reports/<date>`.
 Ask the drafter for plain files only.
+
+Why each approval line names `$d` (61b review):
+
+- An agent can plant a link at `plan-NN-rows.tsv.approved` in `reports/<date>`.
+- A write there would follow it into T3's file.
+- So each approval line reads and writes only through `"$d/…"`.
+- After a STOP that folder is gone.
+- So lines run after a STOP fail, and write nothing.
+- That holds when T3 pastes them one at a time.
 
 The runner reads only an approval file that:
 
