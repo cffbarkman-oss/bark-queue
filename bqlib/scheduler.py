@@ -10,12 +10,12 @@ from bqlib.settings import (FABLE_WARN_EVERY, PACE_CUT_WAIT_BOUNDS, PACE_CUT_WAI
     pace_start_slots, pace_state, pool_lanes, pool_named, pool_scope, relhome, scrub)
 from bqlib.state import item_pool, pause_until, sdir, sget, sset, status
 from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
-from bqlib.github import AGENT_ROOT, agent_repo_path, git, in_agent_root, last_open_prs, sandbox_cmd, sh, stop_unit
+from bqlib.github import AGENT_ROOT, AgentTokenRefused, agent_repo_path, agent_token_check, git, in_agent_root, last_open_prs, sandbox_cmd, sh, stop_unit, token_cfg
 from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
     plan_counts, plan_total)
 from bqlib.models import fable_mode, fable_only, fable_wait, item_provider, opencode_ready, resolve_model
 from bqlib.refill import refill_tick
-from bqlib.agents import CLAUDE, agent_mode_for, sweep_effort_grants
+from bqlib.agents import CLAUDE, agent_mode_for, bark_run_reason, sweep_effort_grants
 
 _USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
 def usage_reset(text, now=None):
@@ -439,7 +439,25 @@ def global_reason(items):
     if os.path.exists(STOPFILE): return "STOP file present"
     g = gate_reason()
     if g: return g
-    return None
+    return agent_token_reason()
+TOKEN_RECHECK_S = 60
+_TOKEN_REASON = {"at": 0.0, "key": None, "why": None}
+def agent_token_reason(now=None):
+    """queue-28 (owner Q8 A, point 1): while agent_user.readonly_token is on and a token check fails (agent_token_check: the write
+    token still reachable, the read-only file missing or the same token), the STATUS reason why no agent session starts; None
+    when the checks pass or the setting is off (the default: deploying the code changes nothing). Asked at most once a minute
+    per settings. Each unit start runs the checks again (sandbox_cmd); a stale pass here never starts a unit."""
+    c = token_cfg()
+    if not c["on"]: return None
+    now = now or time.time(); key = json.dumps(c, sort_keys=True)
+    if _TOKEN_REASON["key"] == key and 0 <= now - _TOKEN_REASON["at"] < TOKEN_RECHECK_S: return _TOKEN_REASON["why"]
+    try: agent_token_check(); why = None
+    except AgentTokenRefused as e: why = str(e)
+    except Exception as e: why = f"the check itself failed ({type(e).__name__})"   # fail closed
+    if why: why = (f"agent token check failed: {why}; no agent session starts (queue-28, Q8). T3: fix the token files "
+                   "(docs/howto.d/queue-28-readonly-agent-token.md), or set agent_user.readonly_token false to roll back")
+    _TOKEN_REASON.update(at=now, key=key, why=why)
+    return why
 def load_per_cpu():
     try: return os.getloadavg()[0] / (os.cpu_count() or 1)
     except Exception: return 0.0
@@ -606,6 +624,8 @@ def item_reason(it, items, running, openprs_by_repo):
     if it["repo"] not in REPOS: return f"unknown repo {it['repo']}"
     rn = resolve_model(it["model"])
     if not rn: return f"unknown model {it['model']}"
+    why = bark_run_reason(it)   # queue-28 (Q8 A point 3): with require_sandbox on, an item that would run as bark waits
+    if why: return why
     if rn["runner"] == "opencode" and not opencode_ready(): return "volume model not ready (opencode not logged in)"
     if fable_wait(id):
         return "waiting for Fable (owner 9 Dec P4: this review must run on Fable, no Opus fallback)"

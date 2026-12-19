@@ -1,7 +1,7 @@
 """bqlib/agents.py: building and running implement, review, fix and research agent calls: prompts, worktrees, permissions, costs, the trunk baseline.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex
+import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex, tempfile
 from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import (REPOS, SECRET_NOTE, SETTINGS, boost_effort, claude_pools, current_pool, first_pool, log, multi_pool, plain_under_home,
     pool_note, pool_rescope, pool_scope, relhome, scrub, ss_redact)
@@ -9,10 +9,10 @@ from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_ins
     set_pause, sget, sset, status)
 from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, parse_tsv,
     queue_row, scope_areas, sync_md, write_rows)
-from bqlib.github import (AGENT_ROOT, AGENT_USER, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git, in_agent_root,
-    is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, sandbox_cmd, sh, stop_unit)
+from bqlib.github import (AGENT_ROOT, AGENT_USER, AgentTokenRefused, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git,
+    in_agent_root, is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, sandbox_cmd, sandbox_required, sh, stop_unit, token_cfg)
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
-from bqlib.models import (fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload,
+from bqlib.models import (agent_track, bundle_push, fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload,
     money_item, oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
     wait_pause)
 
@@ -224,7 +224,8 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
     cpus = agent_cpus(id)
     cdir = current_pool().get("config_dir") if use_token else None
     if id and in_agent_root(wt):   # B1: the agent runs as bark-agent in its sandbox; tokens come from its own files
-        cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id), **({"claude_dir": cdir} if cdir else {}))
+        try: cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id), **({"claude_dir": cdir} if cdir else {}))
+        except AgentTokenRefused as e: return refuse_call(id, json_out, f"agent token check failed: {e} (queue-28, Q8); no agent session started")
         if cpus: cmd = cmd[:cmd.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + cmd[cmd.index("--"):]
         pf = P("state", id, "agent.pid")
         with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
@@ -240,6 +241,9 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
             finally:
                 try: os.remove(pf)
                 except Exception: pass
+    if id and sandbox_required():   # queue-28 (Q8 A point 3): an agent session outside the sandbox would run as bark: refused
+        return refuse_call(id, json_out, f"its worktree {wt} is outside the bark-agent sandbox, so this agent call would run as bark; "
+                                         "agent_user.require_sandbox is on (queue-28, Q8)")
     if cdir: return pool_off_sandbox(id, json_out)
     env = dict(os.environ); env.update(env_extra or {})
     if id and P("guard") not in env.get("PATH", "").split(":"):   # read-only gh for every agent (9 Dec); OpenCode has guard/ (gh + git) instead
@@ -278,6 +282,12 @@ def pool_off_sandbox(id, json_out):
     So the call fails with a reason instead.
     pool_fit_wt keeps this from happening."""
     why = f"Claude pool {current_pool()['name']} runs only in the bark-agent sandbox"
+    with open(json_out, "w") as out: json.dump({"is_error": True, "result": why}, out)
+    with open(json_out[:-5] + ".err", "w") as err: err.write(why + "\n")
+    log(f"{id}: {why}"); return 1
+def refuse_call(id, json_out, why):
+    """queue-28: an agent call that does not start, shaped like a failed one (as in pool_off_sandbox): rc 1, the reason as
+    the result. The reason names paths and settings only."""
     with open(json_out, "w") as out: json.dump({"is_error": True, "result": why}, out)
     with open(json_out[:-5] + ".err", "w") as err: err.write(why + "\n")
     log(f"{id}: {why}"); return 1
@@ -566,6 +576,44 @@ def adopt_migratable(it, wt, branch):
         rem = git(wt, "ls-remote", "origin", f"refs/heads/{branch}").stdout.split()
         return bool(head) and bool(rem) and rem[0] == head
     except Exception: return False
+# ---------- no agent session as bark (queue-28; owner Q8 A point 3) ----------
+class SandboxRequired(RuntimeError):
+    """queue-28: the item would run as bark while agent_user.require_sandbox is on. run_item puts it back in the queue."""
+_MIGRATE_SEEN = {}
+MIGRATE_TTL = 300   # adopt_migratable reads git status and ls-remote, so the scheduler asks it again at most every 5 minutes
+def sandbox_plan(it, now=None):
+    """queue-28: (sandboxed, why) for an item, by prepare_wt's own choice of worktree: an adopted worktree (moved into the agent
+    root only when adopt_migratable), the worktree of an earlier run of its branch, else a new one where agent_mode_for puts it.
+    `why` names what keeps it outside the bark-agent sandbox ("" when it is in)."""
+    id, cfg = it["id"], SETTINGS.get("agent_user") or {}
+    if it.get("adopt") not in ("-", "", None):
+        awt, _, abr = str(it["adopt"]).partition("|")
+        if in_agent_root(awt): return True, ""
+        now = now or time.time(); seen = _MIGRATE_SEEN.get((id, awt, abr))
+        if not seen or now - seen[0] >= MIGRATE_TTL: seen = _MIGRATE_SEEN[(id, awt, abr)] = (now, adopt_migratable(it, awt, abr))
+        if seen[1]: return True, ""
+        return False, (f"adopted worktree {awt} cannot move into the bark-agent sandbox (that needs a Claude runner, agent_user.adopted on, "
+                       f"no programs areas unless programs_enabled, a clean tree and its HEAD pushed to origin/{abr})")
+    if sget(id, "branch"):   # prepare_wt reuses the worktree of the earlier run, or else bark's default path
+        wt = sget(id, "wt-started") or f"/home/bark/code/wt/bq-{id}"
+        if in_agent_root(wt): return True, ""
+        return False, f"its branch {sget(id, 'branch')} lives in {wt}, outside the bark-agent sandbox (an earlier run as bark)"
+    if agent_mode_for(it): return True, ""
+    runner = (resolve_model(it.get("model", "")) or {}).get("runner")
+    if not cfg.get("enabled"): return False, "agent_user.enabled is off"
+    if runner == "opencode": return False, "OpenCode items run as bark until bark-agent gets an OpenCode login of its own"
+    if runner != "claude": return False, f"runner {runner or 'unknown'} has no bark-agent mode"
+    if any(fnmatch.fnmatch(id, g) for g in cfg.get("exclude", [])): return False, "the item is in agent_user.exclude"
+    if cfg.get("exclude_areas_re") and re.search(cfg["exclude_areas_re"], it.get("areas", "")):
+        return False, "programs item: its agents run as bark until agent_user.programs_enabled is on"
+    return False, f"kind {kind_of(it)} is not in the bark-agent rollout (agent_user.kinds and agent_user.items)"
+def bark_run_reason(it, now=None):
+    """queue-28: the reason an item waits instead of starting, while agent_user.require_sandbox is on and the item's agents would
+    run as bark (sandbox_plan); None otherwise, and always None in a dry run, which starts no agent."""
+    if DRY or not sandbox_required(): return None
+    ok, why = sandbox_plan(it, now)
+    return None if ok else (f"waits for the sandbox: {why}; its agents would run as bark, and agent_user.require_sandbox is on "
+                            "(queue-28, Q8: no agent session as bark)")
 class StartAborted(RuntimeError):
     """prepare_wt refused to start an item in a reused worktree (queue-09); nothing in that worktree was changed."""
 def sync_reused_wt(id, wt, branch, own=False):
@@ -633,6 +681,9 @@ def prepare_wt(it, base, resume):
         wt, branch = (f"{AGENT_ROOT}/wt/bq-{id}" if agent_mode_for(it) else f"/home/bark/code/wt/bq-{id}"), f"queue/{id}-{date}"
     if DRY:
         os.makedirs(wt if wt.startswith(HOME) else P("dry-wt", id), exist_ok=True); return (wt if wt.startswith(HOME) else P("dry-wt", id)), branch
+    if not in_agent_root(wt) and sandbox_required():   # queue-28 (Q8 A point 3): no agent session or setup step as bark; nothing is touched yet
+        raise SandboxRequired(f"waits for the sandbox: its worktree {wt} is outside the bark-agent sandbox, so its agents and its setup would run "
+                              "as bark, and agent_user.require_sandbox is on (queue-28, Q8)")
     rpath = repo["path"]
     if in_agent_root(wt):
         rpath = agent_repo_path(it["repo"])
@@ -728,9 +779,15 @@ def push(it, wt, branch):
         if held: log(f"{id}: {held}"); sset(id, "merge-main-held", held); return False
         if git(wt, "rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() not in ("", "0"): ci_withdraw_before_push(id, it)
     except Exception as e: log(f"{id}: CI-load check before the push failed (pushing anyway): {type(e).__name__}: {str(e)[:150]}")
-    r = sh(["git", "-C", wt, "push", "-u", "origin", branch])
-    if r.returncode != 0: log(f"{id}: push failed: {r.stderr.strip()[:300]}"); return False
-    sset(id, "pushed-sha", git(wt, "rev-parse", "HEAD").stdout.strip())
+    if token_cfg()["on"] and in_agent_root(wt):   # queue-28 (Q8 A): bark-agent holds only the read-only token, so the runner pushes
+        tip = bundle_push(it, wt, branch)
+        if not tip: return False
+        agent_track(wt, branch)
+        sset(id, "pushed-sha", tip)
+    else:
+        r = sh(["git", "-C", wt, "push", "-u", "origin", branch])
+        if r.returncode != 0: log(f"{id}: push failed: {r.stderr.strip()[:300]}"); return False
+        sset(id, "pushed-sha", git(wt, "rev-parse", "HEAD").stdout.strip())
     sset(id, "run-base", sget(id, "pushed-sha"))   # queue-09: the next session of this run continues from this push
     return True
 
@@ -1362,10 +1419,11 @@ def auto_test_note(paths):
             "Point 3 of your rules does not apply to these `DECISION widen-areas` lines: the runner has decided them, and no other owner item is open. "
             "In those files, add or extend tests only; never delete, skip or loosen an existing check.")
 def run_item(it):
-    id = it["id"]; back = None
+    id = it["id"]; back = held = None
     try:
         with pool_scope(item_pool(id)): _run_item(it)   # queue-60: every agent call of the item runs on its Claude pool (state/<id>/pool)
     except PoolPaused as e: back = str(e)   # queue-60: the row goes back to the queue (end of finally)
+    except SandboxRequired as e: held = str(e)   # queue-28: nothing ran as bark; the row waits in the queue (end of finally)
     except Exception as e:
         log(f"{id}: worker crashed: {e}")
         setstatus(id, "failed", f"worker error: {str(e)[:200]}")
@@ -1387,6 +1445,10 @@ def run_item(it):
             # The status goes last: the worker writes nothing after it.
             # So a new start cannot race the old worker.
             sset(id, "parked", back); log(f"{id}: back in the queue with no lane held: {back}"); sdel(id, "status")
+        elif held:
+            # queue-28: prepare_wt refused before it touched anything; the scheduler then holds the row by the same rule
+            # (bark_run_reason in item_reason) until require_sandbox is off, or until the row can run in the sandbox.
+            sset(id, "waiting", held); log(f"{id}: back in the queue, not started: {held}"); sdel(id, "status")
 def _run_item(it):
     id = it["id"]; repo = REPOS[it["repo"]]
     base = repo["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
