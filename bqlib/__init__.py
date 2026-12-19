@@ -1,4 +1,4 @@
 """The Bark queue runner, split by concern (queue-33). bqueue.py is the entry point; docs/bqueue-modules.md maps the modules.
 
-Imports point downward only, in this order: common, settings, state, tsv, github, overlap, models, agents, scheduler, status, cli."""
-ORDER = ("common", "settings", "state", "tsv", "github", "overlap", "models", "agents", "scheduler", "status", "cli")
+Imports point downward only, in this order: common, settings, state, tsv, github, overlap, models, refill, agents, scheduler, status and cli."""
+ORDER = ("common", "settings", "state", "tsv", "github", "overlap", "models", "refill", "agents", "scheduler", "status", "cli")

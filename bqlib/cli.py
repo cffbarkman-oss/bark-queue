@@ -6,12 +6,13 @@ from bqlib.common import DRY, HELD_TSV, HOME, P, PROMPTS, QUEUE_TSV, STATE, STOP
 from bqlib.settings import (REPOS, SETTINGS, claude_pools, first_pool, log, multi_pool, pace_boost_until, pace_cfg, pace_lanes, pace_state, paced_total,
     pool_lanes, relhome)
 from bqlib.state import pause_file, pause_until, report_dir, sget, sset, status
-from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, find_prompt, kind_of, parse_tsv, retry_item, rewrite_subjects, sync_md,
+from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, kind_of, parse_tsv, retry_item, rewrite_subjects, sync_md,
     write_rows)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, _ci_ts, ci_full_run_state, ci_run_full_pass,
     ci_run_two_tier, ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
 from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
-from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label, validate_rows
+from bqlib.models import fable_pace_mode, label_owners, setstatus, sync_merge_label
+from bqlib.refill import add_check, append_rows, refill_report
 from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_find, vc_inputs
 from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_pool_usage, read_usage
 from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note, supply_low_line
@@ -75,12 +76,13 @@ def cmd_bloom_subjects(a):
     elif not a.apply: print(f"dry run: {total} row(s) would change; nothing written. Run `bqueue bloom-subjects --apply` to write them (backup first).")
     else: print(f"done: {total} row(s) now use ci(<id>)" + (f"; check the {nskip} started row(s) above by hand" if nskip else ""))
 def cmd_add(a):
+    """`bqueue add <tsv> [--hold] [--plan-override REASON]`.
+
+    queue-61: the row checks and the append are in bqlib/refill.py.
+    So the auto-refill runs the same add_check and append_rows."""
     src = os.path.abspath(a.tsv); sd = os.path.dirname(src)
     rows = parse_tsv(src)
-    existing = {i["id"] for i in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)}
-    errs, warns = validate_rows(rows, existing, sd)
-    if SETTINGS.get("recon_closed"):   # t226: BLOOM main is the single trunk; bark-recon takes no new items
-        errs += [f"{r['id']}: repo bark-recon is closed for new items since t226; use repo BLOOM (base @trunk = main)" for r in rows if r.get("repo") == "bark-recon"]
+    errs, warns = add_check(rows, sd)
     for w in warns: print("warn:", w)
     if errs:
         for e in errs: print("error:", e)
@@ -89,20 +91,17 @@ def cmd_add(a):
     except Exception as e: adm = [f"fan-in admission check failed ({type(e).__name__}: {str(e)[:120]}); rows added unchecked"]
     for w in adm: print("warn (fan-in):", w)
     plan_gate(rows, sd, getattr(a, "plan_override", None))
-    os.makedirs(PROMPTS, exist_ok=True)
-    for it in rows:
-        s = find_prompt(sd, it["prompt_file"])
-        if s and os.path.abspath(s) != os.path.abspath(os.path.join(PROMPTS, it["prompt_file"])): shutil.copy(s, os.path.join(PROMPTS, it["prompt_file"]))
-    dest = HELD_TSV if a.hold else QUEUE_TSV
     with open(src, encoding="utf-8") as f: lines = [l for l in f.read().splitlines() if l.strip() and not l.startswith("#")]
-    old = open(dest).read() if os.path.exists(dest) else HEADER
-    if os.path.exists(dest): shutil.copy(dest, dest + f".bak-{int(time.time())}")
-    write_rows(dest, old.rstrip("\n") + "\n" + "\n".join(lines) + "\n")
-    sync_md()
-    if not a.hold:   # queue-57: the queue-add time, where `bqueue stages` starts the lane wait (a held row: at its release)
-        for r in rows: log(f"{r['id']}: queued by bqueue add")
+    append_rows(rows, lines, sd, HELD_TSV if a.hold else QUEUE_TSV)
     print(f"added {len(rows)} item(s) to {'held list' if a.hold else 'queue'}: {', '.join(r['id'] for r in rows[:6])}{' ...' if len(rows)>6 else ''}")
     if not a.hold and not DRY: cmd_start(a)
+def cmd_auto_refill(a):
+    """`bqueue auto-refill`, read-only (queue-61): prints refill_report().
+
+    It shows the settings, today's count and each plan file.
+    For each row it shows what the refill would do before the gate.
+    It writes nothing and asks GitHub nothing."""
+    print("\n".join(refill_report()))
 def cmd_release(a):
     held_lines = [l for l in open(HELD_TSV).read().splitlines()] if os.path.exists(HELD_TSV) else []
     keep, move = [], []
@@ -476,7 +475,7 @@ STAGE_COST_KEYS = ("implement", "review", "review-r", "fix", "other")
 # log() writes "YYYY-MM-DD HH:MM:SS <zone> <message>" (%F %T %Z, the host's local time); a boundary line is "<id>: <message>"
 STAGE_HEAD_RE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}) (\S*) ([A-Za-z0-9][A-Za-z0-9._-]*): (.*)")
 # The runner.log lines that mark a stage boundary, by kind (each one is "<id>: <message>"; the pattern matches the message)
-STAGE_LINES = (("waiting", r"waiting - "), ("queued", r"queued by bqueue (?:add|release)$"), ("claim", r"claimed and started(?: |$)"),
+STAGE_LINES = (("waiting", r"waiting - "), ("queued", r"queued by bqueue (?:add|release|auto-refill)$"), ("claim", r"claimed and started(?: |$)"),
                ("pr", r"draft PR \S"), ("fix", r"fix round [0-9]+ of [0-9]+(?: |$)"), ("ready", r"merge label -> ready-to-merge on \S"),
                ("marked", r"PR marked ready for review(?: |$)"))
 STAGE_MSG_RE = re.compile("|".join(f"(?P<{k}>{p})" for k, p in STAGE_LINES))
@@ -525,7 +524,7 @@ def stage_bounds(evs, merged=None):
     """{stage key: (start, end)} for one item; start and end are (epoch, line number, kind, local time) points, and a stage
     with a missing start or end is left out. merged is the item's (epoch, local time) from stage_merged_at, or None.
     The claim is the first "claimed and started" line: a resumed or retried item has more than one, and the first counts.
-    Lane wait runs from the first "waiting - " or "queued by bqueue add|release" line before the claim up to the claim.
+    Lane wait runs from the first "waiting - " or "queued by bqueue add|release|auto-refill" line before the claim up to the claim.
     Implement runs from the claim to the first "draft PR" line. Review until clean runs from that line to the clean line.
     That is the first "merge label -> ready-to-merge" or "PR marked ready for review" line after the last "fix round N of M"
     line, or after the draft PR line when no fix round ran, or after the claim with neither. CI wait runs from the clean line
@@ -700,6 +699,7 @@ def main():
     s = sp.add_parser("release"); s.add_argument("ids", nargs="*"); s.add_argument("--all", action="store_true"); s.add_argument("--group", action="append")
     s.add_argument("--plan-override", default=None, metavar="REASON", help="release rows the planning gate refuses; the reason is logged (queue-29b)")
     s.set_defaults(f=cmd_release)
+    sp.add_parser("auto-refill", help="read-only (queue-61): auto-refill settings, today's count and what each approved plan would add").set_defaults(f=cmd_auto_refill)
     sp.add_parser("start").set_defaults(f=cmd_start); sp.add_parser("run").set_defaults(f=lambda a: run_loop())
     sp.add_parser("status").set_defaults(f=cmd_status)
     s = sp.add_parser("costs", help="per-item and per-pool totals of costs/all.tsv"); s.add_argument("--item"); s.add_argument("--since", help="YYYY-MM-DD")
