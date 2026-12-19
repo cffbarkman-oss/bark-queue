@@ -1,7 +1,7 @@
 """bqlib/models.py: resolve_model, routing, money_item, reviewers_for, fable pacing and effort; plus the merge-signal cycle (setstatus, sync_merge_label, the CI gates) that needs them.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, json, re, time, subprocess, threading, fnmatch, datetime, urllib.request, hashlib, importlib.util, shutil, tempfile
+import os, json, re, time, subprocess, threading, fnmatch, datetime, urllib.request, hashlib, importlib.util, shutil, tempfile, glob
 from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, boost_effort, boost_until, log,
     claude_pools, pace_boost_until, pace_cfg, pace_state, pool_note, scrub)
@@ -12,7 +12,7 @@ from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, 
     cancel_superseded, ci_full_gate, ci_full_tag, ci_full_words, ci_mode, ci_ordinary_run_state, ci_read_layout, ci_policy_repo, ci_request_block_note, ci_request_ok,
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
     later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, _pr_files_cache, pr_info,
-    rerun_failed_once, sandbox_cmd, sandbox_required, sh, stop_unit, unknown_red_lines, waiver_tag,
+    rerun_failed_once, sandbox_cmd, sandbox_required, sh, stop_unit, unknown_red_lines, waiver_tag, ci_job_read, gh_no_checks, repo_ci_none, _utc,
     AGENT_USER, LATER_NODE_MISMATCH, LATER_NODE_MISMATCH_RE, agent_repo_path, agent_tmpdir, known_red_tag, stray_files,
     SHA_RE, AgentTokenRefused, agent_bundle, mirror_fetch, mirror_git, push_auth_env, push_branch_ok, push_mirror, push_mirror_root,
     push_remote_url, push_token, redact_token, token_cfg)
@@ -398,7 +398,9 @@ def ci_unexpected_failures(id, url, head, labels=None):
     rev-bq-03 bq3-001: check-all stops at the first red gate, so a known red gate hides every later one; the later gates are
     then run locally at the same head (verify_later_gates) and must pass.
     queue-23 (owner t183u, 10 Dec 2026): a waived gate is masked the same way (so the later gates must still pass), but only on a
-    plain job failure (state FAILURE) that names it; a job with no gate name, a cancel, a timeout or a runner error is never waived."""
+    plain job failure (state FAILURE) that names it; a job with no gate name, a cancel, a timeout or a runner error is never waived.
+    queue-18 (rev-bq-04): no check at all is [] only for a repo with "ci": "none" in repos.json (bq4-001); a failed job's log is
+    parsed once (ci_job_read, bq4-008); a later-gates answer that says nothing about the head is never cached here (bq4-006)."""
     if not head: return None   # queue-23: no head to read CI on is inconclusive, never green
     waived = owner_waived_gates(id)
     key = f"ci-{head[:12]}" + waiver_tag(waived) + ci_full_tag(id, head) + ("-fci" if labels and "full-ci" in labels else "")   # t265: a label change drops the cached answer; queue-30 t252 M1: a light-run answer never stands for the full run
@@ -406,6 +408,14 @@ def ci_unexpected_failures(id, url, head, labels=None):
     cached = sget(id, key)
     if cached is not None and sget(id, key + ".known") == known_tag: return [x for x in cached.split("|") if x]
     r = sh(["gh", "pr", "checks", url, "--json", "name,bucket,link,state,workflow"], timeout=60)
+    if gh_no_checks(r):
+        # queue-18 (bq4-001): never cached, so a check that shows up later is read
+        repo = (item_row(id) or {}).get("repo")
+        if repo_ci_none(repo):
+            ci_say(id, head, f"no CI check on {head[:8]}; repos.json sets \"ci\": \"none\" for {repo}, so its clean review alone decides (queue-18, bq4-001)")
+            return []
+        ci_say(id, head, f"no CI check on {head[:8]} yet; the label waits for CI (a repo with no CI workflow gets \"ci\": \"none\" in repos.json, queue-18)")
+        return None
     if r.returncode not in (0, 8): return None   # 8 = some checks failed or pending; anything else is a gh error
     try: checks = json.loads(r.stdout)
     except Exception: return None
@@ -432,15 +442,15 @@ def ci_unexpected_failures(id, url, head, labels=None):
             bad.append(f"{c['name']}: cancelled (re-run it)"); transient = True; continue
         if c.get("bucket") != "fail": continue
         link = c.get("link") or ""
-        m = re.search(r"github\.com/([^/]+/[^/]+)/actions/runs/\d+/job/(\d+)", link)
-        names = []
+        m = re.search(r"github\.com/([^/]+/[^/]+)/actions/runs/(\d+)/job/(\d+)", link)
+        names, parsed = [], None
         if m:
-            lg = sh(["gh", "api", "--allow-escape-sequences", f"repos/{m.group(1)}/actions/jobs/{m.group(2)}/logs"], timeout=120)
-            if lg.returncode != 0: return None   # log not readable now: inconclusive, try again later
-            names = [n.strip() for x in GATE_FAILED_RE.findall(lg.stdout or "") for n in x.split(",") if n.strip()]
+            parsed = ci_job_read(id, m.group(1), m.group(2), m.group(3))   # queue-18 (bq4-008): downloaded once per job, not per sync
+            if parsed is None: return None   # log not readable now: inconclusive, try again later
+            names = list(parsed["names"])
         wv = waived if c.get("state") == "FAILURE" else set()   # queue-23: a timed-out, errored or startup-failed job is never waived
         unknown = [n for n in names if n not in known and n not in wv]
-        newlines = [x for n in names if n in known and n not in wv for x in unknown_red_lines(n, lg.stdout)] if m else []
+        newlines = [x for n in names if n in known and n not in wv for x in unknown_red_lines(n, "", parsed["lines"][n])] if m else []
         if newlines: bad += [f"{c['name']}: {x}" for x in newlines] + [f"{c['name']}: {n}" for n in unknown]; continue
         if names and not unknown: masked += names; jobs.append(sorted(set(names)))
         bad += [f"{c['name']}: {n}" for n in unknown] if names else [c["name"]]
@@ -450,8 +460,14 @@ def ci_unexpected_failures(id, url, head, labels=None):
         later = verify_later_gates(id, head, sorted(set(masked)), jobs if len({tuple(j) for j in jobs}) > 1 else None)
         if later is None: return None
         bad = later
+        if later_inconclusive(later): transient = True   # queue-18 (bq4-006): a host fault blocks now, never for good
     if not transient: sset(id, key, "|".join(bad)); sset(id, key + ".known", known_tag)
     return bad
+_ci_said = set()
+def ci_say(id, head, why):
+    """Log why the CI read of a head gave what it gave, once per item, head and reason (the label resync asks every 10 minutes)."""
+    if (id, head, why) not in _ci_said:
+        _ci_said.add((id, head, why)); log(f"{id}: CI, head={(head or '')[:8]}: {why}")
 # ---------- later gates in a fresh detached checkout (queue-17: bq4-003 (d), bq5-006) ----------
 # The item worktree is never touched. Before queue-17 the run used it.
 # A hand fix or a fix round could change it during a run.
@@ -471,6 +487,124 @@ def later_asked_tag(stopped_at, jobs=None):
     Examples: T3 changed known_trunk_red_gates, or Charlie waived one more gate."""
     asked = [sorted(set(stopped_at)), sorted(sorted(j) for j in jobs) if jobs else None]
     return hashlib.sha256(json.dumps(asked).encode()).hexdigest()[:16]
+# ---------- queue-18 (rev-bq-04 bq4-006, bq4-009, bq4-011): host faults, one start at a time, nothing left after a restart ----------
+# bq4-006: a run that ends with no gate's answer (a timeout, or a non-zero exit with no `failed:` line: npm ci against a registry
+# that is down, an OOM kill, a full disk) says nothing about the head. Its text is still kept in later-gates-<head12> (queue-17),
+# with a count in later-gates-<head12>.env. The head waits in-progress and runs again after a backoff. After the last try the PR
+# gets needs-attention with a note that starts LATER_INCONCLUSIVE. ci_unexpected_failures never caches such an answer in ci-<head12>, so a
+# fixed host turns it green with no files to delete. `bqueue recheck <id>` (ci_recheck) clears an item's CI answers by hand.
+# bq4-009: one thread at a time decides whether to start a run (_LATER_START). A run outside the sandbox carries
+# BQ_LATER_RUN=<id>:<mark> in its environment. state/<id>/later-gates.run names its folder. On a restart, kill_leftover_agents stops that group and
+# removes the folder (later_gates_leftovers, also bq4-011). A sandboxed run's unit bqv-later-<id> is stopped there as before.
+LATER_INCONCLUSIVE = "later gates inconclusive"   # an answer about the host, not the head: blocks now, never cached in ci-<head12>
+LATER_ENV_TRIES = 3          # settings later_gates_env_tries: host-fault runs of one head and stop before needs-attention
+LATER_ENV_BACKOFF_S = 900    # settings later_gates_env_backoff_s: the wait after the first such run; it doubles after each
+LATER_ENV_BACKOFF_MAX_S = 6 * 3600
+LATER_ENV_RE = re.compile(r"(\d{1,3}) (\d{1,12})")
+LATER_RUN_FILE = "later-gates.run"   # state/<id>/later-gates.run: the run in progress (folder, clone, process group, mark)
+LATER_RUN_ENV = "BQ_LATER_RUN"       # <id>:<mark> in the environment of a run outside the sandbox and of every process it starts
+CI_RECHECK_KEY = "ci-recheck"        # set by `bqueue recheck`; a new value lets the runner retry a head it gave up on
+CI_ANSWER_RE = re.compile(r"(?:ci|later-gates)-[0-9a-f]{12}(?:[-.][A-Za-z0-9_.-]*)?|ci-job-\d{1,20}-\d{1,20}")
+_LATER_START = threading.Lock()
+def later_inconclusive(res):
+    """True when a later-gates answer is about the host, not the head (LATER_INCONCLUSIVE)."""
+    return any(str(x).startswith(LATER_INCONCLUSIVE) for x in (res or []))
+def _later_int(name, default, lo, hi):
+    v = SETTINGS.get(name, default)
+    return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else default
+def later_env_tries_max(): return _later_int("later_gates_env_tries", LATER_ENV_TRIES, 1, 10)
+def later_env_backoff(n):
+    """Seconds to wait after the n-th host-fault run of a head: later_gates_env_backoff_s, doubled after each run, at most 6 h."""
+    return min(_later_int("later_gates_env_backoff_s", LATER_ENV_BACKOFF_S, 0, 86400) * 2 ** max(0, min(n, 20) - 1), LATER_ENV_BACKOFF_MAX_S)
+def later_gates_env_failure(o, rc):
+    """True when a finished run failed with no gate's answer: a timeout (rc 124), or a non-zero exit with no `failed: <gates>`
+    line of check-all. A `failed:` line is a gate's answer about the head and is kept for good, as before."""
+    if rc == 0: return False
+    if rc == 124: return True
+    return not any(re.match(r"failed: \S", ln.strip()) for ln in (o or "").splitlines())
+def later_env_record(id, head):
+    """(runs, epoch of the last one) of the host-fault runs kept for this head, or None. A record that does not parse counts as the
+    limit reached: the PR waits for T3 (needs-attention), never for green."""
+    v = sget(id, f"later-gates-{head[:12]}.env")
+    if v is None: return None
+    m = LATER_ENV_RE.fullmatch(v)
+    return (int(m.group(1)), int(m.group(2))) if m else (later_env_tries_max(), 0)
+def _later_try_key(id, head): return (id, head, sget(id, CI_RECHECK_KEY) or "")
+def later_run_note(id, **fields):
+    """Merge `fields` into state/<id>/later-gates.run. It is written before the checkout exists, so a restart finds the folder."""
+    try: rec = json.loads(sget(id, LATER_RUN_FILE) or "{}")
+    except ValueError: rec = {}
+    if not isinstance(rec, dict): rec = {}
+    rec.update(fields); sset(id, LATER_RUN_FILE, json.dumps(rec, sort_keys=True))
+def later_run_valid(id, rec):
+    """A run record is acted on only when every field is what verify_later_gates writes: the folder is this item's own
+    later-gates folder (agent_tmpdir("later-<id>") in the sandbox, else a bq-later-<id>-* folder in the temp dir, not a link),
+    the clone is an absolute path, the mark is 16 hex digits. Anything else is left alone (fail closed: nothing removed). A clone
+    that is gone by now (a pruned worktree) is fine: its git steps fail harmlessly and the folder is still removed."""
+    if not LATER_ID_RE.fullmatch(id or "") or not isinstance(rec, dict): return False
+    d, src, box, pid, mark = rec.get("dir"), rec.get("src"), rec.get("sandboxed"), rec.get("pid", 0), rec.get("mark")
+    if not isinstance(box, bool) or not isinstance(d, str) or not isinstance(src, str) or not os.path.isabs(src): return False
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid < 0 or not (isinstance(mark, str) and re.fullmatch(r"[0-9a-f]{16}", mark)): return False
+    if box: return d == agent_tmpdir(f"later-{id}")
+    return (os.path.dirname(d) == tempfile.gettempdir() and os.path.basename(d).startswith(f"bq-later-{id}-")
+            and "/" not in os.path.basename(d) and not os.path.islink(d))
+def _proc_group_members(pgid):
+    """Pids whose process group is `pgid`, read from /proc (a process that ends while it is read is skipped)."""
+    out = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit(): continue
+        try: stat = open(f"/proc/{p}/stat", "rb").read().decode("utf-8", "replace")
+        except OSError: continue
+        f = stat.rsplit(")", 1)[-1].split()
+        if len(f) > 2 and f[2] == str(pgid): out.append(int(p))
+    return out
+def later_kill_group(id, pid, mark):
+    """Stop process group `pid` when one of its processes carries BQ_LATER_RUN=<id>:<mark>, which is the run's own marker. A group with no
+    such process (the run ended, or the number now belongs to another group) is never signalled. True when it was stopped."""
+    want = f"{LATER_RUN_ENV}={id}:{mark}".encode()
+    for p in _proc_group_members(pid):
+        try: env = open(f"/proc/{p}/environ", "rb").read().split(b"\0")
+        except OSError: continue
+        if want in env: kill_group(pid); return True
+    return False
+def later_gates_leftovers():
+    """On runner start, after kill_leftover_agents stopped the bqv-* units: a later-gates run the previous runner left behind (its
+    record state/<id>/later-gates.run) is stopped and its checkout and folder are removed, so the next run is the only one
+    (bq4-009) and no folder stays (bq4-011). Returns the ids whose record was read."""
+    seen = []
+    for f in sorted(glob.glob(P("state", "*", LATER_RUN_FILE))):
+        id = os.path.basename(os.path.dirname(f)); seen.append(id)
+        try: rec = json.loads(open(f, encoding="utf-8").read())
+        except (OSError, ValueError): rec = None
+        if not later_run_valid(id, rec):
+            log(f"{id}: later gates: the run record state/{id}/{LATER_RUN_FILE} is not one the runner wrote; nothing was stopped or removed (queue-18)")
+        else:
+            killed = bool(rec.get("pid")) and not rec["sandboxed"] and later_kill_group(id, rec["pid"], rec["mark"])
+            try:
+                later_gates_clear(rec["src"], rec["dir"], rec["dir"] + "/wt", rec["sandboxed"], whole=True)
+                log(f"{id}: later gates: {'stopped the run the previous runner left and ' if killed else ''}removed its folder {rec['dir']} (queue-18)")
+            except Exception as e:
+                log(f"{id}: later gates: leftover folder {rec['dir']} not removed: {type(e).__name__}: {scrub(str(e)[:120])}"); continue
+        try: os.remove(f)
+        except OSError: pass
+    return seen
+def ci_recheck(id):
+    """`bqueue recheck <id>` (bq4-006): remove the item's cached CI answers (state/<id>/ci-<head12>*, later-gates-<head12>*, the
+    per-job log parses ci-job-*) and a CI attention reason, and write ci-recheck. The next label sync reads CI on the PR head
+    again, and the runner runs the later gates again, also for a head it gave up on. Returns the removed names, or None when
+    the item has no state folder. Nothing else in state/<id> changes (ci-full-*, ci-rerun-*, reviewed-sha, ready-sha stay)."""
+    if not LATER_ID_RE.fullmatch(id or ""): raise ValueError(f"not an item id: {id!r}")
+    d = P("state", id)
+    if not os.path.isdir(d) or os.path.islink(d): return None
+    gone = []
+    for n in sorted(os.listdir(d)):
+        if CI_ANSWER_RE.fullmatch(n) and not os.path.isdir(os.path.join(d, n)):
+            os.remove(os.path.join(d, n)); gone.append(n)
+    if re.fullmatch(r"ci-[0-9a-f]{40}(?:-w[0-9a-f]{8})?", sget(id, "attention-reason") or ""):
+        sdel(id, "attention-reason"); gone.append("attention-reason")   # the next red read writes its note and comment again
+    sset(id, CI_RECHECK_KEY, f"{now_s()} #{time.time_ns()}")
+    log(f"{id}: bqueue recheck: {len(gone)} cached CI answer file(s) removed; the next label sync reads CI on the head again (queue-18)")
+    return gone
 def later_gates_src(id):
     """(git folder, sandboxed) to make the checkout from, or None.
     While it exists, that is the item worktree. It serves only as `git -C` for `git worktree add`.
@@ -514,17 +648,21 @@ def later_gates_clear(src, d, co, sandboxed, whole=False):
     if sandboxed: _sudo_n(["-u", AGENT_USER, "rm", "-rf", "--", gone])
     else: shutil.rmtree(gone, ignore_errors=True)
     git(src, "worktree", "prune")
-def later_gates_run(id, co, d, cmd, sandboxed):
+def later_gates_run(id, co, d, cmd, sandboxed, mark=""):
     """Run `cmd` in the checkout. Returns (rc, output).
     Sandboxed, it runs in unit bqv-later-<id> as bark-agent, with the checkout at /tmp/wt.
     Otherwise it runs in a process group of the runner's user. TMPDIR is the run's folder.
-    After later_gates_timeout_s, the unit or the group is stopped: rc 124."""
+    After later_gates_timeout_s, the unit or the group is stopped: rc 124.
+    queue-18 (bq4-009): outside the sandbox the group carries BQ_LATER_RUN=<id>:<mark> and its pid goes into the run record,
+    so a restarted runner stops it (later_gates_leftovers) instead of running the gates a second time next to it."""
     if sandboxed:
         p = subprocess.Popen(sandbox_cmd(f"later-{id}", "/tmp" + co[len(d):], ["bash", "-c", "export CI=true; " + cmd], "bqv"), cwd="/",
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
     else:
+        env = dict(os.environ, TMPDIR=d, CI="true", **({LATER_RUN_ENV: f"{id}:{mark}"} if mark else {}))
         p = subprocess.Popen(["bash", "-c", cmd], cwd=co, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             errors="replace", start_new_session=True, env=dict(os.environ, TMPDIR=d, CI="true"))
+                             errors="replace", start_new_session=True, env=env)
+        if mark: later_run_note(id, pid=p.pid)
     try: o, _ = p.communicate(timeout=SETTINGS.get("later_gates_timeout_s", 5400)); return p.returncode, o or ""
     except subprocess.TimeoutExpired:
         if sandboxed: stop_unit(f"bqv-later-{id}")
@@ -543,15 +681,33 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
     # Some runs end with no result. Causes: no checkout, a wrong node version, a changed checkout.
     # The next label sync then tries again, at most LATER_TRIES times per head and runner process.
     # Nothing about the item worktree is ever cached (bq5-006).
+    # queue-18 (bq4-006): a run that ended in a host fault (later_gates_env_failure) is kept with a count. It runs again after a
+    # backoff, up to later_env_tries_max() runs; then the answer is LATER_INCONCLUSIVE (needs-attention, never cached in ci-<head12>).
     key = f"later-gates-{head[:12]}"; asked = later_asked_tag(stopped_at, jobs)
     res = sget(id, key)
-    if res is not None and sget(id, key + ".at") == asked: return [x for x in res.split("|") if x]
-    if not _IS_RUNNER[0] or any(t.is_alive() for t in _verify.values()): return None   # only the runner process runs it (not `bqueue labels`)
+    if res is not None and sget(id, key + ".at") == asked:
+        env = later_env_record(id, head)
+        if env is None: return [x for x in res.split("|") if x]   # a gate's answer or a pass, kept for this head and this stop
+        n, at = env; most = later_env_tries_max()
+        if n >= most:
+            why = "; ".join(x for x in res.split("|") if x)[:240] or "no output"
+            return [f"{LATER_INCONCLUSIVE} after {n} run(s) that ended in a host fault ({why}); T3 fixes the host, then runs `bqueue recheck {id}`"]
+        due = at + later_env_backoff(n)
+        if time.time() < due:
+            later_say(id, head, f"run {n} of {most} ended in a host fault; next run after {_utc(due)}"); return None
+    if not _IS_RUNNER[0]: return None   # only the runner process runs it (not `bqueue labels`)
+    if not _LATER_START.acquire(blocking=False): return None   # queue-18 (bq4-009): another thread is deciding to start a run now
+    try: return _later_gates_start(id, head, stopped_at, jobs, key, asked)
+    finally: _LATER_START.release()
+def _later_gates_start(id, head, stopped_at, jobs, key, asked):
+    """verify_later_gates after its kept answer, run under _LATER_START: check, then start one run in the background (None), or answer."""
+    if any(t.is_alive() for t in _verify.values()): return None   # one run at a time
     if not re.fullmatch(r"[0-9a-f]{40}", head or "") or not LATER_ID_RE.fullmatch(id or ""): return None   # never a path or a ref from odd input
-    if _later["tries"].get((id, head), 0) >= LATER_TRIES:
+    if _later["tries"].get(_later_try_key(id, head), 0) >= LATER_TRIES:
         later_say(id, head, f"gave up after {LATER_TRIES} runs"); return None
     src = later_gates_src(id)
-    if not src: return ["later gates not verified: no worktree or clone for this item (run check-all --from by hand)"]
+    if not src:   # queue-18 (bq4-006): the host's fault, asked again at every label sync, so a restored clone needs no file deleted
+        return [f"{LATER_INCONCLUSIVE}: no worktree or clone for this item (restore the agent clone, or run check-all --from manually)"]
     src, sandboxed = src
     if not sandboxed and sandbox_required():   # queue-28 (Q8 A point 3): no later-gate run as bark either; the result is inconclusive, so the label waits
         later_say(id, head, f"waits for the sandbox: {src} is outside the bark-agent sandbox, so the gates would run as bark, and "
@@ -577,14 +733,16 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
     anc = git(src, "merge-base", "--is-ancestor", base, head).returncode
     if anc == 1: return [f"later gates not verified: head {head[:8]} does not contain its PR base {base[:8]}; update the branch (bq4-003)"]
     if anc != 0: return None   # ancestry not readable right now: inconclusive, try again later
+    tkey = _later_try_key(id, head)
     def no_result(why, detail=""):
-        n = _later["tries"][(id, head)] = _later["tries"].get((id, head), 0) + 1
+        n = _later["tries"][tkey] = _later["tries"].get(tkey, 0) + 1
         log(f"{id}: later gates, head={head[:8]}: {why}; nothing recorded, try={n}/{LATER_TRIES}")
         if detail: log(f"{id}: later gates, head={head[:8]}: {detail}")
     def work():
-        d = co = None
+        d = co = None; mark = os.urandom(8).hex()
         try:
             d, co = later_gates_dirs(id, sandboxed)
+            sset(id, LATER_RUN_FILE, json.dumps({"dir": d, "src": src, "sandboxed": sandboxed, "pid": 0, "mark": mark}, sort_keys=True))   # bq4-009/011
             later_gates_clear(src, d, co, sandboxed)   # a checkout that a killed runner left behind
             add = git(src, "worktree", "add", "-q", "--detach", co, head)
             if add.returncode != 0 or git(co, "rev-parse", "HEAD").stdout.strip() != head:
@@ -592,7 +750,7 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
                 no_result("no fresh checkout", err); return
             log(f"{id}: stopped at {','.join(stopped_at)}; later gates from {nxt}, head={head[:8]} base={base[:8]}")
             log(f"{id}: running on node22 and node24 in a fresh checkout{' in unit bqv-later-' + id if sandboxed else ''}")
-            rc, o = later_gates_run(id, co, d, later_gates_cmd(nxt, base, os.path.dirname(NODE24)), sandboxed)
+            rc, o = later_gates_run(id, co, d, later_gates_cmd(nxt, base, os.path.dirname(NODE24)), sandboxed, mark)
             # rev-bq-06 bq4-003 guard (i): the checkout must still be exactly `head` after the run, with no tracked change and no untracked
             # file outside Python caches. Otherwise the result is about some other tree and is discarded.
             now_head = git(co, "rev-parse", "HEAD").stdout.strip(); left = stray_files(co)
@@ -608,13 +766,22 @@ def verify_later_gates(id, head, stopped_at, jobs=None):
                 try: open(lg, "w").write((o or "")[-200000:])
                 except Exception: pass
                 if secret_sweep(id, [lg]): secret_block_if_hit(id)   # queue-08: this log is written after the item ended
-            sset(id, key, out); sset(id, key + ".at", asked)
+            if later_gates_env_failure(o, rc):
+                # queue-18 (bq4-006): the count first, then the text: a runner killed in between leaves a retry, never a kept red
+                prev = later_env_record(id, head) if sget(id, key + ".at") == asked else None
+                n = min((prev[0] if prev else 0) + 1, 999)
+                sset(id, key + ".env", f"{n} {int(time.time())}"); sset(id, key, out); sset(id, key + ".at", asked)
+                most = later_env_tries_max()
+                log(f"{id}: later gates from {nxt}, head={head[:8]}: ended in a host fault, run {n} of {most}: {out[:200]}; "
+                    + (f"runs again after {_utc(time.time() + later_env_backoff(n))}" if n < most else "needs-attention until `bqueue recheck`"))
+                return
+            sset(id, key, out); sset(id, key + ".at", asked); sdel(id, key + ".env")   # the text first: in between, a retry
             log(f"{id}: later gates from {nxt}, head={head[:8]}: " + ("pass on node22 and node24" if not out else "failed"))
             if out: log(f"{id}: later-gates failures: {out[:200]}")
         except Exception as e: no_result("the run failed", f"{type(e).__name__}: {scrub(str(e)[:160])}")
         finally:
             if co:
-                try: later_gates_clear(src, d, co, sandboxed, whole=True)
+                try: later_gates_clear(src, d, co, sandboxed, whole=True); sdel(id, LATER_RUN_FILE)   # a failed cleanup keeps the record for the restart
                 except Exception as e: log(f"{id}: later gates, head={head[:8]}: cleanup failed: {type(e).__name__}: {str(e)[:120]}")
     th = threading.Thread(target=work, daemon=True, name=f"later-gates-{id}"); _verify[id] = th; th.start()
     return None
@@ -765,7 +932,8 @@ def sync_merge_label(id, want=None):
             if sget(id, "attention-reason") != f"ci-{head}" + waiver_tag(waived):
                 sset(id, "attention-reason", f"ci-{head}" + waiver_tag(waived))
                 why = "review clean but CI fails beyond the known trunk line"
-                if owner: why = (f"owner-approved, but CI on {head[:8]} fails beyond the known trunk line"
+                if later_inconclusive(bad): why = f"CI on {head[:8]} is not settled: the local later gates gave no answer (a host fault, not the PR)"   # queue-18 (bq4-006)
+                elif owner: why = (f"owner-approved, but CI on {head[:8]} fails beyond the known trunk line"
                                  + (f" and the waived gates ({', '.join(sorted(waived))})" if waived else "") + " (an approval never stands in for CI)")
                 sset(id, "note", f"{why}: {'; '.join(bad)[:200]}")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
@@ -813,10 +981,14 @@ def sync_merge_label(id, want=None):
         r = sh(cmd, timeout=60)
         if r.returncode != 0: log(f"{id}: merge-label edit failed on {url}: {r.stderr.strip()[:200]}")
         else: log(f"{id}: merge label -> {want} on {url}")
-    if want != "ready-to-merge" and not info.get("isDraft") and "ready-to-merge" in have and not trunk_asked:
+    # queue-18 (rev-bq-04 bq4-010): a PR out of draft under any other label goes back to draft too (made ready by hand, or a label
+    # edit that failed after `gh pr ready`). Not where leaving draft starts a full CI run (trunk mode, or a mode not known yet):
+    # there a PR out of draft by hand keeps its one full run (the trunk step above counts it), as before queue-18.
+    draft_starts_ci = bool(policy and head) and pmode in ("trunk", "unknown")
+    if want != "ready-to-merge" and not info.get("isDraft") and not trunk_asked and ("ready-to-merge" in have or not draft_starts_ci):
         # queue-30: not at a head whose full run was requested in trunk mode: going back out of draft would request a second one
         r = sh(["gh", "pr", "ready", url, "--undo"], timeout=60)   # rev-bq-03 bq3-003: no longer ready -> back to draft
-        if r.returncode == 0: log(f"{id}: PR returned to draft ({want}) {url}")
+        if r.returncode == 0: log(f"{id}: PR returned to draft ({want}) {url}" + ("" if "ready-to-merge" in have else " (it was out of draft without ready-to-merge, bq4-010)"))
     if want in ("needs-attention", "needs-owner-decision") and not sget(id, "attention-commented"):
         note = sget(id, "note") or st
         cf = P("state", id, "attention-comment.md")

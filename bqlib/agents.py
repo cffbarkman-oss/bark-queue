@@ -14,7 +14,7 @@ from bqlib.github import (AGENT_ROOT, AGENT_USER, AgentTokenRefused, agent_git_c
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
 from bqlib.models import (agent_track, bundle_push, fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload,
     money_item, oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
-    wait_pause)
+    wait_pause, later_gates_leftovers)
 
 def agent_mode_for(it):
     """New items only: never an adopted worktree, only Claude-runner items, only those the rollout settings name."""
@@ -165,6 +165,10 @@ def kill_leftover_agents():
                 log(f"stopping the sandboxed agent left by the previous runner ({unit}); its item resumes"); stop_unit(unit)
         try: vc_sweep_stale()   # queue-51: the bqv-verify-* units are stopped above; their queued/running status is not live
         except Exception as e: log(f"verified cache: stale status sweep failed: {type(e).__name__}: {str(e)[:120]}")
+    # queue-18 (rev-bq-04 bq4-009, bq4-011): a later-gates run outside the sandbox is no unit; its recorded group is stopped here,
+    # and the folder of any run (a bqv-later-* unit is stopped above) is removed, before this runner can start a new one
+    try: later_gates_leftovers()
+    except Exception as e: log(f"later gates: leftover sweep failed: {type(e).__name__}: {str(e)[:120]}")
     for f in glob.glob(P("state", "*", "agent.pid")):
         try:
             pid = int(open(f).read().strip())
