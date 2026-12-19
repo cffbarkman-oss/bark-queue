@@ -21,15 +21,16 @@ Opus review for OpenCode items, the extra Opus for Haiku items; queue-33b, T3 t2
 | `overlap.py` | Areas, overlap, fan-in, blocker-first and the planning gate (queue-29) | `area_overlap`, `any_overlap`, `overlap_blocks`, `dep_blocks`, `fan_in`, `blocker_first`, `admission_warnings`, `chain_warnings`, `plan_check`, `plan_table`, `plan_gate`, `merge_first` |
 | `models.py` | Model resolution, routing, money items, reviewers, fable pacing, effort; and the merge-signal cycle | `resolve_model`, `item_provider`, `wait_pause`, `money_item`, `p4_money_areas`, `reviewers_for`, `review_order`, `fable_pace_mode`, `run_effort`, `setstatus`, `sync_merge_label`, `ci_policy_gate`, `ci_unexpected_failures`, `verify_later_gates`, `wants_full_ci`, `open_pr`, `validate_rows` |
 | `refill.py` | `bqueue add` row checks and append, and the auto-refill (queue-61) | `add_check`, `append_rows`, `refill_cfg`, `refill_plan`, `refill_refusal`, `refill_gate`, `refill_tick`, `refill_report` |
+| `mainred.py` | The diagnosis row when BLOOM main stays red (queue-64): the red's age from main-watch.log, the row and its prompt, once per red sha | `diag_cfg`, `watch_time`, `red_since`, `diag_prompt`, `diag_line`, `diag_first`, `main_red_autodiagnose_tick`, `diag_status_note` |
 | `agents.py` | Building and running implement, review, fix and research agent calls: prompts, worktrees, permissions, costs, the trunk baseline | `run_item`, `run_research`, `run_agent`, `run_cmd`, `agent_cmd`, `claude_perms`, `install_opencode_config`, `build_prompts`, `prepare_wt`, `push`, `log_cost`, `write_effort_grant`, `trunk_baseline_tick` |
-| `scheduler.py` | Lane accounting, the load guard, usage pacing, brake and wait reasons, the stall check, worktree pruning | `item_reason`, `global_reason`, `brake_counts`, `host_sample`, `host_hold_reason`, `load_per_cpu`, `pace_tick`, `pace_apply`, `read_usage`, `fan_in_track`, `check_stall`, `requeue_interrupted`, `prune_worktrees` |
+| `scheduler.py` | Lane accounting, the load guard, usage pacing, brake and wait reasons, the start-first order, the stall check, worktree pruning | `start_first_rank`, `item_reason`, `global_reason`, `brake_counts`, `host_sample`, `host_hold_reason`, `load_per_cpu`, `pace_tick`, `pace_apply`, `read_usage`, `fan_in_track`, `check_stall`, `requeue_interrupted`, `prune_worktrees` |
 | `status.py` | STATUS.md, status notes, the cost and CI-load reports, and the run loop | `render_status`, `status_note`, `ready_items`, `host_line`, `fan_in_status_lines`, `ci_load_report`, `read_costs`, `run_loop`, `_loop_once` |
 | `cli.py` | argparse and the `cmd_*` functions | `main`, `cmd_add`, `cmd_release`, `cmd_status`, `cmd_plan_check`, `cmd_retry`, `cmd_labels`, `cmd_ci_load`, `cmd_pace`, `cmd_watchdog` |
 
 ## Layers
 
-Imports point downward only, in this order: `common`, `settings`, `state`, `tsv`, `github`, `overlap`, `models`, `refill`, `agents`,
-`scheduler`, `status`, `cli` (`bqlib/__init__.py` `ORDER`). A module imports names from the modules before it, never from a
+Imports point downward only, in this order: `common`, `settings`, `state`, `tsv`, `github`, `overlap`, `models`, `refill`, `mainred`,
+`agents`, `scheduler`, `status`, `cli` (`bqlib/__init__.py` `ORDER`). A module imports names from the modules before it, never from a
 later one and never inside a function; `tests/test_modules.py` checks this. Where a function's concern sits below a function it
 calls, the function sits at the lowest layer that can hold it:
 
@@ -46,6 +47,9 @@ calls, the function sits at the lowest layer that can hold it:
   They are `add_check` and `append_rows` in `refill.py`.
   `refill.py` sits right after `models.py`.
   It reads `validate_rows` and the money lists there.
+- queue-64: the main-red diagnosis row goes through that add path.
+  So `mainred.py` sits right after `refill.py`, below `scheduler.py` and `status.py`.
+  `status.py` calls its tick right after `main_red_tick`, and `scheduler.py` sorts its rows first.
 - The run loop (`run_loop`, `_loop_once`) ends each pass by rendering STATUS.md, so it is in `status.py`; everything it
   decides with (lanes, load guard, pacing, wait reasons) is in `scheduler.py`.
 - `wait_pause` needs the item's provider: `models.py`; the pause file itself is in `state.py`.
