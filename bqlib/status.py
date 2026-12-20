@@ -10,7 +10,8 @@ from bqlib.tsv import kind_of, parse_tsv, sync_md
 from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
     _merged, merge_signal_for, open_prs, owner_ok, pr_info)
 from bqlib.overlap import _pr_state, blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first, pr_ref_of
-from bqlib.models import fable_pace_mode, fable_rank, item_provider, label_owners, opencode_usage_note, resolve_model, setstatus, sync_merge_label
+from bqlib.models import (codex_login_needed, fable_pace_mode, fable_rank, item_provider, item_runner, label_owners, opencode_usage_note, resolve_model,
+    setstatus, sync_merge_label)
 from bqlib.mainred import diag_status_note, main_red_autodiagnose_tick
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
 from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
@@ -40,10 +41,13 @@ def pool_pauses_line(now=None):
     Their times are on the Claude pools line below.
     With one pool the line reads as before."""
     now = now or time.time(); at = lambda t: datetime.datetime.fromtimestamp(t).astimezone().strftime("%a %d %b %H:%M %Z")
-    parts = [f"{p} until " + at(pause_until(p)) for p in ("claude", "opencode") if pause_until(p) > now]
+    parts = [f"{p} until " + at(pause_until(p)) for p in ("claude", "opencode", "codex") if pause_until(p) > now]
     if multi_pool():
         names = [p["name"] for p in claude_pools() if pause_until("claude", p) > now]
-        parts = ([f"claude {','.join(names)} (see below)"] if names else []) + [x for x in parts if x.startswith("opencode")]
+        parts = ([f"claude {','.join(names)} (see below)"] if names else []) + [x for x in parts if not x.startswith("claude ")]
+    # queue-65: a codex pause for a lost login names it, and what T3 does
+    parts = [x + (f" (codex login needed: {codex_login_needed()}; T3: docs/howto.d/queue-65-codex-astra-runner.md)"
+                  if x.startswith("codex ") and codex_login_needed() else "") for x in parts]
     return "- Pool pauses: " + ("; ".join(parts) if parts else "none")
 def claude_pools_lines(items=(), workers=(), now=None):
     """queue-60: the STATUS.md lines of the Claude pools.
@@ -249,9 +253,11 @@ def fan_in_status_lines(fan, alerts, items, running, prs_by_repo, ctx=None):
     return head, sec
 
 def model_label(it):
-    rn = resolve_model(it["model"]) or {}
+    rn = item_runner(it) or {}   # queue-65: a routed row shows its route: "opus -> money-astra (gpt-6.3-astra)"
     k = " [research]" if kind_of(it) == "research" else ""
-    return (it["model"] if rn.get("model", it["model"]) == it["model"] else f"{it['model']} ({rn['model'].split('/')[-1]})") + k
+    key = rn.get("key") or it["model"]
+    name = it["model"] if key == it["model"] else f"{it['model']} -> {key}"
+    return (name if rn.get("model", it["model"]) == it["model"] else f"{name} ({rn['model'].split('/')[-1]})") + k
 def status_note(id, st):
     """The STATUS.md Note. queued: the waiting reason; terminal: the outcome note. queue-03 (research-12 F4): every other status
     (claimed, preparing, implementing, reviewing, re-review-N, fix-N, rate-limited, researching ...) shows the current phase and
@@ -276,7 +282,7 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None,
     except Exception as e: supply = f"SUPPLY-LOW (the file could not be read: {type(e).__name__})"
     supply = (f"**P1:** {supply} (queue-54: T3 queues rows that can run now or clears the top reasons; the runner removes this line "
               "once each pool it lists has as many runnable rows as free-or-soon lanes)") if supply else None
-    L = ["# Bark queue status", ""] + ([red, ""] if red else []) + ([stale, ""] if stale else []) + ([supply, ""] if supply else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}{pace_status_note()}, OpenCode {SETTINGS['opencode_slots']}; fix rounds max {SETTINGS['max_fix_rounds']}",
+    L = ["# Bark queue status", ""] + ([red, ""] if red else []) + ([stale, ""] if stale else []) + ([supply, ""] if supply else []) + [f"- Updated: {now_s()}", f"- Runner: pid {os.getpid()}; slots: Claude {SETTINGS['claude_slots']}{pace_status_note()}, OpenCode {SETTINGS['opencode_slots']}, Codex {SETTINGS.get('codex_slots', 0)}; fix rounds max {SETTINGS['max_fix_rounds']}",
          pool_pauses_line(),
          f"- Global: {reason or 'running'}",
          f"- Host: {host_line()}",
@@ -373,7 +379,7 @@ def _loop_once(workers, running):
         brake_why = (f"brake: open-PR list of {', '.join(brake_unknown)} never read, so the queue PR count is unknown (fail closed, queue-02)" if brake_unknown
                      else f"brake: {ow} queue PRs wait on Charlie (limit {SETTINGS['brake_open_prs']})" if ow >= SETTINGS["brake_open_prs"]
                      else f"brake: {bc} queue PRs open in total (safety cap {total_cap})")
-        pool_used = {"claude": 0, "opencode": 0, "haiku": 0}
+        pool_used = {"claude": 0, "opencode": 0, "haiku": 0, "codex": 0}   # queue-65: + codex
         for i in workers: pool_used[item_provider(running[i])] += 1
         legacy_guard = not host_cfg()["enabled"]   # set host_guard.enabled=false to get the old load-average guard back
         load_high = legacy_guard and load_per_cpu() > SETTINGS["max_load_per_cpu"]
@@ -420,11 +426,12 @@ def _loop_once(workers, running):
                 full = pool_used[pool] >= cap or pool in started   # one start per pool per loop, so the load reading stays true (bq2-006)
                 pick = pool_pick(it, pools_on) if pools_on else None   # queue-60: (Claude pool, pause reason, lane reason)
                 if pick and pick[1]: r = pick[1]
-                elif (not pick or pool == "opencode") and time.time() < pause_until(pool):   # queue-60: pool_pick gives OpenCode no pause
-                    r = f"{pool} usage-limit pause until " + datetime.datetime.fromtimestamp(pause_until(pool)).astimezone().strftime("%H:%M %Z")
+                elif (not pick or pool in ("opencode", "codex")) and time.time() < pause_until(pool):   # queue-60: pool_pick gives OpenCode and codex no pause
+                    r = ("codex login needed: codex pool paused" if pool == "codex" and codex_login_needed() else f"{pool} usage-limit pause") + \
+                        " until " + datetime.datetime.fromtimestamp(pause_until(pool)).astimezone().strftime("%H:%M %Z")
                 elif pool == "opencode" and load_high:
                     r = f"server load high ({load_per_cpu():.1f} per CPU); holding OpenCode starts so Claude work keeps its speed"
-                elif pool in ("claude", "haiku") and claude_load_high:
+                elif pool in ("claude", "haiku", "codex") and claude_load_high:
                     r = f"server load very high ({load_per_cpu():.1f} per CPU); holding Claude starts"
                 elif it["repo"] in unknown:   # queue-02: nothing starts in a repo whose open-PR list is unknown, research included
                     r = unknown[it["repo"]]
@@ -459,7 +466,7 @@ def _loop_once(workers, running):
             resync_labels(items)
         try: write_heartbeat(); check_stall(items, ready_free if not reason else [], held_by_host, reason)
         except Exception as e: log(f"stall check failed: {type(e).__name__}: {str(e)[:100]}")
-        try: supply_low_tick(pending, workers, running, reason, held_by_host, {"claude": claude_load_high, "haiku": claude_load_high, "opencode": load_high})   # queue-54: reads this pass's decisions, changes none
+        try: supply_low_tick(pending, workers, running, reason, held_by_host, {"claude": claude_load_high, "haiku": claude_load_high, "codex": claude_load_high, "opencode": load_high})   # queue-54: reads this pass's decisions, changes none
         except Exception as e: log(f"supply-low check failed (nothing recorded for this pass; the next pass counts again): {type(e).__name__}: {str(e)[:100]}")
         try: fan_lines = fan_in_status_lines(fan, alerts, items, running, prs_by_repo, fctx)
         except Exception as e: fan_lines = (f"- Blockers: (unavailable: {str(e)[:120]})", [])

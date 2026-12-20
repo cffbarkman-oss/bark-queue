@@ -1,7 +1,7 @@
 """bqlib/settings.py: SETTINGS, REPOS, MODELS, config loading, boost and pace readers; log() and the secret-shape scrub it applies (both read SETTINGS).
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, json, re, time, threading, datetime, fcntl, unicodedata, stat, contextlib
+import os, json, re, time, threading, datetime, fcntl, fnmatch, unicodedata, stat, contextlib
 from bqlib.common import DRY, HOME, LOGS, P, _IS_RUNNER, now_s
 
 def load_json(name, default):
@@ -29,7 +29,16 @@ DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds":
             # are the registers scripts/index.mjs and scripts/counts.mjs regenerate. settings.json "implicit_areas" replaces this
             # whole map ({} = none); entries that are not exact files (directories, globs) are dropped (bqlib/tsv.py implicit_areas).
             "implicit_areas": {"BLOOM": ["README.md", "docs/package-index.md", "docs/architecture.md", "docs/state-of-the-project.md",
-                                         "docs/research/bark-map.md", "docs/review/attack-surface.md"]}}
+                                         "docs/research/bark-map.md", "docs/review/attack-surface.md"]},
+            # queue-65 (owner 19 Dec 2026 17:26, Money Gate #1 and Money/ToS Gate #3): the codex lane runs Astra 6.3 (gpt-6.3-astra,
+            # high) on Charlie's ChatGPT 100 Pro login in bark-agent's home. Both rollout switches stay off until T3 has checked
+            # login (docs/howto.d/queue-65-codex-astra-runner.md). Each takes true (every row it applies to) or a list of item-id
+            # globs (only those rows, for the bounded Gate B); any other value is off (astra_flag).
+            #   astra_money_path: a Class 5 Money Path row (an Opus row on P4 money areas) runs on money-astra, under a mandatory
+            #     Fable 5.2 high review (Gate B). Class 6 Hard Money Path (Fable rows) stays on Fable until Gate B passes.
+            #   astra_cross_review: an Opus row's own reviewer is Astra (high) instead of a fresh Opus session.
+            # codex_login_wait_min: how long the codex pool pauses after a 401 / token_expired ("codex login needed").
+            "codex_slots": 2, "astra_money_path": False, "astra_cross_review": False, "codex_login_wait_min": 60}
 def env_settings():
     """Overrides from the environment (tests and one-off runs); they win over settings.json on every reload."""
     o = {}
@@ -48,9 +57,35 @@ def boost_until():
     except Exception: return 0
     return u if time.time() < u else 0
 def boost_effort(model):
-    """The effort a Claude run uses: the boost effort while a boost is active (not for Haiku), else None (keep the model's)."""
+    """The effort a Claude run uses: the boost effort while a boost is active (not for Haiku), else None (keep the model's).
+    queue-65: never for Fable or Astra either, whose effort is capped at high (high_capped)."""
     e = (SETTINGS.get("boost") or {}).get("effort")
-    return e if e and boost_until() and "haiku" not in str(model) else None
+    return e if e and boost_until() and "haiku" not in str(model) and not high_capped(model) else None
+# ---------- effort cap (queue-65; owner 19 Dec 2026 17:27-17:28, standing effort cap rule) ----------
+# Fable 5.2 and Astra 6.3 (gpt-6.3-astra) run at high at most: never xhigh, max, heavy or ultra, whatever a boost, the pacer's
+# last-day boost, settings pace.critical_xhigh or a hand edit of models.json says. Opus 5.5 keeps xhigh for CRITICAL work.
+HIGH_CAP_MODELS = ("fable", "astra")
+EFFORTS_UP_TO_HIGH = ("minimal", "low", "medium", "high")
+def high_capped(model, runner=None):
+    """True for a run whose effort may never go above high: a Fable or Astra model, or any codex run (fail closed: the codex
+    lane exists for Astra)."""
+    return runner == "codex" or any(m in str(model or "").lower() for m in HIGH_CAP_MODELS)
+def capped_effort(effort, model, runner=None):
+    """The effort a run may use. A capped run (high_capped) keeps minimal, low, medium or high; anything else (xhigh, max,
+    heavy, ultra, an empty or unknown value) becomes high. Other runs keep `effort` (high when empty)."""
+    e = str(effort or "high").strip().lower()
+    if not high_capped(model, runner): return e
+    return e if e in EFFORTS_UP_TO_HIGH else "high"
+def astra_flag(name, id=None):
+    """queue-65: settings astra_money_path / astra_cross_review for one item. true: on for every row; a list of item-id globs:
+    on for the rows it names (with id None, on when the list names any). false, absent or any other value: off."""
+    v = SETTINGS.get(name)
+    if v is True: return True
+    if isinstance(v, list):
+        globs = [g for g in v if isinstance(g, str) and g]
+        if id is None: return bool(globs)
+        return any(fnmatch.fnmatchcase(str(id), g) for g in globs)
+    return False
 def reload_settings():
     """Re-read settings.json every loop so edits apply without a runner restart (glitch 2026-12-07: #10 ignore not picked up).
     rev-bq-07 bq7-006: the running settings are rebuilt from the defaults plus the file, so a key deleted from settings.json

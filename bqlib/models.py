@@ -3,9 +3,9 @@
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import os, json, re, time, subprocess, threading, fnmatch, datetime, urllib.request, hashlib, importlib.util, shutil, tempfile, glob
 from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, now_s
-from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, boost_effort, boost_until, log,
-    claude_pools, pace_boost_until, pace_cfg, pace_state, pool_note, scrub)
-from bqlib.state import pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
+from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, astra_flag, boost_effort, boost_until, log,
+    claude_pools, high_capped, pace_boost_until, pace_cfg, pace_state, pool_note, scrub)
+from bqlib.state import parse_reset, pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
 from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, overlap_areas, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
 from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, _ci_head_runs, _ci_pick_run, _ci_ts, ci_full_names, ci_run_full_pass,
     ci_withdraw_before_push, full_ci_in_progress, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
@@ -46,10 +46,11 @@ def resolve_model(spec):
             except Exception: pass
         return dict(MODELS.get("opus") or {"runner": "claude", "model": "opus", "effort": "high", "review": "opus"}, key="opus", retired_from=spec)
     if spec in MODELS: return dict(MODELS[spec], key=spec)
-    m = re.match(r"^(claude|opencode):(.+)$", spec)
+    m = re.match(r"^(claude|opencode|codex):(.+)$", spec)
     if m:
         r = {"runner": m.group(1), "model": m.group(2), "review": "opus"}
         if m.group(1) == "claude": r["effort"] = "xhigh"
+        if m.group(1) == "codex": r["effort"] = "high"   # queue-65: a codex run is never above high (settings.capped_effort)
         return dict(r, key=spec)
     return None
 OC_MAX_VARIANT = {"kimi-k3.1-pro": "max", "qwen4-max": "xhigh", "minimax-m4": "max", "gemini-4-argon": "high"}   # highest variant each model offers (opencode api GET /api/model, 9 Dec 2026)
@@ -94,7 +95,7 @@ def wait_pause(id=None, provider="claude", what=None):
                 ip = impl_pool_of(id)
                 extra = (f" (the item's implementer is in the {ip} pool; only this {provider} step waits and resumes by itself at the reset)"
                          if ip and ip != pool_of_provider(provider) else "")
-            msg = (f"{what}: " if what else "") + f"{provider} usage limit{pool_note(provider)} until " + \
+            msg = (f"{what}: " if what else "") + pause_words(provider) + pool_note(provider) + " until " + \
                   datetime.datetime.fromtimestamp(pause_until(provider)).astimezone().strftime("%H:%M %Z") + extra
             if sget(id, "waiting") != msg: sset(id, "waiting", msg)
             shown = True
@@ -106,7 +107,14 @@ def impl_pool_of(id):
     try: it = next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
     except Exception: return None
     return pool_of_provider(item_provider(it)) if it else None
-def provider_of(runner): return "opencode" if runner and runner.get("runner") == "opencode" else "claude"
+def provider_of(runner):
+    """The pool that a runner entry's calls count against and pause: opencode, codex (queue-65), else claude."""
+    r = (runner or {}).get("runner")
+    return r if r in ("opencode", "codex") else "claude"
+def pause_words(provider):
+    """What a pause of `provider` is called in wait reasons: "codex login needed" while the codex pool waits for T3's login
+    (codex_login_needed), else "<provider> usage limit"."""
+    return "codex login needed (pool paused)" if provider == "codex" and codex_login_needed() else f"{provider} usage limit"
 def p4_rereview(id):
     """A settings.fable_only row (rev-fable-*): the P4 extra review of a money PR. fable_rereview_done counts it whatever model ran it."""
     return any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("fable_only", []))
@@ -122,9 +130,45 @@ def fable_wait(id):
     """A fable_only item has to wait for Fable: Fable is out and no Opus stand-in is allowed."""
     return fable_only(id) and time.time() < pause_until("fable") and not fable_standin()
 def item_provider(it):
-    """The lane pool an item runs in. Haiku items have their own pool (owner 9 Dec 2026), so they never take an Opus/Fable lane."""
-    r = resolve_model(it["model"]) or {}
+    """The lane pool an item runs in. Haiku items have their own pool (owner 9 Dec 2026), so they never take an Opus/Fable lane.
+    queue-65: by the runner the item really runs on (item_runner), so a row routed to Astra takes a codex lane."""
+    r = item_runner(it) or {}
     return r.get("pool") or provider_of(r)
+# ---------- Astra routing (queue-65; owner 19 Dec 2026 17:26, Money Gate #1: Gate A + Gate B before Class 6) ----------
+# The classes, as the runner reads the owner's words from what a queue row already says (no new column):
+#   Class 6 Hard Money Path: a code row on Fable with P4 money areas (owner 9 Dec 22:28 R1: Fable is for hard money code).
+#     It stays on Fable (high) until Gate B passes: nothing here ever moves a Fable row.
+#   Class 5 Money Path: a code row on Opus that has P4 money areas (p4_money_areas: money, wallet, on-chain, authority).
+#     While settings astra_money_path names it, it runs on money-astra: Astra writes, Fable 5.2 high reviews (Gate B).
+# The route is recorded in state/<id>/model-route when the item starts, so a switch turned on or off later never changes the
+# implementer in the middle of an item. The record holds "<routed key> <row's model>" and counts only while the row's model
+# column is still that model: T3 moving the row to another model always wins.
+ROUTE_KEY = "model-route"
+MONEY_ASTRA = "money-astra"
+def money_path_class(it):
+    """5 (Class 5 Money Path), 6 (Class 6 Hard Money Path) or 0 for a queue row, by its model and declared areas."""
+    if kind_of(it) == "research" or not p4_money_areas(it.get("areas")): return 0
+    m = str((resolve_model(it.get("model", "")) or {}).get("model", ""))
+    if "fable" in m: return 6
+    return 5 if m == "opus" else 0
+def route_key(it):
+    """The model key a row starts on: money-astra for a Class 5 row that settings astra_money_path names, else its own."""
+    if astra_flag("astra_money_path", it.get("id")) and money_path_class(it) == 5 and MONEY_ASTRA in MODELS: return MONEY_ASTRA
+    return it.get("model", "")
+def route_record(it):
+    """The routed model key recorded for this row (state/<id>/model-route), or None when none applies."""
+    rec = str(sget(it.get("id", ""), ROUTE_KEY) or "").split()
+    return rec[0] if len(rec) == 2 and rec[1] == it.get("model") and rec[0] in MODELS else None
+def item_runner(it):
+    """The runner entry an item runs on: its recorded route, or else route_key. Same as resolve_model(model) unless routed."""
+    return resolve_model(route_record(it) or route_key(it))
+def record_route(it, runner):
+    """Called when the item starts (run_item): record a route away from the row's model, or drop a stale record."""
+    if runner and runner.get("key") != it.get("model"):
+        if route_record(it) != runner["key"]:
+            sset(it["id"], ROUTE_KEY, f"{runner['key']} {it['model']}")
+            log(f"{it['id']}: Class 5 Money Path row routed {it['model']} -> {runner['key']} (settings astra_money_path; Gate B, queue-65)")
+    elif sget(it["id"], ROUTE_KEY) is not None: sdel(it["id"], ROUTE_KEY)
 LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|usage[_ ]limit|weekly limit|rate[ _-]?limit|quota|too many requests|\b429\b|limit (?:reached|exceeded)|insufficient (?:balance|credits?)|credits? (?:exhausted|depleted)", re.I)
 STRICT_LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|reached your [^\n]{0,30}limit|out of [^\n]{0,20}usage|usage limit reached|limit reached\s*[|\u00b7\u2219]|limit[^\n]{0,40}\bresets (?:in|at|tomorrow|\d|[A-Z][a-z]{2})|provider\.go-limit|UsageLimitError|rate_limit_error|usage_limit_reached", re.I)
 def is_limit_error(d, text, err_text="", rc=0):
@@ -147,6 +191,62 @@ def is_overload(d, err_text="", rc=0):
     if not (d.get("is_error") or rc != 0): return False
     structured = " ".join([str(d.get("api_error") or ""), str(d.get("api_error_type") or ""), str(d.get("subtype") or "")])
     return bool(re.search(r"overloaded", structured, re.I) or re.search(r'"type":\s*"overloaded_error"|\b529\b[^\n]{0,40}overloaded', str(err_text or "")[-1500:], re.I))
+# ---------- codex failures (queue-65) ----------
+# A codex run fails in one of four ways the runner tells apart, from codex's own error events (read_codex: d["api_error"]) and
+# the tail of its stderr only, never from the agent's answer (an item about 401 handling may well say "401"), and only when the
+# run failed: a usage limit pauses the codex pool until the reset it names; a lost login (401, token_expired, a refresh token
+# that is expired, reused or revoked, "Not logged in") pauses it for settings codex_login_wait_min and logs "codex login needed"
+# until T3 logs bark-agent in again; a busy or failing server is retried like Claude's 529; anything else is a plain failure.
+CODEX_AUTH_RE = re.compile(r"\b401\b|unauthori[sz]ed|token[_ ]expired|refresh[_ ]token|sign in again|log ?in again|not logged in|"
+                           r"codex login|missing (?:an? )?(?:access token|refresh token|token data)|(?:token|auth) data is not available|invalid_grant", re.I)
+CODEX_LIMIT_RE = re.compile(r"usage[_ ]limit|hit your [^\n]{0,40}limit|reached your [^\n]{0,30}limit|out of credits|rate[_ -]?limit|"
+                            r"too many requests|\b429\b|quota", re.I)
+CODEX_BUSY_RE = re.compile(r"\b50[0234]\b|high (?:load|demand)|service unavailable|temporarily unavailable|overloaded|server_error|"
+                           r"stream disconnected", re.I)
+CODEX_LOGIN_FILE = "codex-login-needed"   # state/<this>: "<epoch> <matched words>" while the codex pool waits for a T3 login
+def codex_failure(d, err_text="", rc=0):
+    """"auth", "limit", "busy" or "" for one finished codex run (see the block above)."""
+    if not (d.get("is_error") or rc != 0): return ""
+    blob = " ".join([str(d.get("api_error") or ""), str(err_text or "")[-1500:]])
+    if CODEX_AUTH_RE.search(blob): return "auth"   # first: a login problem needs T3, whatever else the text says
+    if CODEX_LIMIT_RE.search(blob): return "limit"
+    if CODEX_BUSY_RE.search(blob): return "busy"
+    return ""
+def codex_reset_after(text, now=None):
+    """Seconds until the codex usage limit in `text` resets, or None when it names no time. Forms: "resets_in_seconds": N,
+    "resets_at": <epoch>, "try again in 2 days 3 hours 4 minutes" (or 20s), "try again at 3:04 PM" (parse_reset)."""
+    now = time.time() if now is None else now; t = str(text or "")
+    m = re.search(r"resets_in_seconds\"?\s*[:=]\s*(\d{1,9})", t)
+    if m: return float(m.group(1))
+    m = re.search(r"resets_at\"?\s*[:=]\s*(\d{10})\b", t)
+    if m and float(m.group(1)) > now: return float(m.group(1)) - now
+    m = re.search(r"try again in\s+(?:(\d+)\s*d(?:ays?)?,?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?,?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?(?![a-z]),?\s*)?"
+                  r"(?:(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?(?![a-z]))?", t, re.I)
+    if m and any(m.groups()):
+        d, h, mi, s = m.groups()
+        return int(d or 0) * 86400 + int(h or 0) * 3600 + int(mi or 0) * 60 + float(s or 0)
+    # codex writes "3:04 PM" for today and "3:04 PM on Dec 22" for a later day; parse_reset reads "resets Dec 22, 3:04 PM"
+    m = re.search(r"try again at\s+(\d{1,2}:\d{2}(?:\s*[ap]m)?)(?:\s+on\s+([a-z]{3})[a-z]*\.?\s+(\d{1,2}))?", t, re.I)
+    if m:
+        ep = parse_reset(f"resets {m.group(2)} {m.group(3)}, {m.group(1)}" if m.group(2) else f"resets {m.group(1)}")
+        if ep and ep > now: return ep - now
+    return None
+def codex_login_needed():
+    """The words of the last codex login failure while the codex pool waits for T3's login, else "" (state/codex-login-needed)."""
+    try: rec = open(P("state", CODEX_LOGIN_FILE), encoding="utf-8").read().split(None, 1)
+    except OSError: return ""
+    words = rec[1].strip() if len(rec) == 2 else ""
+    return words or "login failed"   # an empty or odd marker still means the login is needed
+def codex_login_mark(words):
+    """Record that codex needs T3's login. `words` is the matched phrase only (never codex's full error text)."""
+    os.makedirs(P("state"), exist_ok=True)
+    tmp = P("state", CODEX_LOGIN_FILE + f".tmp{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as f: f.write(f"{int(time.time())} {scrub(words)[:80]}\n")
+    os.replace(tmp, P("state", CODEX_LOGIN_FILE))
+def codex_login_clear():
+    """A codex run got through: the login works again."""
+    try: os.remove(P("state", CODEX_LOGIN_FILE)); log("codex login works again; state/codex-login-needed removed")
+    except OSError: pass
 def wants_full_ci(it):
     """t265 (queue-30c, plan A, BLOOM #144): a BLOOM PR whose declared areas are money code or a gate / protected path (the same
     test as full_ci_item, from the areas only: no PR exists yet to list files from) is created with the full-ci label, so the
@@ -301,18 +401,20 @@ def critical_item(id, row=None):
     return ""
 def run_effort(id, eff):
     """(effort, reason) the runner grants one Claude agent call: ("xhigh", why) or (None, "") for the model's own effort (high).
-    - T3's settings.boost with effort xhigh, or the pacer's last-day boost: every Claude run except Haiku.
-    - CRITICAL money areas: always, on Fable or on the Opus stand-in.
-    - CRITICAL because the row is a Fable row: while it really runs on Fable. The Opus stand-in for a Fable row (Fable limit, owner
-      8 Dec 11:51 / 9 Dec 12:30) and the M11-paced Opus run (non-money work, 9 Dec night) run Opus high as those decisions say.
+    - T3's settings.boost with effort xhigh, or the pacer's last-day boost: every Claude run except Haiku and Fable.
+    - CRITICAL money areas: always on Opus, also on the Opus stand-in for a Fable row.
+    - queue-65 (owner 19 Dec 2026 17:27-17:28): Fable 5.2 and Astra 6.3 are capped at high, so a Fable run (and any codex run)
+      never gets xhigh: not for a boost, the last-day boost, CRITICAL money areas or a Fable row (the old "CRITICAL Fable item"
+      grant is gone). pace.critical_xhigh applies to Opus 5.5 only. The Opus stand-in for a Fable row (Fable limit, owner 8 Dec
+      11:51 / 9 Dec 12:30) and the M11-paced Opus run run Opus high as those decisions say, unless the areas are CRITICAL money.
     Gates, docs and runner items stay high. settings pace.critical_xhigh = false turns off the CRITICAL part only."""
     if not eff or eff.get("runner") != "claude" or "haiku" in str(eff.get("model")): return None, ""
+    if high_capped(eff.get("model"), eff.get("runner")): return None, ""
     if boost_effort(eff.get("model")) in ("xhigh", "max"): return "xhigh", "boost"   # max is never used: a max boost grants xhigh
     if pace_boost_until(): return "xhigh", "last-day boost"
     if not pace_cfg()["critical_xhigh"]: return None, ""
     why = critical_item(id)
     if why == "CRITICAL money areas": return "xhigh", why
-    if why and "fable" in str(eff.get("model")) and not eff.get("fallback"): return "xhigh", why
     return None, ""
 def fable_rereview_done(id, url):
     """A P4 re-review row (settings.fable_only, rev-fable-*) on the same PR finished clean, whatever model ran it: with
@@ -360,16 +462,33 @@ def reviewers_for(it, runner):
             if x and x.get("model") == revs[0].get("model"): x = resolve_model("fable" if "opus" in str(x.get("model")) else "opus")
             if x: revs.append(x)
             break
+    # queue-65 (astra_cross_review): an Opus row's own reviewer becomes Astra, after second_review read it (its copy of the
+    # implementing model stays an Opus session). Only while the codex lane can run it now; otherwise the Opus default stays.
+    cross = astra_cross_reviewer(it, runner)
+    if cross and revs and revs[0].get("model") == runner.get("model"): revs[0] = cross
     # queue-03: the review_model override is added in front, after the owner rules above have read the default reviewer
     # (revs[0]), so second_review's "fresh session of the implementing model" copy is never the override model.
     if over and not any(r.get("model") == over.get("model") for r in revs): revs.insert(0, over)
-    if m10_seat_on() and not any("fable" in str(r.get("model")) for r in revs) and money_item(it["id"], it["areas"]):
+    # queue-65 (Gate B: mandatory Fable 5.2 high review): an Astra item on money paths gets the Fable seat (or the P4 hold) even
+    # while the owner's R2 switch (review_same_model) has the M10 seat off for every other runner.
+    if ((m10_seat_on() or runner.get("runner") == "codex") and not any("fable" in str(r.get("model")) for r in revs)
+            and money_item(it["id"], it["areas"])):
         if time.time() < pause_until("fable") and not fable_standin():   # Fable is out and no stand-in counts: hold for a rev-fable row instead
             if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
         else:
             fx = resolve_model("fable")
             if fx: revs.append(fx)   # owner 9 Dec M10: every money/wallet/on-chain/authority PR gets one Fable review, whatever its routing
     return revs
+def astra_cross_reviewer(it, runner):
+    """queue-65: the Astra runner entry that reviews this row instead of a fresh Opus session, or None. Only for a row that runs
+    on Opus itself (not Fable, Haiku or OpenCode, and not a routed Astra row) while settings astra_cross_review names it, and only
+    while the codex lane can run now: the codex pool is not paused, and the item's worktree is in the bark-agent sandbox (codex
+    runs nowhere else). Otherwise None, and the Opus default reviews as before."""
+    if not (runner and runner.get("runner") == "claude" and runner.get("model") == "opus" and astra_flag("astra_cross_review", it.get("id"))):
+        return None
+    if time.time() < pause_until("codex"): return None
+    if not DRY and not in_agent_root(sget(it["id"], "wt-started") or ""): return None
+    return resolve_model("astra")
 def fable_seat_counts(eff):
     """The review an agent call really ran fills the M10 Fable seat: it ran on Fable, or on the Opus stand-in while the owner's
     stand-in rule is on (R7). A run moved to Opus by M11 pacing ('fable-pace') does not count."""
@@ -1340,12 +1459,12 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
         if id in existing_ids or id in seen: errs.append(f"{loc}: duplicate id")
         seen.add(id)
         if it["repo"] not in REPOS: errs.append(f"{loc}: unknown repo {it['repo']} (known: {', '.join(REPOS)})")
-        if not resolve_model(it["model"]): errs.append(f"{loc}: unknown model {it['model']} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m>)")
+        if not resolve_model(it["model"]): errs.append(f"{loc}: unknown model {it['model']} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m> / codex:<m>)")
         if it["model"] == "sonnet" or it["model"].endswith(":sonnet"): errs.append(f"{loc}: sonnet is not used (owner decision 7 Dec 20:24)")
         if haiku_retired(it["model"]) or haiku_retired((MODELS.get(it["model"]) or {}).get("model", "")): errs.append(f"{loc}: Haiku is retired (owner 9 Dec 22:28); use opus")
         rm = str(it.get("review_model") or "-").strip()   # queue-03: optional 12th column
         if rm not in ("", "-"):
-            if not resolve_model(rm): errs.append(f"{loc}: unknown review_model {rm} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m>)")
+            if not resolve_model(rm): errs.append(f"{loc}: unknown review_model {rm} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m> / codex:<m>)")
             if rm == "sonnet" or rm.endswith(":sonnet"): errs.append(f"{loc}: review_model sonnet is not used (owner decision 7 Dec 20:24)")
             if haiku_retired(rm) or haiku_retired((MODELS.get(rm) or {}).get("model", "")): errs.append(f"{loc}: review_model Haiku is retired (owner 9 Dec 22:28)")
         if not areas_of(it) and kind_of(it) != "research": errs.append(f"{loc}: areas required")

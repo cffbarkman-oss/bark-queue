@@ -3,31 +3,36 @@
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex, tempfile
 from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, TERMINAL, _IS_RUNNER, now_s
-from bqlib.settings import (REPOS, SECRET_NOTE, SETTINGS, boost_effort, claude_pools, current_pool, first_pool, log, multi_pool, plain_under_home,
-    pool_note, pool_rescope, pool_scope, relhome, scrub, ss_redact)
+from bqlib.settings import (REPOS, SECRET_NOTE, SETTINGS, boost_effort, capped_effort, claude_pools, current_pool, first_pool, log, multi_pool,
+    plain_under_home, pool_note, pool_rescope, pool_scope, relhome, scrub, ss_redact)
 from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
     set_pause, sget, sset, status)
 from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, parse_tsv,
     queue_row, scope_areas, sync_md, write_rows)
-from bqlib.github import (AGENT_ROOT, AGENT_USER, AgentTokenRefused, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git,
+from bqlib.github import (AGENT_ROOT, AGENT_USER, CODEX_HOME_AGENT, AgentTokenRefused, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git,
     in_agent_root, is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, SandboxRefused, sandbox_cmd, sandbox_required, sh, stop_unit, token_cfg)
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
-from bqlib.models import (agent_track, bundle_push, fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload,
-    money_item, oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
+from bqlib.models import (agent_track, bundle_push, codex_failure, codex_login_clear, codex_login_mark, codex_reset_after, CODEX_AUTH_RE, fable_only,
+    fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload, item_runner, money_item, oc_model_arg,
+    open_pr, p4_money_areas, provider_of, record_route, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
     wait_pause, later_gates_leftovers)
 
 def agent_mode_for(it):
-    """New items only: never an adopted worktree, only Claude-runner items, only those the rollout settings name."""
+    """New items only: never an adopted worktree, only Claude- and codex-runner items, only those the rollout settings name.
+    queue-65: a codex item needs no rollout entry: codex runs only as bark-agent, whose home holds its login."""
     cfg = SETTINGS.get("agent_user", {})
     if DRY or not cfg.get("enabled") or it.get("adopt") not in ("-", "", None): return False
-    if (resolve_model(it["model"]) or {}).get("runner") != "claude": return False
+    runner = (item_runner(it) or {}).get("runner")
+    if runner not in ("claude", "codex"): return False
     if any(fnmatch.fnmatch(it["id"], g) for g in cfg.get("exclude", [])): return False
     if cfg.get("exclude_areas_re") and not cfg.get("programs_enabled") and re.search(cfg["exclude_areas_re"], it.get("areas", "")): return False
+    if runner == "codex": return True
     return kind_of(it) in cfg.get("kinds", []) or any(fnmatch.fnmatch(it["id"], g) for g in cfg.get("items", []))
 
 # ---------- agent invocation ----------
 CLAUDE = os.path.expanduser("~/.local/bin/claude")
 OPENCODE = os.path.expanduser("~/.opencode/bin/opencode")
+CODEX = "/home/bark/.npm-global/bin/codex"   # queue-65: bark's npm install, read-only in every agent unit (SANDBOX_RO_DEFAULT); runs as bark-agent
 TMUX = ["tmux", "-L", "bqueue"]   # own tmux server, so systemd-run --scope really holds it (rev-bq-03 bq3-007)
 DENY_COMMON = ["Bash(gh pr merge:*)", "Bash(gh pr create:*)", "Bash(gh pr comment:*)", "Bash(gh pr edit:*)", "Bash(gh pr ready:*)", "Bash(gh pr close:*)",
                "Bash(gh pr review:*)", "Bash(gh pr reopen:*)", "Bash(gh api -X:*)", "Bash(gh api --method:*)", "Bash(gh repo:*)", "Bash(gh release:*)", "Bash(gh workflow run:*)", "Bash(gh run rerun:*)", "Bash(gh secret:*)",
@@ -58,6 +63,12 @@ DENY_WRAPPED = ([f"Bash({f})" for c in WRAPPED_CMDS for f in wrapped_forms(c)]
                 + [f"Bash({w} {t}{tail})" for w in ENV_WRAPPERS for t in ("env", "/*/env") for tail in ("", " *")]
                 + [f"Bash(*sh {fl} {q}{t}*)" for fl in ENV_SHELL_FLAGS for q in ("", "'", '"') for t in ("env", "/*/env")]
                 + ["Bash(*printenv*)", "Bash(export)"])
+# queue-65: the codex login (CODEX_HOME_AGENT/auth.json) is in the agent home, which every bqa unit binds read-write, and bark's own
+# ~/.codex may hold another. No Claude or OpenCode agent may read either folder: the file tools and the usual shell forms are denied,
+# the same pattern as a second Claude pool's .credentials.json (queue-60), for the whole folder (codex keeps its logs and state there
+# too). Always on: the rules cost nothing when no codex login exists. Text patterns, not a sandbox, as everything above.
+DENY_CODEX = ["Read(~/.codex/**)", f"Read(/{CODEX_HOME_AGENT}/**)", "Bash(*.codex*)", "Bash(*CODEX_HOME*)"]
+OPENCODE_CODEX_DENY = [("read", "*/.codex/*"), ("external_directory", "*/.codex/*"), ("shell", "*.codex*"), ("shell", "*CODEX_HOME*")]
 def rule_path(p):
     """An absolute path in the form Claude permission rules use (`//abs`). Only plain path characters are accepted, so a path
     can never widen a rule or end it early; anything else stops the agent call (fail closed)."""
@@ -78,7 +89,7 @@ def claude_perms(role, id, wt, report=None):
         return (["Read", "Grep", "Glob", "Bash"] + ([] if role == "review" else ["Edit", "Write"]),
                 list(DENY_COMMON) + (["Edit", "Write"] if role == "review" else []), [HOME, CONTEXT_PACK])
     allow = ["Read", "Grep", "Glob", "Bash"]
-    deny = list(DENY_COMMON) + list(DENY_SECRETS) + list(DENY_WRAPPED) + [f"Edit({rule_path(CONTEXT_PACK)}/**)"]
+    deny = list(DENY_COMMON) + list(DENY_SECRETS) + list(DENY_WRAPPED) + list(DENY_CODEX) + [f"Edit({rule_path(CONTEXT_PACK)}/**)"]
     # queue-60: agents can reach a second pool's folder, so its login file is denied (multi-pool only).
     if multi_pool(): deny += [f"Read({rule_path(p['config_dir'])}/.credentials.json)" for p in claude_pools()[1:]] + ["Bash(*.credentials.json*)"]
     if role == "review": deny += ["Edit", "Write", "NotebookEdit"]
@@ -91,8 +102,28 @@ def claude_perms(role, id, wt, report=None):
         except RuntimeError: pass   # a worktree path no rule can name gets no allow rule (the safe side); acceptEdits still covers it
     if not path_inside(wt, HOME): deny.append(f"Edit({rule_path(HOME)}/**)")   # a dry-run worktree lives inside the scratch home
     return allow, deny, [CONTEXT_PACK]
+def codex_cmd(id, role, eff, wt, p, report=None):
+    """queue-65: the argv of one Astra call, the owner's verified contract (codex-cli 0.179.0, netcup, 19 Dec):
+    `codex exec -m <model> -c model_reasoning_effort=<effort> --skip-git-repo-check --json -s workspace-write -C <wt> <prompt>`,
+    with stdin closed (github.py CODEX_STDIN_CLOSED, and the caller's /dev/null). Standard 1x speed only: no Fast or Ultrafast
+    flag is ever passed, and --ignore-user-config keeps a config.toml in the login folder from adding one (or another model,
+    provider or effort). The effort is capped at high (settings.capped_effort). --ephemeral: codex keeps no session files in the
+    agent home (no codex phase is ever resumed). `--` ends the options, so no prompt is ever read as a flag or a subcommand.
+    --add-dir names the one folder outside the worktree a role must write: the agent clone's .git for implement and fix (a commit
+    in a git worktree writes there), the report's folder for research; a reviewer gets none, so it can never commit."""
+    effort = capped_effort(eff.get("effort"), eff.get("model"), "codex")
+    cmd = [CODEX, "exec", "-m", str(eff["model"]), "-c", f"model_reasoning_effort={effort}", "--skip-git-repo-check", "--json",
+           "-s", "workspace-write", "-C", wt, "--ephemeral", "--ignore-user-config"]
+    if role == "research": extra = os.path.dirname(report) if report else report_dir()
+    elif role in ("implement", "fix") and in_agent_root(wt):
+        repo = (queue_row(id) or {}).get("repo")
+        extra = os.path.join(agent_repo_path(repo), ".git") if repo in REPOS else None
+    else: extra = None
+    if extra: cmd += ["--add-dir", extra]
+    return cmd + ["--", p]
 def agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report=None):
     """(argv, extra environment) of one agent call. Real runs start it; dry runs record it in state/<id>/dry-cmd-<tag>.json."""
+    if runner["runner"] == "codex": return codex_cmd(id, role, eff, wt, p, report), None
     if runner["runner"] == "claude":
         allow, deny, dirs = claude_perms(role, id, wt, report)
         cmd = [CLAUDE, "-p", RESUME_PROMPT if resuming else p, "--model", eff["model"], "--effort", eff.get("effort", "high"),
@@ -125,6 +156,9 @@ def opencode_config_text():
         if not (isinstance(rows, list) and rows and all(isinstance(r, dict) and set(r) == {"action", "resource", "effect"}
                                                          and all(isinstance(x, str) and x for x in r.values()) for r in rows)):
             raise RuntimeError(f"{OPENCODE_RULES}: '{sec}' must be a non-empty list of action/resource/effect rules")
+    # queue-65: the codex login denies (DENY_CODEX) go last, where they win over any earlier allow (the last match counts)
+    cfg["permissions"] = cfg["permissions"] + [{"action": a, "resource": r, "effect": "deny"} for a, r in OPENCODE_CODEX_DENY]
+    cfg["policies"] = cfg["policies"] + [{"action": "tool.use", "resource": f"{a}:{r}", "effect": "deny"} for a, r in OPENCODE_CODEX_DENY]
     return (f"{OPENCODE_MARK}: written by bqueue from {OPENCODE_RULES} before every OpenCode run. Edit that file, not this one.\n"
             + json.dumps(cfg, indent=2) + "\n")
 def opencode_config_roots():
@@ -219,8 +253,15 @@ def feed_stdin(p, text):
     if not text or not p.stdin: return
     try: p.stdin.write(text.encode()); p.stdin.close()
     except Exception: pass
-def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None):
-    """stdin_text (queue-21): one line written to the agent's stdin, then closed (the effort-grant nonce the claude wrapper reads)."""
+def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None, codex=False):
+    """stdin_text (queue-21): one line written to the agent's stdin, then closed (the effort-grant nonce the claude wrapper reads).
+    codex (queue-65): a codex call. It runs only in the bark-agent sandbox, as a codex unit (sandbox_cmd codex_home), with
+    stdin /dev/null; anywhere else it does not start (fail closed): as bark it would find no login, or bark's own."""
+    if codex:
+        if stdin_text is not None or use_token: raise ValueError("a codex call takes no stdin text and no Claude token")
+        if not (id and in_agent_root(wt)):
+            return refuse_call(id, json_out, f"codex runs only in the bark-agent sandbox (its login is in {CODEX_HOME_AGENT}); "
+                                             f"the worktree {wt} is outside it, so no codex session started (queue-65)")
     # queue-60: a Claude call is one with use_token.
     # On a second pool it runs only in the bark-agent sandbox.
     # There the pool's config_dir replaces the token file (sandbox_cmd).
@@ -228,7 +269,8 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
     cpus = agent_cpus(id)
     cdir = current_pool().get("config_dir") if use_token else None
     if id and in_agent_root(wt):   # B1: the agent runs as bark-agent in its sandbox; tokens come from its own files
-        try: cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id), **({"claude_dir": cdir} if cdir else {}))
+        try: cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id), **({"claude_dir": cdir} if cdir else {}),
+                               **({"codex_home": CODEX_HOME_AGENT} if codex else {}))
         except AgentTokenRefused as e: return refuse_call(id, json_out, f"agent token check failed: {e} (queue-28, Q8); no agent session started")
         except SandboxRefused as e: return refuse_call(id, json_out, f"sandbox binds refused: {e} (queue-20, agent_user.own_worktree_only); no agent session started")
         if cpus: cmd = cmd[:cmd.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + cmd[cmd.index("--"):]
@@ -338,6 +380,39 @@ def read_result(json_out):
                 except Exception: pass
         if not d: return {"result": raw[-4000:]}
     return d if isinstance(d, dict) else {"result": raw[-4000:]}
+def read_codex(json_out):
+    """queue-65: `codex exec --json` prints one JSON event per line (codex-cli 0.179.0): thread.started, turn.started,
+    item.started / item.updated / item.completed, turn.completed (with usage), turn.failed (error.message) and error (message).
+    Folded into {result, is_error, usage, api_error}:
+    - result: the text of the last completed agent_message item, the agent's final answer;
+    - usage: every turn's tokens added up, cached_input_tokens as the cache read;
+    - api_error: codex's own error messages (error events, turn.failed, error items), which codex_failure reads;
+    - is_error: a turn failed, or no turn completed (a killed run, a crash, an event stream codex changed): fail closed.
+    No cost is ever read or recorded: the ChatGPT 100 Pro subscription has no per-call price, so the cost row stays unpriced."""
+    text, errs, tok, done, failed = None, [], {}, False, False
+    try: lines = open(json_out, encoding="utf-8", errors="replace").read().splitlines()
+    except Exception: lines = []
+    def num(v): return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+    def msg(o): return str((o.get("message") if isinstance(o, dict) else o) or "")[:600]
+    for l in lines:
+        try: e = json.loads(l)
+        except Exception: continue
+        if not isinstance(e, dict): continue
+        t = e.get("type")
+        if t == "item.completed":
+            item = e.get("item") if isinstance(e.get("item"), dict) else {}
+            if item.get("type") == "agent_message" and isinstance(item.get("text"), str): text = item["text"]
+            elif item.get("type") == "error": errs.append(msg(item))
+        elif t == "turn.completed":
+            done = True; u = e.get("usage") if isinstance(e.get("usage"), dict) else {}
+            for k, dk in (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"), ("cached_input_tokens", "cache_read_input_tokens")):
+                tok[dk] = tok.get(dk, 0) + num(u.get(k))
+        elif t == "turn.failed": failed = True; errs.append(msg(e.get("error")))
+        elif t == "error": errs.append(msg(e))
+    errs = [x for x in errs if x]
+    d = {"result": text if text is not None else "; ".join(errs), "usage": tok, "api_error": " | ".join(errs)[:3000]}
+    if failed or not done: d["is_error"] = True
+    return d
 def read_opencode(json_out):
     """opencode --format json emits one JSON event per line; fold it into {result,is_error,usage}."""
     text, err, tok, retry = [], None, {}, None
@@ -376,7 +451,7 @@ def effective_effort(eff):
     e = str(eff.get("effort") or "high")
     if e in ("xhigh", "max"):
         e = "xhigh" if eff.get("effort_grant") == "xhigh" or (boost_effort(eff.get("model")) in ("xhigh", "max") and "effort_grant" not in eff) else "high"
-    return e
+    return capped_effort(e, eff.get("model"), eff.get("runner"))   # queue-65: Fable and Astra (codex) never above high
 def eff_pool(eff): return (eff or {}).get("pool") or provider_of(eff)   # claude / opencode / haiku (Haiku's own lane pool)
 def log_cost(id, phase, who, d, effort="", pool=""):
     u = d.get("usage") or {}
@@ -440,6 +515,7 @@ def run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
 def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
     json_out = P("logs", id, f"{tag}.json"); os.makedirs(P("logs", id), exist_ok=True)
     provider = provider_of(runner); skey = f"session-{tag}"; prev_st = None; unknown_n = 0; overload_n = 0
+    codex = runner.get("runner") == "codex"; why_last = ""   # queue-65
     for attempt in range(SETTINGS["rate_limit_max_retries"]):
         sset(id, "phase", phase_text(tag, runner))
         # queue-60: with several pools the row gives back its lane rather than wait here.
@@ -497,13 +573,15 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
                 rc = dry_agent(id, role, json_out, attempt)
             elif runner["runner"] == "claude":
                 rc = run_cmd(cmd, wt, json_out, use_token=True, id=id, stdin_text=nonce + "\n" if nonce else None)
+            elif codex:
+                rc = run_cmd(cmd, wt, json_out, id=id, codex=True)
             else:
                 rc = run_cmd(cmd, wt, json_out, env_extra=env_extra, id=id)
         finally: drop_effort_grant(grant)   # the grant lives exactly as long as this agent call
         # queue-08: scan and redact the transcript before the result, the error text or anything made from them is read, logged,
         # stored or posted. A hit is recorded in state/<id>/secret-hit; the item then ends blocked (secret_gate).
         secret_sweep(id, [json_out, json_out[:-5] + ".err"])
-        d = read_opencode(json_out) if runner["runner"] == "opencode" and not DRY else read_result(json_out)
+        d = (read_opencode(json_out) if runner["runner"] == "opencode" else read_codex(json_out) if codex else read_result(json_out)) if not DRY else read_result(json_out)
         denied = d.get("permission_denials") if isinstance(d, dict) else None
         if isinstance(denied, list) and denied:   # shows T3 that the deny rules fire, and what a legitimate task ran into
             names = sorted({str(x.get("tool_name") or "?") for x in denied if isinstance(x, dict)})
@@ -512,13 +590,18 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
         text = str(d.get("result", ""))
         try: err_text = open(json_out[:-5] + ".err", encoding="utf-8", errors="replace").read()[-3000:]
         except Exception: err_text = ""
-        limited = is_limit_error(d, text, err_text, rc)
+        # queue-65: a codex run is classified from codex's own errors (codex_failure); a lost login pauses just like a limit
+        cfail = codex_failure(d, err_text, rc) if codex else ""
+        limited = cfail in ("limit", "auth") if codex else is_limit_error(d, text, err_text, rc)
         if limited:   # queue-03 (research-12 F8): a usage-limit error is not booked as spend (0 tokens; the CLI still reports a cost)
-            log(f"{id}: {tag}: usage-limit error; no cost row (the CLI reported cost_usd={d.get('total_cost_usd', '')!s:.12})")
+            log(f"{id}: {tag}: {'codex login error' if cfail == 'auth' else 'usage-limit error'}; no cost row"
+                + ("" if codex else f" (the CLI reported cost_usd={d.get('total_cost_usd', '')!s:.12})"))
         else:
-            log_cost(id, tag, eff["model"] + ({"fable": " (fable fallback)", "fable-pace": " (fable paced, M11)"}.get(eff.get("fallback"), "")), d,
-                     effective_effort(eff), eff_pool(eff))
-        if not DRY and is_overload(d, err_text, rc):
+            # queue-65: a codex row is always unpriced (ChatGPT 100 Pro subscription, no per-call price), whatever a stub may report
+            log_cost(id, tag, eff["model"] + ({"fable": " (fable fallback)", "fable-pace": " (fable paced, M11)"}.get(eff.get("fallback"), "")),
+                     dict(d, total_cost_usd="") if codex else d, effective_effort(eff), eff_pool(eff))
+        if codex and not cfail and rc == 0 and not d.get("is_error"): codex_login_clear()   # a codex call got through: its login works
+        if not DRY and (cfail == "busy" or (not codex and is_overload(d, err_text, rc))):
             overload_n += 1
             if overload_n > SETTINGS.get("max_overload_retries", 8):
                 sdel(id, skey); return False, f"API overloaded {overload_n} times in a row during {tag}; giving up"
@@ -530,8 +613,29 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             # money_item fails closed: unknown changed files count as money (rev-bq-07 bq7-002)
             sset(id, "needs-fable-review", now_s())   # rev-bq-03 bq3-005: P4 hold until a Fable re-review is clean
             log(f"{id}: money-path review ran on opus while Fable is out; the PR stays in-progress until a Fable re-review (P4)")
+        if limited and cfail == "auth":
+            # queue-65: codex lost its login (401, token_expired, a refresh token gone). Only T3 can fix that (the howto), so the
+            # codex pool pauses for codex_login_wait_min and the item resumes by itself once a later try gets through.
+            words = (CODEX_AUTH_RE.search(" ".join([str(d.get("api_error") or ""), err_text[-1500:]])) or [""])[0]
+            try: wait_min = max(5, min(int(SETTINGS.get("codex_login_wait_min", 60)), 24 * 60))
+            except (TypeError, ValueError): wait_min = 60
+            ep = time.time() + wait_min * 60; why_last = "codex login needed"
+            set_pause(ep, "codex"); codex_login_mark(words or "login failed")
+            until = datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z')
+            log(f"{id}: codex login needed during {tag} ({words or 'login failed'}); pausing the codex pool until {until}. T3: log bark-agent in "
+                f"again (CODEX_HOME={CODEX_HOME_AGENT} codex login, docs/howto.d/queue-65-codex-astra-runner.md)")
+            st0 = status(id)
+            if st0 and st0 != "rate-limited": prev_st = st0
+            setstatus(id, "rate-limited", f"codex login needed; the codex pool is paused until {until} and resumes by itself once the login works")
+            continue
         if limited:
-            ep = d.get("__fake_reset_epoch") or (time.time() + d["__retry_after_s"] if d.get("__retry_after_s") else None) or parse_reset(text + " " + err_text)
+            if codex:   # queue-65: the reset time is read from codex's own errors only, never from the agent's answer
+                ra = codex_reset_after(" ".join([str(d.get("api_error") or ""), err_text]))
+                if ra: d["__retry_after_s"] = ra
+                text_for_reset = " ".join([str(d.get("api_error") or ""), err_text])
+            else: text_for_reset = text + " " + err_text
+            why_last = f"{provider} usage limit"
+            ep = d.get("__fake_reset_epoch") or (time.time() + d["__retry_after_s"] if d.get("__retry_after_s") else None) or parse_reset(text_for_reset)
             known = bool(ep)
             unknown_n = 0 if known else unknown_n + 1
             if unknown_n > SETTINGS.get("max_unknown_limit_retries", 6):
@@ -557,7 +661,7 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
         if rc != 0 or d.get("is_error"):
             return False, text or f"rc={rc}"
         return True, text if text else ""
-    return False, "gave up after repeated usage limits"
+    return False, "gave up after repeated usage limits" + (f" (last: {why_last})" if why_last else "")
 def worktree_of_branch(repo_path, branch):
     r = git(repo_path, "worktree", "list", "--porcelain")
     cur = None
@@ -572,7 +676,7 @@ def adopt_migratable(it, wt, branch):
     cfg = SETTINGS.get("agent_user", {})
     try:
         if DRY or not cfg.get("enabled") or not cfg.get("adopted"): return False
-        if (resolve_model(it["model"]) or {}).get("runner") != "claude": return False
+        if (item_runner(it) or {}).get("runner") not in ("claude", "codex"): return False   # queue-65: codex runs only as bark-agent
         if cfg.get("exclude_areas_re") and not cfg.get("programs_enabled") and re.search(cfg["exclude_areas_re"], it.get("areas", "")): return False
         if not os.path.isdir(wt): return False
         if sget(it["id"], "wt-started") and in_agent_root(sget(it["id"], "wt-started")): return False
@@ -597,17 +701,17 @@ def sandbox_plan(it, now=None):
         now = now or time.time(); seen = _MIGRATE_SEEN.get((id, awt, abr))
         if not seen or now - seen[0] >= MIGRATE_TTL: seen = _MIGRATE_SEEN[(id, awt, abr)] = (now, adopt_migratable(it, awt, abr))
         if seen[1]: return True, ""
-        return False, (f"adopted worktree {awt} cannot move into the bark-agent sandbox (that needs a Claude runner, agent_user.adopted on, "
+        return False, (f"adopted worktree {awt} cannot move into the bark-agent sandbox (that needs a Claude or a codex runner, agent_user.adopted on, "
                        f"no programs areas unless programs_enabled, a clean tree and its HEAD pushed to origin/{abr})")
     if sget(id, "branch"):   # prepare_wt reuses the worktree of the earlier run, or else bark's default path
         wt = sget(id, "wt-started") or f"/home/bark/code/wt/bq-{id}"
         if in_agent_root(wt): return True, ""
         return False, f"its branch {sget(id, 'branch')} lives in {wt}, outside the bark-agent sandbox (an earlier run as bark)"
     if agent_mode_for(it): return True, ""
-    runner = (resolve_model(it.get("model", "")) or {}).get("runner")
+    runner = (item_runner(it) or {}).get("runner")
     if not cfg.get("enabled"): return False, "agent_user.enabled is off"
     if runner == "opencode": return False, "OpenCode items run as bark until bark-agent gets an OpenCode login of its own"
-    if runner != "claude": return False, f"runner {runner or 'unknown'} has no bark-agent mode"
+    if runner not in ("claude", "codex"): return False, f"runner {runner or 'unknown'} has no bark-agent mode"
     if any(fnmatch.fnmatch(id, g) for g in cfg.get("exclude", [])): return False, "the item is in agent_user.exclude"
     if cfg.get("exclude_areas_re") and re.search(cfg["exclude_areas_re"], it.get("areas", "")):
         return False, "programs item: its agents run as bark until agent_user.programs_enabled is on"
@@ -619,6 +723,14 @@ def bark_run_reason(it, now=None):
     ok, why = sandbox_plan(it, now)
     return None if ok else (f"waits for the sandbox: {why}; its agents would run as bark, and agent_user.require_sandbox is on "
                             "(queue-28, Q8: no agent session as bark)")
+def codex_run_reason(it, now=None):
+    """queue-65: the reason a codex item waits instead of starting: codex runs only in the bark-agent sandbox (its login is in the
+    agent home; run_cmd refuses anywhere else), whatever agent_user.require_sandbox says. None when it can run there, for any
+    other runner, and in a dry run, which starts no agent."""
+    if DRY or (item_runner(it) or {}).get("runner") != "codex": return None
+    ok, why = sandbox_plan(it, now)
+    return None if ok else (f"waits for the sandbox: {why}; codex items run only as bark-agent, whose home holds the codex login "
+                            "(queue-65)")
 class StartAborted(RuntimeError):
     """prepare_wt refused to start an item in a reused worktree (queue-09); nothing in that worktree was changed."""
 def sync_reused_wt(id, wt, branch, own=False):
@@ -1457,7 +1569,7 @@ def run_item(it):
 def _run_item(it):
     id = it["id"]; repo = REPOS[it["repo"]]
     base = repo["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
-    runner = resolve_model(it["model"])
+    runner = item_runner(it); record_route(it, runner)   # queue-65: a Class 5 row routed to money-astra keeps that route to its end
     resume = os.path.exists(P("state", id, "wt-started"))
     sdel(id, "phase"); sdel(id, "parked"); sset(id, "waiting", "")   # queue-03: no phase or wait reason left from a run the runner lost (restart); queue-60: running again
     setstatus(id, "preparing"); sset(id, "start", now_s())
