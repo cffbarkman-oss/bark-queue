@@ -11,7 +11,7 @@ from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, 
     ci_withdraw_before_push, full_ci_in_progress, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
     cancel_superseded, ci_full_gate, ci_full_tag, ci_full_words, ci_mode, ci_ordinary_run_state, ci_read_layout, ci_policy_repo, ci_request_block_note, ci_request_ok,
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
-    later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, _pr_files_cache, pr_info,
+    later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, _pr_files_cache, pr_files_note_base, pr_info,
     rerun_failed_once, sandbox_cmd, sandbox_required, sh, stop_unit, unknown_red_lines, waiver_tag, ci_job_read, gh_no_checks, repo_ci_none, _utc,
     AGENT_USER, LATER_NODE_MISMATCH, LATER_NODE_MISMATCH_RE, agent_repo_path, agent_tmpdir, known_red_tag, stray_files,
     SHA_RE, AgentTokenRefused, agent_bundle, mirror_fetch, mirror_git, push_auth_env, push_branch_ok, push_mirror, push_mirror_root,
@@ -399,15 +399,32 @@ def review_override(it):
 _RM_WARNED = set()
 P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|treasury|escrow|\borders?/|pumpswap|pumpfun|packages/launch/|packages/rewards/|\bclaims?\b|keeper|oracle|reconcile|localnet|liquidity|txbuilder|signer|jupiter|\bswap|packages/solana/|frontier-solana|verify-chain|recovery|devnet|simulat|packages/quote/|packages/pnl/|money-"
                    r"|orderentry|packages/bags/|packages/embedded/|packages/venues/|packages/frontier-|review-tests/decoders/|config/programs\.json|program-drift"
-                   r"|packages/cli/|packages/labels/|packages/market-intel/|packages/telemetry/", re.I)
+                   r"|packages/cli/|packages/labels/|packages/market-intel/|packages/telemetry/"
+                   r"|packages/server/|packages/rpc/|packages/frontier/|packages/api/src/views/[^/]+/quote\.ts|review-tests/server-api/", re.I)
 # rev-bq-04 bq4-004 (+ quote/pnl and money review tests: bq5-001, owner 9 Dec M10): + txbuilder/signer, Jupiter swap, Solana ws/rpc, chain evidence, recovery, devnet.
 # rev-bq-07 bq7-003: + the bark-recon trunk's order entry (signing guards), bags (swap programs), embedded wallets, venue adapters, every
 # frontier-* package, the decoder review tests, the program IDs they trust and the program drift check; and every trunk package whose
 # package.json description names orders, wallets, keys, fees, a curve, a ledger or settlement (cli, labels, market-intel, telemetry).
 # tests/test_bqueue.py checks the trunk packages against this list, so a new money package fails the probes until it is classified.
+# queue-37 (rf7-002, rev-bq-08 L3): + the HTTP server (API-key auth and scopes, launchpad idempotency keys, conditional-order and
+# launchpad routes, lamport sums), the Solana JSON-RPC client the chain evidence is read with, the shared pending-frontier
+# fail-closed denial contract, the quote and consent views of the API contract, and the server-api review tests.
+# tests/test_p4_paths.py pins each one.
+P4_DOC_BASENAME_RE = re.compile(r"(?:LICENSE|NOTICE)(?:[-_.][A-Z0-9][A-Z0-9._-]*)?(?:\.(?:md|txt|rst|markdown|adoc))?|.+\.md")
+# queue-37 (bq7-008): no licence text, notice text or Markdown file is money code, wherever it sits. LICENSE* and NOTICE* are
+# narrowed to their usual names (LICENSE, LICENSE.md, LICENSE-MIT, NOTICE.txt): a suffix with a lowercase letter, such as the
+# source file LICENSE.ts or LICENSE_check.ts, still counts, so the skip never hides code.
+def p4_skip(path):
+    """True for a path P4 never counts: docs/, or a basename that is a licence, notice or Markdown file (a folder never is)."""
+    a = str(path or "").strip()
+    return not a or a.startswith("docs/") or bool(P4_DOC_BASENAME_RE.fullmatch(a.rsplit("/", 1)[-1]))
+def p4_money_paths(paths):
+    """Owner 9 Dec P4: money, wallet, on-chain program or authority code among these paths (p4_skip leaves some out; gates
+    and runner files are not on P4_RE)."""
+    return any(P4_RE.search(a) for a in paths if not p4_skip(a))
 def p4_money_areas(areas):
-    """Owner 9 Dec P4: money, wallet, on-chain program or authority code (docs, gates and runner files excluded)."""
-    return any(P4_RE.search(a) for a in str(areas or "").split(",") if a.strip() and not a.strip().startswith("docs/") and not a.strip().endswith(".md"))
+    """Owner 9 Dec P4: money, wallet, on-chain program or authority code (docs, licence texts, gates and runner files excluded)."""
+    return p4_money_paths(str(areas or "").split(","))
 def money_item(id, areas=None, head=None):
     """Owner 9 Dec M10: the item changes money, wallet, on-chain or authority code, or the tests and review tests for them,
     by its declared areas or by the files its PR really changes (a broad area can hide money paths).
@@ -418,7 +435,7 @@ def money_item(id, areas=None, head=None):
     files = pr_changed_files(id, head)
     if files is None:
         log(f"{id}: P4: changed files unknown; treated as money (fail closed)"); return True
-    return p4_money_areas(",".join(files))
+    return p4_money_paths(files)   # queue-37: each path as GitHub lists it (a comma in a file name no longer splits it)
 def fable_pace_mode(pool=None):
     """Owner 9 Dec M11: 'priority' = Fable is ahead of its line to the reset or inside the ~15% reserve: only P4 re-reviews
     (fable_only) and money/wallet/on-chain/authority items use Fable. queue-21: the runner's pacer keeps the mode in
@@ -591,7 +608,7 @@ def reviewers_for(it, runner):
             if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
         else:
             fx = resolve_model("fable")
-            if fx: revs.append(fx)   # owner 9 Dec M10: every money/wallet/on-chain/authority PR gets one Fable review, whatever its routing
+            if fx: revs.append(fx)   # owner 9 Dec M10: a money/wallet/on-chain/authority PR gets one Fable review; R2 turns it off (rf7-004)
     return revs
 def astra_cross_reviewer(it, runner):
     """queue-65: the Astra runner entry that reviews this row instead of a fresh Opus session, or None. Only for a row that runs
@@ -833,7 +850,7 @@ def ci_recheck(id):
     for n in sorted(os.listdir(d)):
         if CI_ANSWER_RE.fullmatch(n) and not os.path.isdir(os.path.join(d, n)):
             os.remove(os.path.join(d, n)); gone.append(n)
-    if re.fullmatch(r"ci-[0-9a-f]{40}(?:-w[0-9a-f]{8})?", sget(id, "attention-reason") or ""):
+    if re.fullmatch(r"ci-[0-9a-f]{40}(?:-w[0-9a-f]{8})?(?:-k[0-9a-f]{8})?", sget(id, "attention-reason") or ""):
         sdel(id, "attention-reason"); gone.append("attention-reason")   # the next red read writes its note and comment again
     sset(id, CI_RECHECK_KEY, f"{now_s()} #{time.time_ns()}")
     log(f"{id}: bqueue recheck: {len(gone)} cached CI answer file(s) removed; the next label sync reads CI on the head again (queue-18)")
@@ -1078,6 +1095,7 @@ def sync_merge_label(id, want=None):
             setstatus(id, "done", f"PR merged by Charlie (was done-blocked: {note[:120]})")
         return "closed"
     have = {l["name"] for l in info.get("labels", [])}
+    pr_files_note_base(url, str(info.get("baseRefOid") or ""))   # queue-37 (rev-bq-08 L2): a retargeted PR's files are read again below
     if "on-hold" in have or sget(id, "on-hold"):  # a manual on-hold always wins; the runner never readies it (bq1-006)
         others = [l for l in MERGE_LABELS if l != "on-hold" and l in have]
         if others or "on-hold" not in have:
@@ -1163,8 +1181,12 @@ def sync_merge_label(id, want=None):
         elif bad:
             want = "needs-attention"
             waived = owner_waived_gates(id)
-            if sget(id, "attention-reason") != f"ci-{head}" + waiver_tag(waived):
-                sset(id, "attention-reason", f"ci-{head}" + waiver_tag(waived))
+            legacy = f"ci-{head}" + waiver_tag(waived)
+            reason = legacy + "-" + known_red_tag()   # queue-37 (rev-bq-08 N1): new known-red lists write the note again
+            if sget(id, "attention-reason") == legacy:
+                sset(id, "attention-reason", reason)   # a reason from before queue-37 takes the tag, with no new note or comment
+            elif sget(id, "attention-reason") != reason:
+                sset(id, "attention-reason", reason)
                 why = "review clean but CI fails beyond the known trunk line"
                 if later_inconclusive(bad): why = f"CI on {head[:8]} is not settled: the local later gates gave no answer (a host fault, not the PR)"   # queue-18 (bq4-006)
                 elif owner: why = (f"owner-approved, but CI on {head[:8]} fails beyond the known trunk line"

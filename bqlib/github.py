@@ -631,13 +631,30 @@ def known_red_tag():
     lists = [SETTINGS.get("known_trunk_red_gates", []), SETTINGS.get("known_trunk_red_lines", {})]
     return f"k{zlib.crc32(json.dumps(lists, sort_keys=True, default=str).encode()):08x}"
 PR_FILES_API_MAX = 3000   # GitHub lists at most 3,000 files of a PR; a list that long may be cut, so it counts as unknown
-_pr_files_cache = {}       # (pr url, head) -> (time, files); definite answers only
-def _pr_files_uncached(url):
+_pr_files_cache = {}       # (pr url, head) -> (time, files, base); definite answers only
+# queue-37 (rev-bq-08 L2): the dict key stays (url, head), as tests/test_bqueue.py and tests/test_fable_pace.py pin it, and the
+# value carries the base (baseRefOid) the list was read against. A hit counts only under that base: pr_changed_files checks it
+# again after gh_poll_seconds, and the label step (pr_files_note_base) checks it with the pr_info read it already made.
+def _pr_files_uncached(url, info=None):
     """The PR's changed files, or None when unknown. `gh pr diff` refuses PRs over 300 files (HTTP 406); those are read from
-    the paginated files API instead (rev-bq-07 bq7-002)."""
+    the paginated files API instead (rev-bq-07 bq7-002). queue-37 (rev-bq-08 L1): an exit-0 empty list gives None (money,
+    fail closed, and the caller caches nothing) when GitHub reports changed files for the PR, reports a count that is not a
+    whole number of 0 or more, or cannot be read. `info` is the pr_info read the caller made; without one it is read here.
+    A readable answer with no changedFiles field (an older gh) keeps the empty list, as before queue-37 (tests/test_bqueue.py
+    pins that reading at its bq1-002 label probes)."""
     try: r = sh(["gh", "pr", "diff", url, "--name-only"], timeout=120)
     except subprocess.TimeoutExpired: log(f"P4: gh pr diff timed out for {url}; changed files unknown"); return None
-    if r.returncode == 0: return [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
+    if r.returncode == 0:
+        files = [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
+        if files: return files
+        if info is None:
+            try: info = pr_info(url)
+            except subprocess.TimeoutExpired: info = None
+        if not isinstance(info, dict) or not info:
+            log(f"P4: gh pr diff listed no files for {url}, and the PR's file count cannot be read; its changed files are unknown"); return None
+        n = info.get("changedFiles", 0)
+        if type(n) is int and n == 0: return []
+        log(f"P4: gh pr diff listed no files for {url}, but GitHub reports {n!r} changed files; changed files unknown"); return None
     err = (r.stderr or "") + (r.stdout or "")
     if not re.search(r"HTTP 406|too_large|maximum number of files|diff exceeded", err, re.I):
         log(f"P4: gh pr diff failed for {url}: {err.strip()[:160]}; changed files unknown"); return None
@@ -650,30 +667,54 @@ def _pr_files_uncached(url):
     if not files or len(files) >= PR_FILES_API_MAX:
         log(f"P4: files API gave {len(files)} files for {url}; changed files unknown"); return None
     return files
+def _cached_base(c):
+    """The base a cache entry was read against, or None (an entry written without one is never taken as checked)."""
+    return c[2] if len(c) > 2 and c[2] else None
+def pr_files_note_base(url, base):
+    """queue-37 (rev-bq-08 L2): the caller has just read the PR's base from GitHub (the label step's pr_info). A list cached
+    for this PR against another base is dropped, so the next pr_changed_files reads the files again at once (for a
+    retargeted PR). A list read against this base counts as checked now (no second gh call for the base). No base given: no change."""
+    if not url or not base: return
+    for k, v in list(_pr_files_cache.items()):
+        if k[0] != url: continue
+        if _cached_base(v) == base: _pr_files_cache[k] = (time.time(), v[1], base)
+        else:
+            del _pr_files_cache[k]; log(f"P4: {url} base is {base[:12]} now, not the one its cached file list was read against; files read again")
 def pr_changed_files(id, head=None):
     """rev-bq-05 bq5-001: the files the item's PR really changes (a broad declared area can hide money paths).
     [] when the item has no PR yet; None when unknown (gh error, timeout, list too long, GitHub not at `head`). Every caller treats None as money
     (rev-bq-07 bq7-002, bq6-003, rf7-001: fail closed). A definite answer is cached for the run, per PR head: `head` (the
-    label step passes the PR head), else the runner's last push, so a fix push makes the next call read the files again (rf7-003)."""
+    label step passes the PR head), else the runner's last push, so a fix push makes the next call read the files again (rf7-003).
+    queue-37 (rev-bq-08 L2): and per PR base. A list older than gh_poll_seconds counts only while GitHub still reports the base
+    it was read against (one pr_info read); a retargeted PR, or an unreadable base, reads the files again."""
     url = sget(id, "pr")
     if not url or DRY: return []
     head = head or sget(id, "pushed-sha") or ""
     c = _pr_files_cache.get((url, head))
-    if c and (head or time.time() - c[0] < SETTINGS["gh_poll_seconds"]): return list(c[1])
+    if c and time.time() - c[0] < SETTINGS["gh_poll_seconds"]: return list(c[1])
     if not head:
         files = _pr_files_uncached(url)
-        if files is not None: _pr_files_cache[(url, head)] = (time.time(), files)
+        if files is not None: _pr_files_cache[(url, head)] = (time.time(), files, None)
         return files
+    if c:
+        _h, b = _pr_ref(url)
+        if b and b == _cached_base(c):
+            _pr_files_cache[(url, head)] = (time.time(), c[1], b); return list(c[1])
+        log(f"P4: {url} base is {b[:12] or 'unknown'}, its cached file list was read against {(_cached_base(c) or 'no base')[:12]}; files read again")
+        del _pr_files_cache[(url, head)]
     # queue-22 review: `gh pr diff` lists the files at whatever head GitHub has for the PR right now, which can still be the old
     # head just after a push. The list counts (and is cached under `head`) only when GitHub reports `head` before and after the read.
+    # queue-37 (rev-bq-08 L2): and the same base before and after, which the entry keeps.
     for n in range(PR_HEAD_TRIES):
         if n: time.sleep(PR_HEAD_WAIT)
-        if _pr_head(url) != head: continue
-        files = _pr_files_uncached(url)
+        info = _pr_view(url)
+        h0, b0 = _ref_of(info)
+        if h0 != head: continue
+        files = _pr_files_uncached(url, info)
         if files is None: return None
-        if _pr_head(url) == head:
-            _pr_files_cache[(url, head)] = (time.time(), files); return list(files)
-    log(f"P4: {url} is not at head {head[:12]} on GitHub yet; changed files unknown"); return None
+        if _pr_ref(url) == (head, b0):
+            _pr_files_cache[(url, head)] = (time.time(), files, b0); return list(files)
+    log(f"P4: {url} is not at head {head[:12]} on GitHub yet, or its base moved during the read; its changed files are unknown"); return None
 PR_HEAD_TRIES, PR_HEAD_WAIT = 3, 5   # GitHub usually shows a push within seconds
 _pr_renames_cache = {}     # (pr url, head) -> the old paths of renamed files; definite answers only
 PR_RENAME_FROM_RE = re.compile(r"^rename from (.+?)\r?$", re.M)   # git's extended header; a diff body line starts with " ", "+" or "-"
@@ -694,10 +735,20 @@ def pr_renamed_from(url, head):
     if _pr_head(url) != head: log(f"P4: {url} is not at head {head[:12]} on GitHub after the diff read; renamed files unknown"); return None
     if len(_pr_renames_cache) > 256: _pr_renames_cache.clear()
     _pr_renames_cache[(url, head)] = old; return list(old)
+def _pr_view(url):
+    """pr_info as a dict; {} when GitHub's answer is unknown (gh error, timeout, or not an object)."""
+    try: i = pr_info(url)
+    except subprocess.TimeoutExpired: return {}
+    return i if isinstance(i, dict) else {}
+def _ref_of(info):
+    """(head, base) commits of a pr_info answer; "" for each one GitHub did not report."""
+    return str(info.get("headRefOid") or ""), str(info.get("baseRefOid") or "")
+def _pr_ref(url):
+    """queue-37: the PR's (head, base) commits as GitHub reports them, with "" for each one it does not report."""
+    return _ref_of(_pr_view(url))
 def _pr_head(url):
     """The PR's head commit as GitHub reports it, or "" when unknown."""
-    try: return str((pr_info(url) or {}).get("headRefOid") or "")
-    except subprocess.TimeoutExpired: return ""
+    return _pr_ref(url)[0]
 
 # ---------- merge signals (labels + ready) for Charlie (owner 2026-12-08 10:35) ----------
 # ready-to-merge (green): item status done (clean review) -> PR marked ready + label
@@ -717,7 +768,7 @@ def merge_signal_for(st, note=""):
     if st in ("done-blocked", "failed"): return "needs-attention"
     return "in-progress"
 def pr_info(url):
-    r = sh(["gh", "pr", "view", url, "--json", "state,isDraft,labels,headRefOid"], timeout=60)
+    r = sh(["gh", "pr", "view", url, "--json", "state,isDraft,labels,headRefOid,baseRefOid,changedFiles"], timeout=60)   # queue-37: + base (L2) and file count (L1)
     if r.returncode != 0: return None
     try: return json.loads(r.stdout)
     except Exception: return None
