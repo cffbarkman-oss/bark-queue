@@ -2,7 +2,7 @@
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import os, sys, json, re, time, fnmatch, datetime, getpass
-from bqlib.common import HELD_TSV, P, PROMPTS, QUEUE_MD, QUEUE_TSV, TERMINAL, TERMINAL_OK
+from bqlib.common import HELD_TSV, P, PROMPTS, QUEUE_MD, QUEUE_TSV, TERMINAL, TERMINAL_OK, _IS_RUNNER
 from bqlib.settings import REPOS, SETTINGS, log, relhome
 from bqlib.state import sget, status
 from bqlib.tsv import areas_of, deps_of, find_prompt, kind_of, overlap_areas, parse_tsv, supersedes_of
@@ -169,22 +169,93 @@ def dep_waits(it, note=True):
             continue
         via = f"via {', '.join(r[3])}; " if r[3] else ""
         yield d, item_key(r[1]), f"depends on {d}: {r[2]} ({via}{_num(u)} closed unmerged)", r[1]
+# ---------- repo-scoped overlap ignores (queue-34, rev-bq-01 bq1-008) ----------
+# overlap_ignore_prs, the values of overlap_ignore_by_item and the keys of overlap_ignore_files name a PR as "<repo>#<n>" (the
+# repos.json key, e.g. "bark-queue#14"), or "*" (every PR; not a key of overlap_ignore_files). A bare number is the old form: every
+# value was written for bark-recon, so it means bark-recon#<n>, is logged once per settings key as deprecated, and never matches a
+# PR of another repo. Before queue-34 the live [14, 10] meant bark-recon #14/#10 but also hid bark-queue #14 from every bark-queue
+# item. An entry that is neither (a float, a bool, "#14", "bark-queue#x") ignores nothing and is logged once: it fails closed,
+# since a dropped ignore makes an item wait, never run beside a PR it overlaps.
+LEGACY_IGNORE_REPO = "bark-recon"
+IGNORE_REF_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)#([1-9][0-9]*)")
+_IGNORE_NOTED = set()
+def _ignore_note(key, msg):
+    """Log an ignore-setting note once per process and key. Only the runner logs it to runner.log; other commands (plan-check
+    --json, add, status) print it to stderr, so their stdout is unchanged."""
+    if key in _IGNORE_NOTED: return
+    _IGNORE_NOTED.add(key)
+    if _IS_RUNNER[0]: log(msg)
+    else: print(msg, file=sys.stderr)
+def ignore_ref(v, where):
+    """One ignore entry of the settings key `where` -> "*", (repo, number), or None (unreadable: ignores nothing, logged once)."""
+    if isinstance(v, str): v = v.strip()
+    if v == "*": return "*"
+    if (type(v) is int and v > 0) or (isinstance(v, str) and re.fullmatch(r"[1-9][0-9]*", v)):
+        _ignore_note(("bare", where), f'settings {where}: bare PR number(s) such as {v} are read as {LEGACY_IGNORE_REPO}#<n> and match '
+                     f'no other repo (deprecated since queue-34: write "<repo>#<n>", e.g. "{LEGACY_IGNORE_REPO}#{v}")')
+        return (LEGACY_IGNORE_REPO, int(v))
+    m = IGNORE_REF_RE.fullmatch(v) if isinstance(v, str) else None
+    if m: return (m.group(1), int(m.group(2)))
+    _ignore_note(("bad", where, repr(v)), f'settings {where}: entry {v!r} is not "<repo>#<n>" or "*", so it ignores nothing')
+    return None
+def _ignore_list(vals, where):
+    if isinstance(vals, list): return [r for r in (ignore_ref(v, where) for v in vals) if r is not None]
+    _ignore_note(("bad", where, "list"), f"settings {where} is not a list; it ignores nothing")
+    return []
+def ignore_by_item(id):
+    """[(pattern, [refs])] of the overlap_ignore_by_item entries whose pattern matches the item id ("_..." notes are skipped)."""
+    m = SETTINGS.get("overlap_ignore_by_item") or {}
+    return [(pat, _ignore_list(vals, f"overlap_ignore_by_item[{pat}]")) for pat, vals in (m.items() if isinstance(m, dict) else [])
+            if not str(pat).startswith("_") and fnmatch.fnmatch(id, pat)]
+def overlap_ignores(id):
+    """The PR refs an item skips: overlap_ignore_prs plus its overlap_ignore_by_item entries, as a set of "*" and (repo, n)."""
+    out = set(_ignore_list(SETTINGS.get("overlap_ignore_prs", []), "overlap_ignore_prs"))
+    for _pat, refs in ignore_by_item(id): out |= set(refs)
+    return out
+def ignore_files_of(repo, number):
+    """overlap_ignore_files for one PR: the files of the keys that name (repo, number). "*" is no key here (it was never one)."""
+    m = SETTINGS.get("overlap_ignore_files") or {}
+    out = set()
+    for k, files in (m.items() if isinstance(m, dict) else []):
+        if str(k).startswith("_"): continue
+        if ignore_ref(k, f"overlap_ignore_files[{k}]") == (repo, number) and isinstance(files, list): out |= set(files)
+    return out
+def pr_repo(pr, default):
+    """The repos.json key of a PR, by the slug in its URL; `default` (the item's repo, whose PR list it is) when no slug matches."""
+    m = re.search(r"github\.com/([^/]+/[^/]+)/pull/\d+", str(pr.get("url") or ""))
+    if m:
+        for name, r in REPOS.items():
+            if str(r.get("slug") or "").lower() == m.group(1).lower(): return name
+    return default
+def ignore_key_warnings(rows):
+    """`bqueue add` (queue-34): an overlap_ignore_by_item entry that matches a new row but names another repo (a bare number
+    names bark-recon) never applies to that row; one that names no repos.json repo never applies anywhere. Warnings only."""
+    warns = []
+    for r in rows:
+        for pat, refs in ignore_by_item(r["id"]):
+            for ref in refs:
+                if ref == "*" or ref[0] == r["repo"]: continue
+                where = "a repo not in repos.json" if ref[0] not in REPOS else f"repo {ref[0]}"
+                warns.append(f"{r['id']}: settings overlap_ignore_by_item[{pat}] entry {ref[0]}#{ref[1]} names {where}, but the row is in "
+                             f"{r['repo']}: it never applies to this row (write \"{r['repo']}#{ref[1]}\" if that PR was meant)")
+    return warns
 def overlap_blocks(it, running, prs, claims=None):
     """Everything the item's areas collide with, in the order item_reason has always checked it: open PRs, then running items (O1
     before plain overlap), then manual claims in QUEUE.md. Yields (blocker key, reason), at most one per PR, running item or claim.
     item_reason stops at the first; the fan-in count (queue-26) takes all. The rules are the ones from before queue-26: ignore
     lists, PRs on other bases, skipped files, O1 (never_parallel_files) and the one-way fold rule. queue-50 (t253u): areas come from
-    overlap_areas(), so a repo's generated registers alone never make an overlap; O1 still reads the declared areas."""
+    overlap_areas(), so a repo's generated registers alone never make an overlap; O1 still reads the declared areas.
+    queue-34: an ignore names "<repo>#<n>" and skips only that repo's PR (overlap_ignores, ignore_files_of)."""
     id = it["id"]; A = overlap_areas(it)
     own = sget(id, "pr")
-    ignore = set(SETTINGS["overlap_ignore_prs"])
-    for pat, nums in SETTINGS.get("overlap_ignore_by_item", {}).items():
-        if fnmatch.fnmatch(id, pat): ignore |= set(nums)
+    ignore = overlap_ignores(id)
     for pr in prs:
-        if pr["url"] == own or pr["number"] in ignore or "*" in ignore: continue
+        if pr["url"] == own or "*" in ignore: continue
+        repo = pr_repo(pr, it["repo"])
+        if (repo, pr["number"]) in ignore: continue
         # skip PRs that neither target the item's base nor propose merging the item's base elsewhere (PR #10's head is round3b)
         if pr.get("base") and pr["base"] != base_of(it) and pr.get("head") != base_of(it): continue  # PRs on other bases (old stacks) cannot conflict with a PR into this base
-        skip_files = set(SETTINGS.get("overlap_ignore_files", {}).get(str(pr["number"]), []))  # e.g. #12's own protected-changes rows (owner 2026-12-08 N6/N8)
+        skip_files = ignore_files_of(repo, pr["number"])  # e.g. bark-recon #12's own protected-changes rows (owner 2026-12-08 N6/N8)
         for f in pr["files"]:
             if f in skip_files: continue
             if any(file_in_area(f, a) for a in A): yield pr["url"], f"areas overlap open PR #{pr['number']} ({f})"; break
