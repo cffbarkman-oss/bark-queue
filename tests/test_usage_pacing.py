@@ -11,8 +11,9 @@ A scratch BQ_HOME (dry run). Probes:
      hands the lanes back to claude_slots;
  (4) the last-day boost: on when lanes are at the top and the burn is still below the needed rate in the last 24 h, never when
      lanes are below the top, off again when burning too fast; it grants xhigh to every Claude run (never Haiku);
- (5) CRITICAL effort routing: P4 money areas -> xhigh on any Claude model, Fable rows -> xhigh while on Fable, the Opus stand-in
-     and gates/docs/runner items -> high, Haiku and OpenCode untouched, critical_xhigh=false; a dry run_agent passes the effort,
+ (5) CRITICAL effort routing: P4 money areas -> xhigh on Opus (also as the Fable stand-in), Fable rows stay high (owner
+     19 Dec 17:27 cap, queue-65), the Opus stand-in and gates/docs/runner items -> high, Haiku and OpenCode untouched,
+     critical_xhigh=false; a dry run_agent passes the effort,
      writes the grant for its session only during the call and books the effort that ran;
  (6) an agent cannot request xhigh: the claude wrapper (hooks/claude-wrapper.sh, run for real against a scratch grant folder)
      clamps xhigh/max to high without a runner grant, ignores environment variables, needs the stdin nonce (a session id alone is
@@ -193,7 +194,7 @@ settings(); os.remove(bq.pace_file())
 # ---- (5) CRITICAL effort routing ----
 check("5 CRITICAL money areas -> xhigh on opus", bq.run_effort("money-x", OPUS) == ("xhigh", "CRITICAL money areas"))
 check("5 CRITICAL money areas -> xhigh on the Opus stand-in for Fable", bq.run_effort("money-x", dict(OPUS, fallback="fable")) == ("xhigh", "CRITICAL money areas"))
-check("5 Fable row -> xhigh while it runs on Fable", bq.run_effort("fable-docs", FABLE) == ("xhigh", "CRITICAL Fable item"))
+check("5 Fable row stays high on Fable (owner 19 Dec 17:27 cap, queue-65)", bq.run_effort("fable-docs", FABLE) == (None, ""))
 check("5 Fable row on the Opus stand-in (Fable limit, 8 Dec 11:51) -> high", bq.run_effort("fable-docs", dict(OPUS, fallback="fable")) == (None, ""))
 check("5 Fable row paced to Opus (M11) -> high", bq.run_effort("fable-docs", dict(OPUS, fallback="fable-pace")) == (None, ""))
 check("5 docs item stays high", bq.run_effort("plain-docs", OPUS) == (None, ""))

@@ -183,13 +183,20 @@ RO = ["/home/bark/bark-context", "/home/bark/code/bark-queue", "/home/bark/code/
 PROPS = ["User=bark-agent", "Group=bark-agent", "WorkingDirectory=/srv/bark-work/wt/bq-x-1", "NoNewPrivileges=yes", "PrivateDevices=yes",
          "ProtectSystem=strict", "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes", "ProtectProc=invisible",
          "TemporaryFileSystem=/home /srv", f"BindPaths=/home/bark-agent /srv/bark-work/repos /srv/bark-work/wt {T}:/tmp {H}/reports",
-         "BindReadOnlyPaths=" + " ".join(RO), f"TemporaryFileSystem={H}/state {H}/logs",
+         "BindReadOnlyPaths=" + " ".join(RO), f"TemporaryFileSystem={H}/state {H}/logs", "InaccessiblePaths=-/home/bark-agent/.codex",
          "Environment=HOME=/home/bark-agent USER=bark-agent PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM=x-1",
          "EnvironmentFile=/home/bark-agent/.config/bark-agent/claude.env", "EnvironmentFile=/home/bark-agent/.config/bark-agent/github.env",
          "RuntimeMaxSec=" + str(bq.SETTINGS["agent_timeout_min"] * 60 + 120)]
 GOLD = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec", "--unit=bqa-x-1"]
 for p_ in PROPS: GOLD += ["-p", p_]
 check("the agent unit is the one from before, word for word", sc == GOLD + ["--", "claude", "-p", "hi"])
+# queue-65b: that word-for-word unit hides the codex login folder (PROPS above); a codex unit, which needs that folder, does not
+bq.subprocess.run = fake_run(rec)
+try: cx = bq.sandbox_cmd("x-1", "/srv/bark-work/wt/bq-x-1", ["codex", "exec"], codex_home=bq.CODEX_HOME_AGENT)
+finally: bq.subprocess.run = REAL_RUN
+check("a codex unit can still reach its own login folder", "InaccessiblePaths=-/home/bark-agent/.codex" not in cx
+      and not any(p.startswith("InaccessiblePaths=") for p in cx) and "Environment=CODEX_HOME=/home/bark-agent/.codex" in cx
+      and f"BindPaths=/home/bark-agent /srv/bark-work/repos /srv/bark-work/wt {T}:/tmp {H}/reports" in cx)
 bq.sdir("one-a"); FakePopen.seen.clear(); bq.subprocess.run, bq.subprocess.Popen = fake_run(rec), FakePopen
 try: rc = bq.run_cmd(["claude", "-p", "x"], "/srv/bark-work/wt/bq-one-a", bq.P("logs", "one-a.json"), use_token=True, id="one-a")
 finally: bq.subprocess.run, bq.subprocess.Popen = REAL_RUN, REAL_POPEN
@@ -535,6 +542,8 @@ u, oc = (FakePopen.seen + [[], []])[:2]
 check("a Claude call gets the folder and no token file", rc == 0 and "Environment=CLAUDE_CONFIG_DIR=" + POOL2_DIR in u
       and "UnsetEnvironment=CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN" in u and not any("claude.env" in x for x in u))
 check("the GitHub token file stays", "EnvironmentFile=/home/bark-agent/.config/bark-agent/github.env" in u)
+check("a pool 2 Claude unit and an OpenCode unit both hide the codex login folder (queue-65b)",
+      u.count("InaccessiblePaths=-/home/bark-agent/.codex") == 1 and oc.count("InaccessiblePaths=-/home/bark-agent/.codex") == 1)
 check("an OpenCode call keeps the old unit", rc_oc == 0 and not any("CLAUDE_CONFIG_DIR" in x for x in oc))
 res = jload(bq.P("logs", "ag-off.json"))
 check("off the sandbox a pool 2 call does not start", rc_off == 1 and len(FakePopen.seen) == n0 and res.get("is_error") is True

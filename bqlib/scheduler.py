@@ -13,10 +13,10 @@ from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
 from bqlib.github import AGENT_ROOT, AgentTokenRefused, agent_repo_path, agent_token_check, git, in_agent_root, last_open_prs, sandbox_cmd, sh, stop_unit, token_cfg
 from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
     plan_counts, plan_total)
-from bqlib.models import fable_mode, fable_only, fable_wait, item_provider, opencode_ready, resolve_model
+from bqlib.models import fable_mode, fable_only, fable_wait, item_provider, item_runner, opencode_ready, resolve_model
 from bqlib.refill import refill_tick
 from bqlib.mainred import diag_first
-from bqlib.agents import CLAUDE, agent_mode_for, bark_run_reason, sweep_effort_grants
+from bqlib.agents import CLAUDE, agent_mode_for, bark_run_reason, codex_run_reason, sweep_effort_grants
 
 _USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
 def usage_reset(text, now=None):
@@ -405,7 +405,7 @@ def pool_pick(it, view, now=None):
       Then the most allowance left wins (pool_left).
       Then the fewest lanes in use, then the settings order.
     - All candidates paused: a Claude or Haiku item waits (pause_reason).
-      An OpenCode item never waits for a Claude pool.
+      An OpenCode or codex item never waits for a Claude pool (queue-65: codex has its own pause).
       Its Claude reviewer waits in run_agent if it must.
     - Open candidates but all full: lane_reason (LANE_WAIT).
       That holds only when nothing else holds the item."""
@@ -420,7 +420,7 @@ def pool_pick(it, view, now=None):
     opened = [v for v in cands if not v["paused"]]
     if not opened:
         first_free = min(cands, key=lambda v: v["paused"])
-        if lane == "opencode": return first_free["pool"], None, None
+        if lane not in ("claude", "haiku"): return first_free["pool"], None, None
         why = f"session: {first_free['pool']['name']}" if locked else "paused: " + ",".join(v["pool"]["name"] for v in cands)
         return first_free["pool"], f"{lane} usage-limit pause until " + datetime.datetime.fromtimestamp(first_free["paused"]).astimezone().strftime("%H:%M %Z") + f" ({why})", None
     if lane != "claude": return max(opened, key=rank)["pool"], None, None
@@ -585,13 +585,17 @@ def host_hold_reason(pool, now=None):
     cfg = host_cfg()
     if not cfg["enabled"]: return None
     now = now or time.time(); hd = _HOST["hold"]; snap = _HOST["snap"]
-    p = "claude" if pool in ("claude", "haiku") else pool
+    p = host_pool(pool)
     if (snap.get("mem_avail_mb") or 10**9) < cfg["mem_hard_mb"]: return "host memory critically low: new starts stopped until memory frees up"
     if not (hd.get(p) or hd["mem"]): return None
     if now - _HOST["trickle"].get(p, 0) >= cfg["trickle_minutes"] * 60: return None
     return "host busy (CPU, load, memory or disk pressure): starts throttled to one every few minutes until it eases"
+def host_pool(pool):
+    """The host-guard pool a lane counts in. Haiku and codex (queue-65) agents run their tools and tests on this host as Claude
+    agents do, so they share the claude pool's hold and its one-start-per-trickle spacing."""
+    return "claude" if pool in ("claude", "haiku", "codex") else pool
 def host_note_start(pool, now=None):
-    p = "claude" if pool in ("claude", "haiku") else pool
+    p = host_pool(pool)
     _HOST["trickle"][p] = now or time.time()   # recorded for every start, so a hold that begins right after one still spaces the next
 
 # ---------- start watchdog: nothing started for 30 minutes while runnable items wait ----------
@@ -635,9 +639,9 @@ def item_reason(it, items, running, openprs_by_repo):
     id = it["id"]
     if not os.path.exists(os.path.join(PROMPTS, it["prompt_file"])): return "prompt file missing"
     if it["repo"] not in REPOS: return f"unknown repo {it['repo']}"
-    rn = resolve_model(it["model"])
+    rn = item_runner(it)   # queue-65: the runner the row really runs on (a Class 5 row may be routed to money-astra)
     if not rn: return f"unknown model {it['model']}"
-    why = bark_run_reason(it)   # queue-28 (Q8 A point 3): with require_sandbox on, an item that would run as bark waits
+    why = bark_run_reason(it) or codex_run_reason(it)   # queue-28 (Q8 A point 3): with require_sandbox on, an item that would run as bark waits; queue-65: codex runs only as bark-agent
     if why: return why
     if rn["runner"] == "opencode" and not opencode_ready(): return "volume model not ready (opencode not logged in)"
     if fable_wait(id):
@@ -733,7 +737,7 @@ def check_stall(items, ready_free, held_by_host, global_reason_text):
 SUPPLY_LOW_FILE = P("SUPPLY-LOW")
 SUPPLY_STATE = "supply-low.json"   # under state/; per pool: the low clock, the alert flag and the last count
 SUPPLY_DEFAULTS = {"enabled": True, "minutes": 20}
-SUPPLY_POOLS = ("claude", "opencode", "haiku")   # the loop's pool_used keys
+SUPPLY_POOLS = ("claude", "opencode", "haiku", "codex")   # the loop's pool_used keys (queue-65: + codex)
 SUPPLY_TOP = 5   # blocking reasons named in the line
 SUPPLY_COUNTS = ("queued", "runnable", "cap", "used", "soon", "lanes")
 LANE_WAIT = "ready: waiting for a free"   # the loop's reason for a row that passed every check but found no free lane (bqlib/status.py)
@@ -827,7 +831,7 @@ def supply_low_tick(pending, workers, running, reason=None, held_by_host=(), loa
     for p in SUPPLY_POOLS:
         o = old[p]
         # queue-60: while several Claude pools run, only the open ones (usable, not paused) can start a Claude or Haiku row
-        opened = [v for v in pool_view(running, now).values() if v["usable"] and not v["paused"]] if p != "opencode" and multi_pool() else None
+        opened = [v for v in pool_view(running, now).values() if v["usable"] and not v["paused"]] if p in ("claude", "haiku") and multi_pool() else None
         held = (f"global hold: {reason}" if reason else f"{p} usage-limit pause" if (not opened if opened is not None else pause_until(p) > now)
                 else "legacy load guard" if (load_held or {}).get(p) else None)
         if held: new[p] = dict(o, held=held); continue   # nothing evaluated: clock, alert and last count stay

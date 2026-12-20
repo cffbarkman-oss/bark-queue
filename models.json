@@ -11,6 +11,18 @@
     "effort": "high",
     "review": "opus"
   },
+  "astra": {
+    "runner": "codex",
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "review": "opus"
+  },
+  "money-astra": {
+    "runner": "codex",
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "review": "fable"
+  },
   "volume": {
     "runner": "opencode",
     "model": "opencode-go/kimi-k3.1-pro",

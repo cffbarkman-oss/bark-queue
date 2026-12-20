@@ -131,9 +131,10 @@ def box_extra(props):
             p = f"{k.strip()}=" + " ".join(keep)
         out.append(p)
     return out
-def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None):
+def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, codex_home=None):
     """cmd wrapped as a transient system service that runs as bark-agent (see above). Unit: <prefix>-<id>.service.
-    queue-20: a box unit (bqs, bqv) gets no token and only its own item's paths; see the block above."""
+    queue-20: a box unit (bqs, bqv) gets no token and only its own item's paths; see the block above.
+    queue-65: codex_home makes it a codex unit (see CODEX_HOME_AGENT below)."""
     # queue-60: claude_dir is a second Claude pool's config_dir.
     # It replaces the token file: the unit gets only that path.
     # The path goes in as CLAUDE_CONFIG_DIR; the token names are unset.
@@ -141,6 +142,8 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None):
     # Nothing in the folder is read.
     if prefix not in UNIT_PREFIXES: raise SandboxRefused(f"unit {prefix}-{id}: unknown unit kind {str(prefix)[:20]!r}")
     if claude_dir is not None and pool_dir_fault(claude_dir): raise ValueError("not a Claude pool config_dir: " + pool_dir_fault(claude_dir))
+    if codex_home is not None and (codex_home != CODEX_HOME_AGENT or prefix != "bqa" or claude_dir is not None):
+        raise SandboxRefused(f"unit {prefix}-{id}: a codex login is only ever {CODEX_HOME_AGENT}, for an agent unit (bqa) with no Claude login")
     cfg = SETTINGS.get("agent_user", {})
     box = prefix in BOX_PREFIXES and box_least_privilege()
     if box and claude_dir is not None: raise SandboxRefused(f"unit {prefix}-{id}: a box unit never gets a Claude login")
@@ -148,9 +151,14 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None):
     # queue-28 (Q8 A): with agent_user.readonly_token on, a unit loads only the runner's checked copies of its token files
     # (agent_env_files: the read-only GitHub token, never the write token); a failed check raises AgentTokenRefused, so no unit starts.
     # Off (the default), the unit is the one from before, word for word. queue-20: a box unit loads none, so it needs no check.
+    # queue-65: a codex unit loads no Claude token either (claude.env is not its login).
+    # queue-65b (owner decision, 20 Dec 2026): every other unit that binds the agent home (not a box unit, which never sees it)
+    # gets InaccessiblePaths on CODEX_HOME_AGENT, so the codex login is out of reach even of a script that gets past the
+    # agents' text deny rules. The leading "-" lets the unit start before T3's one-time login makes the folder.
+    claude_env = claude_dir is None and codex_home is None
     if box: envf = []
-    elif token_cfg()["on"]: envf = agent_env_files(claude=claude_dir is None)
-    else: envf = ([CLAUDE_ENV_AGENT] if claude_dir is None else []) + [TOKEN_LEGACY]
+    elif token_cfg()["on"]: envf = agent_env_files(claude=claude_env)
+    else: envf = ([CLAUDE_ENV_AGENT] if claude_env else []) + [TOKEN_LEGACY]
     tdir = agent_tmpdir(id)
     subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", AGENT_USER, "-g", AGENT_USER, tdir], cwd="/", capture_output=True)
     ro = cfg.get("ro_paths", SANDBOX_RO_DEFAULT)
@@ -162,10 +170,15 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None):
              "BindPaths=" + " ".join(binds),
              "BindReadOnlyPaths=" + " ".join((box_safe(ro) if box else list(ro)) + ro_own),
              f"TemporaryFileSystem={HOME}/state {HOME}/logs",
+             *([] if box or codex_home is not None else ["InaccessiblePaths=-" + CODEX_HOME_AGENT]),
              f"Environment=HOME={home} USER={AGENT_USER} PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}",
              *["EnvironmentFile=" + p for p in envf],
              "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120)] + (box_extra if box else list)(cfg.get("extra_properties", []))
     if claude_dir is not None: props += ["Environment=CLAUDE_CONFIG_DIR=" + claude_dir, "UnsetEnvironment=" + " ".join(CLAUDE_TOKEN_VARS)]
+    if codex_home is not None:
+        # queue-65: the ChatGPT login in codex_home is the only one codex may use; an API key would bill OpenAI API spend instead
+        props += ["Environment=CODEX_HOME=" + codex_home, "UnsetEnvironment=" + " ".join(CODEX_KEY_VARS + CLAUDE_TOKEN_VARS)]
+        cmd = CODEX_STDIN_CLOSED + list(cmd)
     if etherscan and not box and os.path.exists(ETHERSCAN_ENV): props.append("EnvironmentFile=" + ETHERSCAN_ENV)
     it_ = next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
     if cfg.get("programs_enabled") and it_ and cfg.get("exclude_areas_re") and re.search(cfg["exclude_areas_re"], it_.get("areas", "")):
@@ -178,6 +191,15 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None):
     return out + ["--"] + list(cmd)
 def stop_unit(unit):
     subprocess.run(["sudo", "-n", "systemctl", "stop", unit if unit.endswith(".service") else unit + ".service"], cwd="/", capture_output=True, timeout=120)
+# ---------- the codex unit (queue-65; owner 19 Dec 2026 17:26, Money/ToS Gate #3) ----------
+# Codex lanes use Charlie's ChatGPT 100 Pro login, made once as bark-agent into CODEX_HOME_AGENT (the howto). A codex unit is a
+# bqa unit with three differences: CODEX_HOME points at that folder; every API-key name is unset, so codex can never fall back
+# to paid API use (it reads OPENAI_API_KEY and CODEX_API_KEY) and no Claude token is loaded; and stdin is /dev/null inside the
+# unit, because `codex exec` appends a piped stdin to the prompt. The runner never opens anything in that folder: auth.json is
+# read and refreshed by codex alone.
+CODEX_HOME_AGENT = f"/home/{AGENT_USER}/.codex"
+CODEX_KEY_VARS = ("OPENAI_API_KEY", "CODEX_API_KEY")
+CODEX_STDIN_CLOSED = ["/bin/sh", "-c", 'exec "$@" </dev/null', "bq-codex"]
 
 # ---------- agent tokens (queue-28; owner Q8 A, Charlie 10 Dec 2026 ~13:00) ----------
 # Agent sessions hold only a read-only GitHub token; the write token stays only with the runner's own push step (push by
