@@ -116,7 +116,8 @@ def pause_words(provider):
     (codex_login_needed), else "<provider> usage limit"."""
     return "codex login needed (pool paused)" if provider == "codex" and codex_login_needed() else f"{provider} usage limit"
 def p4_rereview(id):
-    """A settings.fable_only row (rev-fable-*): the P4 extra review of a money PR. fable_rereview_done counts it whatever model ran it."""
+    """A settings.fable_only row (rev-fable-*): the P4 extra review of a money PR. fable_rereview_done counts it whatever model
+    ran it, except for a codex-built item (Gate B), where only a Fable row counts."""
     return any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("fable_only", []))
 def fable_only(id):
     """Items that must run on Fable itself (owner 9 Dec P4: the extra Fable review of money/wallet/on-chain/authority items).
@@ -456,9 +457,24 @@ def run_effort(id, eff):
     if why == "CRITICAL money areas": return "xhigh", why
     return None, ""
 def fable_rereview_done(id, url):
-    """A P4 re-review row (settings.fable_only, rev-fable-*) on the same PR finished clean, whatever model ran it: with
-    review_same_model on, a rev-fable row the owner moved to Opus (9 Dec 23:26 R7) is not fable_only but still counts."""
-    return any(p4_rereview(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done" for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
+    """A P4 re-review row (settings.fable_only, rev-fable-*) on this same PR has finished clean. For a Claude-built item, whatever
+    model ran it: with review_same_model on, a rev-fable row the owner moved to Opus (9 Dec 23:26 R7) is not fable_only but
+    still counts.
+    queue-65 Gate B (round-2 B1): for an item a codex runner built, only a rev-fable row on Fable itself counts. With
+    review_same_model on, a rev-fable row moved to Opus neither waits nor swaps (fable_only is False), so this check is the
+    only thing that keeps Opus from clearing needs-fable-review. Gate B applies when the item itself runs on codex
+    (item_runner, which reads its route record), or when gate_b_rereview finds a codex row behind that rev-fable row, the same
+    test that holds the row for Fable. That second test fails closed: one codex row on the PR is enough. "On Fable" means the
+    row's model resolves to a Claude runner whose model names Fable; an unknown model, or a "fable" name on another runner
+    (codex:..., opencode:...), never counts."""
+    row = queue_row(id)
+    gate_b = bool(row) and provider_of(item_runner(row)) == "codex"
+    def on_fable(x):
+        r = resolve_model(x["model"]) or {}
+        return provider_of(r) == "claude" and "fable" in str(r.get("model", ""))
+    return any(p4_rereview(x["id"]) and sget(x["id"], "pr") == url and status(x["id"]) == "done"
+               and (on_fable(x) or not (gate_b or gate_b_rereview(x["id"])))
+               for x in parse_tsv(QUEUE_TSV) if x["id"] != id)
 def review_same_model():
     """Owner 9 Dec 22:28 R2 (and 23:26 R7): settings.review_same_model = true turns M10's automatic extra Fable review off.
     Only that switch is read here; the rest of the R2 routing lives on its own branch. False (the default) = the M10 Fable seat

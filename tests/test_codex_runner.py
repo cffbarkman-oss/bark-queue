@@ -238,6 +238,7 @@ class Unit(Base):
         self.assertTrue(unset and {"OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"} <= set(unset[-1].split("=", 1)[1].split()))
         self.assertNotIn("EnvironmentFile=" + bq.CLAUDE_ENV_AGENT, props)   # no Claude token in a codex unit
         self.assertIn("EnvironmentFile=" + bq.TOKEN_LEGACY, props)          # the GitHub token as for any agent
+        self.assertEqual([p for p in props if p.startswith("InaccessiblePaths=")], [])   # queue-65b hides it from every other unit only
         # no argument anywhere sets an API key name to a value (a -p Environment=, a setenv, an env-style word)
         sets = [a for a in argv if any(re.search(rf"(?:^|[\s=]){k}\s*=", a) for k in bq.CODEX_KEY_VARS)]
         self.assertEqual(sets, [])
@@ -481,6 +482,48 @@ class Routing(Base):
             it = item("rev-fable-m5-a")
             self.assertEqual(bq.money_path_class(it), 0, same)
             self.assertEqual((bq.item_runner(it)["key"], bq.item_provider(it)), ("opus", "claude"), same)
+    def test_gate_b_hold_clears_only_on_a_real_fable_rereview(self):
+        # round-2 B1: under live review_same_model, a rev-fable row moved to Opus neither waits nor swaps, so only this
+        # check keeps an Opus run from clearing the Gate B hold of a codex-built item. Claude-built items keep R7.
+        U = {k: f"https://example.invalid/r/pull/{n}" for n, k in enumerate(("cx", "cl", "rt", "fix"), 1)}
+        def rows(cx_rev="opus", cl_rev="opus", rt_rev="opus", fix_rev="opus"):
+            write_queue([row("ma-a", "money-astra", MONEY), row("rev-fable-ma-a", cx_rev, MONEY),
+                         row("m5-a", "opus", MONEY), row("rev-fable-m5-a", cl_rev, MONEY),
+                         row("rt-a", "opus", MONEY), row("rev-fable-rt-a", rt_rev, MONEY),
+                         row("cl-b", "opus", MONEY), row("fixcx-b", "astra", MONEY), row("rev-fable-cl-b", fix_rev, MONEY)])
+        rows()
+        settings(astra_money_path=["rt-a"], agent_user=SANDBOX); it = item("rt-a"); bq.record_route(it, bq.item_runner(it))
+        bq.sset("rt-a", "wt-started", WT)   # under way on money-astra: only its route record says codex
+        for id, url in (("ma-a", U["cx"]), ("m5-a", U["cl"]), ("rt-a", U["rt"]), ("cl-b", U["fix"]), ("fixcx-b", U["fix"])):
+            bq.sset(id, "pr", url); bq.sset("rev-fable-" + id, "pr", url)
+        for id in ("rev-fable-ma-a", "rev-fable-m5-a", "rev-fable-rt-a", "rev-fable-cl-b"): bq.sset(id, "status", "done")
+        settings(fable_only=["rev-fable-*"], review_same_model=True)
+        self.assertEqual([bq.item_provider(item(i)) for i in ("ma-a", "m5-a", "rt-a", "cl-b")], ["codex", "claude", "codex", "claude"])
+        self.assertFalse(bq.fable_only("rev-fable-ma-a"))   # the B1 path: on Opus it is no fable_only row, so nothing holds it
+        # (1) a codex item, its rev-fable row on Opus and done: the hold stays
+        self.assertFalse(bq.fable_rereview_done("ma-a", U["cx"]))
+        # (3) a Claude-built item, the same Opus row: R7 unchanged, it clears
+        self.assertTrue(bq.fable_rereview_done("m5-a", U["cl"]))
+        # a routed item (opus row, money-astra route record) is codex-built too, and so is a PR that a codex fix row works on
+        self.assertFalse(bq.fable_rereview_done("rt-a", U["rt"]))
+        self.assertFalse(bq.fable_rereview_done("cl-b", U["fix"]))
+        # (2) the same rows on Fable itself: every hold clears
+        rows("fable", "fable", "fable", "fable")
+        for id, url in (("ma-a", U["cx"]), ("m5-a", U["cl"]), ("rt-a", U["rt"]), ("cl-b", U["fix"])):
+            self.assertTrue(bq.fable_rereview_done(id, url), id)
+        # fails closed: a "fable" name on another runner, an unknown model or a typo never counts
+        for m in ("codex:fable", "opencode:fable", "fabel", "nosuchmodel", "astra"):
+            rows(cx_rev=m); self.assertFalse(bq.fable_rereview_done("ma-a", U["cx"]), m)
+        rows(cx_rev="claude:fable"); self.assertTrue(bq.fable_rereview_done("ma-a", U["cx"]))
+        # a Fable row that is not done, or done on another PR, clears nothing
+        rows("fable")
+        bq.sset("rev-fable-ma-a", "status", "reviewing"); self.assertFalse(bq.fable_rereview_done("ma-a", U["cx"]))
+        bq.sset("rev-fable-ma-a", "status", "done"); self.assertFalse(bq.fable_rereview_done("ma-a", U["cl"] + "0"))
+        # R2 off: Gate B still needs Fable (an Opus row here can only be a T3 edit); Claude-built items still clear as before
+        settings(fable_only=["rev-fable-*"])
+        rows()
+        self.assertFalse(bq.fable_rereview_done("ma-a", U["cx"]))
+        self.assertTrue(bq.fable_rereview_done("m5-a", U["cl"]))
     def test_only_rows_the_sandbox_takes_are_routed(self):
         # codex runs only as bark-agent: a row the sandbox would not take keeps Opus, or it would wait in codex_run_reason for good
         write_queue([row("m5-prog", "opus", "programs/vault/src/"), row("m5-ex", "opus", MONEY), row("m5-ok", "opus", MONEY),

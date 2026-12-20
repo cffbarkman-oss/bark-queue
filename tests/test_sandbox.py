@@ -10,7 +10,8 @@ Probes:
  (5) adversarial binds: links, `..`, separators, the worktree root, no queue row, odd unit names, a Claude login, secret settings;
  (6) rollback: agent_user.box_least_privilege false gives the units from before, word for word; odd values keep it on;
  (7) agent_user.own_worktree_only: an agent unit binds its own worktree and clone, hooks and config read-only, tokens as before;
- (8) the real call sites: prepare_wt's setup, later_gates_run, vc_run_step, tb_run_step and run_cmd build these units."""
+ (8) the real call sites: prepare_wt's setup, later_gates_run, vc_run_step, tb_run_step and run_cmd build these units;
+ (9) queue-65b: InaccessiblePaths hides /home/bark-agent/.codex from every unit that binds the agent home, except a codex unit."""
 import os, sys, json, shutil, tempfile, subprocess, importlib.util, datetime
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = os.path.realpath(tempfile.mkdtemp(prefix="bqsb-"))
@@ -87,7 +88,7 @@ def legacy(id, wt, prefix, envf=True):
     ps = ["User=bark-agent", "Group=bark-agent", f"WorkingDirectory={wt}", "NoNewPrivileges=yes", "PrivateDevices=yes",
           "ProtectSystem=strict", "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes", "ProtectProc=invisible",
           "TemporaryFileSystem=/home /srv", f"BindPaths=/home/bark-agent {AGROOT}/repos {AGROOT}/wt {T}:/tmp {H}/reports",
-          "BindReadOnlyPaths=" + " ".join(RO), f"TemporaryFileSystem={H}/state {H}/logs",
+          "BindReadOnlyPaths=" + " ".join(RO), f"TemporaryFileSystem={H}/state {H}/logs", "InaccessiblePaths=-/home/bark-agent/.codex",
           f"Environment=HOME=/home/bark-agent USER=bark-agent PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}"]
     ps += ["EnvironmentFile=/home/bark-agent/.config/bark-agent/claude.env", "EnvironmentFile=/home/bark-agent/.config/bark-agent/github.env"] if envf else []
     ps += ["RuntimeMaxSec=" + str(bq.SETTINGS["agent_timeout_min"] * 60 + 120)]
@@ -284,6 +285,31 @@ try:
 finally:
     bq.subprocess.Popen = REAL_POPEN
 check("8 no real sudo, systemd or unit stop ran", all(c[0] == "sudo" for c in SUDO) and bq.subprocess.run is fake_run)
+
+# ---- (9) queue-65b: the codex login folder is hidden from every unit that binds the agent home, except a codex unit ----
+CX = "-/home/bark-agent/.codex"   # "-": a unit still starts before the one-time login has made the folder
+settings()
+for name, u9 in (("a Claude agent unit", unit("it-a", WTA)), ("an Etherscan agent unit", unit("it-a", WTA, etherscan=True)),
+                 ("a second-pool Claude unit", unit("it-a", WTA, claude_dir=POOL2))):
+    check(f"9 {name} binds the agent home and hides the codex folder once", LIVE_HOME in binds(u9) and prop(u9, "InaccessiblePaths") == [CX])
+settings(own_worktree_only=True)
+check("9 own_worktree_only keeps the codex folder hidden", prop(unit("it-a", WTA), "InaccessiblePaths") == [CX])
+cu = unit("it-a", WTA, codex_home=bq.CODEX_HOME_AGENT)
+settings()
+check("9 own_worktree_only: a codex unit still reaches its own login", not prop(cu, "InaccessiblePaths") and LIVE_HOME in binds(cu))
+cu = unit("it-a", WTA, codex_home=bq.CODEX_HOME_AGENT)
+check("9 a codex unit reaches its own login: no InaccessiblePaths, CODEX_HOME set, the agent home bound",
+      not prop(cu, "InaccessiblePaths") and not any(".codex" in p and not p.startswith("Environment=CODEX_HOME=") for p in props(cu))
+      and "CODEX_HOME=" + bq.CODEX_HOME_AGENT in prop(cu, "Environment") and LIVE_HOME in binds(cu))
+for name, u9 in (("bqs setup", unit("it-a", WTA, "bqs")), ("bqv later gates", unit("later-it-a", "/tmp/wt", "bqv"))):
+    check(f"9 a box unit ({name}) never binds the agent home and needs no InaccessiblePaths", not sees_home(u9) and not prop(u9, "InaccessiblePaths"))
+settings(box_least_privilege=False)
+for name, u9 in (("bqs setup", unit("it-a", WTA, "bqs")), ("bqv later gates", unit("later-it-a", "/tmp/wt", "bqv"))):
+    check(f"9 rollback: a wide {name} unit binds the agent home and hides that folder", LIVE_HOME in binds(u9) and prop(u9, "InaccessiblePaths") == [CX])
+settings()
+for kw in ({"codex_home": CX.lstrip("-") + "/"}, {"codex_home": "/home/bark/.codex"}, {"codex_home": bq.CODEX_HOME_AGENT, "claude_dir": POOL2}):
+    check(f"9 no other codex_home or mix opens the folder ({kw})", refused(lambda: unit("it-a", WTA, **kw)) is not None)
+check("9 no real sudo or systemd ran", all(c[0] == "sudo" for c in SUDO) and bq.subprocess.run is fake_run)
 bq.subprocess.run = REAL_RUN
 
 shutil.rmtree(BASE, ignore_errors=True)

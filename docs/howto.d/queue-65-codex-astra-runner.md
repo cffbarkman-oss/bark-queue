@@ -108,7 +108,17 @@ Set no API key in that shell.
 - They also get Bash rules for commands with `.codex` or `CODEX_HOME`.
 - OpenCode agents get the same rules: read, outside folders and shell.
 - The runner's own code never opens `auth.json`.
-- Rules match words, so a script can still get past them.
+- Rules match words, so a script could get past them alone.
+- So every other `bqa` unit also hides the folder itself.
+  - Non-codex `bqa` units set `InaccessiblePaths=-/home/bark-agent/.codex`.
+  - That is unit-level isolation, in addition to the deny rules.
+  - It covers Claude units on any pool and OpenCode units.
+  - Wide `bqs` and `bqv` units (`box_least_privilege` off) get it too.
+  - Box units never bind `/home/bark-agent`, so they need no such line.
+  - The `-` lets a unit start before the folder exists.
+- Make the folder (login step 1) before any codex row runs.
+  - Until then, a non-codex agent could create it and plant its own `config.toml`.
+  - Before step 2, `ls -A /home/bark-agent/.codex` must print nothing.
 - The codex agent itself can read its own login folder.
 - Codex sandboxing limits writes, not reads.
 
@@ -126,6 +136,10 @@ Any other value counts as off.
   - Fable on `high` always reviews it.
   - The Opus stand-in never counts as that Fable review.
   - Its `rev-fable-*` row waits for Fable itself, even with `opus_for_fable_while_out` on.
+  - Only a done `rev-fable-*` row on Fable clears `needs-fable-review` (`fable_rereview_done`).
+  - A `rev-fable-*` row on any other model never clears the Gate B hold.
+  - That holds with `review_same_model` on, also for a row T3 moved to `opus`.
+  - Items Claude built keep R7: their `opus` row still clears the hold.
   - This is Gate B: 3 to 5 bounded Class 5 PRs.
   - Class 6 (a `fable` money row) stays on Fable until Gate B passes.
   - The route is written to `state/<id>/model-route`.

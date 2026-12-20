@@ -152,6 +152,9 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
     # (agent_env_files: the read-only GitHub token, never the write token); a failed check raises AgentTokenRefused, so no unit starts.
     # Off (the default), the unit is the one from before, word for word. queue-20: a box unit loads none, so it needs no check.
     # queue-65: a codex unit loads no Claude token either (claude.env is not its login).
+    # queue-65b (owner decision, 20 Dec 2026): every other unit that binds the agent home (not a box unit, which never sees it)
+    # gets InaccessiblePaths on CODEX_HOME_AGENT, so the codex login is out of reach even of a script that gets past the
+    # agents' text deny rules. The leading "-" lets the unit start before T3's one-time login makes the folder.
     claude_env = claude_dir is None and codex_home is None
     if box: envf = []
     elif token_cfg()["on"]: envf = agent_env_files(claude=claude_env)
@@ -167,6 +170,7 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
              "BindPaths=" + " ".join(binds),
              "BindReadOnlyPaths=" + " ".join((box_safe(ro) if box else list(ro)) + ro_own),
              f"TemporaryFileSystem={HOME}/state {HOME}/logs",
+             *([] if box or codex_home is not None else ["InaccessiblePaths=-" + CODEX_HOME_AGENT]),
              f"Environment=HOME={home} USER={AGENT_USER} PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}",
              *["EnvironmentFile=" + p for p in envf],
              "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120)] + (box_extra if box else list)(cfg.get("extra_properties", []))
