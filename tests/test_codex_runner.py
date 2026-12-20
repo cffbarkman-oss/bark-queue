@@ -13,7 +13,7 @@ codex binary (the unit start, sudo and Popen are fakes; one test runs /bin/sh to
  (8) routing: Class 5 rows to money-astra only behind astra_money_path, Class 6 stays on Fable, the route is kept; the review
      matrix (money-astra -> Fable, astra_cross_review -> Astra for Opus rows, Opus fallback while codex cannot run).
  (9) the scheduler: a codex lane with its own cap and pause, never held by a Claude pause; STATUS.md names the lane."""
-import os, sys, tempfile, importlib.util, json, shutil, time, threading, subprocess, re, builtins, unittest, warnings
+import os, sys, tempfile, importlib.util, json, shutil, time, threading, subprocess, re, builtins, unittest, warnings, datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Under unittest discover, an earlier test script may have pointed TMPDIR at a scratch folder it has since removed:
@@ -97,6 +97,10 @@ OK_STREAM = events({"type": "thread.started", "thread_id": "t-1"}, {"type": "tur
 LIMIT_STREAM = events({"type": "thread.started", "thread_id": "t-2"}, {"type": "turn.started"},
                       {"type": "error", "message": "You've hit your usage limit. Upgrade to Pro or try again in 2 hours 30 minutes."},
                       {"type": "turn.failed", "error": {"message": "usage_limit_reached"}})
+def codex_at(when):
+    """A reset on a later day as codex 0.179.0 prints it (format_retry_timestamp): "Dec 22nd, 2026 8:47 AM"."""
+    d = when.day; suf = "th" if 11 <= d <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(d % 10, "th")
+    return when.strftime(f"%b {d}{suf}, %Y ") + when.strftime("%I:%M %p").lstrip("0")
 AUTH_STREAM = events({"type": "thread.started", "thread_id": "t-3"}, {"type": "turn.started"},
                      {"type": "turn.failed", "error": {"message": "unexpected status 401 Unauthorized: {\"error\":{\"code\":\"token_expired\"}}"}})
 
@@ -301,8 +305,17 @@ class Events(Base):
         self.assertIsNone(bq.codex_reset_after("usage_limit_reached", now))
         at = bq.codex_reset_after("Upgrade to Pro or try again at 11:59 PM.")
         self.assertTrue(at is not None and 0 < at <= 86400, at)
-        later = bq.codex_reset_after("or try again at 3:04 PM on Jan 2.")
-        self.assertTrue(later is not None and 0 < later <= 366 * 86400, later)
+        # a later day, in codex's own words: month, day with its suffix, year and then the local clock time
+        base = datetime.datetime(2026, 12, 20, 9, 0).timestamp()
+        for text, want in (("try again at Dec 22nd, 2026 8:47 AM.", datetime.datetime(2026, 12, 22, 8, 47)),
+                           ("try again at Dec 21st, 2026 12:30 PM.", datetime.datetime(2026, 12, 21, 12, 30)),
+                           ("try again at Jan 1st, 2027 12:05 AM.", datetime.datetime(2027, 1, 1, 0, 5)),
+                           ("try again at Dec 23rd, 2026 11:15 PM.", datetime.datetime(2026, 12, 23, 23, 15))):
+            self.assertEqual(bq.codex_reset_after("You've hit your usage limit. Upgrade to Pro or " + text, base), want.timestamp() - base, text)
+        self.assertIsNone(bq.codex_reset_after("try again at Dec 19th, 2026 8:47 AM.", base))   # already past
+        when = datetime.datetime.now().replace(second=0, microsecond=0) + datetime.timedelta(days=2)
+        n = time.time()
+        self.assertAlmostEqual(bq.codex_reset_after(f"or try again at {codex_at(when)}.", n), when.timestamp() - n, delta=1)
 
 # ---- (5) the run_agent loop with a fake unit ----
 class Loop(Base):
@@ -331,6 +344,16 @@ class Loop(Base):
         self.assertEqual(bq.status("cx-impl"), "rate-limited")
         self.assertEqual(bq.codex_login_needed(), "")
         self.assertFalse([r for r in bq.read_costs() if r["item"] == "cx-impl"])   # a limit is not spend
+    def test_later_day_reset_pauses_until_it(self):
+        # a weekly limit names a later day: the codex pool waits for it (plus 120 s), not 30 minutes at a time
+        when = datetime.datetime.now().replace(second=0, microsecond=0) + datetime.timedelta(days=2)
+        stream = events({"type": "thread.started", "thread_id": "t-4"}, {"type": "turn.started"},
+                        {"type": "error", "message": f"You've hit your usage limit. Upgrade to Pro or try again at {codex_at(when)}."},
+                        {"type": "turn.failed", "error": {"message": "usage_limit_reached"}})
+        (ok, text), _ = self.run_with(stream, 1)
+        self.assertFalse(ok); self.assertIn("last: codex usage limit", text)
+        self.assertAlmostEqual(bq.pause_until("codex"), when.timestamp() + 120, delta=2)
+        self.assertNotIn("reset time not given", log_text())
     def test_lost_login_pauses_and_says_so(self):
         t0 = time.time()
         (ok, text), _ = self.run_with(AUTH_STREAM, 1)
@@ -459,6 +482,19 @@ class Routing(Base):
         self.assertEqual(bq.item_runner(it)["key"], "fable")
         bq.record_route(it, bq.item_runner(it))
         self.assertIsNone(bq.sget("m5-a", bq.ROUTE_KEY))
+    def test_started_row_is_never_rerouted(self):
+        # a Class 5 row that started on Opus while the switch was off stays on Opus (and in the Claude pool) once T3 turns it on
+        it = item("m5-a"); bq.record_route(it, bq.item_runner(it)); bq.sset("m5-a", "wt-started", WT)
+        settings(astra_money_path=True)
+        self.assertEqual(bq.item_runner(item("m5-a"))["key"], "opus")
+        self.assertEqual(bq.item_provider(item("m5-a")), "claude")
+        bq.record_route(item("m5-a"), bq.item_runner(item("m5-a")))   # the next run_item of the same row
+        self.assertIsNone(bq.sget("m5-a", bq.ROUTE_KEY))
+        # the other way round: a row routed when it started keeps money-astra once wt-started is written
+        bq.sdel("m5-a", "wt-started"); it = item("m5-a"); bq.record_route(it, bq.item_runner(it)); bq.sset("m5-a", "wt-started", WT)
+        settings(astra_money_path=False)
+        self.assertEqual(bq.item_runner(item("m5-a"))["key"], "money-astra")
+        self.assertEqual(bq.item_provider(item("m5-a")), "codex")
     def test_money_astra_is_reviewed_by_fable(self):
         r = bq.reviewers_for(item("ma-a"), bq.resolve_model("money-astra"))
         self.assertEqual(r[0]["model"], "fable"); self.assertEqual(r[0]["effort"], "high")
@@ -468,6 +504,20 @@ class Routing(Base):
         self.assertEqual([x["model"] for x in r], ["opus", "fable"])
         r = bq.reviewers_for(item("m5-a"), bq.resolve_model("opus"))
         self.assertFalse(any(x["model"] == "fable" for x in r))   # R2 still governs Claude rows
+    def test_standin_never_fills_gate_b(self):
+        # Gate B: while Fable is out with the R7 stand-in on, the Fable seat of a codex-built money item runs on Opus but sets
+        # the P4 hold (a real Fable re-review is still due); a Claude-built money row keeps R7 as before
+        write_queue([row("gb-astra", "money-astra", MONEY), row("gb-m5", "opus", MONEY), row("gb-opus", "opus", MONEY)])
+        settings(astra_money_path=["gb-m5"]); it = item("gb-m5"); bq.record_route(it, bq.item_runner(it))
+        settings(opus_for_fable_while_out=True); bq.set_pause(time.time() + 600, "fable")
+        self.assertTrue(bq.fable_standin())
+        for id in ("gb-astra", "gb-m5", "gb-opus"):
+            w = bq.P("dry-wt", id); os.makedirs(w, exist_ok=True)
+            bq.run_agent(id, "review", bq.resolve_model("fable"), w, "review it", "review", "resume")
+            self.assertEqual((bq.LAST_EFF[id]["model"], bq.LAST_EFF[id].get("fallback")), ("opus", "fable"), id)
+        self.assertTrue(bq.sget("gb-astra", "needs-fable-review"))
+        self.assertTrue(bq.sget("gb-m5", "needs-fable-review"))   # routed to money-astra: codex-built too
+        self.assertFalse(bq.sget("gb-opus", "needs-fable-review"))
     def test_cross_review(self):
         opus = bq.resolve_model("opus")
         self.assertEqual(bq.reviewers_for(item("ops-a"), opus)[0]["model"], "opus")

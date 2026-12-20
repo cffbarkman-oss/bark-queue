@@ -609,7 +609,9 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             log(f"{id}: API overloaded during {tag} (transient, not a usage limit); retrying in {wait_s} s ({overload_n})")
             time.sleep(wait_s); continue   # the session id stays: the retry resumes it
         overload_n = 0
-        if role == "review" and eff.get("fallback") == "fable" and not fable_standin() and not sget(id, "needs-fable-review") and money_item(id):
+        # queue-65 (Gate B): an item that a codex runner implemented needs a real Fable 5.2 review; the R7 Opus stand-in never fills it
+        if role == "review" and eff.get("fallback") == "fable" and (not fable_standin() or provider_of(item_runner(queue_row(id) or {}) or {}) == "codex") \
+                and not sget(id, "needs-fable-review") and money_item(id):
             # money_item fails closed: unknown changed files count as money (rev-bq-07 bq7-002)
             sset(id, "needs-fable-review", now_s())   # rev-bq-03 bq3-005: P4 hold until a Fable re-review is clean
             log(f"{id}: money-path review ran on opus while Fable is out; the PR stays in-progress until a Fable re-review (P4)")

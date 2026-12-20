@@ -5,7 +5,7 @@ import os, json, re, time, subprocess, threading, fnmatch, datetime, urllib.requ
 from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, astra_flag, boost_effort, boost_until, log,
     claude_pools, high_capped, pace_boost_until, pace_cfg, pace_state, pool_note, scrub)
-from bqlib.state import parse_reset, pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
+from bqlib.state import MONTHS, parse_reset, pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
 from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, overlap_areas, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
 from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, _ci_head_runs, _ci_pick_run, _ci_ts, ci_full_names, ci_run_full_pass,
     ci_withdraw_before_push, full_ci_in_progress, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
@@ -152,7 +152,10 @@ def money_path_class(it):
     if "fable" in m: return 6
     return 5 if m == "opus" else 0
 def route_key(it):
-    """The model key a row starts on: money-astra for a Class 5 row that settings astra_money_path names, else its own."""
+    """The model key a row starts on: money-astra for a Class 5 row that settings astra_money_path names, else its own.
+    A row that already started (state/<id>/wt-started) with no route record keeps its own model: turning the switch on later
+    never moves an item that is under way (a routed row keeps its route through route_record, which item_runner reads first)."""
+    if sget(it.get("id", ""), "wt-started"): return it.get("model", "")
     if astra_flag("astra_money_path", it.get("id")) and money_path_class(it) == 5 and MONEY_ASTRA in MODELS: return MONEY_ASTRA
     return it.get("model", "")
 def route_record(it):
@@ -214,7 +217,8 @@ def codex_failure(d, err_text="", rc=0):
     return ""
 def codex_reset_after(text, now=None):
     """Seconds until the codex usage limit in `text` resets, or None when it names no time. Forms: "resets_in_seconds": N,
-    "resets_at": <epoch>, "try again in 2 days 3 hours 4 minutes" (or 20s), "try again at 3:04 PM" (parse_reset)."""
+    "resets_at": <epoch>, "try again in 2 days 3 hours 4 minutes" (or 20s), "try again at 3:04 PM" (today, parse_reset) and
+    "try again at Dec 22nd, 2026 8:47 AM" (a later day). Clock times are local, as codex prints them on this host."""
     now = time.time() if now is None else now; t = str(text or "")
     m = re.search(r"resets_in_seconds\"?\s*[:=]\s*(\d{1,9})", t)
     if m: return float(m.group(1))
@@ -225,10 +229,17 @@ def codex_reset_after(text, now=None):
     if m and any(m.groups()):
         d, h, mi, s = m.groups()
         return int(d or 0) * 86400 + int(h or 0) * 3600 + int(mi or 0) * 60 + float(s or 0)
-    # codex writes "3:04 PM" for today and "3:04 PM on Dec 22" for a later day; parse_reset reads "resets Dec 22, 3:04 PM"
-    m = re.search(r"try again at\s+(\d{1,2}:\d{2}(?:\s*[ap]m)?)(?:\s+on\s+([a-z]{3})[a-z]*\.?\s+(\d{1,2}))?", t, re.I)
+    # codex 0.179.0 (format_retry_timestamp) prints "%-I:%M %p" for a reset today and "%b %-d<st|nd|rd|th>, %Y %-I:%M %p" for a later day
+    m = re.search(r"try again at\s+([A-Z][a-z]{2})\s+(\d{1,2})(?:st|nd|rd|th)?,\s*(\d{4})\s+(\d{1,2}):(\d{2})\s*([AP]M)", t, re.I)
+    if m and m.group(1).lower() in MONTHS:
+        mon, day, year, hh, mm, ap = m.groups()
+        try: ep = datetime.datetime(int(year), MONTHS.index(mon.lower()) + 1, int(day), int(hh) % 12 + (12 if ap.upper() == "PM" else 0),
+                                    int(mm)).timestamp()   # naive: local time, as codex wrote it
+        except (ValueError, OverflowError): ep = None
+        if ep and ep > now: return ep - now
+    m = re.search(r"try again at\s+(\d{1,2}:\d{2}(?:\s*[ap]m)?)", t, re.I)
     if m:
-        ep = parse_reset(f"resets {m.group(2)} {m.group(3)}, {m.group(1)}" if m.group(2) else f"resets {m.group(1)}")
+        ep = parse_reset(f"resets {m.group(1)}")
         if ep and ep > now: return ep - now
     return None
 def codex_login_needed():
