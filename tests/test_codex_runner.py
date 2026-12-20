@@ -16,6 +16,9 @@ codex binary (the unit start, sudo and Popen are fakes; one test runs /bin/sh to
 import os, sys, tempfile, importlib.util, json, shutil, time, threading, subprocess, re, builtins, unittest, warnings
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Under unittest discover, an earlier test script may have pointed TMPDIR at a scratch folder it has since removed:
+# let tempfile pick its folder afresh (it skips a TMPDIR that is gone and falls back to /tmp).
+tempfile.tempdir = None
 HOME = tempfile.mkdtemp(prefix="bqcodex-")
 for d in ("state", "prompts", "logs", "tmp"): os.makedirs(os.path.join(HOME, d))
 shutil.copytree(os.path.join(ROOT, "templates"), os.path.join(HOME, "templates"))
@@ -34,8 +37,8 @@ def own_env():
     """unittest discover imports every test script first, and each sets its own BQ_* variables: these tests set theirs again."""
     os.environ.update(ENV)
     for k in ENV_DROP: os.environ.pop(k, None)
+    tempfile.tempdir = None   # TMPDIR is read again
 own_env()
-tempfile.tempdir = None   # TMPDIR is read again
 spec = importlib.util.spec_from_file_location("bq_codex", os.path.join(ROOT, "bqueue.py"))
 bq = importlib.util.module_from_spec(spec); spec.loader.exec_module(bq)
 bq.reload_settings()
