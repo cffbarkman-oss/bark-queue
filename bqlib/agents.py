@@ -13,7 +13,7 @@ from bqlib.github import (AGENT_ROOT, AGENT_USER, CODEX_HOME_AGENT, AgentTokenRe
     in_agent_root, is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, SandboxRefused, sandbox_cmd, sandbox_required, sh, stop_unit, token_cfg)
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
 from bqlib.models import (agent_track, bundle_push, codex_failure, codex_login_clear, codex_login_mark, codex_reset_after, CODEX_AUTH_RE, fable_only,
-    fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload, item_runner, money_item, oc_model_arg,
+    fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, gate_b_rereview, impl_pool_of, is_limit_error, is_overload, item_runner, money_item, oc_model_arg,
     open_pr, p4_money_areas, provider_of, record_route, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
     wait_pause, later_gates_leftovers)
 
@@ -532,10 +532,12 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             sid = str(uuid.uuid4()); sset(id, skey, sid)
         if resuming: log(f"{id}: resuming the interrupted {tag} session {sid[:8]} (it keeps its memory)")
         eff = runner
-        if fable_only(id) and not fable_standin():   # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on)
+        # owner 9 Dec P4: no Opus fallback for these (unless the 9 Dec 21:45 stand-in is on); queue-65: never for Gate B (gate_b_rereview)
+        if fable_only(id) and (not fable_standin() or gate_b_rereview(id)):
             if not unknown_n and provider == "claude": pool_hand_back(id, "fable")   # queue-60: as above, for its pool's Fable pause
             wait_pause(id, "fable", phase_label(tag))
-        if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and (not fable_only(id) or fable_standin()):
+        if runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and time.time() < pause_until("fable") and \
+                (not fable_only(id) or (fable_standin() and not gate_b_rereview(id))):
             eff = dict(runner, model="opus", effort="high", fallback="fable")  # owner 2026-12-08 11:51: Fable limit -> same task on Opus 5.5 high
             log(f"{id}: Fable limit active; running {tag} on opus (high) instead")
         elif runner.get("runner") == "claude" and "fable" in str(runner.get("model")) and fable_pace_mode() == "priority" and \
@@ -646,7 +648,7 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             until = datetime.datetime.fromtimestamp(ep).astimezone().strftime('%F %H:%M %Z') + ("" if known else " (reset time not given; trying again in 30 minutes)")
             if provider == "claude" and "fable" in str(eff.get("model")):
                 set_pause(ep, "fable"); pool_limit_log(id, provider, until, fable=True)
-                if fable_only(id) and not fable_standin(): log(f"{id}: Fable limit hit during {tag}; this item waits for Fable until {until}"); continue
+                if fable_only(id) and (not fable_standin() or gate_b_rereview(id)): log(f"{id}: Fable limit hit during {tag}; this item waits for Fable until {until}"); continue
                 log(f"{id}: Fable limit hit during {tag}; switching Fable work to opus (high) until {until}")
                 continue
             set_pause(ep, provider); pool_limit_log(id, provider, until)

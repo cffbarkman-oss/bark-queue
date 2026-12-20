@@ -120,7 +120,12 @@ Any other value counts as off.
 
 - `astra_money_path`: a Class 5 Money Path row runs as `money-astra`.
   - Class 5 is an `opus` code row in a P4 money area.
+  - Only a new row the sandbox takes is routed.
+  - Adopted rows, `agent_user.exclude` rows and programs rows (unless `programs_enabled`) stay on Opus as before.
+  - A `rev-fable-*` row is never routed.
   - Fable on `high` always reviews it.
+  - The Opus stand-in never counts as that Fable review.
+  - Its `rev-fable-*` row waits for Fable itself, even with `opus_for_fable_while_out` on.
   - This is Gate B: 3 to 5 bounded Class 5 PRs.
   - Class 6 (a `fable` money row) stays on Fable until Gate B passes.
   - The route is written to `state/<id>/model-route`.

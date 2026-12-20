@@ -127,8 +127,21 @@ def fable_only(id):
     m = next((x["model"] for x in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV) if x["id"] == id), "fable")
     return "fable" in str((resolve_model(m) or {}).get("model", m))
 def fable_wait(id):
-    """A fable_only item has to wait for Fable: Fable is out and no Opus stand-in is allowed."""
-    return fable_only(id) and time.time() < pause_until("fable") and not fable_standin()
+    """A fable_only item has to wait for Fable: Fable is out and no Opus stand-in is allowed. queue-65: a Gate B re-review
+    (gate_b_rereview) never takes the stand-in, so it waits for Fable even while opus_for_fable_while_out is on."""
+    return fable_only(id) and time.time() < pause_until("fable") and (not fable_standin() or gate_b_rereview(id))
+def gate_b_rereview(id):
+    """queue-65 (Gate B, owner 19 Dec 2026): a P4 re-review row (rev-fable-*) of an item that a codex runner built. Astra's money
+    work needs a real Fable 5.2 review. The R7 Opus stand-in never runs this row: fable_wait and run_agent hold it until Fable is back.
+    The item is the row named by the id after "rev-fable-" (the runner cuts it to 38 characters, so any row that starts with it,
+    as overlap.item_targets reads it), or any row on the same PR. Fails closed: one such row on codex is enough."""
+    if not p4_rereview(id): return False
+    stem = id[len("rev-fable-"):] if id.startswith("rev-fable-") else ""
+    url = sget(id, "pr")
+    for x in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV):
+        if x["id"] == id or not ((stem and x["id"].startswith(stem)) or (url and sget(x["id"], "pr") == url)): continue
+        if provider_of(item_runner(x)) == "codex": return True
+    return False
 def item_provider(it):
     """The lane pool an item runs in. Haiku items have their own pool (owner 9 Dec 2026), so they never take an Opus/Fable lane.
     queue-65: by the runner the item really runs on (item_runner), so a row routed to Astra takes a codex lane."""
@@ -146,18 +159,33 @@ def item_provider(it):
 ROUTE_KEY = "model-route"
 MONEY_ASTRA = "money-astra"
 def money_path_class(it):
-    """5 (Class 5 Money Path), 6 (Class 6 Hard Money Path) or 0 for a queue row, by its model and declared areas."""
-    if kind_of(it) == "research" or not p4_money_areas(it.get("areas")): return 0
+    """5 (Class 5 Money Path), 6 (Class 6 Hard Money Path) or 0 for a queue row, by its model and declared areas. A P4 re-review
+    row (rev-fable-*) is 0: it is the extra Fable review of a money PR, not Astra work."""
+    if kind_of(it) == "research" or p4_rereview(it.get("id", "")) or not p4_money_areas(it.get("areas")): return 0
     m = str((resolve_model(it.get("model", "")) or {}).get("model", ""))
     if "fable" in m: return 6
     return 5 if m == "opus" else 0
 def route_key(it):
     """The model key a row starts on: money-astra for a Class 5 row that settings astra_money_path names, else its own.
     A row that already started (state/<id>/wt-started) with no route record keeps its own model: turning the switch on later
-    never moves an item that is under way (a routed row keeps its route through route_record, which item_runner reads first)."""
+    never moves an item that is under way (a routed row keeps its route through route_record, which item_runner reads first).
+    Only a row the bark-agent sandbox takes is routed (codex_sandbox_row): codex runs nowhere else, so any other row would wait
+    in codex_run_reason for good, where on Opus it runs."""
     if sget(it.get("id", ""), "wt-started"): return it.get("model", "")
-    if astra_flag("astra_money_path", it.get("id")) and money_path_class(it) == 5 and MONEY_ASTRA in MODELS: return MONEY_ASTRA
+    if (astra_flag("astra_money_path", it.get("id")) and money_path_class(it) == 5 and MONEY_ASTRA in MODELS
+            and codex_sandbox_row(it)): return MONEY_ASTRA
     return it.get("model", "")
+def codex_sandbox_row(it):
+    """queue-65: True when the bark-agent sandbox would take this row on a codex runner. The checks are agents.agent_mode_for's,
+    read from SETTINGS here, since models.py cannot import agents.py. They are: agent_user.enabled, a new row (adopt "-", never
+    a continuation of a PR someone else wrote), no agent_user.exclude match, and no programs areas (exclude_areas_re) unless
+    programs_enabled. A setting that cannot be read counts as no, so the row keeps its own model."""
+    cfg = SETTINGS.get("agent_user") or {}
+    try:
+        if not cfg.get("enabled") or it.get("adopt") not in ("-", "", None): return False
+        if any(fnmatch.fnmatch(it.get("id", ""), g) for g in cfg.get("exclude", [])): return False
+        return not (cfg.get("exclude_areas_re") and not cfg.get("programs_enabled") and re.search(cfg["exclude_areas_re"], it.get("areas", "")))
+    except (TypeError, re.error, AttributeError): return False
 def route_record(it):
     """The routed model key recorded for this row (state/<id>/model-route), or None when none applies."""
     rec = str(sget(it.get("id", ""), ROUTE_KEY) or "").split()

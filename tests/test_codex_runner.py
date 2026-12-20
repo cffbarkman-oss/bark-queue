@@ -54,8 +54,9 @@ WT = "/srv/bark-work/wt/bq-cx-impl"       # an agent-root worktree path; nothing
 
 def settings(**kw):
     s = json.loads(json.dumps(BASE)); s.update(kw); json.dump(s, open(SETTINGS_FILE, "w")); bq.reload_settings()
-def row(id, model="opus", areas="docs/x/", kind="-"):
-    return "\t".join([id, "r", "@trunk", model, "p.md", areas, "-", f"queue({id}): x", "t", "-", kind])
+def row(id, model="opus", areas="docs/x/", kind="-", adopt="-"):
+    return "\t".join([id, "r", "@trunk", model, "p.md", areas, "-", f"queue({id}): x", "t", adopt, kind])
+SANDBOX = {"enabled": True}   # agent_user as on the live host: the bark-agent sandbox is on, so codex may run new rows
 def write_queue(rows):
     open(bq.QUEUE_TSV, "w").write(bq.HEADER + "".join(r + "\n" for r in rows))
 def item(id): return next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == id)
@@ -463,17 +464,43 @@ class Routing(Base):
         self.assertEqual(bq.item_runner(item("m5-a"))["key"], "opus")
         self.assertEqual(bq.item_provider(item("m5-a")), "claude")
     def test_class5_routes_class6_never(self):
-        settings(astra_money_path=True)
+        settings(astra_money_path=True, agent_user=SANDBOX)
         self.assertEqual((bq.money_path_class(item("m5-a")), bq.money_path_class(item("m6-a"))), (5, 6))
         self.assertEqual(bq.item_runner(item("m5-a"))["key"], "money-astra")
         self.assertEqual(bq.item_provider(item("m5-a")), "codex")
         self.assertEqual(bq.item_runner(item("m6-a"))["key"], "fable")   # Class 6 stays on Fable until Gate B passes
         self.assertEqual(bq.item_runner(item("ops-a"))["key"], "opus")
         self.assertEqual(bq.item_runner(item("res-a"))["key"], "opus")
-        settings(astra_money_path=["other-*"])
+        settings(astra_money_path=["other-*"], agent_user=SANDBOX)
         self.assertEqual(bq.item_runner(item("m5-a"))["key"], "opus")
+    def test_p4_rereview_row_never_goes_to_astra(self):
+        # the extra Fable review of a money PR (rev-fable-*, on Opus with money areas) is no Class 5 work, R2 on or off
+        write_queue([row("rev-fable-m5-a", "opus", MONEY)])
+        for same in (False, True):
+            settings(astra_money_path=True, agent_user=SANDBOX, fable_only=["rev-fable-*"], review_same_model=same)
+            it = item("rev-fable-m5-a")
+            self.assertEqual(bq.money_path_class(it), 0, same)
+            self.assertEqual((bq.item_runner(it)["key"], bq.item_provider(it)), ("opus", "claude"), same)
+    def test_only_rows_the_sandbox_takes_are_routed(self):
+        # codex runs only as bark-agent: a row the sandbox would not take keeps Opus, or it would wait in codex_run_reason for good
+        write_queue([row("m5-prog", "opus", "programs/vault/src/"), row("m5-ex", "opus", MONEY), row("m5-ok", "opus", MONEY),
+                     row("m5-adopt", "opus", MONEY, adopt="/srv/bark-work/wt/bq-old|queue/old-2026-12-01")])
+        cfg = {"enabled": True, "exclude": ["m5-ex*"], "exclude_areas_re": "(^|,)programs/"}
+        settings(astra_money_path=True, agent_user=cfg)
+        for id in ("m5-prog", "m5-ex", "m5-adopt"):
+            self.assertEqual(bq.money_path_class(item(id)), 5, id)
+            self.assertEqual((bq.item_runner(item(id))["key"], bq.item_provider(item(id))), ("opus", "claude"), id)
+            bq.DRY = False
+            try: self.assertIsNone(bq.codex_run_reason(item(id)), id)   # nothing waits for a sandbox it never gets
+            finally: bq.DRY = True
+        self.assertEqual(bq.item_runner(item("m5-ok"))["key"], "money-astra")
+        settings(astra_money_path=True, agent_user=dict(cfg, programs_enabled=True))
+        self.assertEqual(bq.item_runner(item("m5-prog"))["key"], "money-astra")
+        for off in ({}, {"enabled": False}, {"enabled": True, "exclude_areas_re": "("}):   # a bad pattern keeps Opus too
+            settings(astra_money_path=True, agent_user=off)
+            self.assertEqual(bq.item_runner(item("m5-ok"))["key"], "opus", off)
     def test_route_is_kept_until_the_model_changes(self):
-        settings(astra_money_path=["m5-*"])
+        settings(astra_money_path=["m5-*"], agent_user=SANDBOX)
         it = item("m5-a"); bq.record_route(it, bq.item_runner(it))
         settings(astra_money_path=False)
         self.assertEqual(bq.item_runner(item("m5-a"))["key"], "money-astra")
@@ -485,7 +512,7 @@ class Routing(Base):
     def test_started_row_is_never_rerouted(self):
         # a Class 5 row that started on Opus while the switch was off stays on Opus (and in the Claude pool) once T3 turns it on
         it = item("m5-a"); bq.record_route(it, bq.item_runner(it)); bq.sset("m5-a", "wt-started", WT)
-        settings(astra_money_path=True)
+        settings(astra_money_path=True, agent_user=SANDBOX)
         self.assertEqual(bq.item_runner(item("m5-a"))["key"], "opus")
         self.assertEqual(bq.item_provider(item("m5-a")), "claude")
         bq.record_route(item("m5-a"), bq.item_runner(item("m5-a")))   # the next run_item of the same row
@@ -508,7 +535,7 @@ class Routing(Base):
         # Gate B: while Fable is out with the R7 stand-in on, the Fable seat of a codex-built money item runs on Opus but sets
         # the P4 hold (a real Fable re-review is still due); a Claude-built money row keeps R7 as before
         write_queue([row("gb-astra", "money-astra", MONEY), row("gb-m5", "opus", MONEY), row("gb-opus", "opus", MONEY)])
-        settings(astra_money_path=["gb-m5"]); it = item("gb-m5"); bq.record_route(it, bq.item_runner(it))
+        settings(astra_money_path=["gb-m5"], agent_user=SANDBOX); it = item("gb-m5"); bq.record_route(it, bq.item_runner(it))
         settings(opus_for_fable_while_out=True); bq.set_pause(time.time() + 600, "fable")
         self.assertTrue(bq.fable_standin())
         for id in ("gb-astra", "gb-m5", "gb-opus"):
@@ -518,6 +545,38 @@ class Routing(Base):
         self.assertTrue(bq.sget("gb-astra", "needs-fable-review"))
         self.assertTrue(bq.sget("gb-m5", "needs-fable-review"))   # routed to money-astra: codex-built too
         self.assertFalse(bq.sget("gb-opus", "needs-fable-review"))
+    def test_gate_b_rereview_waits_for_fable(self):
+        # the rev-fable row that clears the Gate B hold of a codex-built item runs on Fable itself: never on the R7 stand-in
+        write_queue([row("ma-x", "money-astra", MONEY), row("rev-fable-ma-x", "fable", MONEY), row("gb-m5", "opus", MONEY),
+                     row("rev-fable-gb-m5", "fable", MONEY), row("c-x", "opus", MONEY), row("rev-fable-c-x", "fable", MONEY),
+                     row("rev-fable-by-pr", "fable", MONEY)])
+        settings(astra_money_path=["gb-m5"], agent_user=SANDBOX); it = item("gb-m5"); bq.record_route(it, bq.item_runner(it))
+        bq.sset("gb-m5", "wt-started", WT)   # under way on money-astra: its route record keeps it there
+        url = "https://example.invalid/r/pull/7"; bq.sset("ma-x", "pr", url); bq.sset("rev-fable-by-pr", "pr", url)
+        settings(opus_for_fable_while_out=True, fable_only=["rev-fable-*"], review_same_model=True)
+        bq.set_pause(time.time() + 600, "fable")
+        self.assertTrue(bq.fable_standin())
+        for id in ("rev-fable-ma-x", "rev-fable-gb-m5", "rev-fable-by-pr"):
+            self.assertTrue(bq.gate_b_rereview(id), id); self.assertTrue(bq.fable_wait(id), id)
+        self.assertFalse(bq.gate_b_rereview("rev-fable-c-x")); self.assertFalse(bq.fable_wait("rev-fable-c-x"))   # Claude-built: R7 as before
+        self.assertFalse(bq.gate_b_rereview("ma-x"))   # not a P4 re-review row
+        # run_agent: the Gate B row waits out the Fable pause and then runs on Fable; the Claude-built one runs on the stand-in
+        waited = []
+        def sleep_ends_pause(s):
+            if s < 1: return   # the dry stub's own sleep (BQ_STUB_SECONDS 0); wait_pause always sleeps a second or more
+            waited.append(s)
+            try: os.remove(bq.pause_file("fable"))
+            except OSError: pass
+        time.sleep = sleep_ends_pause
+        w = bq.P("dry-wt", "rev-fable-ma-x"); os.makedirs(w, exist_ok=True)
+        bq.run_agent("rev-fable-ma-x", "review", bq.resolve_model("fable"), w, "review it", "review", "resume")
+        self.assertTrue(waited)
+        self.assertEqual((bq.LAST_EFF["rev-fable-ma-x"]["model"], bq.LAST_EFF["rev-fable-ma-x"].get("fallback")), ("fable", None))
+        bq.set_pause(time.time() + 600, "fable"); waited.clear()
+        w = bq.P("dry-wt", "rev-fable-c-x"); os.makedirs(w, exist_ok=True)
+        bq.run_agent("rev-fable-c-x", "review", bq.resolve_model("fable"), w, "review it", "review", "resume")
+        self.assertEqual(waited, [])
+        self.assertEqual((bq.LAST_EFF["rev-fable-c-x"]["model"], bq.LAST_EFF["rev-fable-c-x"].get("fallback")), ("opus", "fable"))
     def test_cross_review(self):
         opus = bq.resolve_model("opus")
         self.assertEqual(bq.reviewers_for(item("ops-a"), opus)[0]["model"], "opus")
@@ -565,7 +624,7 @@ class Scheduler(Base):
         self.assertEqual(self.started, ["s-a1"])
         self.assertEqual(bq.sget("s-a2", "waiting"), "ready: waiting for a free codex lane (1 in use)")
     def test_routed_row_takes_a_codex_lane_and_status_shows_it(self):
-        settings(astra_money_path=True)
+        settings(astra_money_path=True, agent_user=SANDBOX)
         write_queue([row("s-m5", "opus", MONEY)])
         self.loop()
         self.assertEqual(self.started, ["s-m5"])
