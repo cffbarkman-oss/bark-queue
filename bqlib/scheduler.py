@@ -380,11 +380,18 @@ def pool_sandbox_ok(it):
     """queue-60: do the item's agents run in the bark-agent sandbox?
     Only there is a second pool's account reachable.
     True when its worktree is in the agent root already.
+    Or, for an adopt row not started yet, when its adopted worktree is in the agent root.
     Or when agent_mode_for puts a new worktree there.
     A dry run starts no agent, so every item counts."""
     if DRY: return True
     wt = sget(it["id"], "wt-started")
-    return in_agent_root(wt) if wt else bool(agent_mode_for(it))
+    if wt: return in_agent_root(wt)
+    # T3 20 Dec 2026: an adopt row not started yet continues in its adopted worktree (later_gates_src reads it the same way),
+    # so it is in the sandbox when that worktree is in the agent root. agent_mode_for is False for every adopt row, which left
+    # such rows waiting on a paused first pool while pool 2 had free lanes.
+    adopt = str(it.get("adopt") or "-").strip()
+    if adopt not in ("-", ""): return in_agent_root(adopt.split("|", 1)[0])
+    return bool(agent_mode_for(it))
 def pool_session_live(id):
     """Has the item an unfinished Claude phase?
     Its session id is kept in state/<id>/session-<tag> (run_agent).

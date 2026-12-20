@@ -555,6 +555,21 @@ try:
     p_in = bq.pool_pick(row("sb-a"), bq.pool_view({}))[0]["name"]
 finally: bq.DRY = True; bq.agent_mode_for = real_amf
 check("pool 2 only takes items that run in the sandbox", (p_out, p_in) == ("pool1", "pool2"))
+# T3 20 Dec 2026: an adopt row not started yet is in the sandbox when its adopted worktree is in the agent root
+bq.DRY = False; real_amf = bq.agent_mode_for
+try:
+    bq.agent_mode_for = lambda it: False   # agent_mode_for is False for every adopt row
+    ad_in = dict(row("sb-ad-in"), adopt="/srv/bark-work/wt/bq-sb-x|queue/sb-x-2026-12-20")
+    ad_out = dict(row("sb-ad-out"), adopt="/home/bark/code/wt/bq-sb-y|queue/sb-y-2026-12-20")
+    p_ad_in = bq.pool_pick(ad_in, bq.pool_view({}))[0]["name"]
+    p_ad_out = bq.pool_pick(ad_out, bq.pool_view({}))[0]["name"]
+    ok_in, ok_out = bq.pool_sandbox_ok(ad_in), bq.pool_sandbox_ok(ad_out)
+    bq.sset("sb-ad-in", "wt-started", "/home/bark/code/wt/bq-sb-x")   # a started worktree still decides first
+    ok_started = bq.pool_sandbox_ok(ad_in)
+finally: bq.DRY = True; bq.agent_mode_for = real_amf; bq.sdel("sb-ad-in", "wt-started")
+check("an adopt row whose worktree is in the agent root may take pool 2", (ok_in, p_ad_in) == (True, "pool2"))
+check("an adopt row whose worktree is outside the agent root stays on pool 1", (ok_out, p_ad_out) == (False, "pool1"))
+check("a started worktree outside the agent root wins over the adopt column", ok_started is False)
 # pool 2's login file is denied to every agent
 LOGIN = POOL2_DIR + "/.credentials.json"
 def shell_denied(rules, cmd):
