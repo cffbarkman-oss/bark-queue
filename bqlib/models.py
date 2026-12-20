@@ -203,14 +203,34 @@ def record_route(it, runner):
     elif sget(it["id"], ROUTE_KEY) is not None: sdel(it["id"], ROUTE_KEY)
 LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|usage[_ ]limit|weekly limit|rate[ _-]?limit|quota|too many requests|\b429\b|limit (?:reached|exceeded)|insufficient (?:balance|credits?)|credits? (?:exhausted|depleted)", re.I)
 STRICT_LIMIT_RE = re.compile(r"hit your [^\n]{0,40}limit|reached your [^\n]{0,30}limit|out of [^\n]{0,20}usage|usage limit reached|limit reached\s*[|\u00b7\u2219]|limit[^\n]{0,40}\bresets (?:in|at|tomorrow|\d|[A-Z][a-z]{2})|provider\.go-limit|UsageLimitError|rate_limit_error|usage_limit_reached", re.I)
-def is_limit_error(d, text, err_text="", rc=0):
+# queue-36 (rev-bq-08 rn1-003): the start of a usage-limit message as the Claude CLI itself prints it in place of an answer.
+# Each form needs the CLI's separator (" · ", " ∙ ", "|") and then "resets" or an epoch, or the old "Your limit will reset"
+# sentence. So an answer that only quotes a limit ("You have hit your secondary rate limit") never matches. The wordings come
+# from runs on this host and the rev-bq-02/03 tests. The CLI may change them; the zero-output-token rule still catches that.
+CLI_LIMIT_START_RE = re.compile(
+    r"(?:API Error:\s*)?(?:"
+    r"(?:You['\u2019]ve (?:hit|reached) your [^\n\u00b7\u2219\u2022|]{0,40}limit|You['\u2019]re out of [^\n\u00b7\u2219\u2022|]{0,20}usage"
+    r"|(?:[\w'\u2019-]+ ){0,3}limit reached)\s*[\u00b7\u2219\u2022|]\s*(?:resets?\b|\d{10}\b)"
+    r"|Claude (?:AI )?usage limit reached\.\s*Your limit will reset\b)", re.I)
+def output_tokens_zero(d):
+    """True only when the result's `usage` says outright, as the integer 0, that the model wrote no output token. A missing,
+    odd or non-integer count is unknown, never zero."""
+    u = d.get("usage") if isinstance(d, dict) else None
+    n = u.get("output_tokens") if isinstance(u, dict) else None
+    return type(n) is int and n == 0
+def is_limit_error(d, text, err_text="", rc=0, report_written=False):
     """A usage limit counts only when the run failed. A successful answer that merely mentions limits (for example a review of
     rate-limit code) is not one (glitch 2026-12-08 22:54: such a review paused the Claude pool for 30 minutes; rev-bq-01 bq1-007)."""
     if not (d.get("is_error") or rc != 0):
         # ...but a "successful" run whose whole answer is a short limit message is one: otherwise the item would end as
-        # no-changes and never be retried (audit 2026-12-08)
+        # no-changes and never be retried (audit 2026-12-08). queue-36 (rev-bq-08 rn1-003): only when the model wrote nothing
+        # (zero output tokens) or the answer starts with the CLI's own limit message. A short answer that quotes a limit
+        # ("rate_limit_error (429)", "... rate limit resets at 00:00 UTC") is an answer. A research run that wrote its report
+        # finished its work, whatever its last words were.
+        if report_written: return False
         t = str(text or "").strip()
-        return len(t) < 400 and bool(STRICT_LIMIT_RE.search(t))
+        if len(t) >= 400 or not STRICT_LIMIT_RE.search(t): return False
+        return output_tokens_zero(d) or bool(CLI_LIMIT_START_RE.match(t))
     # a failed run counts as a limit only on structured or unambiguous signals: a failure of an item that is *about* rate limits
     # (timeout, crash) must not pause a pool and loop for a day (rev-bq-02 bq2-002)
     structured = " ".join([str(d.get("api_error") or ""), str(d.get("api_error_type") or ""), str(d.get("subtype") or "")])

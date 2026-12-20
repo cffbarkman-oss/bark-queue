@@ -5,7 +5,7 @@ import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetim
 from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import (REPOS, SECRET_NOTE, SETTINGS, boost_effort, capped_effort, claude_pools, current_pool, first_pool, log, multi_pool,
     plain_under_home, pool_note, pool_rescope, pool_scope, relhome, scrub, ss_redact)
-from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_inside, pause_until, report_dir, report_path, sdel, sdir, secret_sweep,
+from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_inside, pause_until, report_dir, report_path, report_written, sdel, sdir, secret_sweep,
     set_pause, sget, sset, status)
 from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, parse_tsv,
     queue_row, scope_areas, sync_md, write_rows)
@@ -568,6 +568,7 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
             if why:   # no OpenCode run without the PATH gh guard (the second layer)
                 log(f"{id}: OpenCode not started for {tag}: the gh guard is missing ({why})")
                 return False, f"OpenCode gh guard missing: {why}"
+        t_run = time.time()   # queue-36: a research report written after this is the report of this run
         try:
             if DRY:
                 with open(P("state", id, f"dry-cmd-{tag}.json"), "w") as f:
@@ -594,7 +595,8 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
         except Exception: err_text = ""
         # queue-65: a codex run is classified from codex's own errors (codex_failure); a lost login pauses just like a limit
         cfail = codex_failure(d, err_text, rc) if codex else ""
-        limited = cfail in ("limit", "auth") if codex else is_limit_error(d, text, err_text, rc)
+        limited = cfail in ("limit", "auth") if codex else \
+            is_limit_error(d, text, err_text, rc, report_written=role == "research" and report_written(report, since=t_run))
         if limited:   # queue-03 (research-12 F8): a usage-limit error is not booked as spend (0 tokens; the CLI still reports a cost)
             log(f"{id}: {tag}: {'codex login error' if cfail == 'auth' else 'usage-limit error'}; no cost row"
                 + ("" if codex else f" (the CLI reported cost_usd={d.get('total_cost_usd', '')!s:.12})"))
@@ -1073,7 +1075,7 @@ def run_research(it, base, wt, runner, item_prompt, research_t, resume):
         log(f"{id}: {relhome(rp)} is not a regular file; removed (a report must be a plain file)")
         try: os.unlink(rp)
         except OSError: pass
-    if os.path.exists(rp) and os.path.getsize(rp) > 200:
+    if report_written(rp):
         setstatus(id, "done", f"report: {rp}"); log(f"{id}: report written {rp}")
     elif ok and len(text) > 400:  # fallback: the model put the report in its final answer
         open(rp, "w").write(text); setstatus(id, "done", f"report (from final answer): {rp}")
