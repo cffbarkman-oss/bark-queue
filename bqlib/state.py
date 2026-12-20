@@ -68,29 +68,49 @@ def secret_gate(id, st, note):
 
 # ---------- rate limits ----------
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+# queue-36 (rev-bq-08 rn1-003): a zone written after a reset time: "(Europe/Stockholm)", or a bare UTC / GMT / Z with an optional
+# offset ("00:00 UTC", "7am GMT+1", "00:00Z"). The bare token is captured whole up to a space or a stop and checked by reset_zone.
+RESET_TZ = r"(?:\s*\(([^)]+)\)|\s*((?:UTC|GMT)[^\s,;)]*|(?-i:Z)(?!\w)))?"
+def reset_zone(paren=None, bare=None):
+    """The tzinfo of a reset time. UTC, GMT or Z (alone or with a +/-hh[:mm] offset of at most 14 h) is that fixed offset, in
+    parentheses or not; any other UTC form is None, so the caller returns None (30-minute default), never local time. No zone is
+    local time, as before; a parenthesised name the zone database knows is that zone, an unknown one falls back to local time."""
+    local = datetime.datetime.now().astimezone().tzinfo
+    s = bare if bare is not None else (paren.strip() if paren and re.match(r"\s*(?:UTC|GMT|Z)(?![a-z])", paren, re.I) else None)
+    if s is not None:
+        m = re.fullmatch(r"(?:UTC|GMT|Z)(?:\s*([+-])\s*(\d{1,2})(?::?([0-5]\d))?)?", s.strip().rstrip("."), re.I)
+        if not m: return None
+        sign, hh, mm = m.groups(); off = int(hh or 0) * 60 + int(mm or 0)
+        if off > 14 * 60: return None
+        return datetime.timezone(datetime.timedelta(minutes=-off if sign == "-" else off))
+    if paren:
+        try: return ZoneInfo(paren)
+        except Exception: return local
+    return local
 def parse_reset(text):
-    """Reset time from a limit message: 'resets 9:10pm (Europe/Stockholm)', 'resets Wed 7am (...)' or 'resets Dec 10, 7am (...)'."""
+    """Reset time from a limit message: 'resets 9:10pm (Europe/Stockholm)', 'resets Wed 7am (...)' or 'resets Dec 10, 7am (...)'.
+    queue-36: an explicit UTC / GMT / Z zone is honoured (reset_zone); an unreadable one gives None, never local time."""
     m = re.search(r"limit reached\|(\d{10})\b", text)   # old form: "Claude AI usage limit reached|<epoch>"
     if m: return float(m.group(1))
     m = re.search(r"resets? in\s+(?:(\d+)\s*d(?:ays?)?,?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?,?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?)?", text, re.I)
     if m and any(m.groups()):   # relative form: "resets in 1h 15m" (OpenCode Go)
         return time.time() + int(m.group(1) or 0) * 86400 + int(m.group(2) or 0) * 3600 + int(m.group(3) or 0) * 60
-    m = re.search(r"resets? (?:at )?(?:(tomorrow) (?:at )?)?([01]?\d|2[0-3]):([0-5]\d)(?!\s*[ap]m)(?:\s*\(([^)]+)\))?", text, re.I)
-    if m:   # 24-hour form: "resets at 07:00", "resets tomorrow at 07:00" (rev-bq-02 bq2-003)
-        tmr, hh, mm, tz = m.groups()
-        try: z = ZoneInfo(tz) if tz else datetime.datetime.now().astimezone().tzinfo
-        except Exception: z = datetime.datetime.now().astimezone().tzinfo
+    m = re.search(r"resets? (?:at )?(?:(tomorrow) (?:at )?)?([01]?\d|2[0-3]):([0-5]\d)(?!\s*[ap]m)" + RESET_TZ, text, re.I)
+    if m:   # 24-hour form: "resets at 07:00", "resets tomorrow at 07:00" (rev-bq-02 bq2-003), "resets at 00:00 UTC" (queue-36)
+        tmr, hh, mm, tz, bare = m.groups()
+        z = reset_zone(tz, bare)
+        if z is None: return None
         n = datetime.datetime.now(z); t = n.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
         if tmr: t += datetime.timedelta(days=1)
         while t <= n: t += datetime.timedelta(days=1)
         return t.timestamp()
     tomorrow = bool(re.search(r"resets? tomorrow", text, re.I))
     text = re.sub(r"(resets?) tomorrow (?:at )?", r"\1 ", text, flags=re.I)
-    m = re.search(r"resets? (?:at )?(?:(\w{3})\w* (?:(\d{1,2}),? (?:at )?)?)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)(?:\s*\(([^)]+)\))?", text, re.I)
+    m = re.search(r"resets? (?:at )?(?:(\w{3})\w* (?:(\d{1,2}),? (?:at )?)?)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)" + RESET_TZ, text, re.I)
     if not m: return None
-    word, day, hh, mm, ap, tz = m.groups()
-    try: z = ZoneInfo(tz)
-    except Exception: z = datetime.datetime.now().astimezone().tzinfo
+    word, day, hh, mm, ap, tz, bare = m.groups()
+    z = reset_zone(tz, bare)
+    if z is None: return None
     h = int(hh) % 12 + (12 if ap.lower() == "pm" else 0)
     n = datetime.datetime.now(z)
     t = n.replace(hour=h, minute=int(mm or 0), second=0, microsecond=0)
@@ -149,6 +169,14 @@ def sdel(id, key):
 def report_dir():
     d = P("reports", datetime.date.today().isoformat()); os.makedirs(d, exist_ok=True); return d
 def report_path(id): return os.path.join(report_dir(), f"{id}.md")
+REPORT_MIN_BYTES = 200   # run_research: a file this size or smaller is no report
+def report_written(rp, since=None):
+    """True when `rp` is a plain file (not a link) of more than REPORT_MIN_BYTES bytes, last written at or after `since` (an epoch;
+    2 s of slack for coarse file times) when given. queue-36: a research run that wrote its report is never a usage limit."""
+    try:
+        if not rp or os.path.islink(rp) or not os.path.isfile(rp) or os.path.getsize(rp) <= REPORT_MIN_BYTES: return False
+        return since is None or os.path.getmtime(rp) >= since - 2
+    except OSError: return False
 def fix_rounds_used(id):
     try: return max(0, int(sget(id, "fix-rounds") or 0))
     except ValueError: return 0
