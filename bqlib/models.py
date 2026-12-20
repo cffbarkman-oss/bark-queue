@@ -651,6 +651,7 @@ def later_gates_clear(src, d, co, sandboxed, whole=False):
 def later_gates_run(id, co, d, cmd, sandboxed, mark=""):
     """Run `cmd` in the checkout. Returns (rc, output).
     Sandboxed, it runs in unit bqv-later-<id> as bark-agent, with the checkout at /tmp/wt.
+    queue-20: a box unit, with no token and only the item's clone, read-only (github.py sandbox_cmd).
     Otherwise it runs in a process group of the runner's user. TMPDIR is the run's folder.
     After later_gates_timeout_s, the unit or the group is stopped: rc 124.
     queue-18 (bq4-009): outside the sandbox the group carries BQ_LATER_RUN=<id>:<mark> and its pid goes into the run record,

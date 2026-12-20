@@ -28,6 +28,7 @@ _prcache = {}
 # bark-agent (its own fine-grained token), and every agent, setup or later-gate run is a transient systemd service as
 # bark-agent: /home and /srv hidden except a read-only list of paths, the reports folder writable, no sudo
 # (NoNewPrivileges), other processes invisible, private /tmp on disk. Rollback: settings agent_user.enabled = false.
+# What each kind of unit may see and load (queue-20) is set out after SANDBOX_RO_DEFAULT below.
 AGENT_ROOT = "/srv/bark-work"
 AGENT_USER = "bark-agent"
 AGENT_GIT = "/usr/local/bin/bark-agent-git"
@@ -39,39 +40,139 @@ def agent_tmpdir(id): return f"{AGENT_ROOT}/tmp/{id}"
 SANDBOX_RO_DEFAULT = ["/home/bark/bark-context", "/home/bark/code/bark-queue", "/home/bark/code/BLOOM", "/home/bark/code/bark-recon",
                       "-/home/bark/code/claude-review", "/home/bark/.npm-global", "/home/bark/.local/bin/claude", "-/srv/bark-queue"]
 PROGRAMS_RO_DEFAULT = ["/home/bark/.cargo", "/home/bark/.rustup", "/home/bark/.avm", "/home/bark/.local/share/solana", "/home/bark/.cache/solana"]
+# ---------- least privilege per unit (queue-20; rev-bq-04 bq4-005 (b) and (c)) ----------
+# sandbox_cmd's prefix names the kind of unit:
+#   bqa-<id>   an agent session, or the pool usage read: the only kind that loads token files: Claude, GitHub, and Etherscan for listed items.
+#   bqs-<id>   the setup (npm ci) in the item's worktree: it runs the install scripts of every package in the lockfile.
+#   bqv-later-<id>, bqv-verify-<id>, bqv-baseline-<repo>: the later gates, the runner's check, the trunk baseline (PR or trunk code).
+# bqs and bqv are "box units". They need no token: npm reads the public registry and the gates are offline. So a box unit loads no
+# EnvironmentFile and no Claude login, and unsets the token names. It binds neither the reports folder nor the agent home, which
+# holds the token files, every pool's Claude login, ~/.gitconfig (git on the host reads it) and the npm cache agent units run npx
+# from. HOME is the unit's own /tmp, so npm caches there.
+# Under AGENT_ROOT a box unit sees just one repo clone, its item's, read-only. A bqs unit also gets its item's own worktree,
+# read-write. A bqv unit's checkout is in its own /tmp already. Which repo it is comes from the unit name and the queue row, never
+# from a file in a worktree. A bind with a link in it, or one that is not a folder of its own under wt/ or repos/, refuses the unit
+# (SandboxRefused), so nothing starts.
+# Rollback: agent_user.box_least_privilege = false brings back the box units from before, word for word.
+# A bqa unit keeps its binds unless agent_user.own_worktree_only is on. It is off by default, like readonly_token; T3 turns it
+# on after a canary. Then a bqa unit binds its own worktree and its repo's clone read-write, that clone's .git/hooks and
+# .git/config read-only (git on the host, bark-agent-git, reads both), and no other worktree or clone.
+UNIT_PREFIXES = ("bqa", "bqs", "bqv")
+BOX_PREFIXES = ("bqs", "bqv")
+BOX_ITEM_KINDS = ("later-", "verify-")   # bqv-later-<item>, bqv-verify-<item>
+BOX_REPO_KIND = "baseline-"              # bqv-baseline-<repo>
+BOX_DROP_KEYS = frozenset(("EnvironmentFile", "LoadCredential", "LoadCredentialEncrypted", "SetCredential", "SetCredentialEncrypted",
+                           "ImportCredential", "PassEnvironment"))   # extra_properties a box unit never takes: they load secrets
+BOX_UNSET = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "ETHERSCAN_API_KEY", "CLAUDE_CONFIG_DIR") + tuple(CLAUDE_TOKEN_VARS)
+BIND_PATH_RE = re.compile(r"/[A-Za-z0-9._@+/-]+")   # nothing systemd reads as a separator (space, colon) or a prefix
+UNIT_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+class SandboxRefused(RuntimeError):
+    """queue-20: the binds of a unit cannot be worked out safely, so none starts. The text names the unit and paths only."""
+def box_least_privilege():
+    """queue-20: agent_user.box_least_privilege, on unless it is false (or 0, "false", "off", "no"): an odd value keeps it on."""
+    return (SETTINGS.get("agent_user") or {}).get("box_least_privilege", True) not in (False, 0, "false", "off", "no")
+def own_worktree_only():
+    """queue-20: agent_user.own_worktree_only for bqa units. Any true value counts as on, like readonly_token."""
+    return bool((SETTINGS.get("agent_user") or {}).get("own_worktree_only"))
+def unit_repo(id, prefix):
+    """queue-20: the repo whose agent clone a unit may see, from the unit name as the runner makes it (never from a file in a
+    worktree, which bark-agent writes). bqa-<item> and bqs-<item>: the item's queue row. bqv-later-<item> and
+    bqv-verify-<item>: that item's row. bqv-baseline-<repo>: that repo. None unless it is a repo of repos.json."""
+    sid, repo = str(id or ""), ""
+    if prefix == "bqv":
+        kind = next((k for k in BOX_ITEM_KINDS if sid.startswith(k)), None)
+        if kind: repo = str((item_row(sid[len(kind):]) or {}).get("repo") or "")
+        elif sid.startswith(BOX_REPO_KIND): repo = sid[len(BOX_REPO_KIND):]
+    else: repo = str((item_row(sid) or {}).get("repo") or "")
+    return repo if UNIT_REPO_RE.fullmatch(repo) and repo in REPOS else None
+def own_bind(path, under, what, kind="dir"):
+    """queue-20: `path` as a bind source, else SandboxRefused. It must be an absolute path strictly inside `under` (itself inside
+    AGENT_ROOT), with no character systemd reads as a separator, and no link from AGENT_ROOT down: bark-agent owns wt/ and
+    repos/, and a link there could point at the agent home or at every worktree. A link above AGENT_ROOT (a /srv on another disk)
+    is the host's own and is allowed. It must be a folder (or a regular file, for kind "file")."""
+    p = os.path.normpath(str(path or "")) if path else ""
+    if not BIND_PATH_RE.fullmatch(p): raise SandboxRefused(f"{what} {str(path)[:120]!r} is not a plain absolute path")
+    if not path_inside(p, under) or p == os.path.normpath(under) or not path_inside(under, AGENT_ROOT):
+        raise SandboxRefused(f"{what} {p} is not a folder of its own under {under}")
+    real, want = os.path.realpath(p), os.path.join(os.path.realpath(AGENT_ROOT), os.path.relpath(p, AGENT_ROOT))
+    if real != want: raise SandboxRefused(f"{what} {p} has a link in it (it resolves to {real})")
+    if not (os.path.isfile(p) if kind == "file" else os.path.isdir(p)): raise SandboxRefused(f"{what} {p} is not a {'file' if kind == 'file' else 'folder'}")
+    return p
+def unit_binds(id, wt, prefix, box, own):
+    """queue-20: (read-write, read-only) bind sources under AGENT_ROOT for one unit, besides its own /tmp. With neither box nor own
+    they are the ones from before: all of repos/ and wt/, read-write. Raises SandboxRefused."""
+    if not (box or own): return [f"{AGENT_ROOT}/repos", f"{AGENT_ROOT}/wt"], []
+    unit = f"{prefix}-{id}"
+    if own and not in_agent_root(os.path.normpath(str(wt or "/"))): return [], []   # works in its own /tmp (the pool usage read)
+    repo = unit_repo(id, prefix)
+    if not repo: raise SandboxRefused(f"unit {unit}: neither its queue row nor its name gives a repo of repos.json, so no clone is bound")
+    clone = own_bind(agent_repo_path(repo), f"{AGENT_ROOT}/repos", f"unit {unit}: the clone")
+    if prefix == "bqv": return [], [clone]
+    mine = own_bind(wt, f"{AGENT_ROOT}/wt", f"unit {unit}: the worktree")
+    if box: return [mine], [clone]
+    return [clone, mine], [own_bind(clone + "/.git/hooks", clone, f"unit {unit}: the hooks folder"),
+                           own_bind(clone + "/.git/config", clone, f"unit {unit}: the git config", "file")]
+def box_safe(entries):
+    """queue-20: bind entries (`[-]source[:target[:options]]`) without any whose source, as written or with its links resolved,
+    is the agent home, inside it, or a folder that holds it (such as /home)."""
+    def shows_home(e):
+        src = os.path.normpath(str(e).lstrip("-+").split(":", 1)[0] or "/")
+        return any(path_inside(s, AGENT_HOME) or path_inside(AGENT_HOME, s) for s in (src, os.path.realpath(src)))
+    return [e for e in entries if not shows_home(e)]
+def box_extra(props):
+    """queue-20: agent_user.extra_properties as a box unit takes them: without BOX_DROP_KEYS (they load secrets) and without binds of the agent home."""
+    out = []
+    for p in props:
+        k, _, v = str(p).partition("=")
+        if k.strip() in BOX_DROP_KEYS: continue
+        if k.strip() in ("BindPaths", "BindReadOnlyPaths"):
+            keep = box_safe(v.split())
+            if not keep: continue
+            p = f"{k.strip()}=" + " ".join(keep)
+        out.append(p)
+    return out
 def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None):
-    """cmd wrapped as a transient system service running as bark-agent (see above). Unit: <prefix>-<id>.service."""
+    """cmd wrapped as a transient system service that runs as bark-agent (see above). Unit: <prefix>-<id>.service.
+    queue-20: a box unit (bqs, bqv) gets no token and only its own item's paths; see the block above."""
     # queue-60: claude_dir is a second Claude pool's config_dir.
     # It replaces the token file: the unit gets only that path.
     # The path goes in as CLAUDE_CONFIG_DIR; the token names are unset.
     # So Claude uses the account logged in there.
     # Nothing in the folder is read.
+    if prefix not in UNIT_PREFIXES: raise SandboxRefused(f"unit {prefix}-{id}: unknown unit kind {str(prefix)[:20]!r}")
     if claude_dir is not None and pool_dir_fault(claude_dir): raise ValueError("not a Claude pool config_dir: " + pool_dir_fault(claude_dir))
     cfg = SETTINGS.get("agent_user", {})
+    box = prefix in BOX_PREFIXES and box_least_privilege()
+    if box and claude_dir is not None: raise SandboxRefused(f"unit {prefix}-{id}: a box unit never gets a Claude login")
+    rw, ro_own = unit_binds(id, wt, prefix, box, prefix == "bqa" and own_worktree_only())   # before any token is read or copied
     # queue-28 (Q8 A): with agent_user.readonly_token on, a unit loads only the runner's checked copies of its token files
     # (agent_env_files: the read-only GitHub token, never the write token); a failed check raises AgentTokenRefused, so no unit starts.
-    # Off (the default), the unit is the one from before, word for word.
-    if token_cfg()["on"]: envf = agent_env_files(claude=claude_dir is None)
+    # Off (the default), the unit is the one from before, word for word. queue-20: a box unit loads none, so it needs no check.
+    if box: envf = []
+    elif token_cfg()["on"]: envf = agent_env_files(claude=claude_dir is None)
     else: envf = ([CLAUDE_ENV_AGENT] if claude_dir is None else []) + [TOKEN_LEGACY]
     tdir = agent_tmpdir(id)
     subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", AGENT_USER, "-g", AGENT_USER, tdir], cwd="/", capture_output=True)
     ro = cfg.get("ro_paths", SANDBOX_RO_DEFAULT)
+    home = "/tmp" if box else f"/home/{AGENT_USER}"
+    binds = ([] if box else [f"/home/{AGENT_USER}"]) + rw + [f"{tdir}:/tmp"] + ([] if box else [f"{HOME}/reports"])
     props = ["User=" + AGENT_USER, "Group=" + AGENT_USER, "WorkingDirectory=" + wt, "NoNewPrivileges=yes", "PrivateDevices=yes",
              "ProtectSystem=strict", "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes", "ProtectProc=invisible",
              "TemporaryFileSystem=" + " ".join(SANDBOX_HIDDEN),
-             f"BindPaths=/home/{AGENT_USER} {AGENT_ROOT}/repos {AGENT_ROOT}/wt {tdir}:/tmp {HOME}/reports",
-             "BindReadOnlyPaths=" + " ".join(ro),
+             "BindPaths=" + " ".join(binds),
+             "BindReadOnlyPaths=" + " ".join((box_safe(ro) if box else list(ro)) + ro_own),
              f"TemporaryFileSystem={HOME}/state {HOME}/logs",
-             f"Environment=HOME=/home/{AGENT_USER} USER={AGENT_USER} PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}",
+             f"Environment=HOME={home} USER={AGENT_USER} PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}",
              *["EnvironmentFile=" + p for p in envf],
-             "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120)] + cfg.get("extra_properties", [])
+             "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120)] + (box_extra if box else list)(cfg.get("extra_properties", []))
     if claude_dir is not None: props += ["Environment=CLAUDE_CONFIG_DIR=" + claude_dir, "UnsetEnvironment=" + " ".join(CLAUDE_TOKEN_VARS)]
-    if etherscan and os.path.exists(ETHERSCAN_ENV): props.append("EnvironmentFile=" + ETHERSCAN_ENV)
+    if etherscan and not box and os.path.exists(ETHERSCAN_ENV): props.append("EnvironmentFile=" + ETHERSCAN_ENV)
     it_ = next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)
     if cfg.get("programs_enabled") and it_ and cfg.get("exclude_areas_re") and re.search(cfg["exclude_areas_re"], it_.get("areas", "")):
         pt = cfg.get("programs_toolchain", {})   # Rust/Solana/Anchor read-only from bark's install; CARGO_HOME is per item (/tmp is the item's own folder)
-        props += ["BindReadOnlyPaths=" + " ".join(pt.get("ro", PROGRAMS_RO_DEFAULT)),
+        props += ["BindReadOnlyPaths=" + " ".join((box_safe if box else list)(pt.get("ro", PROGRAMS_RO_DEFAULT))),
                   "Environment=" + " ".join(pt.get("env", ["RUSTUP_HOME=/home/bark/.rustup", "CARGO_HOME=/tmp/cargo-home", "PATH=/home/bark/.cargo/bin:/home/bark/.local/share/solana/install/active_release/bin:/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin"]))]
+    if box: props.append("UnsetEnvironment=" + " ".join(BOX_UNSET))   # last, and systemd applies it after every Environment= anyway
     out = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec", f"--unit={prefix}-{id}"]
     for pr in props: out += ["-p", pr]
     return out + ["--"] + list(cmd)

@@ -10,7 +10,7 @@ from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_ins
 from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, parse_tsv,
     queue_row, scope_areas, sync_md, write_rows)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, AgentTokenRefused, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git,
-    in_agent_root, is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, sandbox_cmd, sandbox_required, sh, stop_unit, token_cfg)
+    in_agent_root, is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, SandboxRefused, sandbox_cmd, sandbox_required, sh, stop_unit, token_cfg)
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
 from bqlib.models import (agent_track, bundle_push, fable_only, fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, impl_pool_of, is_limit_error, is_overload,
     money_item, oc_model_arg, open_pr, p4_money_areas, provider_of, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
@@ -230,6 +230,7 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
     if id and in_agent_root(wt):   # B1: the agent runs as bark-agent in its sandbox; tokens come from its own files
         try: cmd = sandbox_cmd(id, wt, cmd, "bqa", etherscan=etherscan_item(id), **({"claude_dir": cdir} if cdir else {}))
         except AgentTokenRefused as e: return refuse_call(id, json_out, f"agent token check failed: {e} (queue-28, Q8); no agent session started")
+        except SandboxRefused as e: return refuse_call(id, json_out, f"sandbox binds refused: {e} (queue-20, agent_user.own_worktree_only); no agent session started")
         if cpus: cmd = cmd[:cmd.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + cmd[cmd.index("--"):]
         pf = P("state", id, "agent.pid")
         with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
@@ -716,7 +717,7 @@ def prepare_wt(it, base, resume):
     # queue-09: the commit this run starts from; push() re-commits a tree only for a rewrite made after it (see push)
     sset(id, "run-base", git(wt, "rev-parse", "HEAD", check=True).stdout.strip())
     sset(id, "branch", branch)
-    if repo.get("setup") and in_agent_root(wt):   # B1: no hard links into bark's files; install as bark-agent in the sandbox
+    if repo.get("setup") and in_agent_root(wt):   # B1: no hard links into bark's files; install as bark-agent in the sandbox (queue-20: no token)
         if not os.path.isdir(os.path.join(wt, "node_modules")):
             r = subprocess.run(sandbox_cmd(id, wt, ["bash", "-c", "npm ci --no-audit --no-fund && mkdir -p dist"], "bqs"), cwd="/", capture_output=True, text=True, timeout=1800)
             if r.returncode != 0: raise RuntimeError("sandbox setup (npm ci) failed: " + (r.stderr or r.stdout)[-300:])
