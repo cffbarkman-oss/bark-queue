@@ -284,7 +284,7 @@ G = [row("plain1", "packages/p1.ts"), row("root", "packages/root.ts"), row("k1",
 write_queue(G); reset_state(); _ = bq._PLAN.update(at=0.0, line="")
 state("small", status="done-blocked", note="x", pr=U(7), branch="queue/small-2026-12-12")
 state("one", status="done-blocked", note="x", pr=U(8), branch="queue/one-2026-12-12")
-settings(claude_slots=1, overlap_ignore_by_item={"small-fix*": [7], "one-fix*": [8]})
+settings(claude_slots=1, overlap_ignore_by_item={"small-fix*": ["r#7"], "one-fix*": ["r#8"]})
 items = bq.parse_tsv(bq.QUEUE_TSV); prs = {"r": bq.open_prs("r")}
 fan = bq.fan_in(items, {}, prs); ctx = bq.fan_ctx(items, prs)
 check("g setup: root holds 3 (blocker-first 3), #7 holds 2, #8 holds 1", len(fan["item:root"]) == 3 and fan[U(7)] == ["z1", "z2"] and fan[U(8)] == ["o1"])

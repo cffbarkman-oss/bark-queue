@@ -6,43 +6,43 @@
     "review-fixes/run.sh"
   ],
   "overlap_ignore_prs": [
-    14,
-    10
+    "bark-recon#14",
+    "bark-recon#10"
   ],
   "max_fix_rounds": 2,
   "rate_limit_max_retries": 48,
   "agent_timeout_min": 180,
   "overlap_ignore_by_item": {
     "rf-*": [
-      11,
-      12,
-      14,
-      18,
-      19,
-      20,
-      21
+      "bark-recon#11",
+      "bark-recon#12",
+      "bark-recon#14",
+      "bark-recon#18",
+      "bark-recon#19",
+      "bark-recon#20",
+      "bark-recon#21"
     ],
     "ci-01-handoff-index-gate": [
-      11,
-      12
+      "bark-recon#11",
+      "bark-recon#12"
     ],
     "fold-*": [
       "*"
     ],
     "gate-11b-*": [
-      11,
-      12
+      "bark-recon#11",
+      "bark-recon#12"
     ],
     "prot-*": [
-      11,
-      12
+      "bark-recon#11",
+      "bark-recon#12"
     ],
     "rpc-*": [
-      11,
-      12
+      "bark-recon#11",
+      "bark-recon#12"
     ],
     "spec-66-*": [
-      66
+      "BLOOM#66"
     ]
   },
   "claude_slots": 5,
@@ -57,7 +57,7 @@
   "opencode_slots": 4,
   "max_load_per_cpu": 1.0,
   "overlap_ignore_files": {
-    "12": [
+    "bark-recon#12": [
       "docs/audit/protected-changes.md"
     ]
   },

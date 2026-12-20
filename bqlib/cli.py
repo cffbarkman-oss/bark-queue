@@ -10,7 +10,7 @@ from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, kind_of, pars
     write_rows)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, _ci_ts, ci_full_run_state, ci_run_full_pass,
     ci_run_two_tier, ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
-from bqlib.overlap import admission_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
+from bqlib.overlap import admission_warnings, ignore_key_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
 from bqlib.models import ci_recheck, fable_pace_mode, label_owners, setstatus, sync_merge_label
 from bqlib.refill import add_check, append_rows, refill_report
 from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_find, vc_inputs
@@ -83,7 +83,7 @@ def cmd_add(a):
     src = os.path.abspath(a.tsv); sd = os.path.dirname(src)
     rows = parse_tsv(src)
     errs, warns = add_check(rows, sd)
-    for w in warns: print("warn:", w)
+    for w in warns + ignore_key_warnings(rows): print("warn:", w)   # queue-34: ignore keys that name another repo
     if errs:
         for e in errs: print("error:", e)
         print("nothing added"); sys.exit(2)

@@ -176,12 +176,51 @@ def open_pr(it, wt, branch, base, model_key):
         log(f"{id}: pr create with --label full-ci failed ({r.stderr.strip()[:160]}); retrying without the label (queue-30 adds it after the light run)")
         r = sh(cmd[:-2])
     if r.returncode != 0:
-        # the branch may already have an open PR (an adopted branch such as a fold item on #11/#12): use that PR
-        e = sh(["gh", "pr", "list", "-R", REPOS[it["repo"]]["slug"], "--head", branch, "--state", "open", "--json", "url", "-q", ".[0].url"])
-        if e.returncode == 0 and e.stdout.strip().startswith("https://"):
-            log(f"{id}: branch {branch} already has open PR {e.stdout.strip()}; adopting it"); return e.stdout.strip()
+        # the branch may already have an open PR (an adopted branch such as a fold item on #11/#12): use that PR, if it is really
+        # this item's (queue-34, rev-bq-01 bq1-016: it used to adopt .[0] of any open PR with the same head branch name)
+        e = sh(["gh", "pr", "list", "-R", REPOS[it["repo"]]["slug"], "--head", branch, "--state", "open", "--json", "url,baseRefName,headRepositoryOwner"])
+        try: listed = json.loads(e.stdout) if e.returncode == 0 else []
+        except ValueError: listed = None
+        if listed is None or not isinstance(listed, list):
+            log(f"{id}: pr create failed and the open PRs of branch {branch} are unreadable; nothing adopted: {r.stderr.strip()[:200]}"); return None
+        if listed:
+            url, why = adoptable_pr(it, branch, base, listed)
+            if not url:
+                log(f"{id}: pr create failed ({r.stderr.strip()[:200]}); the open PR(s) on branch {branch} are not this item's own: {why}")
+                raise PrAdoptRefused(f"draft PR not created and none adopted: {why}")
+            log(f"{id}: branch {branch} already has open PR {url} into {base} from {REPOS[it['repo']]['slug'].split('/')[0]}; adopting that PR"); return url
         log(f"{id}: pr create failed: {r.stderr.strip()[:300]}"); return None
     return r.stdout.strip().splitlines()[-1]
+class PrAdoptRefused(RuntimeError):
+    """open_pr found an open PR on the item's branch that it must not adopt (queue-34). run_item's handler ends the item failed
+    with this text as its note ("worker error: draft PR not created and none adopted: <why>"); nothing is recorded."""
+def pr_holders(url, but):
+    """Items other than `but` whose state/<id>/pr records url (every state folder, queued or not: a recorded PR is held)."""
+    try: ids = sorted(os.listdir(P("state")))
+    except OSError: return []
+    return [x for x in ids if x != but and os.path.isdir(P("state", x)) and sget(x, "pr") == url]
+def adoptable_pr(it, branch, base, listed):
+    """queue-34 (rev-bq-01 bq1-016): (url, "") of the one open PR on `branch` that open_pr may adopt, else (None, why). A PR qualifies
+    when its base is the item's base, its head is in the repo owner's account (a fork's branch of the same name is not ours), and
+    no other item records its URL in state/<other>/pr. The one exception to the last rule is a continuation: a row whose adopt
+    column names this branch may share the PR of the item that recorded the same branch (fold-11b on fold-11's PR, queue-42).
+    Fails closed: an unreadable entry, or more than one PR that qualifies, adopts nothing."""
+    id, owner = it["id"], REPOS[it["repo"]]["slug"].split("/")[0].lower()
+    adopts = str(it.get("adopt") or "").partition("|")[2] == branch
+    ok, why = [], []
+    for p in listed:
+        url = p.get("url") if isinstance(p, dict) else None
+        if not (isinstance(url, str) and url.startswith("https://")): why.append("an entry without a URL"); continue
+        ho = p.get("headRepositoryOwner"); head = str(ho.get("login") or "") if isinstance(ho, dict) else ""
+        holders = pr_holders(url, id)
+        if p.get("baseRefName") != base: why.append(f"{url} targets {p.get('baseRefName') or '?'}, not {base}")
+        elif not head or not owner or head.lower() != owner: why.append(f"{url} comes from {head or '?'}, not owner {owner}")
+        elif holders and not (adopts and all(sget(h, "branch") == branch for h in holders)):
+            why.append(f"{url} is recorded by {','.join(holders[:3])}")
+        else: ok.append(url)
+    if len(ok) == 1: return ok[0], ""
+    if ok: return None, f"{len(ok)} PRs on {branch} qualify ({','.join(ok[:3])})"
+    return None, "; ".join(why)[:160] or f"no open PR on {branch}"
 
 MONEY_RE = re.compile(r"bqueue\.py|bqlib/|guard/|templates/|settings\.json|models\.json|wallet|ledger|curve|execution|programs/|signing|authority|settlement|\bfees?\b|on-chain|\bauth|key|treasury|escrow|protected-changes|secret|\.gitignore|\borders?/|pumpswap|pumpfun|frontier-|packages/launch/|packages/rewards/|\bclaims?\b", re.I)  # owner 2026-12-08 19:10: these get Argon + Opus
 def money_areas(it):

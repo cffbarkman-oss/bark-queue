@@ -61,7 +61,7 @@ def base_state():
     state("fold-12b", status="done-blocked", note="needs Charlie's decision on 1 item(s)", pr=U(12), branch="queue/fold-12b-2026-12-10")
     state("small", status="done-blocked", note="review still blocking after 2 fix rounds (blocking=1 high=0 owner-decision=0)", pr=U(7), branch="queue/small-2026-12-10")
     # the continuations are on their own PR's branch; the runner's settings let them past that PR (overlap_ignore_by_item, as for rf-*)
-    settings(overlap_ignore_by_item={"fold-12b-fix*": [12], "small-fix*": [7]})
+    settings(overlap_ignore_by_item={"fold-12b-fix*": ["r#12"], "small-fix*": ["r#7"]})
 write_queue(ROWS); base_state()
 items = bq.parse_tsv(bq.QUEUE_TSV); prs = {"r": bq.open_prs("r")}
 
@@ -185,7 +185,7 @@ tie = [row("t-plain", "packages/free3/"), row("other", "packages/o/"), row("o1",
 write_queue(tie); reset_state()
 state("other", status="done-blocked", note="x", pr=U(8), branch="queue/other-2026-12-10")
 state("small", status="done-blocked", note="x", pr=U(7), branch="queue/small-2026-12-10")
-settings(overlap_ignore_by_item={"other-fix*": [8], "small-fix*": [7]})
+settings(overlap_ignore_by_item={"other-fix*": ["r#8"], "small-fix*": ["r#7"]})
 started.clear(); loop()
 check("2 equal fan-in: file order decides", started == ["other-fix1"])
 loop()
@@ -215,7 +215,7 @@ check("5 without the ignore setting the continuation still waits on its own PR (
       bq.item_reason(row("cont-x", "packages/a/", adopt="/w|queue/fold-12b-2026-12-10"), items, {}, prs) == "areas overlap open PR #12 (packages/a/x.ts)")
 # through the loop: the top clearer, held by O1, does not start; the next ready item does
 ROWS_O1 = ROWS[:-1] + [prot_fix]
-write_queue(ROWS_O1); base_state(); settings(overlap_ignore_by_item={"fold-12b-fix*": [12], "small-fix*": [7]})
+write_queue(ROWS_O1); base_state(); settings(overlap_ignore_by_item={"fold-12b-fix*": ["r#12"], "small-fix*": ["r#7"]})
 started.clear(); workers.clear(); running.clear()
 class Alive:
     def is_alive(self): return True
