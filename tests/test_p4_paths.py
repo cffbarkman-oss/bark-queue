@@ -41,11 +41,14 @@ check("1 upper-case path still matches (re.I as before)", bq.p4_money_areas("PAC
 # ---- (2) bq7-008: licence, notice and Markdown files never count ----
 SKIP = ["packages/wallet/LICENSE", "packages/wallet/LICENSE.md", "packages/wallet/LICENSE.txt", "packages/wallet/LICENSE-MIT",
         "packages/wallet/LICENSE-APACHE-2.0.txt", "packages/server/NOTICE", "packages/rpc/NOTICE.txt", "packages/frontier/README.md",
-        "programs/vault/LICENSE", "LICENSE", "NOTICE", "packages/execution/docs/flow.md", "review-tests/server-api/README.md"]
+        "programs/vault/LICENSE", "LICENSE", "NOTICE", "packages/execution/docs/flow.md", "review-tests/server-api/README.md",
+        "packages/frontier-solana/LICENSE.raydium-docs-v1", "packages/venues/idl/LICENSE.raydium-docs-v1", "packages/bags/idl/LICENSE",
+        "packages/wallet/LICENSE.Apache-2.0", "packages/rpc/NOTICE_thirdparty"]
 for a in SKIP:
     check("2 skipped: " + a, not bq.p4_money_areas(a) and not bq.p4_money_paths([a]) and bq.p4_skip(a))
 for a in ["packages/wallet/LICENSE.ts", "packages/wallet/src/LICENSE_check.ts", "packages/wallet/src/license.ts", "packages/wallet/LICENSES/x.ts",
-          "packages/wallet/NOTICE.mjs", "packages/wallet/LICENSE/", "packages/wallet/src/md.ts", "packages/wallet/x.md.ts"]:
+          "packages/wallet/NOTICE.mjs", "packages/wallet/LICENSE/", "packages/wallet/src/md.ts", "packages/wallet/x.md.ts",
+          "packages/wallet/NOTICE.JS", "packages/wallet/LICENSE.MJS", "packages/wallet/LICENSE-gen.sh", "packages/wallet/LICENSE.v1.json"]:
     check("2 code named like a licence still counts: " + a, bq.p4_money_areas(a) and not bq.p4_skip(a))
 check("2 a licence plus a money file is money", bq.p4_money_paths(["packages/wallet/LICENSE", "packages/wallet/src/pay.ts"]))
 check("2 only licence and docs files is not money", not bq.p4_money_paths(["packages/wallet/LICENSE", "packages/rpc/NOTICE", "docs/x.ts", "a/b.md"]))

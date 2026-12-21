@@ -410,10 +410,11 @@ P4_RE = re.compile(r"wallet|ledger|curve|execution|programs/|signing|authority|s
 # launchpad routes, lamport sums), the Solana JSON-RPC client the chain evidence is read with, the shared pending-frontier
 # fail-closed denial contract, the quote and consent views of the API contract, and the server-api review tests.
 # tests/test_p4_paths.py pins each one.
-P4_DOC_BASENAME_RE = re.compile(r"(?:LICENSE|NOTICE)(?:[-_.][A-Z0-9][A-Z0-9._-]*)?(?:\.(?:md|txt|rst|markdown|adoc))?|.+\.md")
-# queue-37 (bq7-008): no licence text, notice text or Markdown file is money code, wherever it sits. LICENSE* and NOTICE* are
-# narrowed to their usual names (LICENSE, LICENSE.md, LICENSE-MIT, NOTICE.txt): a suffix with a lowercase letter, such as the
-# source file LICENSE.ts or LICENSE_check.ts, still counts, so the skip never hides code.
+P4_SOURCE_EXT = r"(?i:[cm]?[jt]sx?|rs|py|sol|json|sh|bash|toml|ya?ml|go|c|h|cc|cpp|wasm|rb|java|kt|swift|ps1|sql|html?|css)"
+P4_DOC_BASENAME_RE = re.compile(r"(?:LICENSE|NOTICE)(?:(?![^/]*\." + P4_SOURCE_EXT + r"$)[-_.][A-Za-z0-9._-]*)?|.+\.md")
+# queue-37 (bq7-008): no licence text, notice text or Markdown file is money code, wherever it sits. LICENSE* and NOTICE*
+# take any suffix after a - _ or . (LICENSE-MIT, NOTICE.txt, the trunk's LICENSE.raydium-docs-v1), unless the basename ends
+# in a source extension in any case: LICENSE.ts, LICENSE_check.ts and NOTICE.JS still count, so the skip never hides code.
 def p4_skip(path):
     """True for a path P4 never counts: docs/, or a basename that is a licence, notice or Markdown file (a folder never is)."""
     a = str(path or "").strip()

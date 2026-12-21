@@ -26,9 +26,10 @@ lists the five paths in its queue-37 section, and `tests/test_p4_paths.py` check
 ## Files that never count as money (bq7-008)
 
 A licence, notice or Markdown file is no money code, wherever it sits. `p4_skip` leaves out `docs/` paths as before, and now
-any basename that is `LICENSE` or `NOTICE` with an optional upper-case suffix (`LICENSE-MIT`, `LICENSE.APACHE2`) and an
-optional text extension (`.md`, `.txt`, `.rst`, `.markdown`, `.adoc`), or ends in `.md`. A name with a lower-case suffix,
-such as `LICENSE.ts` or `LICENSE_check.ts`, is a source file, and it still counts. A folder area never counts as skipped.
+any basename that is `LICENSE` or `NOTICE`, alone or with any suffix after `-`, `_` or `.` (`LICENSE-MIT`, `NOTICE.txt`,
+the trunk's `LICENSE.raydium-docs-v1`), or that ends in `.md`. A name that ends in a source extension, in any case
+(`LICENSE.ts`, `LICENSE_check.ts`, `NOTICE.JS`, `LICENSE.v1.json`; the list is `P4_SOURCE_EXT`), still counts.
+A folder area never counts as skipped.
 Gates and runner files stay out: `P4_RE` names none of them.
 
 ## The PR-file cache
