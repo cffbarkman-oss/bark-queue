@@ -15,7 +15,7 @@ from bqlib.overlap import _pr_state, blocker_first, blocker_label, fan_ctx, fan_
 from bqlib.models import (codex_login_needed, fable_pace_mode, fable_rank, item_provider, item_runner, label_owners, opencode_usage_note, resolve_model,
     setstatus, sync_merge_label)
 from bqlib.mainred import diag_status_note, main_red_autodiagnose_tick
-from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, trunk_baseline_tick
+from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, tb_status_line, trunk_baseline_tick
 from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
     host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
     pool_lanes_held, pool_pick, pool_view, prune_worktrees, requeue_interrupted, start_first_rank, supply_low_tick, unknown_repo_reasons, write_heartbeat)
@@ -309,6 +309,8 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None,
          f"- Last start: {max(0, int((time.time() - last_start_ts()) // 60))} min ago" + (f"; **{STALL_STATE['alert']}**" if STALL_STATE.get("alert") else ""),
          "- Waiting on: " + ("; ".join(f"{n} {k}" for k, n in sorted(blocker_summary(items).items(), key=lambda kv: -kv[1])) or "nothing queued"),
          f"- Brake: {brake[0]} of {brake[1]} queue PRs wait on Charlie (ready-to-merge or needs-owner-decision); {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)"]
+    try: L.append(tb_status_line())   # queue-50: trunk baseline mode, today's runs and the pending requests
+    except Exception as e: L.append(f"- Trunk baseline: (unavailable: {type(e).__name__}: {str(e)[:100]})")
     try: fw = fable_warning_line()
     except Exception as e: fw = f"- **WARNING: Fable pacing state unreadable** ({type(e).__name__})"
     if fw: L.append(fw)
@@ -373,7 +375,7 @@ def _loop_once(workers, running):
         except Exception as e: log(f"worktree prune failed: {str(e)[:150]}")
         try: sweep_tmp(items)
         except Exception as e: log(f"tmp sweep failed: {str(e)[:150]}")
-        try: trunk_baseline_tick()   # queue-10: one trunk-check run per new trunk SHA, in the background
+        try: trunk_baseline_tick()   # queue-10/queue-50: a trunk-check run per requested SHA (every-sha: per new trunk SHA), in the background thread
         except Exception as e: log(f"trunk baseline start failed: {str(e)[:150]}")
         try: main_red_tick()   # queue-30 (t248): MAIN-RED log line per hour and its report once per failing main commit
         except Exception as e: log(f"main-red check failed: {str(e)[:150]}")

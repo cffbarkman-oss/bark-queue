@@ -1762,18 +1762,27 @@ def tb_pinned(cmd, sha):
     if not TB_SHA_RE.fullmatch(str(sha)): raise ValueError(f"bad trunk baseline SHA {sha!r}")
     return f"export BARK_BASE_REF={sha} BARK_COMMIT_SCOPE_BASE={sha}; {cmd}"
 TB_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+TB_MODES = ("on-demand", "every-sha")   # queue-50: on-demand is the default; every-sha is queue-10's behaviour (the rollback)
 def tb_cfg():
-    """settings.trunk_baseline with its defaults. Only false (or 0, "false", "off", "no") switches it off."""
+    """settings.trunk_baseline with its defaults. Only false (or 0, "false", "off", "no") switches it off.
+    queue-50: mode is "on-demand" or "every-sha". Any other value reads as on-demand, which never starts a run without a request;
+    mode_raw keeps the value as written so the STATUS.md line can name it."""
     c = SETTINGS.get("trunk_baseline")
     c = c if isinstance(c, dict) else {}
-    def num(k, d):
-        try: return max(1, int(c.get(k, d)))
+    def num(k, d, low=1):
+        try: return max(low, int(c.get(k, d)))
         except Exception: return d
+    mode = str(c.get("mode", TB_MODES[0])).strip().lower()
     return {"enabled": c.get("enabled", True) not in (False, 0, "false", "off", "no"),
             "repos": [r for r in (c.get("repos") if isinstance(c.get("repos"), list) else ["BLOOM"]) if isinstance(r, str)],
             "root": str(c.get("root") or TB_ROOT), "keep": num("keep", 20), "poll_seconds": num("poll_seconds", SETTINGS.get("gh_poll_seconds", 120)),
             "timeout_s": num("timeout_s", SETTINGS.get("later_gates_timeout_s", 5400)), "max_attempts": num("max_attempts", 2),
-            "setup": str(c.get("setup") or TB_SETUP)}
+            "setup": str(c.get("setup") or TB_SETUP),
+            "mode": mode if mode in TB_MODES else TB_MODES[0], "mode_raw": c.get("mode", TB_MODES[0]),
+            "request_dir": str(c.get("request_dir") or P("reports", "baseline-requests")),
+            "request_poll_seconds": num("request_poll_seconds", SETTINGS.get("poll_seconds", 30)),
+            "request_ttl_s": num("request_ttl_s", 7200), "max_behind": num("max_behind", 200),
+            "wait_s": num("wait_s", 300, 0), "wait_max_s": num("wait_max_s", 1800, 0), "eta_default_s": num("eta_default_s", 1800)}
 def tb_dir(repo, sha, root=None):
     """<root>/<repo>/<sha>. Refuses anything that is not a plain repo name and a full 40-hex SHA, so no path can leave the root."""
     if not TB_REPO_RE.fullmatch(str(repo)) or not TB_SHA_RE.fullmatch(str(sha)): raise ValueError(f"bad trunk baseline key {repo!r} {sha!r}")
@@ -1914,10 +1923,9 @@ def tb_compute(repo, sha):
     log(f"trunk baseline {repo} at {sha[:12]}: published (protected rc={codes['protected']}, check-all --from audit-status rc={codes['check-from-audit-status']}, {codes['seconds']} s)")
     return "published"
 _tb = {"thread": None, "last": 0.0, "tries": {}, "err": {}}
-def trunk_baseline_pass():
-    """One pass over the configured repos: fetch the trunk, compute the baseline for a SHA not done yet (at most max_attempts runs
-    per SHA per runner process), prune old SHAs. Runs in the single baseline thread, never in parallel with itself."""
-    c = tb_cfg()
+def tb_every_sha_pass(c):
+    """mode every-sha (queue-10, the instant rollback of queue-50): one pass over the configured repos: fetch the trunk, compute
+    the baseline for a SHA not done yet (at most max_attempts runs per SHA per runner process), prune old SHAs."""
     for repo in c["repos"]:
         if repo not in REPOS or not TB_REPO_RE.fullmatch(repo): continue
         try:
@@ -1925,21 +1933,331 @@ def trunk_baseline_pass():
             _tb["err"].pop(repo, None)
             if sha and not tb_ready(repo, sha) and _tb["tries"].get((repo, sha), 0) < c["max_attempts"]:
                 _tb["tries"][(repo, sha)] = _tb["tries"].get((repo, sha), 0) + 1
-                if tb_compute(repo, sha) == "withheld": _tb["tries"][(repo, sha)] = c["max_attempts"]
+                if tb_run_one(repo, sha, [], [], "every-sha") == "withheld": _tb["tries"][(repo, sha)] = c["max_attempts"]
             tb_prune(repo)
         except Exception as e:
             msg = f"{type(e).__name__}: {str(e)[:200]}"
             if _tb["err"].get(repo) != msg: log(f"trunk baseline {repo}: {msg} (tries again in {c['poll_seconds']} s)")
             _tb["err"][repo] = msg
+def trunk_baseline_pass():
+    """One pass, in the single baseline thread (never in parallel with itself): mode on-demand (queue-50, the default) runs only
+    requested SHAs (tb_demand_pass); mode every-sha runs each new trunk tip (tb_every_sha_pass)."""
+    c = tb_cfg()
+    return tb_every_sha_pass(c) if c["mode"] == "every-sha" else tb_demand_pass(c)
 def trunk_baseline_tick(now=None):
-    """Called every runner loop: start a baseline pass when none is running and poll_seconds passed since the last start, so a
-    new trunk SHA is picked up within one poll and is usually ready before the first review on it. True when a pass started."""
+    """Called on every runner loop: start a baseline pass when none is running. every-sha: when poll_seconds passed since the last
+    start, so a new trunk SHA is picked up within one poll. on-demand (queue-50): only when a request is waiting (tb_has_work: a
+    file in the inbox, or a pending or interrupted request in a queue.json), at most every request_poll_seconds (poll_seconds
+    while the last pass ended in an error). No request, no pass: not even a fetch. True when a pass started."""
     c = tb_cfg(); now = now or time.time()
     if DRY or not c["enabled"] or not _IS_RUNNER[0]: return False
-    if (_tb["thread"] and _tb["thread"].is_alive()) or now - _tb["last"] < c["poll_seconds"]: return False
+    if _tb["thread"] and _tb["thread"].is_alive(): return False
+    every = c["poll_seconds"] if c["mode"] == "every-sha" or _tb["err"] else c["request_poll_seconds"]
+    if now - _tb["last"] < every: return False
+    if c["mode"] != "every-sha" and not tb_has_work(c): return False
     _tb["last"] = now
     th = threading.Thread(target=trunk_baseline_pass, daemon=True, name="trunk-baseline"); _tb["thread"] = th; th.start()
     return True
+
+# ---------- trunk baseline on demand (queue-50, T3 t321; load t320: queue verification + CI used ~15.8 of 16 cores) ----------
+# Mode every-sha ran the trunk checks at every new trunk SHA: 64 runs of 1500-2170 s on 14 Dec, back to back, and most reviewers
+# still met a SHA with no `done`. Mode on-demand (the default) runs them only for a SHA a reviewer asked for, after a gate failed on
+# its branch: `bqueue baseline-request <repo> <sha> --gate <gate>`. The newest trunk SHA asked for runs first.
+# The inbox: agents cannot write under the baseline root (the runner's own; /srv/bark-queue is bound read-only into every agent
+# unit), so the helper drops an empty file named <repo>@<sha>@<requester>@<exact|newer>@<gate> into trunk_baseline.request_dir
+# (default reports/baseline-requests; reports/ is the one folder every agent unit may write). The runner reads only names, never
+# content and never through a link, deletes each one it read, and keeps the queue in <root>/<repo>/queue.json (0644, read-only
+# for agents). The helper reads that file for "pending", the queue position and the ETA.
+# Exact SHA: a request is only ever answered with its own SHA's folder. Only a requester that passed --accept-newer may be given a
+# newer trunk SHA's baseline (the newest requested or published one) instead, and the helper then names that SHA.
+# Every run, both modes: one log line with the outcome, seconds and requester ids, and a row in <root>/runs.tsv (STATUS.md's
+# daily count). docs/howto.d/queue-50-baseline-on-demand.md.
+TB_REQ_RE = re.compile(r"(?P<repo>[A-Za-z0-9][A-Za-z0-9._-]{0,63})@(?P<sha>[0-9a-f]{40})@(?P<by>[A-Za-z0-9][A-Za-z0-9._-]{0,79})"
+                       r"@(?P<accept>exact|newer)@(?P<gate>[A-Za-z0-9][A-Za-z0-9._-]{0,39})")
+TB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
+TB_RUNS_COLS = ("at", "repo", "sha", "outcome", "seconds", "mode", "requested_by", "gates")
+TB_OUTCOME_WHY = {"setup-failed": "the setup (npm ci, build) failed", "timeout": "a step timed out", "moved": "the worktree left the SHA",
+                  "changed": "the tree changed during the run", "withheld": "secret-shaped output was withheld", "error": "the run raised an error"}
+TB_KEEP_RECORDS = 200   # ended and dropped records kept in queue.json (newest by time)
+TB_TMP_GRACE_S = 120    # a helper's half-written ".<name>.tmp" younger than this is left alone
+def tb_slug(text, n=40):
+    """A requester id or a gate name as the inbox name takes it: runs of other characters become "-", at most n characters."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", str(text)).strip("-._")[:n].strip("-._")
+def tb_request_name(repo, sha, by, accept_newer, gate):
+    """The inbox file name of one request. Raises ValueError for anything that is not a plain repo name, a full SHA, an id and a gate."""
+    name = f"{repo}@{sha}@{by}@{'newer' if accept_newer else 'exact'}@{gate}"
+    if not TB_REPO_RE.fullmatch(str(repo)) or not TB_REQ_RE.fullmatch(name): raise ValueError(f"bad trunk baseline request {name[:200]!r}")
+    return name
+def _tb_open_dir(d):
+    """A descriptor of folder d itself; refuses a symlink (O_NOFOLLOW), so nothing is ever read or deleted through a link."""
+    return os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def tb_request_write(repo, sha, by, accept_newer, gate, c=None):
+    """The helper's side: one request file in the inbox (made when missing), written beside and renamed in. The same requester
+    asking again for the same SHA replaces its own file (one request; its time is renewed). Returns the path."""
+    c = c or tb_cfg(); name = tb_request_name(repo, sha, by, accept_newer, gate); d = c["request_dir"]
+    try: os.mkdir(d, 0o775)
+    except FileExistsError: pass
+    fd = _tb_open_dir(d)
+    try:
+        tmp = f".{uuid.uuid4().hex}.tmp"
+        f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o664, dir_fd=fd)
+        try: os.write(f, (datetime.datetime.now().astimezone().isoformat(timespec="seconds") + "\n").encode())
+        finally: os.close(f)
+        os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+    finally: os.close(fd)
+    return os.path.join(d, name)
+def tb_inbox_take(c, now=None):
+    """The runner's side: {repo: [request]} from the inbox names, oldest name first; every entry read is deleted (a helper's
+    temporary file only once it is TB_TMP_GRACE_S old). A name that is not a request, a symlink or a request for a repo with no
+    baseline is deleted and logged. A request is {sha, by, newer, gate, at}; at is the file's time, never later than now."""
+    now = now or time.time(); out = {}
+    try: fd = _tb_open_dir(c["request_dir"])
+    except FileNotFoundError: return out
+    except OSError as e:
+        log(f"trunk baseline: request folder {c['request_dir']} not read ({type(e).__name__}: a link, or no access); no request taken"); return out
+    try:
+        for name in sorted(os.listdir(fd)):
+            try: st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError: continue
+            if stat.S_ISDIR(st.st_mode): continue
+            if name.startswith(".") and stat.S_ISREG(st.st_mode) and now - st.st_mtime < TB_TMP_GRACE_S: continue
+            m = TB_REQ_RE.fullmatch(name)
+            ok = bool(m) and stat.S_ISREG(st.st_mode) and m["repo"] in c["repos"] and m["repo"] in REPOS
+            if ok: out.setdefault(m["repo"], []).append({"sha": m["sha"], "by": m["by"], "newer": m["accept"] == "newer", "gate": m["gate"],
+                                                       "at": int(min(st.st_mtime, now))})
+            elif not name.startswith("."):
+                why = "a link or not a file" if m else "not <repo>@<sha>@<id>@<exact|newer>@<gate>"
+                if m and stat.S_ISREG(st.st_mode): why = f"repo {m['repo']} has no trunk baseline (trunk_baseline.repos)"
+                log(f"trunk baseline: request {scrub(name[:120])!r} ignored and removed: {why}")
+            try: os.unlink(name, dir_fd=fd)
+            except OSError: pass
+    finally: os.close(fd)
+    return out
+def tb_has_work(c):
+    """Cheap: True when the inbox has a name that is not a fresh temporary file, or a queue.json has a pending or interrupted run."""
+    try:
+        with os.scandir(c["request_dir"]) as it:
+            if any(not e.name.startswith(".") for e in it): return True
+    except OSError: pass
+    for repo in c["repos"]:
+        if not TB_REPO_RE.fullmatch(str(repo)): continue
+        q = tb_queue_load(repo, c["root"])
+        if q["pending"] or q["running"]: return True
+    return False
+def tb_queue_path(repo, root=None):
+    if not TB_REPO_RE.fullmatch(str(repo)): raise ValueError(f"bad trunk baseline repo {repo!r}")
+    return os.path.join(root or tb_cfg()["root"], repo, "queue.json")
+def _tb_req_entry(x):
+    """A pending/running/ended/dropped record from queue.json, cleaned: None unless its SHA is a full SHA."""
+    if not isinstance(x, dict) or not TB_SHA_RE.fullmatch(str(x.get("sha", ""))): return None
+    def ints(k, d=0):
+        try: return int(x.get(k, d))
+        except Exception: return d
+    def ids(k): return sorted({s for s in x.get(k, []) if isinstance(s, str) and TB_ID_RE.fullmatch(s)}) if isinstance(x.get(k), list) else []
+    e = {"sha": x["sha"], "by": ids("by"), "gates": ids("gates"), "exact": x.get("exact") is not False, "first": ints("first"),
+         "last": ints("last"), "tries": ints("tries"), "at": ints("at"), "since": ints("since")}
+    for k in ("outcome", "why"):
+        if isinstance(x.get(k), str): e[k] = x[k][:300]
+    if TB_SHA_RE.fullmatch(str(x.get("for", ""))): e["for"] = x["for"]
+    if isinstance(x.get("behind"), int): e["behind"] = x["behind"]
+    return e
+def tb_queue_load(repo, root=None):
+    """queue.json of the repo, cleaned (a missing or unreadable file is an empty queue): {repo, pending (run order, newest SHA
+    first), running, ended {sha: record}, dropped {sha: record with `for`, the newer SHA}, eta_s, trunk, updated}."""
+    q = {"repo": repo, "pending": [], "running": None, "ended": {}, "dropped": {}, "eta_s": 0, "trunk": "", "updated": 0}
+    try:
+        with open(tb_queue_path(repo, root), encoding="utf-8") as f: d = json.load(f)
+    except (OSError, ValueError): return q
+    if not isinstance(d, dict): return q
+    q["pending"] = [e for e in map(_tb_req_entry, d.get("pending") if isinstance(d.get("pending"), list) else []) if e]
+    q["running"] = _tb_req_entry(d.get("running"))
+    for k in ("ended", "dropped"):
+        src = d.get(k) if isinstance(d.get(k), dict) else {}
+        q[k] = {s: e for s, e in ((s, _tb_req_entry(v)) for s, v in src.items()) if e and e["sha"] == s and (k != "dropped" or "for" in e)}
+    for k in ("eta_s", "updated"):
+        if isinstance(d.get(k), int): q[k] = d[k]
+    if TB_SHA_RE.fullmatch(str(d.get("trunk", ""))): q["trunk"] = d["trunk"]
+    return q
+def tb_queue_save(repo, q, root=None):
+    """Written beside and renamed in (0644; the folder 0755, as tb_publish makes it); the oldest ended and dropped records beyond
+    TB_KEEP_RECORDS are dropped."""
+    path = tb_queue_path(repo, root); d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True); os.chmod(d, 0o755)
+    for k in ("ended", "dropped"):
+        if len(q[k]) > TB_KEEP_RECORDS:
+            q[k] = dict(sorted(q[k].items(), key=lambda kv: -kv[1].get("at", 0))[:TB_KEEP_RECORDS])
+    q["updated"] = int(time.time())
+    _tb_write(d, "queue.json", json.dumps(q, indent=1, sort_keys=True) + "\n")
+def tb_final(e, ttl, now):
+    """True when an ended record answers the request by itself: a failure (setup-failed, timeout, withheld, refused, ...) less than
+    ttl old. "published" is answered by its folder, "expired" never: a new request runs again."""
+    return bool(e) and e.get("outcome") not in ("published", "expired") and now - e.get("at", 0) < ttl
+def tb_queue_merge(repo, q, reqs, now, c):
+    """Fold inbox requests into the queue. One pending record per SHA: requesters and gates are joined; it is exact as soon as any one
+    requester did not accept a newer SHA. A SHA with a final answer (tb_final) or a published folder is not queued again; a
+    dropped SHA is queued again by an exact request (exact-SHA guarantee). Returns True when the queue changed."""
+    changed = False
+    for r in reqs:
+        sha = r["sha"]; changed = True
+        run = q["running"]
+        if run and run["sha"] == sha:
+            run["by"] = sorted(set(run["by"]) | {r["by"]}); run["gates"] = sorted(set(run["gates"]) | {r["gate"]}); continue
+        e = q["ended"].get(sha)
+        if e and (tb_final(e, c["request_ttl_s"], now) or (e.get("outcome") == "published" and tb_ready(repo, sha, c["root"]))):
+            e["by"] = sorted(set(e["by"]) | {r["by"]}); continue
+        q["ended"].pop(sha, None)
+        dr = q["dropped"].get(sha)
+        if dr and r["newer"]:
+            dr["by"] = sorted(set(dr["by"]) | {r["by"]}); continue
+        q["dropped"].pop(sha, None)
+        p = next((x for x in q["pending"] if x["sha"] == sha), None)
+        if not p:
+            p = {"sha": sha, "by": [], "gates": [], "exact": False, "first": r["at"], "last": r["at"], "tries": 0}; q["pending"].append(p)
+        p["by"] = sorted(set(p["by"]) | {r["by"]}); p["gates"] = sorted(set(p["gates"]) | {r["gate"]})
+        p["exact"] = p["exact"] or not r["newer"]; p["first"] = min(p["first"], r["at"]); p["last"] = max(p["last"], r["at"])
+    return changed
+def tb_behind(rpath, sha, tip):
+    """How many commits `sha` is behind the trunk tip (0 = the tip), or None when it is not a commit on the trunk (an unknown
+    object, or one the tip does not contain). Raises when git fails otherwise."""
+    if sha == tip: return 0
+    r = git(rpath, "merge-base", "--is-ancestor", sha, tip)
+    if r.returncode in (1, 128): return None
+    if r.returncode != 0: raise RuntimeError(f"git merge-base rc {r.returncode}: {' '.join(r.stderr.split())[:160]}")
+    n = git(rpath, "rev-list", "--count", f"{sha}..{tip}")
+    if n.returncode != 0 or not n.stdout.strip().isdigit(): raise RuntimeError(f"git rev-list --count rc {n.returncode}")
+    return int(n.stdout.strip())
+def tb_done_shas(repo, root):
+    base = os.path.join(root, repo)
+    try: names = os.listdir(base)
+    except OSError: return []
+    return sorted(s for s in names if TB_SHA_RE.fullmatch(s) and tb_ready(repo, s, root))
+def _tb_end(repo, q, p, outcome, why, now):
+    q["ended"][p["sha"]] = {"sha": p["sha"], "outcome": outcome, "why": why, "at": int(now), "by": p["by"], "gates": p["gates"],
+                            "tries": p.get("tries", 0)}
+    if outcome != "published" or why:
+        log(f"trunk baseline {repo} at {p['sha'][:12]}: request {outcome}{': ' + why if why else ''} (requested by {', '.join(p['by']) or '-'}; queue-50)")
+def tb_queue_order(repo, q, tip, rpath, c, now):
+    """Put the pending requests in run order against the trunk tip just fetched: newest SHA first (fewest commits behind the tip).
+    Ends a request whose SHA is published already, not asked for in request_ttl_s (expired), not on the trunk or more than
+    max_behind commits behind it (refused). A request whose every requester accepted a newer SHA is dropped when a newer trunk
+    SHA is pending or published: its record points at that SHA (`for`). An exact request is never dropped."""
+    keep = []; trunk = REPOS[repo].get("trunk") or "main"
+    for p in q["pending"]:
+        if tb_ready(repo, p["sha"], c["root"]): _tb_end(repo, q, p, "published", "", now); continue
+        if now - p["last"] >= c["request_ttl_s"]:
+            _tb_end(repo, q, p, "expired", f"not asked for in {c['request_ttl_s']} s (trunk_baseline.request_ttl_s)", now); continue
+        b = tb_behind(rpath, p["sha"], tip)
+        if b is None: _tb_end(repo, q, p, "refused", f"not a commit on origin/{trunk}", now); continue
+        if b > c["max_behind"]:
+            _tb_end(repo, q, p, "refused", f"{b} commits behind origin/{trunk} (trunk_baseline.max_behind {c['max_behind']})", now); continue
+        p["behind"] = b; keep.append(p)
+    keep.sort(key=lambda p: (p["behind"], p["first"], p["sha"]))
+    if any(not p["exact"] for p in keep):
+        cands = [(p["behind"], p["sha"]) for p in keep]
+        for s in tb_done_shas(repo, c["root"]):
+            b = tb_behind(rpath, s, tip)
+            if b is not None: cands.append((b, s))
+        best = min(cands)
+        for p in [p for p in keep if not p["exact"] and best[0] < p["behind"]]:
+            keep.remove(p)
+            q["dropped"][p["sha"]] = {"sha": p["sha"], "for": best[1], "at": int(now), "by": p["by"], "gates": p["gates"], "behind": p["behind"]}
+            log(f"trunk baseline {repo} at {p['sha'][:12]}: request dropped for the newer trunk SHA {best[1][:12]} "
+                f"(every requester accepted a newer SHA: {', '.join(p['by'])}; queue-50)")
+    q["pending"] = keep; q["trunk"] = tip
+def tb_runs_rows(root):
+    """The rows of <root>/runs.tsv as dicts (TB_RUNS_COLS); [] when there is none."""
+    try:
+        with open(os.path.join(root, "runs.tsv"), encoding="utf-8") as f: lines = f.read().splitlines()
+    except OSError: return []
+    return [dict(zip(TB_RUNS_COLS, ln.split("\t"))) for ln in lines[1:] if ln.count("\t") == len(TB_RUNS_COLS) - 1]
+def tb_runs_append(root, row):
+    os.makedirs(root, exist_ok=True)
+    path = os.path.join(root, "runs.tsv"); new = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8") as f:
+        if new: f.write("\t".join(TB_RUNS_COLS) + "\n")
+        f.write("\t".join(str(row.get(k, "")).replace("\t", " ").replace("\n", " ") for k in TB_RUNS_COLS) + "\n")
+    if new: os.chmod(path, 0o644)
+def tb_eta_s(repo, c):
+    """Seconds one run takes: the median of the repo's last 5 published runs in runs.tsv, else eta_default_s (1800)."""
+    secs = [int(r["seconds"]) for r in tb_runs_rows(c["root"]) if r["repo"] == repo and r["outcome"] == "published" and r["seconds"].isdigit()][-5:]
+    return sorted(secs)[len(secs) // 2] if secs else c["eta_default_s"]
+def tb_run_one(repo, sha, by, gates, mode):
+    """tb_compute with the queue-50 record: one log line (outcome, seconds, mode, requester ids, failed gates) and one runs.tsv row,
+    whatever the outcome, an exception included (which is raised again). Returns tb_compute's outcome."""
+    c = tb_cfg(); started = time.time(); outcome = "error"
+    try:
+        outcome = tb_compute(repo, sha); return outcome
+    finally:
+        secs = int(time.time() - started); who = ",".join(by) or "-"
+        try: tb_runs_append(c["root"], {"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "repo": repo, "sha": sha,
+                                        "outcome": outcome, "seconds": secs, "mode": mode, "requested_by": who, "gates": ",".join(gates) or "-"})
+        except OSError as e: log(f"trunk baseline {repo}: runs.tsv not written: {type(e).__name__}")
+        log(f"trunk baseline {repo} at {sha[:12]}: {outcome} in {secs} s; mode {mode}; requested by {who.replace(',', ', ')}"
+            + (f" (failed gate(s) on their branch: {', '.join(gates)})" if gates else "") + " (queue-50)")
+def tb_demand_pass(c):
+    """mode on-demand: take the inbox; per repo, while requests are pending: fetch the trunk, order them (tb_queue_order), run the
+    first (newest SHA), record the outcome, take the inbox again. A failed run (not "withheld") is tried again up to max_attempts.
+    A run left "running" by a runner that stopped is queued once more. queue.json is saved before each run and when the repo is done,
+    an error included, so no request is lost."""
+    reqs = tb_inbox_take(c)
+    for repo in c["repos"]:
+        if repo not in REPOS or not TB_REPO_RE.fullmatch(repo): continue
+        q = tb_queue_load(repo, c["root"]); ran = False; mine = reqs.pop(repo, [])
+        if not (mine or q["pending"] or q["running"]): continue   # no request: no fetch, no run, no write
+        try:
+            if q["running"]:
+                p = q["running"]; q["running"] = None
+                log(f"trunk baseline {repo} at {p['sha'][:12]}: the run was interrupted (runner stopped); queued again (try {p['tries']} of {c['max_attempts']})")
+                if p["tries"] < c["max_attempts"]: q["pending"].insert(0, p)
+                else: _tb_end(repo, q, p, "error", "interrupted on its last try", time.time())
+            tb_queue_merge(repo, q, mine, time.time(), c)
+            while q["pending"]:
+                tip = tb_trunk_sha(repo)
+                if not tip: raise RuntimeError(f"origin/{REPOS[repo].get('trunk') or 'main'} has no readable SHA")
+                tb_queue_order(repo, q, tip, tb_repo_path(repo), c, time.time())
+                q["eta_s"] = tb_eta_s(repo, c)
+                if not q["pending"]: break
+                p = q["pending"].pop(0); p["tries"] += 1; q["running"] = dict(p, since=int(time.time()))
+                tb_queue_save(repo, q, c["root"])
+                try: outcome, why = tb_run_one(repo, p["sha"], p["by"], p["gates"], "on-demand"), ""
+                except Exception as e: outcome, why = "error", f"{type(e).__name__}: {str(e)[:160]}"
+                q["running"] = None; ran = True
+                if outcome == "published": _tb_end(repo, q, p, "published", "", time.time())
+                elif outcome != "withheld" and p["tries"] < c["max_attempts"]: q["pending"].append(p)
+                else: _tb_end(repo, q, p, outcome, f"{why or TB_OUTCOME_WHY.get(outcome, outcome)}; nothing published after try {p['tries']} "
+                                                   f"of {c['max_attempts']}", time.time())
+                for r, l in tb_inbox_take(c).items(): reqs.setdefault(r, []).extend(l)
+                tb_queue_merge(repo, q, reqs.pop(repo, []), time.time(), c)
+            _tb["err"].pop(repo, None)
+            if ran: tb_prune(repo)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {str(e)[:200]}"
+            if _tb["err"].get(repo) != msg: log(f"trunk baseline {repo}: {msg} (requests kept; tries again in {c['poll_seconds']} s)")
+            _tb["err"][repo] = msg
+        finally:
+            try: tb_queue_save(repo, q, c["root"])
+            except OSError as e: log(f"trunk baseline {repo}: queue.json not written: {type(e).__name__}: {str(e)[:120]}")
+    for repo, l in reqs.items():   # taken while another repo ran: kept for the next pass
+        if not l: continue
+        q = tb_queue_load(repo, c["root"]); tb_queue_merge(repo, q, l, time.time(), c)
+        try: tb_queue_save(repo, q, c["root"])
+        except OSError as e: log(f"trunk baseline {repo}: queue.json not written: {type(e).__name__}: {str(e)[:120]}")
+def tb_status_line(now=None):
+    """The STATUS.md line (queue-50): mode, today's runs (the host's local date, from runs.tsv), published, minutes, requesters,
+    and the requests pending now."""
+    c = tb_cfg(); now = now or time.time()
+    if not c["enabled"]: return "- Trunk baseline: off (trunk_baseline.enabled)"
+    today = datetime.datetime.fromtimestamp(now).astimezone().date().isoformat()
+    rows = [r for r in tb_runs_rows(c["root"]) if r["at"][:10] == today]
+    who = {x for r in rows for x in r["requested_by"].split(",") if x and x != "-"}
+    secs = sum(int(r["seconds"]) for r in rows if r["seconds"].isdigit())
+    pend = run = 0
+    for repo in c["repos"]:
+        if not TB_REPO_RE.fullmatch(str(repo)): continue
+        q = tb_queue_load(repo, c["root"]); pend += len(q["pending"]); run += 1 if q["running"] else 0
+    mode = c["mode"] if str(c["mode_raw"]).strip().lower() == c["mode"] else f"{c['mode']} (unknown mode {str(c['mode_raw'])[:20]!r} read as {c['mode']})"
+    return (f"- Trunk baseline (queue-50): mode {mode}; today {len(rows)} run(s), {sum(r['outcome'] == 'published' for r in rows)} published, "
+            f"{secs // 60} min, {len(who)} requester(s); now {run} running, {pend} request(s) pending")
 
 # ---------- verified tree cache (queue-51, T3 t321 10x plan; load t320) ----------
 # The same full check (BLOOM `npm run check`, ~25-30 min here) used to run on the same tree 3-5 times per item: the implementer at
