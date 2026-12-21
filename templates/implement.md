@@ -32,6 +32,8 @@ Context: /home/bark/bark-context (README, DECISIONS, VISION, STATE) is already l
 - To read CI, use `gh run list --commit <sha>` and `gh run view <id> --log-failed`. Set a variable as `NAME=value command`.
 - Lanes share CPUs, so never busy-wait or poll tightly. Run long commands in the foreground with a Bash timeout of up to 10 minutes. To wait for a file, use `timeout 600 bash -c 'until grep -q PATTERN FILE; do sleep 10; done'`.
 
+- During implementation/fix loops, run scoped package tests and `npm run typecheck` (or the repo's scoped unit test); run the full `{check}` only ONCE right before opening/updating the PR (or read `bqueue verified {id}` when available).
+
 ## Final answer
 Write 5-10 lines:
 - What you built.

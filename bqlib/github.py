@@ -478,6 +478,8 @@ def sh(cmd, cwd=None, env=None, timeout=300, input=None, ci_dispatch=False):
             return subprocess.CompletedProcess(cmd, 1, "", "refused by the queue-30 CI policy: the runner never cancels or dispatches a workflow run (queue-30e: only its own ci.yml dispatch on a PR branch)")
     if len(cmd) > 2 and cmd[0] == "git" and cmd[1] == "-C" and in_agent_root(cmd[2]):
         cmd = agent_git_cmd(cmd[1:]); cwd = "/"; env = None   # git on an agent worktree runs as bark-agent (B1)
+    if input is None:   # T3 17 Dec: gh never reads the caller's stdin
+        return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, input=input)
 def fixture():
     p = os.environ.get("BQ_FIXTURE_PRS")

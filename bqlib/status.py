@@ -1,3 +1,4 @@
+import json as _json
 """bqlib/status.py: STATUS.md, status notes, the cost and CI-load reports, and the run loop (each pass ends by rendering STATUS.md).
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
@@ -7,6 +8,7 @@ from bqlib.settings import (REPOS, SETTINGS, claude_pools, log, multi_pool, pace
     reload_settings)
 from bqlib.state import acquire_runner_lock, pause_until, sget, sset, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
+from bqlib.github import sh as _sh
 from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
     _merged, merge_signal_for, open_prs, owner_ok, pr_info)
 from bqlib.overlap import _pr_state, blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first, pr_ref_of
@@ -162,12 +164,30 @@ def ci_load_report(runs, prs, jobs, now, hours, trunk="main", wf="CI"):
     if not merged: L.append("- none")
     return "\n".join(L) + "\n"
 
-def ready_items(items):
+def open_pr_map():
+    """T3 17/19 Dec: {url: info} of every open PR, one gh pr list per repo, or None for a repo whose list failed."""
+    out = {}
+    for name, r in REPOS.items():
+        slug = (r or {}).get("slug")
+        if not slug: continue
+        res = _sh(["gh", "pr", "list", "--repo", slug, "--state", "open", "--limit", "300", "--json", "url,state,isDraft,labels,headRefOid"], timeout=60)
+        if res.returncode != 0: out[slug] = None; continue
+        try:
+            for pr in _json.loads(res.stdout): out[pr["url"]] = pr
+            out[slug] = True
+        except Exception: out[slug] = None
+    return out
+def ready_items(items, prmap=None):
+    if prmap is None: prmap = open_pr_map()
     out = []
     for it in items:
         id = it["id"]; url = sget(id, "pr")
         if url and status(id) == "done" and kind_of(it) != "research" and url not in _final_prs:
-            info = pr_info(url)
+            slug = "/".join(url.split("/")[3:5]) if url.startswith("https://github.com/") else ""
+            if prmap.get(slug) is True:
+                info = prmap.get(url) or {"state": "NOT_OPEN"}
+            else:
+                info = pr_info(url)
             if info is not None and info.get("state") in ("MERGED", "CLOSED"): _final_prs.add(url)   # audit 2026-12-08: 30 gh calls per loop
             if info is not None and info.get("state") == "OPEN":
                 labels = {l["name"] for l in info.get("labels", [])}

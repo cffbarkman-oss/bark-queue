@@ -44,6 +44,37 @@ state=$(echo "$res" | head -1)
 # (BLOOM code under env -i with a throwaway HOME), all within REGSTALE_BUDGET_S. Only "stale-only" writes REGISTERS-STALE instead of MAIN-RED;
 # no verdict yet, "not", "unknown" or anything else is RED as before (fail closed). Stale for longer than REGSTALE_MAX_S (default
 # 6 h) is RED again, so a refresh cannot be forgotten.
+# T3 17 Dec 13:20: the push run of BLOOM main e524c6b7 (49998690920) was cancelled with no jobs at all, and main-watch counted
+# it as red although the scheduled full CI run 49999108849 on the same sha passed. A cancelled run with no jobs proves nothing.
+# Only that case is re-read: if a completed CI run on main (schedule or dispatch) of the SAME sha finished after it and
+# succeeded with every job success or skipped, the cancelled run is not counted. Anything else stays RED (fail closed).
+if [ "$state" = RED ]; then
+  badlines=$(echo "$res" | sed -n '2,$p' | grep -v '^pending: ' | grep -v '^$')
+  if [ "$(echo "$badlines" | wc -l)" = 1 ] && echo "$badlines" | grep -q '^CI [0-9a-f]* cancelled https://'; then
+    rid=$(echo "$badlines" | grep -oE '/runs/[0-9]+' | head -1 | cut -d/ -f3)
+    njobs=$(gh run view "$rid" -R $REPO --json jobs -q '.jobs|length' 2>/dev/null || echo x)
+    csha=$(gh run view "$rid" -R $REPO --json headSha -q .headSha 2>/dev/null || echo x)
+    if [ "$njobs" = 0 ] && echo "$csha" | grep -qE '^[0-9a-f]{40}$'; then
+      later=$(gh run list -R $REPO --branch main --workflow CI --commit "$csha" -L 20 --json databaseId,status,conclusion,createdAt 2>/dev/null || echo '[]')
+      ok=$(printf '%s' "$later" | python3 -c "
+import json,sys
+rid=int(sys.argv[1])
+try: rs=json.load(sys.stdin)
+except Exception: rs=[]
+me=[r for r in rs if r.get('databaseId')==rid]
+after=[r for r in rs if me and r.get('createdAt','')>me[0].get('createdAt','') and r.get('status')=='completed']
+print(' '.join(str(r['databaseId']) for r in after if r.get('conclusion')=='success'))
+" "$rid" 2>/dev/null)
+      for lid in $ok; do
+        good=$(gh run view "$lid" -R $REPO --json jobs,headSha -q 'select(.headSha=="'"$csha"'") | [.jobs[]|select(.conclusion!="success" and .conclusion!="skipped")]|length' 2>/dev/null || echo x)
+        nall=$(gh run view "$lid" -R $REPO --json jobs -q '.jobs|length' 2>/dev/null || echo 0)
+        if [ "$good" = 0 ] && [ "${nall:-0}" -ge 8 ]; then
+          state=GREEN; echo "$(date '+%F %T %Z') CI push run $rid on ${csha:0:8} was cancelled with no jobs; later CI run $lid on the same sha passed: GREEN (T3 17 Dec)" >> $LOG; break
+        fi
+      done
+    fi
+  fi
+fi
 STALE=$Q/REGISTERS-STALE
 MAXS=${REGSTALE_MAX_S:-21600}
 RSD=$Q/registers-stale
@@ -71,6 +102,50 @@ if [ "$state" = RED ]; then
       fi;;
     esac
   fi
+fi
+# T3 19 Dec 2026: auto-rerun transient actions/checkout network flakes once per run ID.
+# Fail-closed: MAIN-RED stays in place until the rerun actually passes. Only retries when EVERY failed job
+# failed exclusively at an actions/checkout step AND the failed log shows a GitHub network/TLS transport error.
+if [ "$state" = RED ]; then
+  flake_lines=$(echo "$res" | sed -n "2,\$p" | grep -v "^pending: " | grep -v "^\$" || true)
+  while IFS= read -r fline; do
+    [ -n "$fline" ] || continue
+    frid=$(echo "$fline" | grep -oE "/runs/[0-9]+" | head -1 | cut -d/ -f3)
+    [ -n "$frid" ] || continue
+    fmark="$Q/state/main-flake-rerun-$frid"
+    [ ! -e "$fmark" ] || continue
+    fjobs=$(gh run view "$frid" -R "$REPO" --json jobs 2>/dev/null || echo "")
+    [ -n "$fjobs" ] || continue
+    only_checkout=$(printf "%s" "$fjobs" | python3 -c "
+import json,sys
+try:
+    jobs=json.load(sys.stdin).get('jobs') or []
+    failed=[j for j in jobs if j.get('conclusion')=='failure']
+    if not failed: print('NO'); sys.exit(0)
+    for j in failed:
+        fsteps=[st for st in (j.get('steps') or []) if st.get('conclusion')=='failure']
+        if not fsteps: print('NO'); sys.exit(0)
+        for st in fsteps:
+            name=str(st.get('name') or '')
+            if 'actions/checkout' not in name and not name.startswith('Checkout'):
+                print('NO'); sys.exit(0)
+    print('YES')
+except Exception:
+    print('NO')
+" 2>/dev/null || echo NO)
+    if [ "$only_checkout" = YES ]; then
+      flog=$(gh run view "$frid" -R "$REPO" --log-failed 2>/dev/null || echo "")
+      if printf "%s" "$flog" | grep -qE "Failed to connect to github\.com port 443|Could not connect to server|Connection reset by peer|Error decoding the received TLS packet|early EOF|RPC failed; curl"; then
+        mkdir -p "$Q/state"
+        date "+%F %T %Z" > "$fmark"
+        if gh run rerun "$frid" --failed -R "$REPO" >/dev/null 2>&1; then
+          echo "$(date "+%F %T %Z") auto-rerun transient actions/checkout network flake on run $frid (once; MAIN-RED stays until green)" >> "$LOG"
+        else
+          echo "$(date "+%F %T %Z") auto-rerun attempt failed on checkout-flake run $frid" >> "$LOG"
+        fi
+      fi
+    fi
+  done <<< "$flake_lines"
 fi
 if [ "$state" = STALE ]; then
   since=$(sed -n 's/^since=//p' "$STALE" 2>/dev/null | head -1); case "$since" in ''|*[!0-9]*) since=$(date +%s);; esac
