@@ -14,7 +14,7 @@ from bqlib.overlap import admission_warnings, ignore_key_warnings, live_running,
 from bqlib.models import ci_recheck, fable_pace_mode, label_owners, rebind, setstatus, sync_merge_label
 from bqlib.refill import add_check, append_rows, refill_report
 from bqlib.agents import (OPENCODE_CONFIG, TB_REPO_RE, TB_REQ_RE, TB_SHA_RE, TB_ID_RE, TMUX, claude_perms, install_opencode_config, tb_cfg, tb_dir,
-    tb_final, tb_queue_load, tb_ready, tb_request_write, tb_slug, tb_status_line, vc_cfg, vc_dir, vc_find, vc_inputs)
+    tb_drop_target, tb_final, tb_queue_load, tb_ready, tb_request_write, tb_slug, tb_status_line, vc_cfg, vc_dir, vc_find, vc_inputs)
 from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_pool_usage, read_usage
 from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note, supply_low_line
 
@@ -500,9 +500,7 @@ def baseline_lookup(repo, sha, accept_newer=False, c=None, now=None):
     if c["mode"] == "every-sha":
         return 1, f"none: mode every-sha runs only each new trunk tip and it takes no request; {sha[:12]} has no `done`" + fall
     q = tb_queue_load(repo, c["root"]); eta = q["eta_s"] or c["eta_default_s"]
-    target, seen = sha, set()
-    while accept_newer and target in q["dropped"] and target not in seen and len(seen) < 50:
-        seen.add(target); target = q["dropped"][target]["for"]
+    target = (tb_drop_target(repo, q, sha, c, now) if accept_newer else None) or sha   # a stand-in that cannot answer: sha itself
     stand = f" (newer trunk SHA {target}, standing in for the requested {sha} because you passed --accept-newer: compare against {target[:12]}, not {sha[:12]})" if target != sha else ""
     if target != sha and tb_ready(repo, target, c["root"]): return 0, tb_done_line(repo, target, c) + stand
     e = q["ended"].get(target)

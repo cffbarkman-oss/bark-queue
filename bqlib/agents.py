@@ -2092,10 +2092,22 @@ def tb_final(e, ttl, now):
     """True when an ended record answers the request by itself: a failure (setup-failed, timeout, withheld, refused, ...) less than
     ttl old. "published" is answered by its folder, "expired" never: a new request runs again."""
     return bool(e) and e.get("outcome") not in ("published", "expired") and now - e.get("at", 0) < ttl
+def tb_can_answer(repo, q, sha, c, now):
+    """True while `sha` can still answer a request: published (its folder), running, pending, or ended with a final answer."""
+    if tb_ready(repo, sha, c["root"]) or (q["running"] and q["running"]["sha"] == sha): return True
+    return any(p["sha"] == sha for p in q["pending"]) or tb_final(q["ended"].get(sha), c["request_ttl_s"], now)
+def tb_drop_target(repo, q, sha, c, now):
+    """The newer SHA that stands in for dropped `sha` (the `for` chain followed), or None when sha is not dropped or the chain ends
+    at a SHA that can no longer answer (it failed longer than request_ttl_s ago, expired, or its folder was pruned)."""
+    target, seen = sha, set()
+    while target in q["dropped"] and target not in seen and len(seen) < 50:
+        seen.add(target); target = q["dropped"][target]["for"]
+    return target if target != sha and tb_can_answer(repo, q, target, c, now) else None
 def tb_queue_merge(repo, q, reqs, now, c):
     """Fold inbox requests into the queue. One pending record per SHA: requesters and gates are joined; it is exact as soon as any one
     requester did not accept a newer SHA. A SHA with a final answer (tb_final) or a published folder is not queued again; a
-    dropped SHA is queued again by an exact request (exact-SHA guarantee). Returns True when the queue changed."""
+    dropped SHA is queued again by an exact request (exact-SHA guarantee), or by any request once its stand-in cannot answer
+    (tb_drop_target). Returns True when the queue changed."""
     changed = False
     for r in reqs:
         sha = r["sha"]; changed = True
@@ -2107,7 +2119,7 @@ def tb_queue_merge(repo, q, reqs, now, c):
             e["by"] = sorted(set(e["by"]) | {r["by"]}); continue
         q["ended"].pop(sha, None)
         dr = q["dropped"].get(sha)
-        if dr and r["newer"]:
+        if dr and r["newer"] and tb_drop_target(repo, q, sha, c, now):   # a stand-in that cannot answer any more: queue the SHA again
             dr["by"] = sorted(set(dr["by"]) | {r["by"]}); continue
         q["dropped"].pop(sha, None)
         p = next((x for x in q["pending"] if x["sha"] == sha), None)

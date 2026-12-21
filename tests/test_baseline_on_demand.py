@@ -183,6 +183,29 @@ check("6 a request for a SHA already published is answered without a run", runs(
 reset()
 req(S[4], "x", newer=True); bq.trunk_baseline_pass()
 check("6 accept-newer with nothing newer: its own SHA runs", runs() == [S[4]])
+# A dropped record whose stand-in can no longer answer must not hold a later accept-newer request forever (review round 1)
+reset(); MODE["setup"] = 1
+req(S[0], "acc", newer=True); req(S[3], "tipper"); bq.trunk_baseline_pass(); MODE["setup"] = 0
+qq = q(); qq["ended"][S[3]]["at"] = int(time.time()) - 3 * 3600; bq.tb_queue_save("tbr", qq, BROOT)
+check("6 setup: the stand-in failed and its answer is past the ttl", runs() == [S[3], S[3]] and q()["dropped"][S[0]]["for"] == S[3])
+code, line = CLI.baseline_lookup("tbr", S[0], accept_newer=True)
+check("6 a stale failed stand-in: the lookup reports the requested SHA", code == 3 and f"pending tbr {S[0]}" in line and "standing in" not in line)
+req(S[0], "acc2", newer=True); bq.trunk_baseline_pass()
+check("6 a stale failed stand-in: the requested SHA runs", runs() == [S[3], S[3], S[0]] and S[0] not in q()["dropped"]
+      and CLI.baseline_lookup("tbr", S[0], accept_newer=True)[1].startswith(f"done {bq.tb_dir('tbr', S[0], BROOT)}"))
+reset()
+req(S[0], "acc", newer=True); req(S[3], "tipper"); bq.trunk_baseline_pass()
+shutil.rmtree(bq.tb_dir("tbr", S[3], BROOT))
+check("6 setup: the stand-in folder is pruned", runs() == [S[3]] and q()["dropped"][S[0]]["for"] == S[3] and not bq.tb_ready("tbr", S[3], BROOT))
+code, line = CLI.baseline_lookup("tbr", S[0], accept_newer=True)
+check("6 a pruned stand-in: the lookup reports the requested SHA", code == 3 and f"pending tbr {S[0]}" in line and "standing in" not in line)
+req(S[0], "acc3", newer=True); bq.trunk_baseline_pass()
+check("6 a pruned stand-in: the requested SHA runs", runs() == [S[3], S[0]] and S[0] not in q()["dropped"]
+      and CLI.baseline_lookup("tbr", S[0], accept_newer=True)[0] == 0)
+bq.tb_publish("tbr", S[3], {"protected.txt": "P\n"}, {"setup": 0}, BROOT)   # the stand-in published again
+req(S[1], "acc4", newer=True); bq.trunk_baseline_pass(); req(S[1], "acc5", newer=True); bq.trunk_baseline_pass()
+check("6 a live stand-in still folds a later request", runs() == [S[3], S[0]] and q()["dropped"][S[1]]["for"] == S[3]
+      and q()["dropped"][S[1]]["by"] == ["acc4", "acc5"] and not q()["pending"])
 
 # ---- (7) mode switch ----
 reset()
