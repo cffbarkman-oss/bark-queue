@@ -112,8 +112,9 @@ def codex_cmd(id, role, eff, wt, p, report=None):
     --add-dir names the one folder outside the worktree a role must write: the agent clone's .git for implement and fix (a commit
     in a git worktree writes there), the report's folder for research; a reviewer gets none, so it can never commit."""
     effort = capped_effort(eff.get("effort"), eff.get("model"), "codex")
-    cmd = [CODEX, "exec", "-m", str(eff["model"]), "-c", f"model_reasoning_effort={effort}", "--skip-git-repo-check", "--json",
-           "-s", "workspace-write", "-C", wt, "--ephemeral", "--ignore-user-config"]
+    sandbox = "danger-full-access" if in_agent_root(wt) else "workspace-write"
+    cmd = [CODEX, "exec", "-m", str(eff["model"]), "-c", f"model_reasoning_effort={effort}", "-c", "approval_policy=never", "--skip-git-repo-check", "--json",
+           "-s", sandbox, "-C", wt, "--ephemeral", "--ignore-user-config"]
     if role == "research": extra = os.path.dirname(report) if report else report_dir()
     elif role in ("implement", "fix") and in_agent_root(wt):
         repo = (queue_row(id) or {}).get("repo")
@@ -948,7 +949,9 @@ def build_prompts(it, base, wt, branch, runner):
     review = tpl("review.md", **kw)
     if frags: review += "\n\n" + "\n".join(fragment_review_notes(base, frags))
     vnote = "\n\n" + vc_agent_note(it, wt) if kind_of(it) != "research" and vc_applies(it, wt) else ""   # queue-51: runner line, no template edit
-    return (item_prompt, tpl("implement.md", **kw) + vnote, review, tpl("fix.md", **dict(kw, areas=fix_areas(it, frags, kw["areas"]))) + vnote,
+    cnote = ("\n\nRunner note (codex): run targeted package tests and npm run typecheck (plus node scripts/secret-scan.mjs --check before committing); "
+             "do NOT run the full 15-minute npm run check during implement/fix — CI and the runner verified cache run the full suite after push.") if runner.get("runner") == "codex" and kind_of(it) != "research" else ""
+    return (item_prompt, tpl("implement.md", **kw) + vnote + cnote, review, tpl("fix.md", **dict(kw, areas=fix_areas(it, frags, kw["areas"]))) + vnote + cnote,
             tpl("research.md", **kw))
 # queue-49 (T3 t319): the generator commands that write a repo's implicit areas, for the prompt note
 IMPLICIT_AREAS_HOW = {"BLOOM": "`node scripts/index.mjs`, `node scripts/counts.mjs`"}
@@ -1604,7 +1607,10 @@ def _run_item(it):
         if not is_dirty(wt):   # queue-49: an early stop for areas outside the item's scope reads as such for T3
             setstatus(id, "no-changes", areas_needed_note(id, text) or "no commits made"); return
         setstatus(id, "failed", "no commits made; uncommitted changes left in " + wt); return
-    if is_dirty(wt): sset(id, "warn", "worktree had uncommitted tracked changes after implement; only commits are pushed")
+    if is_dirty(wt):
+        sset(id, "warn", "worktree had uncommitted changes after implement; cleaned with git reset --hard HEAD && git clean -fd before push/review")
+        git(wt, "reset", "--hard", "HEAD")
+        git(wt, "clean", "-fd")
     vc_kick(it, wt, base, "implement")   # queue-51: one runner check per commit, read by the reviewers
     if not push(it, wt, branch):
         setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed"); return
