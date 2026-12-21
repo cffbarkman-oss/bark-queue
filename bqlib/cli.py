@@ -11,7 +11,7 @@ from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, kind_of, pars
 from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, _ci_ts, ci_full_run_state, ci_run_full_pass,
     ci_run_two_tier, ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
 from bqlib.overlap import admission_warnings, ignore_key_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
-from bqlib.models import ci_recheck, fable_pace_mode, label_owners, setstatus, sync_merge_label
+from bqlib.models import ci_recheck, fable_pace_mode, label_owners, rebind, setstatus, sync_merge_label
 from bqlib.refill import add_check, append_rows, refill_report
 from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_find, vc_inputs
 from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_pool_usage, read_usage
@@ -285,6 +285,13 @@ def cmd_recheck(a):
     if gone is None: print(f"{a.id}: no state folder; nothing to recheck", file=sys.stderr); sys.exit(1)
     print(f"{a.id}: removed {len(gone)} cached CI answer file(s)" + (": " + ", ".join(gone) if gone else ""))
     print(f"{a.id}: the next label sync reads CI on the head again: the runner's resync, or `bqueue labels` at once")
+def cmd_rebind(a):
+    """queue-40 (rev-fable-mig-14 L4, rev-bq-08 L4): after T3 merged main into a reviewed PR branch, check that the new head is
+    only that merge with the PR's own diff unchanged (bqlib/models.py rebind_checks); with --apply, move reviewed-sha, ready-sha and
+    fable-reviewed-sha to the head. Dry run by default. Nothing is posted to GitHub here; `bqueue labels` syncs the label."""
+    rc, lines = rebind(a.id, apply=a.apply, who=a.by or getpass.getuser())
+    print("\n".join(lines))
+    if rc: sys.exit(rc)
 def cmd_secret_clear(a):
     """T3, after reading the redacted files of an item blocked with "possible secret in transcript": the hit was a false alarm
     (or the secret has been rotated). Sets the marker aside and gives the item back the outcome it had before the block. The
@@ -747,6 +754,9 @@ def main():
     s = sp.add_parser("verified", help="the runner's one full check for the item's current HEAD (queue-51): done <folder> / running / none; read-only")
     s.add_argument("id"); s.add_argument("--wt", default=None, help="worktree (default: the item's)")
     s.add_argument("--wait", type=int, default=0, help="seconds to wait while the runner's check is queued or running"); s.set_defaults(f=cmd_verified)
+    s = sp.add_parser("rebind", help="move the review binding across a pure main merge once the PR diff is checked unchanged (queue-40); a dry run unless --apply")
+    s.add_argument("id"); s.add_argument("--apply", action="store_true", help="set the SHAs when every check passes")
+    s.add_argument("--by", default="", help="who (default: the login)"); s.set_defaults(f=cmd_rebind)
     s = sp.add_parser("secret-clear"); s.add_argument("id"); s.add_argument("--note", default=""); s.set_defaults(f=cmd_secret_clear)
     s = sp.add_parser("recheck", help="drop the item's cached CI answers (ci-*, later-gates-*, job log parses); the next label sync reads CI again (queue-18)")
     s.add_argument("id"); s.set_defaults(f=cmd_recheck)
