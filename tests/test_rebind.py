@@ -15,7 +15,11 @@ bare "origin", a seed clone that makes the commits, and the "agent clone" the ch
      elsewhere, GitHub unreadable, a closed PR, another base, an unknown or malformed id;
  (5) rebind_checks fails closed on a non-SHA or a commit the clone lacks;
  (6) the label step's "new commits since the last review" note names `bqueue rebind <id>` for a pure main merge;
- (7) the CLI: `bqueue rebind --help` names --apply, and an unknown id exits 1."""
+ (7) the CLI: `bqueue rebind --help` names --apply, and an unknown id exits 1;
+ (8) the owner hold and the note: a done-blocked item that waits on Charlie (cleared set) or a failed item is refused, nothing changed;
+     a done-blocked reason note is kept as it was, with the rebind sentence after it; the label step's own note for the head is replaced;
+ (9) a shared PR whose label a rev-fable row owns (it worked on the PR last): rebind of the original is refused and names the
+     owner; a rebind of the owner moves its own reviewed-sha and the original's fable-reviewed-sha."""
 import os, sys, json, shutil, tempfile, subprocess, importlib.util, io, contextlib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 tempfile.tempdir = None   # another test in the same process may have removed its TMPDIR
@@ -58,7 +62,7 @@ ROWS, PR, CLONE = [], {}, {}
 def row(id): return "\t".join([id, "r", "@trunk", "opus", "p.md", "x/", "-", f"queue({id}): x", "t " + id, "-", "code"])
 def set_rows(ids):
     open(os.path.join(home, "queue.tsv"), "w").write("\n".join(row(i) for i in ids) + "\n")
-set_rows(["a", "a-rev", "a-other", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k1", "k2"])
+set_rows(["a", "a-rev", "a-other", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k1", "k2", "m", "n", "l", "l-rev"])
 bq.rebind_pr = lambda url: PR.get(url)
 bq.agent_repo_path = lambda repo: CLONE["now"]
 
@@ -267,6 +271,38 @@ check(f"6 new commits after a clean review: the note names `bqueue rebind k1` ({
 check("6 the hand recipe stays for a re-checked hand fix", "Otherwise, after re-checking, T3 deletes state/k1/reviewed-sha" in n1)
 check(f"6 a dirty review gets no rebind path ({n2})", "rebind" not in n2 and "After re-checking, T3 deletes state/k2/reviewed-sha" in n2)
 bq.sh = real_sh; bq.DRY = True
+
+# ---- (8) the owner hold and the note ----
+w = world("m")
+main_commit(w, {"other.txt": "o2\n"}, "m1"); H = merge_main(w); R = w["r"]; url = publish(w, "m", H)
+bind("m", url, R, status="done-blocked"); bq.sset("m", "cleared", "T3 looked")
+bq.sset("m", "note", "review round 2: needs Charlie's decision on the fee split")
+refused("m", None, "waits on Charlie's decision", "8 done-blocked owner hold with cleared")
+check("8 the owner hold still reads as needs-owner-decision", bq.merge_signal_for("done-blocked", bq.sget("m", "note")) == "needs-owner-decision")
+bind("m", url, R, status="failed"); bq.sset("m", "note", "agent crashed: exit 3")
+refused("m", None, "status is 'failed'; only a done or done-blocked item", "8 failed item")
+bind("m", url, R, status="done-blocked"); bq.sset("m", "note", "gates failed: lint")
+rc, out = rebind("m", apply=True); nm = bq.sget("m", "note") or ""
+check(f"8 a done-blocked reason note is kept, with the rebind sentence after it ({nm})",
+      rc == 0 and nm.startswith("gates failed: lint | review binding moved") and bq.sget("m", "reviewed-sha") == H)
+w = world("n")
+main_commit(w, {"other.txt": "o2\n"}, "m1"); H = merge_main(w); R = w["r"]; url = publish(w, "n", H)
+bind("n", url, R); bq.sset("n", "note", "new commits since the last review (reviewed x, now y). It needs a fresh review before merge.")
+bq.sset("n", "attention-reason", f"reviewed-{H}")
+rc, out = rebind("n", apply=True); nn = bq.sget("n", "note") or ""
+check(f"8 the label step's own note for the head is replaced ({nn})", rc == 0 and nn.startswith("review binding moved") and "new commits" not in nn)
+
+# ---- (9) a shared PR whose label the rev-fable row owns ----
+w = world("l")
+main_commit(w, {"other.txt": "o2\n"}, "m1"); H = merge_main(w); R = w["r"]; url = publish(w, "l", H)
+bind("l", url, R, ready=False)
+bind("l-rev", url, R, ready=False, fable=False)   # the rev-fable row adopted the PR, then ran its own review loop there
+bq.sset("l-rev", "start", "x"); bq.sset("l-rev", "end", "x")
+refused("l", None, "l-rev worked on", "9 rebind of the row that does not own the label")
+rc, out = rebind("l"); check(f"9 the refusal names the owner's command ({out[-200:]})", "Run `bqueue rebind l-rev` instead." in out)
+rc, out = rebind("l-rev", apply=True)
+check(f"9 rebind of the label owner moves its reviewed-sha and the original's fable-reviewed-sha ({out[-300:]})",
+      rc == 0 and bq.sget("l-rev", "reviewed-sha") == H and bq.sget("l", "fable-reviewed-sha") == H)
 
 # ---- (7) the CLI ----
 env = dict(os.environ)

@@ -33,7 +33,9 @@ them:
 
 A refusal also comes before any git check when the item is still running or has no PR at all. The same holds when `reviewed-sha` is
 missing or `dirty:`, or when `ready-sha` is bound to another commit. A PR that is not open, targets another base or cannot be
-read is refused too.
+read is refused too. Only a `done` or `done-blocked` item is rebound. An item whose note waits on Charlie's decision is refused,
+so that a rebind never drops the owner hold (bq1-001). On a PR that several rows share, run it on the row that owns the label (queue-42):
+the row that worked on the PR last. Otherwise the command refuses and names that row.
 
 With `--apply`, when all checks pass:
 
@@ -41,7 +43,8 @@ With `--apply`, when all checks pass:
   any other queue row of the same PR (a `rev-fable-<id>` row), `fable-reviewed-sha` moves only when it was at R.
 - The old values go to `state/<id>/history/<stamp>.rebind` as JSON. The record holds who ran it, when, R, H, main and each check's
   result. A line is added to `state/<id>/history/rebinds.log`, and `logs/runner.log` gets one `rebind by` line.
-- The item's note says the binding moved. `bqueue labels` then syncs the label at once. CI on H still decides it.
+- The item's note says the binding moved. It replaces the label step's "new commits" note for H. Any other note, such as a
+  done-blocked reason, stays put, with the rebind sentence after it. `bqueue labels` then syncs the label at once. CI on H still decides it.
 - `pushed-sha` is not touched. It records the runner's own last push, not a review.
 
 ## What T3 does
@@ -49,8 +52,9 @@ With `--apply`, when all checks pass:
 - When the note reads "new commits since the last review" and the only new commit is T3's merge of main, T3 runs
   `bqueue rebind <id>`. If it passes, T3 runs it again with `--apply`. Then T3 runs `bqueue labels`.
 - **Recovery for the M10 hold (rev-bq-08 L4):** after a pure main merge, deleting `reviewed-sha` and `ready-sha` does not clear
-  the P4/M10 hold, because `fable-reviewed-sha` still names the old head. Run `bqueue rebind <id> --apply` instead: it moves
-  `fable-reviewed-sha`, the item's and the `rev-fable-<id>` row's, when that review saw R. If the Fable-seat review saw an
+  the P4/M10 hold, because `fable-reviewed-sha` still names the old head. Run `bqueue rebind --apply` instead, on the row the
+  needs-attention note names (after a rev-fable run that is `rev-fable-<id>`, which owns the label). It moves that row's binding and also
+  `fable-reviewed-sha` on every row of the PR whose Fable-seat review saw R. If the Fable-seat review saw an
   older commit, the rebind leaves that file alone and says so. Then queue `rev-fable-<id>` for the head.
 - When a check fails, the command prints which one and changes nothing. Then T3 queues a fresh review of the head. The hand recipe
   in HOWTO.md "Review binding" still covers a hand fix that T3 has re-checked.

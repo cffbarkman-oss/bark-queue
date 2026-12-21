@@ -1996,8 +1996,17 @@ def rebind(id, apply=False, who=""):
     st = status(id)
     if st not in TERMINAL: return refuse(f"status is '{st or 'queued'}'; rebind only an item that has ended, so no review round writes "
                                          "the same files", "Run it again once the item has ended.")
+    if st not in ("done", "done-blocked"):   # a failed or no-changes item has no green label left to win back; its note is its reason
+        return refuse(f"status is '{st}'; only a done or done-blocked item carries a review binding", "Nothing to rebind.")
+    note = sget(id, "note") or ""
+    if OWNER_NOTE_RE.search(note):   # rev-bq-01 bq1-001, 8 Dec 23:10: the owner hold lives in the note; a rebind must not end it
+        return refuse("the item waits on Charlie's decision (its note); a rebind would drop that hold", "Charlie decides first.")
     url = sget(id, "pr") or ""
     if not url: return refuse("the item has no PR", "Nothing to rebind.")
+    owner = label_owners(parse_tsv(QUEUE_TSV)).get(url)
+    if owner and owner != id and label_key(owner) > label_key(id):   # queue-42: the row that worked on the PR last owns its label
+        return refuse(f"{owner} worked on {url} more recently and owns its label; moving {id}'s binding would not clear the hold",
+                      f"Run `bqueue rebind {owner}` instead.")
     old = {k: sget(id, k) or "" for k in REBIND_KEYS}
     r = old["reviewed-sha"]
     if not SHA_RE.fullmatch(r): return refuse(f"state/{id}/reviewed-sha is {'missing' if not r else 'not a clean commit SHA (' + r[:14] + ')'}; "
@@ -2033,7 +2042,8 @@ def rebind(id, apply=False, who=""):
         lines.append(f"{id}: dry run: every check passed; --apply sets {moved} from {r[:8]} to {h[:8]}. Nothing changed."); return 0, lines
     with LOCK:
         now = {k: sget(id, k) or "" for k in REBIND_KEYS}
-        if now != old or any(sget(s, "fable-reviewed-sha") != r for s in sibs):
+        note = sget(id, "note") or ""
+        if now != old or OWNER_NOTE_RE.search(note) or any(sget(s, "fable-reviewed-sha") != r for s in sibs):
             return refuse("the review binding changed while the checks ran (a review round?)", "Run it again.")
         rec = {"item": id, "by": who, "at": now_s(), "pr": url, "from": r, "to": h, "main": main, "old": old,
                "checks": [[name, detail] for name, _, detail in checks], "moved": keys, "also": sibs}
@@ -2043,8 +2053,10 @@ def rebind(id, apply=False, who=""):
             with open(os.path.join(hd, "rebinds.log"), "a", encoding="utf-8") as f: f.write("\t".join([now_s(), who, r, h, main, stamp, moved]) + "\n")
             for k in (keys if x == id else ["fable-reviewed-sha"]): sset(x, k, h)
             if x == id: own = stamp
-        sset(id, "note", f"review binding moved from {r[:8]} to {h[:8]} by {who} with `bqueue rebind` (only main merged in, PR diff unchanged); "
-                         "CI on the head decides (queue-40)")
+        moved_note = (f"review binding moved from {r[:8]} to {h[:8]} by {who} with `bqueue rebind` (only main merged in, PR diff unchanged); "
+                      "CI on the head decides (queue-40)")
+        # only the label step's own "new commits" note for this head is replaced; any other note (a done-blocked reason) is kept
+        sset(id, "note", moved_note if sget(id, "attention-reason") == f"reviewed-{h}" or not note.strip() else f"{note.rstrip()} | {moved_note}")
     log(f"{id}: rebind by {who}: {moved} {r[:8]} -> {h[:8]} (main {main[:8]}; checks passed: {', '.join(n for n, _, _ in checks)}); "
         f"old values in state/{id}/history/{own}.rebind (queue-40)")
     lines.append(f"{id}: set {moved} to {h[:8]}; old values in state/{id}/history/{own}.rebind. `bqueue labels` syncs the label now.")
