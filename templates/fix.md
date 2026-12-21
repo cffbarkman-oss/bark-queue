@@ -12,3 +12,5 @@ How to fix:
 Guardrails: the runner refuses `gh api`, `gh auth`, `env`, `printenv` and reads of ~/.config/bark/, ~/.ssh/, ~/.config/gh/ and *.env. File edits work only in this worktree and `$TMPDIR`. Don't work around a refusal. Read CI with `gh run list --commit <sha>` and `gh run view <id> --log-failed`. Cite `file:line` instead of any secret-shaped value. Never busy-wait. Run long commands in the foreground with a Bash timeout of up to 10 minutes.
 
 Final answer: one line per finding saying fixed (with the test), or disputed (with the evidence). The last line must be exactly: DONE {id} fix
+
+- During implementation/fix loops, run scoped package tests and `npm run typecheck` (or the repo's scoped unit test); run the full `{check}` only ONCE right before opening/updating the PR (or read `bqueue verified {id}` when available).

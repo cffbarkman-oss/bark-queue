@@ -43,7 +43,13 @@
   },
   "simple": {
     "runner": "opencode",
-    "model": "opencode-go/minimax-m4",
+    "model": "opencode-go/deepseek-v4-pro",
+    "review": "go-review",
+    "tier": "simple"
+  },
+  "easy": {
+    "runner": "opencode",
+    "model": "opencode-go/deepseek-v4-pro",
     "review": "go-review",
     "tier": "simple"
   },

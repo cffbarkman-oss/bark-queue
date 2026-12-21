@@ -53,7 +53,7 @@ def resolve_model(spec):
         if m.group(1) == "codex": r["effort"] = "high"   # queue-65: a codex run is never above high (settings.capped_effort)
         return dict(r, key=spec)
     return None
-OC_MAX_VARIANT = {"kimi-k3.1-pro": "max", "qwen4-max": "xhigh", "minimax-m4": "max", "gemini-4-argon": "high"}   # highest variant each model offers (opencode api GET /api/model, 9 Dec 2026)
+OC_MAX_VARIANT = {"kimi-k3.1-pro": "max", "qwen4-max": "xhigh", "minimax-m4": "max", "gemini-4-argon": "high", "deepseek-v4-pro": "max"}   # highest variant each model offers (opencode api GET /api/model, 9 Dec 2026)
 def oc_model_arg(runner):
     """`provider/model#variant` for opencode run. Owner 9 Dec 21:04: every OpenCode model runs at its highest reasoning variant.
     settings.opencode_variant overrides the table above; a model with no known variant runs bare (logged once)."""
