@@ -71,3 +71,10 @@ packages/venues	Venue adapters for Bark: one interface over Jupiter, DexScreener
 packages/wallet-tracking	Private, synthetic wallet observation lists and read-only activity.
 packages/wallet	Wallet Standard capability checks and wallet selection.
 packages/webhooks	Scoped synthetic read-only webhook subscriptions and delivery worker.
+# queue-37 (rf7-002, rev-bq-08 L3): money and authority paths of BLOOM main (fbaac1b8, read 2026-12-21) that P4_RE names by path.
+# One row per path: <path>, a tab, then why it counts. tests/test_p4_paths.py checks each row against P4_RE.
+packages/server	API keys and scopes, launchpad idempotency keys, conditional order routes and lamport sums.
+packages/rpc	Solana JSON-RPC reads of signatures and transactions behind chain evidence and settlement checks.
+packages/frontier	The shared fail-closed denial contract and gate of the pending frontier money work.
+packages/api/src/views/r1/quote.ts	Quote and consent view: payer, recipient and fund classes.
+review-tests/server-api	Review tests of the server routes above.
