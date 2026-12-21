@@ -5,7 +5,7 @@ import os, json, re, time, subprocess, threading, fnmatch, datetime, urllib.requ
 from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, astra_flag, boost_effort, boost_until, log,
     claude_pools, high_capped, pace_boost_until, pace_cfg, pace_state, pool_note, scrub)
-from bqlib.state import MONTHS, parse_reset, pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
+from bqlib.state import LOCK, MONTHS, history_stamp, parse_reset, pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
 from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, overlap_areas, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
 from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, _ci_head_runs, _ci_pick_run, _ci_ts, ci_full_names, ci_run_full_pass,
     ci_withdraw_before_push, full_ci_in_progress, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
@@ -13,7 +13,7 @@ from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, 
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
     later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, _pr_files_cache, pr_files_note_base, pr_info,
     rerun_failed_once, sandbox_cmd, sandbox_required, sh, stop_unit, unknown_red_lines, waiver_tag, ci_job_read, gh_no_checks, repo_ci_none, _utc,
-    AGENT_USER, LATER_NODE_MISMATCH, LATER_NODE_MISMATCH_RE, agent_repo_path, agent_tmpdir, known_red_tag, stray_files,
+    AGENT_USER, agent_git_cmd, LATER_NODE_MISMATCH, LATER_NODE_MISMATCH_RE, agent_repo_path, agent_tmpdir, known_red_tag, stray_files,
     SHA_RE, AgentTokenRefused, agent_bundle, mirror_fetch, mirror_git, push_auth_env, push_branch_ok, push_mirror, push_mirror_root,
     push_remote_url, push_token, redact_token, token_cfg)
 from bqlib.overlap import any_overlap, base_of, file_in_area
@@ -1130,8 +1130,13 @@ def sync_merge_label(id, want=None):
                 elif rv: why = f"new commits since the last review (reviewed {rs[:8]}, now {head[:8]})"
                 else: why = f"new commits since the runner's last push (state/{id}/pushed-sha {rs[:8]}, now {head[:8]})"
                 sset(id, "attention-reason", tag)
+                # queue-40 (rev-bq-08 L4): after a pure main merge into a reviewed branch the path is `bqueue rebind`, which proves the
+                # merge and the unchanged PR diff before it moves the binding; the hand recipe stays for a hand fix T3 re-checked
+                pure = (f"If only main was merged in, `bqueue rebind {id}` checks that the PR diff is unchanged and, with --apply, moves "
+                        f"reviewed-sha, ready-sha and fable-reviewed-sha to the PR head (docs/howto.d/queue-40-rebind-check.md). Otherwise, after"
+                        if rv and not rs.startswith("dirty:") else "After")
                 sset(id, "note", f"{why}. It needs a fresh review before merge. "
-                                 f"After re-checking, T3 deletes state/{id}/reviewed-sha and state/{id}/ready-sha. "
+                                 f"{pure} re-checking, T3 deletes state/{id}/reviewed-sha and state/{id}/ready-sha. "
                                  f"Then T3 writes the new head into state/{id}/pushed-sha (HOWTO.md, Review binding).")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
@@ -1875,3 +1880,172 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
             ov = any_overlap(overlap_areas(a), overlap_areas(b))
             if ov: warns.append(f"{a['id']} and {b['id']} declare overlapping areas {ov[0][0]} / {ov[0][1]} (the runner will serialise them)")
     return errs, warns
+
+# ---------- queue-40 (rev-fable-mig-14 L4, rev-bq-08 L4): `bqueue rebind <id>`, the review binding across a pure main merge ----------
+# After T3 merges main into a reviewed PR branch, the PR head is no longer the reviewed commit, so the label step holds the PR
+# (reviewed-sha and ready-sha, bq1-002; for a money PR also fable-reviewed-sha, M10 / bq7-005). T3 used to move those files by hand
+# on a note ("PR diff checked unchanged", t230c). Now the runner proves it first, read-only, in the agent clone of the repo.
+# R = state/<id>/reviewed-sha, H = the PR head on GitHub, M = origin/<base> fetched just now. Every check must pass:
+#   ancestry           R is an ancestor of H, and H has at least one commit that neither R nor M has;
+#   merges-only        every such commit is a merge of exactly two parents: the first is R or another such merge, the second is on
+#                      M. No ordinary commit, no octopus merge, no merge of another branch. (Commits M has are main's own.)
+#   no-hand-edits      each such merge has exactly the tree that git's own merge of its two parents gives (git merge-tree
+#                      --write-tree, clean). A hand edit in the merge, or a conflict resolved by hand, fails here;
+#   pr-diff-unchanged  git diff <merge-base M R> R equals git diff <merge-base M H> H byte for byte, with fixed options (full blob
+#                      ids, binary patches, no renames, no textconv), so the PR's own files carry the same change. A PR file that
+#                      main changed too fails here on purpose: its context and blob ids differ, so the text that merges is not
+#                      the text the review read.
+# Any unreadable answer fails its check (fail closed). Only `--apply`, with every check passing, moves the binding. The old values
+# go to state/<id>/history/<stamp>.rebind, together with who, when, R, H, M and the checks.
+REBIND_KEYS = ("reviewed-sha", "ready-sha", "fable-reviewed-sha")
+REBIND_MAX_MERGES = 50
+REBIND_DIFF = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", "--no-renames",
+               "--src-prefix=a/", "--dst-prefix=b/")
+def rebind_git(clone, *a):
+    """git in `clone` with byte output, since a PR file need not be UTF-8. It is routed as sh() routes it: in the agent root, as bark-agent.
+    Never raises: an error comes back as returncode 1."""
+    cmd, cwd = ["git", "-C", clone] + list(a), None
+    if in_agent_root(clone): cmd, cwd = agent_git_cmd(cmd[1:]), "/"
+    try: return subprocess.run(cmd, cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=300)
+    except (OSError, subprocess.SubprocessError) as e: return subprocess.CompletedProcess(cmd, 1, b"", str(e).encode())
+def rebind_names(raw, cap=10):
+    """A short list of the NUL-separated file names in `raw` for a message: scrubbed, at most `cap` of them."""
+    names = [scrub(n.decode("utf-8", "replace"))[:120] for n in raw.split(b"\0") if n]
+    return (", ".join(names[:cap]) + (f" and {len(names) - cap} more" if len(names) > cap else "")) or "no file listed"
+def rebind_diff_files(a, b, cap=10):
+    """The files whose part of two `git diff` outputs differs, for the refusal message: in one output only, or with other bytes."""
+    def parts(raw): return {p.split(b"\n", 1)[0]: p for p in re.split(rb"(?m)^(?=diff --git )", raw) if p}
+    pa, pb = parts(a), parts(b)
+    diff = sorted(k for k in set(pa) | set(pb) if pa.get(k) != pb.get(k))
+    return rebind_names(b"\0".join(k[len(b"diff --git "):] for k in diff), cap)
+def rebind_checks(clone, r, h, main):
+    """(ok, [(check, passed, detail)]) for moving the review binding from `r` to `h` with `main` as origin/<base>, all commits
+    already in `clone`. It stops at the first failing check, so the last entry names that check. Read-only: writes no ref and no file."""
+    out = []
+    def res(name, ok, detail): out.append((name, ok, detail)); return ok
+    def txt(cp): return (cp.stdout or b"").decode("utf-8", "replace").strip()
+    def anc(a, b): return rebind_git(clone, "merge-base", "--is-ancestor", a, b).returncode   # 0 yes, 1 no, else unknown
+    if not all(SHA_RE.fullmatch(x or "") for x in (r, h, main)):
+        return res("ancestry", False, "the reviewed head, the PR head or main is not a full commit SHA"), out
+    gone = [x[:8] for x in (r, h, main) if rebind_git(clone, "cat-file", "-e", x + "^{commit}").returncode]
+    if gone: return res("ancestry", False, f"commit(s) {', '.join(gone)} not in the agent clone {clone}"), out
+    a = anc(r, h)
+    if a: return res("ancestry", False, f"the reviewed head {r[:8]} is not in the PR head {h[:8]} (the branch was rewritten)" if a == 1
+                     else f"git cannot tell whether {r[:8]} is in {h[:8]}"), out
+    rl = rebind_git(clone, "rev-list", "--parents", h, "--not", r, main)
+    if rl.returncode: return res("ancestry", False, f"git rev-list {r[:8]}..{h[:8]} failed"), out
+    rows = [ln.split() for ln in txt(rl).splitlines() if ln.strip()]
+    if not rows: return res("ancestry", False, f"the PR head {h[:8]} has no commit that neither {r[:8]} nor main {main[:8]} has"), out
+    res("ancestry", True, f"{r[:8]} is in {h[:8]}; {len(rows)} commit(s) after it that main lacks")
+    if len(rows) > REBIND_MAX_MERGES:
+        return res("merges-only", False, f"{len(rows)} commits after the review, more than {REBIND_MAX_MERGES}; too many to check here"), out
+    mine = {x[0] for x in rows}
+    for c, *ps in rows:
+        if len(ps) == 1: return res("merges-only", False, f"commit {c[:8]} is an ordinary commit after the review; it is not a merge of main"), out
+        if len(ps) != 2: return res("merges-only", False, f"commit {c[:8]} has {len(ps)} parents; only a merge of two parents is checked"), out
+        p1, p2 = ps
+        if p1 != r and p1 not in mine:
+            return res("merges-only", False, f"merge {c[:8]}: its first parent {p1[:8]} is neither the reviewed head nor a merge after it"), out
+        a = anc(p2, main)
+        if a: return res("merges-only", False, f"merge {c[:8]}: its second parent {p2[:8]} is not on main {main[:8]}" if a == 1
+                         else f"merge {c[:8]}: git cannot tell whether {p2[:8]} is on main"), out
+    res("merges-only", True, f"{len(rows)} merge(s), each of main into the branch")
+    for c, p1, p2 in rows:
+        mt = rebind_git(clone, "merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", p1, p2)
+        parts = (mt.stdout or b"").split(b"\0"); tree = parts[0].decode("ascii", "replace").strip()
+        if mt.returncode == 1 and SHA_RE.fullmatch(tree):
+            files = rebind_names(b"\0".join(parts[1:]))
+            return res("no-hand-edits", False, f"merge {c[:8]}: git's own merge of its parents conflicts in {files}; the resolution was made by hand"), out
+        if mt.returncode or not SHA_RE.fullmatch(tree): return res("no-hand-edits", False, f"merge {c[:8]}: git merge-tree rc {mt.returncode}"), out
+        ct = txt(rebind_git(clone, "rev-parse", "--verify", "-q", c + "^{tree}"))
+        if ct != tree:
+            d = rebind_git(clone, "diff", "--name-only", "-z", "--no-renames", tree, c)
+            return res("no-hand-edits", False, f"merge {c[:8]}: its tree is not git's own merge of its parents; it differs in "
+                                               f"{rebind_names(d.stdout or b'') if d.returncode == 0 else 'files git cannot list'} (a hand edit)"), out
+    res("no-hand-edits", True, "each merge's tree is git's own clean merge of its parents")
+    bases = {}
+    for x in (r, h):
+        mb = rebind_git(clone, "merge-base", "--all", main, x); bs = txt(mb).split()
+        if mb.returncode or len(bs) != 1 or not SHA_RE.fullmatch(bs[0]):
+            return res("pr-diff-unchanged", False, f"main {main[:8]} and {x[:8]} have {len(bs)} merge bases; the PR's own diff has no single base"), out
+        bases[x] = bs[0]
+    dr, dh = rebind_git(clone, *REBIND_DIFF, bases[r], r), rebind_git(clone, *REBIND_DIFF, bases[h], h)
+    if dr.returncode or dh.returncode: return res("pr-diff-unchanged", False, "git diff failed"), out
+    span = f"git diff {bases[r][:8]}..{r[:8]} against {bases[h][:8]}..{h[:8]}"
+    if dr.stdout != dh.stdout:
+        return res("pr-diff-unchanged", False, f"the PR's own diff changed in {rebind_diff_files(dr.stdout, dh.stdout)} ({span})"), out
+    n = len(re.findall(rb"(?m)^diff --git ", dr.stdout))
+    return res("pr-diff-unchanged", True, f"{span}: equal byte for byte ({len(dr.stdout)} bytes, {n} file(s))"), out
+def rebind_pr(url):
+    """The PR's state, head SHA and base branch from GitHub (gh pr view, read-only), or None when gh fails or answers oddly."""
+    r = sh(["gh", "pr", "view", url, "--json", "state,headRefOid,baseRefName"], timeout=60)
+    if r.returncode != 0: return None
+    try: d = json.loads(r.stdout)
+    except ValueError: return None
+    return d if isinstance(d, dict) else None
+def rebind(id, apply=False, who=""):
+    """queue-40: `bqueue rebind <id> [--apply]`. Returns (exit code, lines to print). Exit 0: the binding moved (--apply), would
+    move (dry run) or is at the head already. Exit 1: refused, nothing changed. The dry run writes nothing in state/. It may fetch
+    main and the two commits into the agent clone, as the trial merge does."""
+    lines, who = [], scrub(" ".join(str(who or "").split()))[:80] or "unknown"
+    def refuse(why, hint="T3 queues a fresh review of the PR head instead (docs/howto.d/queue-40-rebind-check.md)"):
+        lines.append(f"{id}: refused: {why}"); lines.append(f"{id}: nothing changed. {hint}"); return 1, lines
+    if not LATER_ID_RE.fullmatch(id or ""): return refuse("not an item id the runner reads", "Check the id.")
+    it = item_row(id)
+    if not it: return refuse("not in queue.tsv (held or unknown id)", "Check the id.")
+    st = status(id)
+    if st not in TERMINAL: return refuse(f"status is '{st or 'queued'}'; rebind only an item that has ended, so no review round writes "
+                                         "the same files", "Run it again once the item has ended.")
+    url = sget(id, "pr") or ""
+    if not url: return refuse("the item has no PR", "Nothing to rebind.")
+    old = {k: sget(id, k) or "" for k in REBIND_KEYS}
+    r = old["reviewed-sha"]
+    if not SHA_RE.fullmatch(r): return refuse(f"state/{id}/reviewed-sha is {'missing' if not r else 'not a clean commit SHA (' + r[:14] + ')'}; "
+                                              "there is no clean review to move")
+    if old["ready-sha"] and old["ready-sha"] != r:
+        return refuse(f"state/{id}/ready-sha {old['ready-sha'][:8]} is not the reviewed head {r[:8]}; the label is bound to another commit")
+    pr = rebind_pr(url)
+    if pr is None: return refuse(f"cannot read {url} from GitHub", "Try again later.")
+    h, base = str(pr.get("headRefOid") or ""), base_of(it)
+    if pr.get("state") != "OPEN": return refuse(f"{url} is {pr.get('state') or 'in an unknown state'}, not open", "Nothing to rebind.")
+    if pr.get("baseRefName") != base: return refuse(f"{url} targets {pr.get('baseRefName') or '?'}, not the item's base {base}")
+    if not SHA_RE.fullmatch(h): return refuse(f"GitHub gave no head SHA for {url}", "Try again later.")
+    if h == r:
+        lines.append(f"{id}: reviewed-sha is already the PR head {h[:8]}; nothing to rebind"); return 0, lines
+    repo = it["repo"]; clone = agent_repo_path(repo)
+    if repo not in REPOS or not os.path.isdir(os.path.join(clone, ".git")): return refuse(f"no agent clone of {repo} at {clone}", "T3 checks the clone.")
+    main, why = sb_main(repo, clone, base)
+    if not main: return refuse(f"origin/{base}: {why}", "Try again later.")
+    gone = [x[:8] for x in (r, h) if not later_gates_have(clone, x)]
+    if gone: return refuse(f"commit(s) {', '.join(gone)} cannot be fetched into {clone}", "Try again later.")
+    ok, checks = rebind_checks(clone, r, h, main)
+    lines.append(f"{id}: {url}: reviewed {r[:8]} -> head {h[:8]}, main {main[:8]}")
+    lines += [f"  {'ok  ' if c_ok else 'FAIL'} {name}: {detail}" for name, c_ok, detail in checks]
+    if not ok:
+        return refuse(f"check {checks[-1][0]} failed: the head is not just main merged into the reviewed commit with the PR diff unchanged")
+    sibs = [x["id"] for x in parse_tsv(QUEUE_TSV) if x["id"] != id and sget(x["id"], "pr") == url and sget(x["id"], "fable-reviewed-sha") == r]
+    keys = [k for k in REBIND_KEYS if old[k] == r]
+    moved = ", ".join(keys + [f"{s} fable-reviewed-sha" for s in sibs])
+    if old["fable-reviewed-sha"] and old["fable-reviewed-sha"] != r:
+        lines.append(f"{id}: fable-reviewed-sha {old['fable-reviewed-sha'][:8]} is not the reviewed head; it stays (a money PR still needs a "
+                     "Fable-seat review of the head, M10)")
+    if not apply:
+        lines.append(f"{id}: dry run: every check passed; --apply sets {moved} from {r[:8]} to {h[:8]}. Nothing changed."); return 0, lines
+    with LOCK:
+        now = {k: sget(id, k) or "" for k in REBIND_KEYS}
+        if now != old or any(sget(s, "fable-reviewed-sha") != r for s in sibs):
+            return refuse("the review binding changed while the checks ran (a review round?)", "Run it again.")
+        rec = {"item": id, "by": who, "at": now_s(), "pr": url, "from": r, "to": h, "main": main, "old": old,
+               "checks": [[name, detail] for name, _, detail in checks], "moved": keys, "also": sibs}
+        for x in [id] + sibs:
+            hd, stamp = history_stamp(x, ("rebind",))
+            with open(os.path.join(hd, f"{stamp}.rebind"), "w", encoding="utf-8") as f: f.write(json.dumps(dict(rec, old={k: sget(x, k) or "" for k in REBIND_KEYS}), indent=1, sort_keys=True) + "\n")
+            with open(os.path.join(hd, "rebinds.log"), "a", encoding="utf-8") as f: f.write("\t".join([now_s(), who, r, h, main, stamp, moved]) + "\n")
+            for k in (keys if x == id else ["fable-reviewed-sha"]): sset(x, k, h)
+            if x == id: own = stamp
+        sset(id, "note", f"review binding moved from {r[:8]} to {h[:8]} by {who} with `bqueue rebind` (only main merged in, PR diff unchanged); "
+                         "CI on the head decides (queue-40)")
+    log(f"{id}: rebind by {who}: {moved} {r[:8]} -> {h[:8]} (main {main[:8]}; checks passed: {', '.join(n for n, _, _ in checks)}); "
+        f"old values in state/{id}/history/{own}.rebind (queue-40)")
+    lines.append(f"{id}: set {moved} to {h[:8]}; old values in state/{id}/history/{own}.rebind. `bqueue labels` syncs the label now.")
+    return 0, lines

@@ -186,5 +186,12 @@ def acquire_runner_lock():
     try: fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: print("bqueue runner already running"); sys.exit(0)
     fh.write(str(os.getpid())); fh.flush(); _IS_RUNNER[0] = True; return fh
+def history_stamp(id, exts):
+    """queue-40: (state/<id>/history, a stamp no file <stamp>.<ext> of `exts` uses yet). The stamp is the local time to the
+    second, with -2, -3, ... added when two archives fall in the same second. The folder is made when missing."""
+    hd = os.path.join(sdir(id), "history"); os.makedirs(hd, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S"); stamp, n = ts, 2
+    while any(os.path.lexists(os.path.join(hd, f"{stamp}.{k}")) for k in exts): stamp, n = f"{ts}-{n}", n + 1
+    return hd, stamp
 RETRYABLE = ("failed", "no-changes")
 RETRY_ARCHIVE = ("note", "end", "status")   # status last: the item reads as queued only once its old note is put away
