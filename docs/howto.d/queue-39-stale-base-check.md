@@ -24,6 +24,11 @@ When a BLOOM PR's label would turn `ready-to-merge`, the runner first asks one q
      `BARK_BASE_REF` and `BARK_COMMIT_SCOPE_BASE` pinned to that main. The worktree is always removed afterwards.
    - A failing check gives `needs-attention` with its first lines. A pass lets the label go green as before.
 4. In trunk mode this runs before the full-CI request, so a head that conflicts never starts its full run (t240).
+5. A green label holds for the main it was checked against, until the next resync (`label_resync_seconds`). So after T3
+   merges one BLOOM PR, the next one's `ready-to-merge` may still be the answer for the old main. That is the
+   rev-fable-mig-14 H1 order. Before T3 merges the next PR, T3 runs `bqueue labels` first, or waits for the next resync.
+   `bqueue labels` fetches main afresh, since it is its own process. With main moved and no kept answer, the label turns
+   `in-progress` until the runner's trial merge answers. Probe (7) in `tests/test_stale_base.py` shows this.
 
 The answer is kept in `state/<id>/stale-base` (JSON) per head, main and set of commands. A new head, a new main or new
 commands make it run again. The run log is `logs/<id>/stale-base-<head12>-<main12>.log`.

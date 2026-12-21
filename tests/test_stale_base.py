@@ -15,7 +15,8 @@ probes join the run's thread: no sleeps. Probes:
  (5) H1 itself: head and main each pass the scan alone, the merged tree fails it: needs-attention with the gate's first lines;
  (6) setup failures (a failing setup, a missing command) stay in-progress with a waiting note, keep nothing, never comment, and
      run again at the next resync, not before; a fetch failure and a changed checkout are inconclusive too;
- (7) never while the load guard holds starts (no trickle), only in the runner process, one run at a time;
+ (7) never while the load guard holds starts (no trickle), only in the runner process, one run at a time; after T3 merges
+     one PR, `bqueue labels` turns the next PR's old green in-progress (main moved);
  (8) trunk mode: a conflicting head never leaves draft (no full CI request, t240); a passing one does;
  (9) scope and fail closed: it ships off (stale_base_enabled); another repo, another base and the off switch change nothing; a
      bad setting waits;
@@ -306,6 +307,11 @@ check("7 the slot is free: it runs", sync("p7", gh) == "in-progress" and join("p
 bq._IS_RUNNER[0] = False; push_branch(o, {"src/d.txt": "d\n"}); bq.sset("p7", "reviewed-sha", o["head"])
 bq.sset("p7", bq.SB_KEY, json.dumps({**kept("p7"), "head": o["head"]}))
 check("7 another process still reads a kept answer", sync("p7", gh) == "ready-to-merge")
+# T3 merges another PR, then runs `bqueue labels` before merging p7: p7's green was for the old main (rev-fable-mig-14 H1 order)
+th = bq._verify.get("stale-base-p7"); move_main(o, {"src/other-pr.txt": "merged first\n"})
+check(f"7 after one merge, the next PR's old green turns in-progress in bqueue labels ({gh.label()})",
+      sync("p7", gh) == "in-progress" and gh.label() == ["in-progress"] and bq._verify.get("stale-base-p7") is th
+      and f"with main {o['main'][:8]}" in (bq.sget("p7", "note") or ""))
 bq._IS_RUNNER[0] = True
 
 # ---- (8) trunk mode: a conflicting head never leaves draft (no full CI request) ----
