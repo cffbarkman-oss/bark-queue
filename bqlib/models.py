@@ -6,7 +6,7 @@ from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, now_
 from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, astra_flag, boost_effort, boost_until, log,
     claude_pools, high_capped, pace_boost_until, pace_cfg, pace_state, pool_note, scrub)
 from bqlib.state import LOCK, MONTHS, history_stamp, parse_reset, pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
-from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, overlap_areas, find_prompt, gate11_repos, kind_of, parse_tsv, queue_row, sync_md
+from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, overlap_areas, find_prompt, gate11_repos, glob_area_message, glob_areas, kind_of, parse_tsv, queue_row, sync_md
 from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, _ci_head_runs, _ci_pick_run, _ci_ts, ci_full_names, ci_run_full_pass,
     ci_withdraw_before_push, full_ci_in_progress, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
     cancel_superseded, ci_full_gate, ci_full_tag, ci_full_words, ci_mode, ci_ordinary_run_state, ci_read_layout, ci_policy_repo, ci_request_block_note, ci_request_ok,
@@ -1869,6 +1869,8 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
         # once bark-recon is imported into BLOOM (setting bloom_imported), BLOOM main runs the same gate (import-04 F2)
         if it.get("repo") in gate11_repos() and it["commit_subject"] != "-" and not GATE11_SUBJECT_RE.match(it["commit_subject"]):
             errs.append(f"{loc}: {it['repo']} commit_subject must be fix(review-<id>), review(<id>) or ci(<id>) (gate 11 rejects others)")
+        globs = glob_areas(it["areas"])   # queue-41: gate 11 rejects an areas row with * ? [ ] (t183u); refused there, warned elsewhere
+        if globs: (errs if it.get("repo") in gate11_repos() else warns).append(glob_area_message(loc, it.get("repo"), globs))
         if it["adopt"] not in ("-", "") and "|" not in it["adopt"]: errs.append(f"{loc}: adopt must be worktree|branch or -")
     for d in [dd for it in rows for dd in deps_of(it)]:
         if d not in existing_ids and d not in seen: errs.append(f"depends on unknown id {d}")

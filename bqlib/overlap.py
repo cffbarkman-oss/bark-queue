@@ -37,6 +37,21 @@ def manual_claims():
         if len(c) >= 4 and c[0] and not set(c[0]) <= set("-: ") and c[0].lower() not in ("item", "id"):
             rows.append((c[0], c[1].lower(), c[2], [a.strip() for a in c[3].split(",") if a.strip()]))
     return rows
+# queue-41 (research-12 F15): QUEUE.md documents the manual claim statuses queued | running | draft-pr | blocked | done | held, and older
+# rows say "claimed". The runner used to honour only claimed and running, so a draft-pr or blocked claim was invisible to it.
+# Now every status except done holds the claim's own areas (DECISIONS 7 Dec 20:18: no two owners touch the same files). An unknown
+# or empty status holds them too (fail closed) and is logged once a process, so T3 can fix the row.
+CLAIM_STATUSES = frozenset({"queued", "running", "draft-pr", "blocked", "done", "held", "claimed"})
+_claim_status_said = set()
+def claim_holds(who, st):
+    """True when a manual claim with status `st` keeps its areas from the queue: every status but done (case-insensitive)."""
+    s = str(st or "").strip().lower()
+    if s == "done": return False
+    if s not in CLAIM_STATUSES and (who, s) not in _claim_status_said:
+        _claim_status_said.add((who, s))
+        log(f"QUEUE.md claim {who} has unknown status {s or '(empty)'!r}; it holds its areas until its status says done "
+            f"(known: {', '.join(sorted(CLAIM_STATUSES))}; queue-41)")
+    return True
 def base_of(it):
     r = REPOS[it["repo"]]
     return r["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
@@ -275,7 +290,7 @@ def overlap_blocks(it, running, prs, claims=None):
         if solo: continue
         if any_overlap(A, B): yield item_key(rid), f"areas overlap running item {rid}"
     for who, st, by, areas in (manual_claims() if claims is None else claims):
-        if st in ("claimed", "running") and any_overlap(A, areas): yield "claim:" + who, f"areas overlap manual claim {who} ({by}) in QUEUE.md"
+        if claim_holds(who, st) and any_overlap(A, areas): yield "claim:" + who, f"areas overlap manual claim {who} ({by}) in QUEUE.md"
 
 # ---------- blocker fan-in (queue-26, owner t193u 10 Dec 2026) ----------
 # "we don't have these problems where lots and lots of tasks are waiting on one PR". On 10 Dec 12:40, 12 items waited on fold-12b,
