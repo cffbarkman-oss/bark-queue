@@ -808,7 +808,9 @@ os.makedirs(_org); gt(_org, "init", "-q", "-b", "trunk"); gt(_org, "config", "us
 open(os.path.join(_org, "f"), "w").write("one\n"); gt(_org, "add", "f"); gt(_org, "commit", "-q", "-m", "one"); _t1 = gt(_org, "rev-parse", "HEAD")
 _sp.run(["git", "clone", "-q", _org, _agent], check=True, capture_output=True)
 bq.REPOS["tbr"] = {"trunk": "trunk", "slug": "x/tbr", "path": _org}
-bq.SETTINGS["trunk_baseline"] = {"root": _tbroot, "repos": ["tbr"]}
+# queue-50: these probes pin queue-10's behaviour, which is mode every-sha since on-demand became the default (on-demand's own
+# probes: tests/test_baseline_on_demand.py)
+bq.SETTINGS["trunk_baseline"] = {"root": _tbroot, "repos": ["tbr"], "mode": "every-sha"}
 bq.tb_repo_path = lambda repo: _agent; bq.tb_worktree = lambda repo: _bwt
 _steps = []; _pins = []
 _mode = {"setup": 0, "secret": False}

@@ -13,7 +13,8 @@ from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING,
 from bqlib.overlap import admission_warnings, ignore_key_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
 from bqlib.models import ci_recheck, fable_pace_mode, label_owners, rebind, setstatus, sync_merge_label
 from bqlib.refill import add_check, append_rows, refill_report
-from bqlib.agents import OPENCODE_CONFIG, TMUX, claude_perms, install_opencode_config, vc_cfg, vc_dir, vc_find, vc_inputs
+from bqlib.agents import (OPENCODE_CONFIG, TB_REPO_RE, TB_REQ_RE, TB_SHA_RE, TB_ID_RE, TMUX, claude_perms, install_opencode_config, tb_cfg, tb_dir,
+    tb_drop_target, tb_final, tb_queue_load, tb_ready, tb_request_write, tb_slug, tb_status_line, vc_cfg, vc_dir, vc_find, vc_inputs)
 from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_pool_usage, read_usage
 from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note, supply_low_line
 
@@ -476,6 +477,86 @@ def cmd_verified(a):
         time.sleep(min(20, max(1, end - time.time())))
     print(line); sys.exit(code)
 
+# ---------- queue-50 (T3 t321, load t320): the trunk baseline on demand ----------
+# `bqueue baseline-request` is the reviewer's side of the on-demand trunk baseline (bqlib/agents.py, "trunk baseline on demand"):
+# called only after a gate failed on the reviewer's branch, to tell "already red on the trunk" from "this branch broke it". It works
+# inside the agent sandbox: it writes one file to the request inbox (reports/, the folder agent units may write) and otherwise only
+# reads the runner's baseline root. `bqueue baseline-plan` is read-only: what the next pass would start next, and why.
+def tb_done_line(repo, sha, c):
+    return (f"done {tb_dir(repo, sha, c['root'])}: trunk {repo} at {sha}; compare against protected.txt, check-from-audit-status.txt "
+            "and exit-codes.json there")
+def tb_mins(s): return max(1, -(-int(s) // 60))
+def baseline_lookup(repo, sha, accept_newer=False, c=None, now=None):
+    """(code, line) for a trunk baseline request, read-only: 0 `done <folder>`; 3 `pending ...` with the position and the ETA;
+    1 `none: <why>` (run the trunk checks yourself). Exact SHA: the folder of another SHA is given only with accept_newer, when
+    the runner dropped this request for a newer trunk SHA (queue.json `dropped`), and the line then names both SHAs."""
+    c = c or tb_cfg(); now = now or time.time()
+    if not TB_REPO_RE.fullmatch(str(repo)) or repo not in REPOS: return 1, f"none: unknown repo {str(repo)[:40]!r}"
+    if not TB_SHA_RE.fullmatch(str(sha)): return 1, f"none: {str(sha)[:60]!r} is not a full 40-hex SHA (take `git rev-parse origin/<trunk>`)"
+    if tb_ready(repo, sha, c["root"]): return 0, tb_done_line(repo, sha, c)
+    fall = "; run the trunk checks yourself"
+    if not c["enabled"]: return 1, "none: the trunk baseline is off (trunk_baseline.enabled)" + fall
+    if repo not in c["repos"]: return 1, f"none: {repo} has no trunk baseline (trunk_baseline.repos)" + fall
+    if c["mode"] == "every-sha":
+        return 1, f"none: mode every-sha runs only each new trunk tip and it takes no request; {sha[:12]} has no `done`" + fall
+    q = tb_queue_load(repo, c["root"]); eta = q["eta_s"] or c["eta_default_s"]
+    target = (tb_drop_target(repo, q, sha, c, now) if accept_newer else None) or sha   # a stand-in that cannot answer: sha itself
+    stand = f" (newer trunk SHA {target}, standing in for the requested {sha} because you passed --accept-newer: compare against {target[:12]}, not {sha[:12]})" if target != sha else ""
+    if target != sha and tb_ready(repo, target, c["root"]): return 0, tb_done_line(repo, target, c) + stand
+    e = q["ended"].get(target)
+    if tb_final(e, c["request_ttl_s"], now):
+        return 1, f"none: the runner's baseline of {repo} at {target[:12]} ended {e.get('outcome')}: {e.get('why', '')}{stand}" + fall
+    run = q["running"]; left = max(60, eta - (now - run["since"])) if run else 0
+    if run and run["sha"] == target:
+        return 3, f"pending {repo} {target}: running since {time.strftime('%H:%M', time.localtime(run['since']))}; ETA ~{tb_mins(left)} min{stand}"
+    ids = [p["sha"] for p in q["pending"]]
+    if target in ids:
+        i = ids.index(target)
+        return 3, (f"pending {repo} {target}: position {i + 1} of {len(ids)} (newest trunk SHA first)"
+                   + (f", after the run of {run['sha'][:12]}" if run else "") + f"; ETA ~{tb_mins(left + (i + 1) * eta)} min{stand}")
+    return 3, (f"pending {repo} {target}: request written, not read by the runner yet (it reads requests every {c['request_poll_seconds']} s); "
+               f"ETA ~{tb_mins(left + eta)} min if no newer trunk SHA is requested meanwhile{stand}")
+def cmd_baseline_request(a):
+    """`bqueue baseline-request <repo> <sha> --gate G [--accept-newer] [--by ID] [--wait S]`: ask for the trunk baseline of exactly
+    `sha` (call it only after gate G failed on your branch), then wait while it is pending, looking every 20 s for at most S s
+    (default trunk_baseline.wait_s 300, at most wait_max_s 1800). Prints one line; exit code 0 done, 3 pending, 1 none, 2 usage."""
+    c = tb_cfg(); sha = str(a.sha).strip()
+    by = tb_slug(a.by or os.environ.get("BQ_ITEM") or getpass.getuser(), 80); gate = tb_slug(a.gate)
+    if not TB_ID_RE.fullmatch(by) or not gate:
+        print("usage: --gate names the gate that failed on your branch (e.g. --gate 11 or --gate commit-scope); --by is a plain id"); sys.exit(2)
+    code, line = baseline_lookup(a.repo, sha, a.accept_newer, c)
+    if code == 3:   # done (0) and none (1) are answers a request cannot change: no request is written for them
+        try: tb_request_write(a.repo, sha, by, a.accept_newer, gate, c)
+        except (OSError, ValueError) as e:
+            print(f"none: the request could not be written to {c['request_dir']} ({type(e).__name__}); run the trunk checks yourself"); sys.exit(1)
+        end = time.time() + min(max(0, c["wait_s"] if a.wait is None else a.wait), c["wait_max_s"])
+        while True:
+            code, line = baseline_lookup(a.repo, sha, a.accept_newer, c)
+            if code != 3 or time.time() >= end: break
+            time.sleep(min(20, max(1, end - time.time())))
+    print(line); sys.exit(code)
+def cmd_baseline_plan(a):
+    """`bqueue baseline-plan`: read-only (no fetch, no delete, no write). The mode, the inbox, each repo's queue as the runner last
+    ordered it, and what the next pass would start: on-demand starts nothing without a request."""
+    c = tb_cfg(); print(tb_status_line())
+    try: names = sorted(n for n in os.listdir(c["request_dir"]) if not n.startswith("."))
+    except OSError: names = []
+    reqs = [m for m in map(TB_REQ_RE.fullmatch, names) if m]
+    print(f"inbox {c['request_dir']}: {len(reqs)} request(s)" + (f", {len(names) - len(reqs)} other name(s) (the runner removes them unread)" if len(names) > len(reqs) else ""))
+    for m in reqs: print(f"  {m['repo']} {m['sha'][:12]} by {m['by']} ({m['accept']}, gate {m['gate']})")
+    for repo in c["repos"]:
+        if not TB_REPO_RE.fullmatch(str(repo)): continue
+        q = tb_queue_load(repo, c["root"]); mine = [m for m in reqs if m["repo"] == repo]
+        if not c["enabled"]: nxt = "nothing (trunk_baseline.enabled is off)"
+        elif c["mode"] == "every-sha": nxt = "the trunk tip after a fetch, when it has no `done` (mode every-sha)"
+        elif q["running"]: nxt = f"nothing new: {q['running']['sha'][:12]} is running"
+        elif q["pending"]: nxt = f"{q['pending'][0]['sha'][:12]} for {', '.join(q['pending'][0]['by'])} (the newest pending SHA, as last ordered)"
+        elif mine: nxt = f"the newest of {len(mine)} inbox request(s), once the runner reads them"
+        else: nxt = "nothing: no request (mode on-demand starts no baseline without one)"
+        print(f"{repo}: {len(q['pending'])} pending, {len(q['dropped'])} dropped for a newer SHA, {len(q['ended'])} ended; next start: {nxt}")
+        for p in q["pending"]: print(f"  pending {p['sha'][:12]} by {', '.join(p['by'])} ({'exact' if p['exact'] else 'newer accepted'}; gates {', '.join(p['gates'])})")
+    return 0
+
 # ---------- queue-57 (T3 audit, 16 Dec 2026): `bqueue stages`, the daily report of stage times and cost ----------
 # On 16 Dec T3 timed each item's stages by hand from logs/runner.log and costs/all.tsv. This command does that audit for any day.
 # So the 10x time-per-item target is tracked with real numbers. Read-only: it opens files for reading only. It writes no state and
@@ -752,6 +833,13 @@ def main():
     s = sp.add_parser("verified", help="the runner's one full check for the item's current HEAD (queue-51): done <folder> / running / none; read-only")
     s.add_argument("id"); s.add_argument("--wt", default=None, help="worktree (default: the item's)")
     s.add_argument("--wait", type=int, default=0, help="seconds to wait while the runner's check is queued or running"); s.set_defaults(f=cmd_verified)
+    s = sp.add_parser("baseline-request", help="queue-50: ask for the trunk baseline of exactly <sha>, only after a gate failed on your branch: done <folder> / pending (ETA) / none")
+    s.add_argument("repo"); s.add_argument("sha"); s.add_argument("--gate", required=True, help="the gate that failed on your branch (e.g. 11, commit-scope)")
+    s.add_argument("--accept-newer", action="store_true", help="a newer trunk SHA's baseline may stand in (the answer names that SHA); default: exactly <sha>")
+    s.add_argument("--by", default="", help="requester id (default: $BQ_ITEM, the item of the agent unit)")
+    s.add_argument("--wait", type=int, default=None, help="seconds to wait while pending (default trunk_baseline.wait_s 300; at most wait_max_s)")
+    s.set_defaults(f=cmd_baseline_request)
+    sp.add_parser("baseline-plan", help="queue-50, read-only: trunk baseline mode, inbox, pending requests and what the next pass would start").set_defaults(f=cmd_baseline_plan)
     s = sp.add_parser("rebind", help="move the review binding across a pure main merge once the PR diff is checked unchanged (queue-40); a dry run unless --apply")
     s.add_argument("id"); s.add_argument("--apply", action="store_true", help="set the SHAs when every check passes")
     s.add_argument("--by", default="", help="who (default: the login)"); s.set_defaults(f=cmd_rebind)

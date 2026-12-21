@@ -211,6 +211,10 @@
     "_since": "2026-12-09T17:35+01:00",
     "_note": "owner M11 (9 Dec night): priority = Fable only for P4 re-reviews and money/wallet/on-chain/authority items"
   },
+  "trunk_baseline": {
+    "mode": "on-demand",
+    "_note": "queue-50 (T3 t321, load t320): on-demand runs the BLOOM trunk checks only for a trunk SHA a reviewer asked for with `bqueue baseline-request <repo> <sha> --gate <gate>` after a gate failed on its branch, newest SHA first; requests go to reports/baseline-requests/, the queue is /srv/bark-queue/baseline/<repo>/queue.json. every-sha is the old queue-10 behaviour (every new trunk SHA), the instant rollback. enabled=false switches the baseline off. `bqueue baseline-plan` shows what the next pass would start. docs/howto.d/queue-50-baseline-on-demand.md"
+  },
   "verified_cache": {
     "enabled": true,
     "version": 1,
