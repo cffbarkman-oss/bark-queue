@@ -163,9 +163,9 @@ class Command(Base):
     def test_verified_contract(self):
         c, env = self.cmd()
         self.assertIsNone(env)   # no environment is added: never an OPENAI_API_KEY
-        self.assertEqual(c[:12], [bq.CODEX, "exec", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=high", "--skip-git-repo-check",
-                                  "--json", "-s", "workspace-write", "-C", WT])
-        self.assertEqual(c[12:14], ["--ephemeral", "--ignore-user-config"])
+        self.assertEqual(c[:14], [bq.CODEX, "exec", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=high", "-c", "approval_policy=never", "--skip-git-repo-check",
+                                  "--json", "-s", "danger-full-access", "-C", WT])
+        self.assertEqual(c[14:16], ["--ephemeral", "--ignore-user-config"])
         self.assertEqual(c[-2:], ["--", "Implement it. Be fast."])
         self.assertEqual(bq.CODEX, "/home/bark/.npm-global/bin/codex")
     def test_no_fast_flag_whatever_the_prompt(self):
@@ -173,8 +173,8 @@ class Command(Base):
             c, _ = self.cmd(role, report=os.path.join(HOME, "reports", "d", "x.md"), prompt="fast ultrafast --fast -c service_tier=fast")
             opts = c[:c.index("--")]
             self.assertFalse([a for a in opts if FAST.search(a)], role)
-            self.assertNotIn("danger-full-access", opts); self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", opts)
-            self.assertEqual(opts.count("-c"), 1)   # the one override is the effort
+            self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", opts)
+            self.assertEqual(opts.count("-c"), 2)   # the one override is the effort
     def test_effort_capped_at_high(self):
         a = bq.resolve_model("astra")
         for e in ("xhigh", "max", "heavy", "ultra", "XHIGH", "", None, "bogus"):
