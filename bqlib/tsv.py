@@ -333,6 +333,7 @@ def supersedes_of(it):
 # (audit 9 Dec 2026 13:30: the probe tests rewrote the live file three times; the runner restored it as "tampering").
 PUBLISHED_AREAS_FILE = os.environ.get("BQ_PUBLISHED_AREAS") or ("/srv/bark-queue/commit-scope-areas.tsv" if os.path.realpath(HOME) == "/home/bark/code/bark-queue" else "")
 _areas_last = None
+_areas_glob_said = set()   # queue-41: (row id, areas) pairs already logged as glob rows by this process
 def write_areas_file():
     """state/commit-scope-areas.tsv: item id -> declared areas, for bark-recon gate 11 (owner pick A7, 8 Dec 2026 23:10).
     CI on this server reads it; a PR cannot edit it. Written atomically; contains ids and paths only."""
@@ -354,6 +355,13 @@ def write_areas_file():
         known = {r.split("\t", 1)[0] for r in rows}
         # owner 9 Dec P2: while #14 waits, its review(<lane>) commits get rows (lane id -> that lane's review tests + docs/review/)
         rows += [f"{lane}\t{areas}" for lane, areas in SETTINGS.get("extra_area_rows", {}).items() if lane not in known]
+        for r in rows[1:]:   # queue-41: a glob row gate 11 rejects is logged once per process; the row is written as it stands
+            rid, _t, ra = r.partition("\t")
+            g = glob_areas(ra)
+            if g and (rid, ra) not in _areas_glob_said:
+                _areas_glob_said.add((rid, ra))
+                log(f"WARNING: commit-scope-areas.tsv row {rid} has area {', '.join(g)} with *, ?, [ or ]; gate 11 rejects such a row as "
+                    f"malformed, so T3 rewrites it as an explicit list (the runner never rewrites a row; queue-41)")
         os.makedirs(STATE, exist_ok=True); tmp = P("state", "commit-scope-areas.tsv.tmp")
         text = "\n".join(rows) + "\n"
         # queue-62: BLOOM's checker refuses a file over 1 MiB; warn well before that (one line per write while it lasts)
@@ -413,6 +421,20 @@ def bloom_imported():
     """settings.bloom_imported: only a JSON true turns it on (a typo or a string keeps the pre-import behaviour)."""
     return SETTINGS.get("bloom_imported") is True
 def gate11_repos(): return {"bark-recon"} | ({"BLOOM"} if bloom_imported() else set())
+# queue-41 (rev-fable-mig-14 decision 1, t183u 06:31): gate 11 (BLOOM scripts/check-commit-scope.mjs line 140) calls an areas row
+# malformed when one area holds any of these characters, so a glob row turns that item's PR head red. T3 rewrote #14's glob row as an
+# explicit list. `bqueue add` now refuses such a row for gate11_repos() and warns for the others (validate_rows); write_areas_file
+# logs each such row once a process and never rewrites it. overlap.is_glob is a different test (it needs no "]"): keep both.
+GATE11_GLOB_CHARS = "*?[]"
+def glob_areas(areas):
+    """The areas in a comma-separated string (or a list) that hold *, ?, [ or ], in order; [] when there is none."""
+    parts = areas.split(",") if isinstance(areas, str) else list(areas or [])
+    return [a.strip() for a in parts if any(c in a for c in GATE11_GLOB_CHARS)]
+def glob_area_message(loc, repo, globs):
+    """The `bqueue add` line for a row with a glob area: one wording for the refusal and the warning."""
+    return (f"{loc}: area {', '.join(globs)} holds *, ?, [ or ]; gate 11 rejects such an areas row as malformed (t183u): "
+            f"list every path explicitly (a file, or a folder ending in /)" + ("" if repo in gate11_repos() else
+            f"; it is only a warning here, as repo {repo} has no gate 11"))
 def subject_needs_gate11(it):
     """A BLOOM code row whose subject gate 11 would reject, once the import is on main. Never true while bloom_imported is off."""
     return (bloom_imported() and it.get("repo") == "BLOOM" and kind_of(it) != "research"

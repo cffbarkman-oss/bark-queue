@@ -137,8 +137,6 @@ def cmd_worktrees(a):
     print(f"{n} worktree(s) {'removed' if a.apply and not DRY else 'would be removed (dry run; --apply removes them)'}")
 def cmd_start(a):
     if subprocess.run(TMUX + ["has-session", "-t", "bqueue"], capture_output=True).returncode == 0: print("runner already running (tmux -L bqueue session bqueue)"); return
-    if os.path.exists(P("state", "runner.lock")):
-        pass
     tmux = TMUX + ["new-session", "-d", "-s", "bqueue", f"cd {HOME} && ./bqueue run 2>&1 | tee -a logs/runner-tmux.log"]
     # 9 Dec 2026: a runner started from an agent shell (T3/Claude Code) lived in that agent's cgroup scope and was
     # killed when the agent's tool call ended (03:00). Start the tmux server in its own user scope so it outlives
