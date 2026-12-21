@@ -13,7 +13,7 @@ from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
 from bqlib.github import AGENT_ROOT, AgentTokenRefused, agent_repo_path, agent_token_check, git, in_agent_root, last_open_prs, sandbox_cmd, sh, stop_unit, token_cfg
 from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
     plan_counts, plan_total)
-from bqlib.models import fable_mode, fable_only, fable_wait, item_provider, item_runner, opencode_ready, resolve_model
+from bqlib.models import SB_HOLD, fable_mode, fable_only, fable_wait, item_provider, item_runner, opencode_ready, resolve_model
 from bqlib.refill import refill_tick
 from bqlib.mainred import diag_first
 from bqlib.agents import CLAUDE, agent_mode_for, bark_run_reason, codex_run_reason, sweep_effort_grants
@@ -604,6 +604,19 @@ def host_pool(pool):
 def host_note_start(pool, now=None):
     p = host_pool(pool)
     _HOST["trickle"][p] = now or time.time()   # recorded for every start, so a hold that begins right after one still spaces the next
+def host_starts_held():
+    """queue-39: why the host load guard holds new starts right now, or None. The trial merge with main (bqlib/models.py
+    stale_base_gate: npm ci, a build and the scan) runs only when this is None. Unlike host_hold_reason, the trickle never lets
+    it through: the one start per trickle_minutes stays an agent's. The claude pool's hold counts, since the check runs on this
+    host as the later gates do, and so does the memory hold. With guard v2 off, it is the run loop's old claude load line
+    (claude_max_load_per_cpu over the 1-minute load per CPU)."""
+    cfg = host_cfg()
+    if not cfg["enabled"]:
+        return "load high (the old load-average guard)" if load_per_cpu() > SETTINGS.get("claude_max_load_per_cpu", 1.5) else None
+    if (_HOST["snap"].get("mem_avail_mb") or 10**9) < cfg["mem_hard_mb"]: return "host memory critically low"
+    if _HOST["hold"].get("claude") or _HOST["hold"].get("mem"): return "host busy (CPU, load, memory or disk pressure)"
+    return None
+SB_HOLD[0] = lambda: host_starts_held()   # read at call time, so a test's bqueue.host_starts_held = ... reaches it
 
 # ---------- start watchdog: nothing started for 30 minutes while runnable items wait ----------
 _LAST_START = [0.0]

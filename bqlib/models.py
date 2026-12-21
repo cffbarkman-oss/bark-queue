@@ -899,12 +899,13 @@ def later_gates_clear(src, d, co, sandboxed, whole=False):
     if sandboxed: _sudo_n(["-u", AGENT_USER, "rm", "-rf", "--", gone])
     else: shutil.rmtree(gone, ignore_errors=True)
     git(src, "worktree", "prune")
-def later_gates_run(id, co, d, cmd, sandboxed, mark=""):
+def later_gates_run(id, co, d, cmd, sandboxed, mark="", timeout=None):
     """Run `cmd` in the checkout. Returns (rc, output).
     Sandboxed, it runs in unit bqv-later-<id> as bark-agent, with the checkout at /tmp/wt.
     queue-20: a box unit, with no token and only the item's clone, read-only (github.py sandbox_cmd).
     Otherwise it runs in a process group of the runner's user. TMPDIR is the run's folder.
-    After later_gates_timeout_s, the unit or the group is stopped: rc 124.
+    After `timeout` seconds (default later_gates_timeout_s), the unit or the group is stopped: rc 124. queue-39's trial merge
+    passes its own stale_base_timeout_s.
     queue-18 (bq4-009): outside the sandbox the group carries BQ_LATER_RUN=<id>:<mark> and its pid goes into the run record,
     so a restarted runner stops it (later_gates_leftovers) instead of running the gates a second time next to it."""
     if sandboxed:
@@ -915,7 +916,7 @@ def later_gates_run(id, co, d, cmd, sandboxed, mark=""):
         p = subprocess.Popen(["bash", "-c", cmd], cwd=co, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              errors="replace", start_new_session=True, env=env)
         if mark: later_run_note(id, pid=p.pid)
-    try: o, _ = p.communicate(timeout=SETTINGS.get("later_gates_timeout_s", 5400)); return p.returncode, o or ""
+    try: o, _ = p.communicate(timeout=timeout or SETTINGS.get("later_gates_timeout_s", 5400)); return p.returncode, o or ""
     except subprocess.TimeoutExpired:
         if sandboxed: stop_unit(f"bqv-later-{id}")
         else: kill_group(p.pid)
@@ -1195,6 +1196,14 @@ def sync_merge_label(id, want=None):
                 sset(id, "note", f"{why}: {'; '.join(bad)[:200]}")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
+    sb_wait = False
+    if want == "ready-to-merge" and head:
+        # queue-39 (rev-fable-mig-14 H1): CI ran on the PR, not on the PR merged into today's main. When main moved since, a trial
+        # merge with main (conflicts, then settings.stale_base_checks on the merged tree) decides before the label goes green and
+        # before a trunk-mode full-CI request, so a head that conflicts never starts its full run
+        want, snote, stag = stale_base_gate(id, row, head)
+        stale_base_note(id, want, snote, stag)
+        sb_wait = want == "in-progress"   # only a wait: the PR keeps its draft state below (leaving draft again would start a CI run, t240)
     pmode = ci_mode(row["repo"]) if policy and head else ""
     trunk = pmode == "trunk"
     # fix round 2: a manual-mode record is no trunk-mode request. fix1: at an unknown mode (main's ci.yml unreadable) a runner
@@ -1242,8 +1251,9 @@ def sync_merge_label(id, want=None):
     # edit that failed after `gh pr ready`). Not where leaving draft starts a full CI run (trunk mode, or a mode not known yet):
     # there a PR out of draft by hand keeps its one full run (the trunk step above counts it), as before queue-18.
     draft_starts_ci = bool(policy and head) and pmode in ("trunk", "unknown")
-    if want != "ready-to-merge" and not info.get("isDraft") and not trunk_asked and ("ready-to-merge" in have or not draft_starts_ci):
-        # queue-30: not at a head whose full run was requested in trunk mode: going back out of draft would request a second one
+    if want != "ready-to-merge" and not info.get("isDraft") and not trunk_asked and not sb_wait and ("ready-to-merge" in have or not draft_starts_ci):
+        # queue-30: not at a head whose full run was requested in trunk mode: going back out of draft would request a second one.
+        # queue-39: nor while the trial merge with a moved main has no answer yet: a green PR waits under in-progress, out of draft
         r = sh(["gh", "pr", "ready", url, "--undo"], timeout=60)   # rev-bq-03 bq3-003: no longer ready -> back to draft
         if r.returncode == 0: log(f"{id}: PR returned to draft ({want}) {url}" + ("" if "ready-to-merge" in have else " (it was out of draft without ready-to-merge, bq4-010)"))
     if want in ("needs-attention", "needs-owner-decision") and not sget(id, "attention-commented"):
@@ -1585,6 +1595,249 @@ def stale_merge_gate(id, it, url, head, want, note):
     else: suffix = f"{tag}: {text}"
     sset(id, STALE_MERGE_KEY, f"{head} {suffix}")
     return want, f"{note}; {suffix}"
+
+# ---------- queue-39 (rev-fable-mig-14 H1; merge-pattern rule 4): a trial merge with current main before ready-to-merge ----------
+# Two BLOOM PRs, each green alone, broke main's secret-scan gate together: CI runs on pull_request only, so the PR merged second
+# still showed its old green run. Before a PR's label turns ready-to-merge (and before a trunk-mode full-CI request), the runner
+# checks whether main moved since the PR's base. origin/<trunk> is fetched into the runner's own ref in the repo's agent clone
+# (SB_REF; refs/remotes/ and FETCH_HEAD stay as they are, as with the trunk baseline), never in an item's worktree. When that main
+# is no ancestor of the PR head, two steps follow:
+#   1. `git merge-tree --write-tree <main> <head>`: a conflict is needs-attention, with the files;
+#   2. a clean merge: its tree, as a commit with parents (head, main) that no ref names, is checked out in a fresh detached
+#      worktree in the run's temp folder (the later gates' folder, unit and restart sweep: later_gates_dirs, later_gates_run,
+#      later_gates_leftovers). settings.stale_base_setup runs there, then each of settings.stale_base_checks, with BARK_BASE_REF
+#      and BARK_COMMIT_SCOPE_BASE pinned to main. The worktree is always removed. A failing check is needs-attention with its
+#      first lines; a pass lets the label turn green as it did before.
+# A conclusive answer is kept in state/<id>/stale-base per (head, main, commands): a new head, a new main or new commands run it
+# again. An answer that says nothing about the PR (the fetch, the clone, the setup, a timeout, the load guard, a changed
+# checkout, the sandbox) is inconclusive: in-progress with a `waiting:` note, never kept, tried again at a later resync. One run
+# at a time (the later gates' slot, so the two never share the folder or the unit), at most one start per PR per resync, only in
+# the runner process, never while the host load guard holds starts (SB_HOLD, which scheduler.py fills).
+# It ships off: T3 turns it on with settings.stale_base_enabled (docs/howto.d/queue-39-stale-base-check.md says why and how).
+SB_KEY = "stale-base"                                         # state/<id>/stale-base: JSON, the last conclusive answer
+SB_NOTE_KEY, SB_NOTE_BEFORE = "stale-base-note", "note-before-stale-base"
+SB_REF = "refs/bark-stale-base/"                              # + <trunk>: only this check fetches into it
+SB_SETUP = "npm ci --no-audit --no-fund && npx --no-install tsc -b packages/support"   # secret-scan.mjs imports packages/support/dist
+SB_CHECKS = ("node scripts/secret-scan.mjs --check",)
+SB_TIMEOUT_S = 1800
+SB_FETCH_TTL_S = 60          # one fetch of main serves every PR of one resync pass
+SB_SETUP_RC, SB_CHECK_RC = 96, 95
+SB_MARK = "=== stale-base:"
+SB_RESULTS = ("pass", "conflict", "fail")
+SB_HOLD = [None]             # scheduler.py: a callable that gives why the load guard holds starts now, or None
+SB_UNBUILT_RE = re.compile(r"\bERR_MODULE_NOT_FOUND\b|Cannot find (?:module|package) ")   # node: an import the setup did not build
+SB_SHA_RE = re.compile(r"[0-9a-f]{40}")
+SB_TRUNK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}")
+_sb = {"main": {}, "said": set(), "started": {}, "wait": {}}
+def sb_cfg():
+    """The queue-39 settings with their defaults: stale_base_enabled (off until T3 sets true, 1, "true", "on" or "yes"; see
+    docs/howto.d/queue-39-stale-base-check.md for why it ships off),
+    stale_base_repos (["BLOOM"]), stale_base_setup (a shell command, "" for none), stale_base_checks (a list of shell commands;
+    [] checks conflicts only) and stale_base_timeout_s (60 to 86400). `bad` names a value of the wrong type: the PR then waits
+    (fail closed) and the defaults stand in for the rest. `tag` changes with the commands, so new commands run again."""
+    S, why = SETTINGS, []
+    repos = S.get("stale_base_repos", ["BLOOM"])
+    if not (isinstance(repos, list) and all(isinstance(r, str) for r in repos)): why.append("settings.stale_base_repos is not a list of repo names"); repos = ["BLOOM"]
+    setup = S.get("stale_base_setup", SB_SETUP)
+    if not isinstance(setup, str): why.append("settings.stale_base_setup is not a command"); setup = SB_SETUP
+    checks = S.get("stale_base_checks", list(SB_CHECKS))
+    if not (isinstance(checks, list) and all(isinstance(x, str) and x.strip() for x in checks)):
+        why.append("settings.stale_base_checks is not a list of commands"); checks = list(SB_CHECKS)
+    t = S.get("stale_base_timeout_s", SB_TIMEOUT_S)
+    if not (isinstance(t, int) and not isinstance(t, bool) and 60 <= t <= 86400): why.append("settings.stale_base_timeout_s is not 60 to 86400"); t = SB_TIMEOUT_S
+    setup, checks = setup.strip(), [x.strip() for x in checks]
+    return {"enabled": S.get("stale_base_enabled", False) in (True, 1, "true", "on", "yes"), "repos": repos, "setup": setup,
+            "checks": checks, "timeout_s": t, "bad": "; ".join(why),
+            "tag": hashlib.sha256(json.dumps([setup, checks]).encode()).hexdigest()[:12]}
+def sb_script(setup, checks, main):
+    """The one bash script a run executes in the checkout. Each command runs in its own subshell with stdin closed; the script
+    alone picks the exit code: 0 after the last check, SB_SETUP_RC when the setup failed, SB_CHECK_RC when a check failed (after
+    a `check <n> failed` marker). A command cannot set that code itself; it can only end its own subshell."""
+    out = [f"export CI=true BARK_BASE_REF={main} BARK_COMMIT_SCOPE_BASE={main}"]
+    steps = ([("setup", setup, SB_SETUP_RC)] if setup else []) + [(f"check {n}", c, SB_CHECK_RC) for n, c in enumerate(checks, 1)]
+    for name, cmd, code in steps:
+        out.append(f"echo '{SB_MARK} {name} ==='\n(\n{cmd}\n) </dev/null || {{ rc=$?; echo \"{SB_MARK} {name} failed rc=$rc ===\"; exit {code}; }}")
+    out.append(f"echo '{SB_MARK} all checks pass ==='")
+    return "\n".join(out) + "\n"
+def _sb_lines(lines, n=6, width=400):
+    keep = [" ".join(x.split())[:200] for x in lines if x.strip()][:n]
+    return scrub(" | ".join(keep))[:width] or "no output"
+def sb_classify(rc, out, checks, timeout_s):
+    """(kind, text) of a finished run, one of: ("pass", ""), ("fail", the failed command and its first lines) or ("inconclusive", why).
+    Only the script's own exit codes are answers; anything else (a timeout, a unit that did not start, a killed shell) is
+    inconclusive, as is a setup that failed (npm missing, the registry down) and a check that node could not load because an
+    import was not built (BLOOM's secret-scan.mjs imports packages/support/dist: measured on BLOOM #570, 21 Dec 2026)."""
+    lines = (out or "").splitlines()
+    marks = [(i, l.strip()) for i, l in enumerate(lines) if l.strip().startswith(SB_MARK)]
+    if rc == 0 and marks and marks[-1][1] == f"{SB_MARK} all checks pass ===": return "pass", ""
+    if rc == 124: return "inconclusive", f"timed out after {timeout_s} s"
+    if rc == SB_SETUP_RC and marks and re.fullmatch(re.escape(SB_MARK) + r" setup failed rc=\d+ ===", marks[-1][1]):
+        start = max((i for i, l in marks if l == f"{SB_MARK} setup ==="), default=-1)
+        return "inconclusive", f"the setup failed ({marks[-1][1][len(SB_MARK):].strip(' =')}): {_sb_lines(lines[start + 1:marks[-1][0]][-6:], 3, 240)}"
+    m = re.fullmatch(re.escape(SB_MARK) + r" check (\d+) failed rc=(\d+) ===", marks[-1][1]) if marks else None
+    if rc == SB_CHECK_RC and m and 1 <= int(m.group(1)) <= len(checks):
+        n = int(m.group(1)); start = max((i for i, l in marks if l == f"{SB_MARK} check {n} ==="), default=-1)
+        body = lines[start + 1:marks[-1][0]]
+        hits = [x for x in body if SB_UNBUILT_RE.search(x)]
+        if hits:   # the setup did not build what the check imports: the host is at fault, not the PR
+            hits = [x for x in hits if "Cannot find" in x] or hits
+            return "inconclusive", f"`{checks[n - 1][:120]}` could not load a module (the setup builds what it imports): {_sb_lines(hits, 1, 240)}"
+        return "fail", f"`{checks[n - 1][:120]}` exits {m.group(2)}: {_sb_lines(body)}"
+    return "inconclusive", f"the run ended with rc {rc} and no answer: {_sb_lines(lines[-3:], 3, 240)}"
+def sb_main(repo, clone, trunk, now=None):
+    """(main SHA, "") after fetching origin/<trunk> into SB_REF + trunk in the agent clone (no FETCH_HEAD, and `--refmap=` so
+    refs/remotes/origin/<trunk>, which item starts fetch, is not moved), or ("", why). One fetch serves SB_FETCH_TTL_S seconds."""
+    if not SB_TRUNK_RE.fullmatch(trunk) or ".." in trunk: return "", f"the trunk name {trunk[:40]!r} is not one the runner fetches"
+    now = now or time.time(); got = _sb["main"].get((repo, clone))
+    if got and 0 <= now - got[0] < SB_FETCH_TTL_S: return got[1], ""
+    ref = SB_REF + trunk
+    f = git(clone, "fetch", "-q", "--no-write-fetch-head", "--refmap=", "origin", f"+refs/heads/{trunk}:{ref}")
+    if f.returncode: return "", f"git fetch origin {trunk} failed ({scrub(' '.join((f.stderr or '').split())[:120]) or 'rc ' + str(f.returncode)})"
+    sha = git(clone, "rev-parse", "--verify", "-q", ref + "^{commit}").stdout.strip()
+    if not SB_SHA_RE.fullmatch(sha): return "", f"{ref} cannot be read after the fetch"
+    _sb["main"][(repo, clone)] = (now, sha)
+    return sha, ""
+def sb_record(id, head, main, tag):
+    """The kept answer for exactly (head, main, commands), or None."""
+    try: rec = json.loads(sget(id, SB_KEY) or "null")
+    except ValueError: return None
+    if not isinstance(rec, dict) or rec.get("result") not in SB_RESULTS: return None
+    return rec if (rec.get("head"), rec.get("main"), rec.get("tag")) == (head, main, tag) else None
+def sb_answer(head, main, rec):
+    """(want, note, attention tag) for a kept answer."""
+    tag = f"stale-base-{head[:12]}-{main[:12]}-{rec['result']}"
+    if rec["result"] == "pass": return "ready-to-merge", None, None
+    if rec["result"] == "conflict":
+        files = [str(f) for f in (rec.get("files") or []) if isinstance(f, str)]
+        more = f" and {len(files) - 10} more" if len(files) > 10 else ""
+        return "needs-attention", (f"conflicts with main {main[:8]}: merge main into the branch (trial merge of {head[:8]}; conflicting "
+                                   f"files: {', '.join(files[:10]) or 'not listed'}{more}; queue-39)"), tag
+    return "needs-attention", (f"the trial merge of {head[:8]} with main {main[:8]} is clean but fails a stale-base check: "
+                               f"{rec.get('detail') or 'no output'}; merge main into the branch and fix it (queue-39)"), tag
+def stale_base_gate(id, it, head):
+    """queue-39: (want, note, tag) for a PR whose label would turn ready-to-merge at `head`. want is "ready-to-merge" (main is in
+    the head, the kept trial merge passed, or the check does not apply: another repo, a PR on another base, turned off),
+    "needs-attention" (a conflict or a failing check, kept for this head and main) or "in-progress" with a `waiting:` note
+    (no answer yet: running, held, inconclusive, unreadable). note None leaves the item's note alone. Never raises."""
+    ok = ("ready-to-merge", None, None)
+    try:
+        if DRY or not it: return ok
+        c = sb_cfg(); repo = it.get("repo")
+        if not c["enabled"] or repo not in c["repos"] or repo not in REPOS: return ok
+        trunk = str(REPOS[repo].get("trunk") or "main")
+        if base_of(it) != trunk: return ok   # merge-pattern rule 4 is about main; a PR on another branch is not merged into it
+        def wait(why, main=""):
+            what = f"trial merge of {head[:8]} with main {main[:8]}" if main else "trial merge with main"
+            return "in-progress", f"waiting: {what}: {why}; ready-to-merge waits for it (queue-39)", None
+        if c["bad"]: return wait(c["bad"] + " (T3 fixes settings.json)")
+        if not SB_SHA_RE.fullmatch(head or "") or not LATER_ID_RE.fullmatch(id or ""): return wait("the head SHA or the item id is not one the runner checks")
+        clone = agent_repo_path(repo)
+        if not os.path.isdir(os.path.join(clone, ".git")): return wait(f"no agent clone of {repo} at {clone}")
+        main, why = sb_main(repo, clone, trunk)
+        if not main: return wait(why)
+        if not later_gates_have(clone, head): return wait(f"the head is not in the agent clone yet", main)
+        anc = git(clone, "merge-base", "--is-ancestor", main, head).returncode
+        if anc == 0: return ok   # up to date with main: CI ran on this very tree (merge-pattern rule 4)
+        if anc != 1: return wait("git cannot tell whether main is in the head", main)
+        rec = sb_record(id, head, main, c["tag"])
+        if rec: return sb_answer(head, main, rec)
+        return wait(sb_start(id, clone, head, main, c), main)
+    except Exception as e:
+        return "in-progress", f"waiting: trial merge with main: the check itself failed ({type(e).__name__}); ready-to-merge waits for it (queue-39)", None
+def sb_start(id, clone, head, main, c, now=None):
+    """Start one run in the background when every rule lets it, and say why the label waits."""
+    key = f"stale-base-{id}"; now = now or time.time()
+    th = _verify.get(key)
+    if th and th.is_alive(): return "running now in a fresh checkout"
+    last = _sb["wait"].get(id)
+    last_txt = f"the last run gave no answer ({last[2]}); " if last and last[:2] == (head, main) else ""
+    if not _IS_RUNNER[0]: return last_txt + "it runs only in the runner process, at the runner's next label sync"
+    hold = SB_HOLD[0]() if callable(SB_HOLD[0]) else "the load guard is not loaded in this process"
+    if hold: return last_txt + f"the host load guard holds starts ({hold}); it runs once the guard lets starts through"
+    gap = 0.8 * max(60, int(SETTINGS.get("label_resync_seconds", 600) or 600))
+    if 0 <= now - _sb["started"].get(id, -1e18) < gap: return last_txt + "it runs again at the next resync (at most once per resync)"
+    sandboxed = in_agent_root(clone)
+    if not sandboxed and sandbox_required():
+        return f"{clone} is outside the bark-agent sandbox and agent_user.require_sandbox is on, so it would run as bark (queue-28)"
+    if not _LATER_START.acquire(blocking=False): return "another trial merge or later-gates run is starting now; one at a time"
+    try:
+        if any(t.is_alive() for t in _verify.values()): return last_txt + "another trial merge or later-gates run is going; one at a time"
+        _sb["started"][id] = now
+        th = threading.Thread(target=_sb_work, args=(id, clone, sandboxed, head, main, c), daemon=True, name=key)
+        _verify[key] = th; th.start()
+    finally: _LATER_START.release()
+    return "running now in a fresh checkout"
+def _sb_work(id, clone, sandboxed, head, main, c):
+    """One run (a background thread): merge-tree, then the commands in a fresh detached checkout of the merged tree, then
+    the checkout and its folder are removed. Keeps a conclusive answer in state/<id>/stale-base; an inconclusive one only in
+    memory (_sb["wait"]), so the next resync tries again."""
+    t0 = time.time(); d = co = None; mark = os.urandom(8).hex(); what = f"{id}: trial merge of {head[:8]} with main {main[:8]}"
+    def none(why):
+        _sb["wait"][id] = (head, main, why)
+        if (id, head, main, why) not in _sb["said"]:
+            _sb["said"].add((id, head, main, why)); log(f"{what}: no answer ({why}); nothing kept, tried again at a later resync (queue-39)")
+    def keep(result, detail="", files=()):
+        sset(id, SB_KEY, json.dumps({"head": head, "main": main, "tag": c["tag"], "result": result, "detail": detail, "files": list(files),
+                                     "seconds": int(time.time() - t0), "at": now_s()}, sort_keys=True))
+        _sb["wait"].pop(id, None)
+        log(f"{what}: {result} in {int(time.time() - t0)} s" + (f": {detail[:200]}" if detail else "")
+            + (f": {len(files)} conflicting file(s), first {files[0][:80]}" if files else "") + " (queue-39)")
+    try:
+        mt = git(clone, "merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", main, head)
+        parts = (mt.stdout or "").split("\0"); tree = parts[0].strip()
+        if mt.returncode == 1 and SB_SHA_RE.fullmatch(tree):
+            keep("conflict", files=[scrub(p)[:200] for p in parts[1:] if p][:50]); return
+        if mt.returncode != 0 or not SB_SHA_RE.fullmatch(tree):
+            none(f"git merge-tree rc {mt.returncode}: {scrub(' '.join((mt.stderr or '').split())[:120]) or 'no tree'}"); return
+        if not c["setup"] and not c["checks"]: keep("pass"); return
+        ct = git(clone, "-c", "user.name=bark-queue trial merge", "-c", "user.email=bark-queue@localhost", "commit-tree", tree,
+                 "-p", head, "-p", main, "-m", f"bark-queue trial merge of {head} with main {main} (queue-39; never pushed)")
+        merged = (ct.stdout or "").strip()
+        if ct.returncode or not SB_SHA_RE.fullmatch(merged): none(f"git commit-tree rc {ct.returncode}"); return
+        d, co = later_gates_dirs(id, sandboxed)
+        sset(id, LATER_RUN_FILE, json.dumps({"dir": d, "src": clone, "sandboxed": sandboxed, "pid": 0, "mark": mark}, sort_keys=True))
+        later_gates_clear(clone, d, co, sandboxed)   # a checkout that a killed runner left behind
+        add = git(clone, "worktree", "add", "-q", "--detach", co, merged)
+        if add.returncode or git(co, "rev-parse", "HEAD").stdout.strip() != merged:
+            none(f"no fresh checkout of the merged tree ({scrub(' '.join((add.stderr or '').split())[:120]) or 'HEAD differs'})"); return
+        log(f"{what}: clean merge; running the stale-base checks in a fresh checkout{' in unit bqv-later-' + id if sandboxed else ''} (queue-39)")
+        rc, o = later_gates_run(id, co, d, sb_script(c["setup"], c["checks"], main), sandboxed, mark, timeout=c["timeout_s"])
+        now_head = git(co, "rev-parse", "HEAD").stdout.strip(); left = stray_files(co)
+        if now_head != merged or left is None or left:
+            none("the checkout changed during the run: " + scrub(f"HEAD now {now_head[:8] or 'unreadable'}" if now_head != merged
+                                                              else "git status failed" if left is None else f"{len(left)} changed or untracked file(s), first {left[0][:80]}"))
+            return
+        lg = P("logs", id, f"stale-base-{head[:12]}-{main[:12]}.log")
+        try:
+            os.makedirs(os.path.dirname(lg), exist_ok=True); open(lg, "w").write((o or "")[-200000:])
+            if secret_sweep(id, [lg]): secret_block_if_hit(id)   # queue-08: the note quotes this output on the PR
+        except OSError: pass
+        kind, text = sb_classify(rc, o, c["checks"], c["timeout_s"])
+        if kind == "inconclusive": none(text)
+        else: keep(kind, text)
+    except Exception as e: none(f"the run failed: {type(e).__name__}: {scrub(str(e)[:120])}")
+    finally:
+        if co:
+            try: later_gates_clear(clone, d, co, sandboxed, whole=True); sdel(id, LATER_RUN_FILE)   # a failed cleanup keeps the record for the restart sweep
+            except Exception as e: log(f"{what}: cleanup failed: {type(e).__name__}: {str(e)[:120]}")
+def stale_base_note(id, want, note, tag):
+    """The item's note for stale_base_gate's answer. A note of its own replaces the item's note (kept in note-before-stale-base);
+    a needs-attention answer writes attention-reason `tag`, so the PR comment is posted once per head, main and result. No note
+    (a pass) puts back the note it replaced, as the CI-policy hold note does."""
+    cur, mine = sget(id, "note") or "", sget(id, SB_NOTE_KEY)
+    note = scrub(note).strip() if note else note   # as sset stores a note, so the compare below sees the stored text
+    if note:
+        if cur != note:
+            if cur != mine: sset(id, SB_NOTE_BEFORE, cur)
+            sset(id, "note", note)
+        if mine != note: sset(id, SB_NOTE_KEY, note)
+        if want == "needs-attention" and tag and sget(id, "attention-reason") != tag:
+            sset(id, "attention-reason", tag)
+            try: os.remove(os.path.join(sdir(id), "attention-commented"))
+            except Exception: pass
+    elif mine is not None:
+        if cur == mine: sset(id, "note", sget(id, SB_NOTE_BEFORE) or "")
+        sdel(id, SB_NOTE_KEY); sdel(id, SB_NOTE_BEFORE)
 
 # ---------- CLI ----------
 def validate_rows(rows, existing_ids, src_dir, strict=True):

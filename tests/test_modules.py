@@ -6,7 +6,7 @@ and the bqueue wrapper: --help, status --help, plan-check --help, status and pla
 (5) bqueue.<name> reads and writes reach bqlib as in the one-file runner (every name the tests patch); (6) the source checks of
 the older tests that read bqueue.py, run on bqlib/*.py where the code is now; (7) the queue home deny rule covers bqlib/;
 (8) queue-33b (T3 t268): an item whose areas are only bqlib/<x>.py is a money/runner item exactly as one declaring bqueue.py
-(MONEY_RE: Argon plus Opus for OpenCode, the extra Opus for Haiku)."""
+(MONEY_RE: Argon plus Opus for OpenCode, the extra Opus for Haiku). queue-39 adds a check to (6): the load-guard slot SB_HOLD."""
 import os, sys, ast, glob, re, json, subprocess, tempfile, shutil, importlib.util, types
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ORDER = ["common", "settings", "state", "tsv", "github", "overlap", "models", "refill", "mainred", "agents", "scheduler", "status", "cli"]   # queue-61: + refill; queue-64: + mainred
@@ -108,6 +108,9 @@ check("6 the runner loop calls the baseline tick (tests/test_bqueue.py)", "trunk
 check("6 claude agents get the nonce on stdin (tests/test_usage_pacing.py)", "stdin_text=nonce" in SRC["agents"])
 check("6 no cancel or dispatch call in the runner source (tests/test_ci_policy.py)",
       '"run", "cancel"' not in ALL.replace('["run", "cancel"]', "") and '"workflow", "run"' not in ALL.replace('["workflow", "run"]', ""))
+check("6 queue-39: models.py leaves SB_HOLD empty and scheduler.py fills it, with no upward import",
+      "SB_HOLD = [None]" in SRC["models"] and "SB_HOLD[0] = lambda: host_starts_held()" in SRC["scheduler"]
+      and callable(bq.SB_HOLD[0]) and "host_starts_held" not in SRC["models"].replace("scheduler.py", ""))
 check("6 max_parallel gone (tests/test_retry_cleanup.py)", "max_parallel" not in ALL.replace("max_parallel / BQ_MAX_PARALLEL", "") and "BQ_MAX_PARALLEL\"" not in ALL)
 
 # ---- (7) agents may not edit the queue home: bqlib/ is inside it ----
