@@ -423,7 +423,11 @@ def pool_pick(it, view, now=None):
     cands = [view[rec["name"]]] if locked else [v for v in view.values() if v["usable"] and (not v["pool"].get("config_dir") or pool_sandbox_ok(it))]
     cands = cands or [view[order[0]]]
     fable = fable_only(it["id"]) or "fable" in str((resolve_model(it.get("model", "")) or {}).get("model", it.get("model", "")))
-    rank = lambda v: (0 if fable and pause_until("fable", v["pool"]) > now else 1, -(v["used"] / max(1, v["lanes"])), -v["used"], v["left"], -order.index(v["pool"]["name"]))
+    strategy = str(SETTINGS.get("claude_pool_strategy") or "balanced").strip().lower()
+    if strategy == "priority":
+        rank = lambda v: (0 if fable and pause_until("fable", v["pool"]) > now else 1, -order.index(v["pool"]["name"]), -(v["used"] / max(1, v["lanes"])), -v["used"], v["left"])
+    else:
+        rank = lambda v: (0 if fable and pause_until("fable", v["pool"]) > now else 1, -(v["used"] / max(1, v["lanes"])), -v["used"], v["left"], -order.index(v["pool"]["name"]))
     opened = [v for v in cands if not v["paused"]]
     if not opened:
         first_free = min(cands, key=lambda v: v["paused"])

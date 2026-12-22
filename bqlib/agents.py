@@ -1631,6 +1631,11 @@ def run_pre_review_gate(it, wt, base):
     steps = pre_review_gate_steps(wt, base)
     if not steps: return True, "", ""
     env = dict(os.environ, BARK_BASE_REF=f"origin/{base}", BARK_COMMIT_SCOPE_BASE=f"origin/{base}")
+    # T55 22 Dec: worktrees are owned by bark-agent (B1 sandbox) while the gate runs as the runner user, so git inside
+    # scripts/secret-scan.mjs hit "dubious ownership" and the scan reported "could not complete repository or allowlist read".
+    # Trust exactly this worktree for the gate's git calls (env-only, appended to any existing GIT_CONFIG_COUNT); no check is skipped.
+    _n = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
+    env.update({"GIT_CONFIG_COUNT": str(_n + 1), f"GIT_CONFIG_KEY_{_n}": "safe.directory", f"GIT_CONFIG_VALUE_{_n}": os.path.realpath(wt)})
     deadline = time.monotonic() + max(1, cfg["total_timeout_s"])
     for name, spec in steps:
         rem = deadline - time.monotonic()
