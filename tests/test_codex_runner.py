@@ -406,6 +406,14 @@ class ScalingPlan(Base):   # Master Scaling Plan (Charlie, 22 Dec 2026)
         self.assertEqual(bq.run_effort("sp-c2", bq.resolve_model("sonnet")), (None, ""))
         self.assertEqual(bq.run_effort("sp-c1", bq.resolve_model("sonnet-medium")), (None, ""))
         self.assertEqual(bq.effective_effort(dict(bq.resolve_model("sonnet-medium"))), "medium")
+        om = bq.resolve_model("opus-medium")
+        self.assertEqual((om["runner"], om["model"], om["effort"], om["review"]), ("claude", "opus", "medium", "astra-review"))
+        self.assertEqual(bq.run_effort("sp-c1", om), (None, ""))
+        self.assertEqual(bq.effective_effort(dict(om)), "medium")
+        write_queue([row("sp-c1-om", "opus-medium")])
+        it_om = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-c1-om")
+        rev_om = bq.reviewers_for(it_om, om)[0]
+        self.assertEqual((rev_om["key"], rev_om["model"], rev_om["effort"]), ("astra-review", "gpt-6.3-astra", "high"))
         self.assertEqual(bq.run_effort("sp-c3", bq.resolve_model("claude:some-model")), (None, ""))   # an ad-hoc row is no route
     def test_opencode_flash_variant(self):
         self.assertEqual(bq.OC_MAX_VARIANT.get("deepseek-v4.1-flash"), "max")
