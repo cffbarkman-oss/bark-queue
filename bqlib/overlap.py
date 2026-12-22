@@ -563,7 +563,129 @@ def plan_snapshot_hubs(repos, n):
     slugs = [REPOS[r]["slug"] for r in repos if r in REPOS]
     return [(k, list(v.get("items") or []), f"runner count of {at}") for k, v in sorted((snap.get("blockers") or {}).items())
             if any(f"/{s}/pull/" in k for s in slugs) and len(v.get("items") or []) > n]
-def plan_check(items, running, prs_by_repo, n=None, fan=None, ctx=None, prompt_path=None, focus=None):
+
+# ---------- Zero-Waste B3: prompt path verification against origin/<trunk> & declared areas ----------
+_PROMPT_PATH_ROOTS = ("packages/", "apps/", "scripts/", "docs/", "bqlib/", "hooks/", "tests/", ".github/", "config/", "programs/", "src/", "test/")
+_PROMPT_PATH_EXTS = (".ts", ".tsx", ".js", ".mjs", ".cjs", ".py", ".rs", ".sh", ".json", ".md", ".yml", ".yaml", ".toml", ".sql", ".tsv", ".css", ".html")
+_PROMPT_BACKTICK_RE = re.compile(r"\x60([^\x60\s]+)\x60")
+_PROMPT_SKIP_SECTION_RE = re.compile(r"\b(?:out[- ]of[- ]scope|do\s+not\s+touch|exact\s+verification|verification\s+command|non[- ]goals)\b", re.I)
+_PROMPT_NEG_LINE_RE = re.compile(r"\b(?:do\s+\*{0,2}not\*{0,2}|never|untouched|must\s+not|don't|out\s+of\s+scope)\b", re.I)
+_PROMPT_CREATE_RE = re.compile(r"\b(?:files?\s+to\s+create|create\s+new|new\s+files?|create\s+\x60|add\s+new\s+file)\b", re.I)
+_PROMPT_READONLY_RE = re.compile(r"\b(?:read[- ]only|existing\s+source|verified\s+on|for\s+reference|inspect\s+existing|read\s+existing)\b", re.I)
+_PROMPT_EDIT_RE = re.compile(r"\b(?:files?\s+to\s+(?:edit|modify|update|change)|edit\s+\x60|modify\s+\x60|update\s+\x60|patch\s+\x60|target\s+files?|declared\s+area)\b", re.I)
+_AUTO_FRAGMENT_PREFIXES = ("docs/registers.d/", "docs/audit/protected-changes.d/")
+
+def _is_repo_file_candidate(tok):
+    t = tok.strip().strip(",.;:()[]{}")
+    if not t or "/" not in t or "://" in t: return None
+    if t.startswith(("/", "~", "./", "../", "-")): return None
+    if any(ch in t for ch in ("*", "?", "<", ">", "{", "}", "$", "|", " ")): return None
+    if "/dist/" in t or t.startswith("dist/") or t.endswith("/"): return None
+    if t.startswith(_PROMPT_PATH_ROOTS): return t
+    if t.lower().endswith(_PROMPT_PATH_EXTS) and re.fullmatch(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+", t):
+        return t
+    return None
+
+def parse_prompt_paths(prompt_path):
+    """Parse repo file paths referenced in prompts/<id>.md into {readonly, edit, create} lists."""
+    out = {"readonly": [], "edit": [], "create": []}
+    if not prompt_path or not os.path.isfile(prompt_path): return out
+    try: lines = open(prompt_path, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError: return out
+    in_fence = False
+    skip_section = False
+    ctx_mode = None
+    seen = {k: set() for k in out}
+    for raw in lines:
+        s = raw.strip()
+        if s.startswith("\x60\x60\x60") or s.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence: continue
+        if s.startswith("#"):
+            skip_section = bool(_PROMPT_SKIP_SECTION_RE.search(s))
+            ctx_mode = None
+            continue
+        if skip_section or not s: continue
+        is_indented = raw.startswith(("  ", "\t"))
+        if not is_indented:
+            if _PROMPT_CREATE_RE.search(s) and not _PROMPT_NEG_LINE_RE.search(s): ctx_mode = "create"
+            elif _PROMPT_READONLY_RE.search(s): ctx_mode = "readonly"
+            elif _PROMPT_EDIT_RE.search(s) and not _PROMPT_NEG_LINE_RE.search(s): ctx_mode = "edit"
+            elif s.startswith("- **") or s.startswith("* **"): ctx_mode = None
+        if _PROMPT_NEG_LINE_RE.search(s): continue
+        mode = ctx_mode
+        if _PROMPT_CREATE_RE.search(s): mode = "create"
+        elif _PROMPT_READONLY_RE.search(s): mode = "readonly"
+        elif _PROMPT_EDIT_RE.search(s): mode = "edit"
+        if mode is None: continue
+        for m in _PROMPT_BACKTICK_RE.finditer(s):
+            cand = _is_repo_file_candidate(m.group(1))
+            if cand and cand not in seen[mode]:
+                seen[mode].add(cand)
+                out[mode].append(cand)
+    return out
+
+def repo_main_files(repo_name, cache=None):
+    """Return set of tracked file paths on origin/<trunk> for repo_name, or None if unavailable."""
+    if cache is not None and repo_name in cache: return cache[repo_name]
+    repo = REPOS.get(repo_name) or {}
+    d = repo.get("dir")
+    trunk = repo.get("trunk") or "main"
+    res = None
+    if d and os.path.isdir(d):
+        try:
+            r = subprocess.run(["git", "-C", d, "ls-tree", "-r", "--name-only", f"origin/{trunk}"],
+                               capture_output=True, text=True, timeout=15)
+            if r.returncode == 0 and r.stdout.strip():
+                res = set(r.stdout.splitlines())
+        except Exception:
+            res = None
+    if cache is not None: cache[repo_name] = res
+    return res
+
+def _area_covers_path(areas, path):
+    p = path.strip().lstrip("./")
+    for ar in areas:
+        a = str(ar).strip().lstrip("./")
+        if not a: continue
+        if a == p: return True
+        if a.endswith("/") and p.startswith(a): return True
+    return False
+
+def prompt_path_violations(items, prompt_path=None, repo_files=None):
+    """Zero-Waste B3: verify paths referenced in prompts/<id>.md against origin/<trunk> and row areas.
+    Returns [(id, path, kind, reason)] where kind in ('missing', 'existing_new', 'uncovered')."""
+    pp = prompt_path or prompt_of
+    cache = dict(repo_files) if isinstance(repo_files, dict) else {}
+    out = []
+    for it in items:
+        if kind_of(it) == "research" or it.get("repo") not in REPOS: continue
+        pf = pp(it)
+        if not pf: continue
+        parsed = parse_prompt_paths(pf)
+        if not (parsed["readonly"] or parsed["edit"] or parsed["create"]): continue
+        trunk = (REPOS.get(it["repo"]) or {}).get("trunk") or "main"
+        main_set = repo_main_files(it["repo"], cache)
+        areas = areas_of(it)
+        seen_v = set()
+        if main_set is not None:
+            for p in parsed["readonly"] + parsed["edit"]:
+                if p not in main_set and (p, "missing") not in seen_v:
+                    seen_v.add((p, "missing"))
+                    out.append((it["id"], p, "missing", f"referenced in prompt but not on origin/{trunk}"))
+            for p in parsed["create"]:
+                if p in main_set and (p, "existing_new") not in seen_v:
+                    seen_v.add((p, "existing_new"))
+                    out.append((it["id"], p, "existing_new", f"prompt says create new file, but already exists on origin/{trunk}"))
+        for p in parsed["edit"] + parsed["create"]:
+            if p.startswith(_AUTO_FRAGMENT_PREFIXES): continue
+            if not _area_covers_path(areas, p) and (p, "uncovered") not in seen_v:
+                seen_v.add((p, "uncovered"))
+                out.append((it["id"], p, "uncovered", "target path in prompt is not covered by row areas"))
+    return out
+
+def plan_check(items, running, prs_by_repo, n=None, fan=None, ctx=None, prompt_path=None, focus=None, repo_files=None):
     """The planning gate (queue-29). Returns {n, hubs: [(key, ids, note)], overlaps: [(a, b, area_a, area_b)], dirs: [(id, area)],
     chains: [(id, dep, where, line_no, line)], unknown: [repos], queued, runnable}. fan defaults to fan_in(items, running,
     prs_by_repo) (the loop passes its own count). A repo whose list is None adds no PR overlaps (and is listed in unknown).
@@ -594,6 +716,7 @@ def plan_check(items, running, prs_by_repo, n=None, fan=None, ctx=None, prompt_p
         open_deps = [d for d, _k, _w, _v in waits[x["id"]]]
         for d, (where, ln, line) in sorted(shared_file_depends(x, open_deps, pp(x), ids).items()):
             chains.append((x["id"], d, relhome(where) if where != "title" else "title", ln, line))
+    prompt_paths = prompt_path_violations([x for x in code if focus is None or x["id"] in focus], prompt_path=pp, repo_files=repo_files)
     if focus is not None:
         f = set(focus)
         hubs = [h for h in hubs if h[0][5:] in f and h[0].startswith("item:") or f & set(h[1])]
@@ -601,12 +724,15 @@ def plan_check(items, running, prs_by_repo, n=None, fan=None, ctx=None, prompt_p
         dirs = [d for d in dirs if d[0] in f]
         chains = [c for c in chains if c[0] in f]
         successors = [s for s in successors if s[0] in f]
-    return {"n": n, "hubs": hubs, "overlaps": overlaps, "dirs": dirs, "chains": chains, "unknown": unknown,
+        prompt_paths = [p for p in prompt_paths if p[0] in f]
+    return {"n": n, "hubs": hubs, "overlaps": overlaps, "dirs": dirs, "chains": chains, "prompt_paths": prompt_paths, "unknown": unknown,
             "queued": len(queued), "runnable": len(runnable), "successors": successors}
-def plan_total(r): return len(r["hubs"]) + len(r["overlaps"]) + len(r["dirs"]) + len(r["chains"])
+def plan_total(r): return len(r["hubs"]) + len(r["overlaps"]) + len(r["dirs"]) + len(r["chains"]) + len(r.get("prompt_paths") or [])
 def plan_counts(r):
-    return (f"{len(r['hubs'])} blocker(s) holding more than {r['n']}, {len(r['overlaps'])} runnable overlap pair(s), "
+    pp = len(r.get("prompt_paths") or [])
+    base = (f"{len(r['hubs'])} blocker(s) holding more than {r['n']}, {len(r['overlaps'])} runnable overlap pair(s), "
             f"{len(r['dirs'])} directory area(s) without a reason, {len(r['chains'])} depends edge(s) with no code reason")
+    return base + (f", {pp} prompt-path violation(s)" if pp else "")
 def plan_table(r):
     """The plan-check table: blockers (count, held ids), overlapping runnable pairs (shared path), directory areas without a
     reason, depends edges justified only by a shared file (with the prompt line)."""
@@ -627,6 +753,10 @@ def plan_table(r):
     for id, ar in r["dirs"]: L.append(f"{id}\t{ar}")
     L += ["", f"## d. depends edges with no code reason (only a shared file, t246): {len(r['chains'])}"]
     for id, d, where, ln, line in r["chains"]: L.append(f"{id} -> {d}\t{where}" + (f":{ln}" if ln else "") + f"\t{line[:300]}")
+    pp = r.get("prompt_paths") or []
+    if pp:
+        L += ["", f"## e. prompt path violations (origin/main & areas, Zero-Waste B3): {len(pp)}"]
+        for id, path, kind, why in pp: L.append(f"{id}\t{kind}\t{path}\t{why}")
     L += ["", f"summary: {plan_counts(r)}; {plan_total(r)} violation(s)"]
     return "\n".join(L)
 def plan_json(r):
@@ -635,6 +765,7 @@ def plan_json(r):
             "overlaps": [{"a": a, "b": b, "area_a": x, "area_b": y} for a, b, x, y in r["overlaps"]],
             "dirs": [{"id": i, "area": ar} for i, ar in r["dirs"]],
             "chains": [{"id": i, "depends": d, "where": w, "line_no": ln, "line": line} for i, d, w, ln, line in r["chains"]],
+            "prompt_paths": [{"id": i, "path": p, "kind": k, "reason": why} for i, p, k, why in r.get("prompt_paths") or []],
             "successor_waits": [{"id": i, "depends": d, "reason": why} for i, d, why in r.get("successors") or []]}
 def plan_prs(items, offline=False, repos=None):
     """Open-PR lists for plan-check: the repos of queued items (or `repos`). offline: none read (all unknown), and no gh call is

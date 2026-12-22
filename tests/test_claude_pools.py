@@ -286,8 +286,10 @@ free_lanes(); drop(bq.P("state", "pause-opencode"))
 reset_state(); reading("pool1", 8, 40); reading("pool2", 8, 10); settings(claude_pools=TWO, rate_limit_max_retries=3)
 GB = [f"gb-rl-{i}" for i in range(1, 9)]; GATE = {i: threading.Event() for i in GB}
 def gated(it): started.append(it["id"]); GATE[it["id"]].wait(60); REAL_RUN_ITEM(it)   # the real worker, once all 8 hold a lane
+bq.set_pause(NOW + 3600, "claude", pool("pool1"))
 write_queue([row(i) for i in GB]); loop(8, gated)
-check("pool 2, with the most left, takes all 8 lanes", started == GB and all(bq.sget(i, "pool") == "pool2" for i in GB))
+drop(bq.pause_file("claude", pool("pool1")))
+check("with pool 1 paused, pool 2 takes all 8 lanes", started == GB and all(bq.sget(i, "pool") == "pool2" for i in GB))
 th = {i: workers[i] for i in GB if i in workers}
 for i in GB:   # one at a time: each row hits the limit itself
     drop(bq.pause_file("claude", pool("pool2"))); GATE[i].set(); t = th.get(i)
@@ -402,11 +404,17 @@ check("6 + 6 lanes are capped at 8", bq.paced_total() == 8 and bq.SETTINGS["clau
 write_queue([row(f"cap-{i}") for i in range(1, 11)]); loop(10)
 on = {i: bq.sget(i, "pool") for i in started}
 check("8 items start, no more", len(started) == 8 and len(workers) == 8)
-check("pool 2 (90% left) fills its 6 lanes first", sum(1 for v in on.values() if v == "pool2") == 6 and sum(1 for v in on.values() if v == "pool1") == 2)
+check("lanes balance evenly across pool 1 and pool 2 (4 each)", sum(1 for v in on.values() if v == "pool2") == 4 and sum(1 for v in on.values() if v == "pool1") == 4)
 check("the ninth waits for a lane", bq.sget("cap-9", "waiting") == "ready: waiting for a free claude lane (8 in use)")
 v = bq.pool_view(running)
-check("the view counts lanes per pool", (v["pool1"]["used"], v["pool1"]["lanes"], v["pool2"]["used"], v["pool2"]["lanes"]) == (2, 6, 6, 6))
-check("lanes held per pool feed pacing", bq.pool_lanes_held(workers, running) == {"pool1": 2, "pool2": 6})
+check("the view counts lanes per pool", (v["pool1"]["used"], v["pool1"]["lanes"], v["pool2"]["used"], v["pool2"]["lanes"]) == (4, 6, 4, 6))
+check("lanes held per pool feed pacing", bq.pool_lanes_held(workers, running) == {"pool1": 4, "pool2": 4})
+free_lanes()
+reset_state(); reading("pool1", 7, 19); reading("pool2", 4, 30); settings(claude_pools=TWO, pace={"enabled": True, "min_slots": 3, "max_slots": 7})
+write_queue([row(f"bal-{i}") for i in range(1, 9)]); loop(8)
+on_bal = {i: bq.sget(i, "pool") for i in started}
+check("proportional balance: pool1 (7 cap, 81% left) and pool2 (4 cap, 70% left) split 7 lanes 4/3 instead of 7/0",
+      sum(1 for v in on_bal.values() if v == "pool1") == 4 and sum(1 for v in on_bal.values() if v == "pool2") == 3)
 free_lanes()
 reset_state(); reading("pool1", 3, 40); reading("pool2", 3, 10); settings(claude_pools=TWO)
 bq.set_pause(NOW + 3600, "claude", pool("pool2"))
