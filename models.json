@@ -17,6 +17,12 @@
     "effort": "xhigh",
     "review": "opus-xhigh"
   },
+  "opus-medium": {
+    "runner": "claude",
+    "model": "opus",
+    "effort": "medium",
+    "review": "astra-review"
+  },
   "sonnet": {
     "runner": "claude",
     "model": "sonnet",

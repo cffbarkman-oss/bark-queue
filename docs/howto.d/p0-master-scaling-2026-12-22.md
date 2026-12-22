@@ -15,7 +15,7 @@ Source: `BRE-2026-12-22-MASTER-SCALING-PLAN.md` (Bark Research & Engineering Int
 
 | Class | Route key | Implementer | Primary reviewer |
 |---|---|---|---|
-| C1 now (until OpenCode resumes Mon 28 Dec 01:00 CET) | `sonnet-medium` | Sonnet 5.6 (`sonnet`) medium | `astra-review` (Astra high) |
+| C1 now (until OpenCode resumes Mon 28 Dec 01:00 CET; updated 22 Dec 15:09 CET) | `opus-medium` | Opus 5.6 (`opus`) medium | `astra-review` (Astra high) |
 | C1 from 28 Dec | `easy` / `simple` | OpenCode `opencode-go/deepseek-v4.1-flash` (variant max) | `astra-review` |
 | C2 | `sonnet` | Sonnet 5.6 high | `astra-review` |
 | C3 | `sonnet-xhigh` | Sonnet 5.6 xhigh | `opus` (Opus 5.6 high) |
@@ -25,7 +25,7 @@ Source: `BRE-2026-12-22-MASTER-SCALING-PLAN.md` (Bark Research & Engineering Int
 
 `opus` and `sonnet` are Claude Code aliases; from Claude Code 2.1.354 they resolve to Opus 5.6 and Sonnet 5.6.
 On 28 Dec nothing has to change in code: rows written as `easy`/`simple` run on OpenCode once `state/pause-opencode` expires;
-rows written as `sonnet-medium` stay on Claude. T3 writes new C1 rows as `easy` from then on.
+rows written as `opus-medium` (or legacy `sonnet-medium`) stay on Claude. T3 writes new C1 rows as `easy` from then on. (`sonnet-medium` stays defined in `models.json` for backward compatibility with in-flight/historical rows.)
 
 ## ChatGPT Pro 100 guardrail (`codex_review_overflow`)
 
