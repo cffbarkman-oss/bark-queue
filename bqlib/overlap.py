@@ -254,6 +254,13 @@ def ignore_key_warnings(rows):
                 warns.append(f"{r['id']}: settings overlap_ignore_by_item[{pat}] entry {ref[0]}#{ref[1]} names {where}, but the row is in "
                              f"{r['repo']}: it never applies to this row (write \"{r['repo']}#{ref[1]}\" if that PR was meant)")
     return warns
+def package_of_path(path):
+    """P1 Master Scaling (22 Dec 2026): return 'packages/<pkg>' for a path under packages/<pkg>/..., else None."""
+    p = str(path or "").strip().lstrip("./")
+    if not p.startswith("packages/"): return None
+    parts = p.split("/")
+    return f"packages/{parts[1]}" if len(parts) >= 2 and parts[1] else None
+
 def overlap_blocks(it, running, prs, claims=None):
     """Everything the item's areas collide with, in the order item_reason has always checked it: open PRs, then running items (O1
     before plain overlap), then manual claims in QUEUE.md. Yields (blocker key, reason), at most one per PR, running item or claim.
@@ -264,6 +271,10 @@ def overlap_blocks(it, running, prs, claims=None):
     id = it["id"]; A = overlap_areas(it)
     own = sget(id, "pr")
     ignore = overlap_ignores(id)
+    max_pkg = int(SETTINGS.get("max_open_prs_per_package", 0) or 0)
+    item_pkgs = ({package_of_path(a) for a in A} - {None}) if max_pkg > 0 else set()
+    yielded_prs = set()
+    pkg_open_prs = {}
     for pr in prs:
         if pr["url"] == own or "*" in ignore: continue
         repo = pr_repo(pr, it["repo"])
@@ -271,9 +282,24 @@ def overlap_blocks(it, running, prs, claims=None):
         # skip PRs that neither target the item's base nor propose merging the item's base elsewhere (PR #10's head is round3b)
         if pr.get("base") and pr["base"] != base_of(it) and pr.get("head") != base_of(it): continue  # PRs on other bases (old stacks) cannot conflict with a PR into this base
         skip_files = ignore_files_of(repo, pr["number"])  # e.g. bark-recon #12's own protected-changes rows (owner 2026-12-08 N6/N8)
+        pr_pkgs = set()
         for f in pr["files"]:
             if f in skip_files: continue
-            if any(file_in_area(f, a) for a in A): yield pr["url"], f"areas overlap open PR #{pr['number']} ({f})"; break
+            if item_pkgs:
+                pk = package_of_path(f)
+                if pk in item_pkgs: pr_pkgs.add(pk)
+            if any(file_in_area(f, a) for a in A):
+                yielded_prs.add(pr["url"])
+                yield pr["url"], f"areas overlap open PR #{pr['number']} ({f})"
+                break
+        for pk in pr_pkgs:
+            pkg_open_prs.setdefault(pk, []).append(pr)
+    if max_pkg > 0 and item_pkgs:
+        for pk in sorted(item_pkgs):
+            hits = pkg_open_prs.get(pk, [])
+            if len(hits) >= max_pkg and hits[0]["url"] not in yielded_prs:
+                yielded_prs.add(hits[0]["url"])
+                yield hits[0]["url"], f"max {max_pkg} open PR per package: {pk} already has open PR #{hits[0]['number']}"
     solo = any(fnmatch.fnmatch(id, p) for p in SETTINGS.get("overlap_ignore_running", []))
     exclusive = SETTINGS.get("never_parallel_files", ["docs/audit/protected-changes.md"])
     for rid, rit in running.items():
@@ -289,6 +315,10 @@ def overlap_blocks(it, running, prs, claims=None):
         # the others still wait for a running fold (one-way, rev-bq-02 bq2-001)
         if solo: continue
         if any_overlap(A, B): yield item_key(rid), f"areas overlap running item {rid}"
+        elif max_pkg > 0 and item_pkgs:
+            r_pkgs = {package_of_path(b) for b in B} - {None}
+            shared = sorted(item_pkgs & r_pkgs)
+            if shared: yield item_key(rid), f"max {max_pkg} open PR per package: {shared[0]} already has running item {rid}"
     for who, st, by, areas in (manual_claims() if claims is None else claims):
         if claim_holds(who, st) and any_overlap(A, areas): yield "claim:" + who, f"areas overlap manual claim {who} ({by}) in QUEUE.md"
 
