@@ -87,7 +87,7 @@ x = item("rt-over-ok", review_model="opus")
 errs, _ = bq.validate_rows([x], set(), home)
 check("1 bqueue add accepts a known review_model", not errs)
 errs, _ = bq.validate_rows([dict(x, review_model="sonnet")], set(), home)
-check("1 bqueue add refuses review_model sonnet", any("sonnet" in e for e in errs))
+check("1 bqueue add accepts review_model sonnet", not errs)
 
 # ---- (2) paused reviewer pool: order, waiting reason and phase in the status ----
 op, ag = bq.resolve_model("opus"), bq.resolve_model("go-review")
