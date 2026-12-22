@@ -61,7 +61,7 @@ check("1 review_model on a Claude item adds the reviewer and keeps the item's ow
 # queue-03 review round 0: a weaker review_model must never downgrade a review gate
 MM = bq.resolve_model("simple")["model"]
 x = item("rt-down-docs", review_model="simple")
-check("1 (c) review_model=simple on an OpenCode docs item keeps Gemini Argon", revs(x) == [MM, ARGON])
+check("1 (c) review_model=simple on an OpenCode docs item keeps its primary reviewer (astra-review since 22 Dec 2026)", revs(x) == [MM, ARGON] and ARGON == "gpt-6.3-astra")
 x = item("rt-down-runner", model="opus", areas="bqueue.py,guard/,settings.json", review_model="simple")
 check("1 review_model=simple on an Opus runner/guard item keeps the Opus review", revs(x) == [MM, OPUS])
 x = item("rt-down-guard", model="opus", areas="guard/gh.v2", review_model="go-review")

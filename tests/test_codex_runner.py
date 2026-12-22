@@ -428,7 +428,12 @@ class ScalingPlan(Base):   # Master Scaling Plan (Charlie, 22 Dec 2026)
         json.dump({"weekly_pct": 99, "resets_at": time.time() + 48 * 3600, "at": time.time()}, open(f, "w"))
         write_queue([row("sp-c5", "money-astra", MONEY)])
         it5 = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-c5")
-        self.assertNotIn("sonnet", [r["key"] for r in bq.reviewers_for(it5, bq.resolve_model("money-astra"))])   # C5 is never moved
+        k5 = [r["key"] for r in bq.reviewers_for(it5, bq.resolve_model("money-astra"))]
+        self.assertNotIn("sonnet", k5); self.assertIn("fable", k5)   # C5 is never moved and keeps the Fable seat
+        write_queue([row("sp-c6", "money-astra-c6", "docs/x/")])   # even with areas the money test does not see, C6 gets Fable + Opus xhigh
+        it6 = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-c6")
+        k6 = [r["key"] for r in bq.reviewers_for(it6, bq.resolve_model("money-astra-c6"))]
+        self.assertIn("fable", k6); self.assertIn("opus-xhigh", k6); self.assertNotIn("sonnet", k6)
         os.remove(f)
     def test_rebind_candidates(self):
         write_queue([row("sp-rb1", "opus"), row("sp-rb2", "opus"), row("sp-rb3", "opus")])
@@ -437,6 +442,12 @@ class ScalingPlan(Base):   # Master Scaling Plan (Charlie, 22 Dec 2026)
             bq.sset(i, "status", "done"); bq.sset(i, "pr", "https://github.com/o/r/pull/1"); bq.sset(i, "note", note)
         bq.sset("sp-rb3", "status", "failed")
         self.assertEqual(bq.rebind_candidates(), ["sp-rb1"])
+        bq.sset("sp-rb3", "status", "done-blocked")
+        self.assertEqual(bq.rebind_candidates(), ["sp-rb1", "sp-rb3"]); self.assertEqual(bq.rebind_candidates(include_blocked=False), ["sp-rb1"])
+    def test_seed_words_keep_bip39_words(self):   # carried live hand fix: real BIP39 words ("that", "this", "only") still count
+        import bqlib.settings as bs
+        self.assertTrue(bs._ss_is_seed_words("that this only abandon ability able about above absent absorb abstract absurd"))
+        self.assertFalse(bs._ss_is_seed_words("the and for with from was were abandon ability able about above"))
 
 class EffortCap(Base):
     def setUp(self):

@@ -289,7 +289,7 @@ def cmd_rebind(a):
     only that merge with the PR's own diff unchanged (bqlib/models.py rebind_checks); with --apply, move reviewed-sha, ready-sha and
     fable-reviewed-sha to the head. Dry run by default. Nothing is posted to GitHub here; `bqueue labels` syncs the label."""
     if a.all:   # Master Scaling Plan (22 Dec 2026): every done/done-blocked row whose note is "new commits since the last review"
-        res = rebind_all(apply=a.apply, who=a.by or getpass.getuser(), skip_tried=a.skip_tried)
+        res = rebind_all(apply=a.apply, who=a.by or getpass.getuser(), skip_tried=a.skip_tried, include_blocked=not a.done_only)
         for _, _, lines in res: print("\n".join(lines))
         ok = [i for i, rc, _ in res if rc == 0]
         print(f"rebind --all{' --apply' if a.apply else ''}: {len(res)} candidate(s) checked, {len(ok)} passed"
@@ -308,7 +308,10 @@ def cmd_codex_usage(a):
               + datetime.datetime.fromtimestamp(u["resets_at"]).astimezone().strftime("%F %H:%M %Z") + ", read "
               + datetime.datetime.fromtimestamp(u["at"]).astimezone().strftime("%F %H:%M %Z"))
         return
-    try: reset = datetime.datetime.fromisoformat(a.resets).timestamp()
+    try:
+        rd = datetime.datetime.fromisoformat(a.resets)
+        if rd.tzinfo is None: raise ValueError("no offset")
+        reset = rd.timestamp()
     except (TypeError, ValueError): print("bqueue codex-usage: --resets needs an ISO time with its offset", file=sys.stderr); sys.exit(2)
     if not 0 <= a.pct <= 100: print("bqueue codex-usage: pct must be 0-100", file=sys.stderr); sys.exit(2)
     tmp = P("state", "codex-usage.json.tmp")
@@ -867,6 +870,7 @@ def main():
     s.add_argument("id", nargs="?"); s.add_argument("--apply", action="store_true", help="set the SHAs when every check passes")
     s.add_argument("--all", action="store_true", help="every done/done-blocked row whose note is 'new commits since the last review'")
     s.add_argument("--skip-tried", action="store_true", help="with --all: skip rows already refused on the same note (auto rebind)")
+    s.add_argument("--done-only", action="store_true", help="with --all: only done rows, not done-blocked ones (the unattended auto rebind uses this)")
     s.add_argument("--by", default="", help="who (default: the login)"); s.set_defaults(f=cmd_rebind)
     s = sp.add_parser("codex-usage", help="record (or show) the ChatGPT Pro 100 weekly reading for the codex review overflow guardrail")
     s.add_argument("pct", nargs="?", type=float); s.add_argument("--resets", default=None, help="reset time, ISO with offset")

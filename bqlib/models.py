@@ -608,7 +608,7 @@ def reviewers_for(it, runner):
     # queue-65 (Gate B: mandatory Fable 5.2 high review): an Astra item on money paths gets the Fable seat (or the P4 hold) even
     # while the owner's R2 switch (review_same_model) has the M10 seat off for every other runner.
     if ((m10_seat_on() or runner.get("runner") == "codex") and not any("fable" in str(r.get("model")) for r in revs)
-            and money_item(it["id"], it["areas"])):
+            and (money_item(it["id"], it["areas"]) or runner.get("key") == "money-astra-c6")):   # C6 route: the Fable seat always (22 Dec 2026)
         if time.time() < pause_until("fable") and not fable_standin():   # Fable is out and no stand-in counts: hold for a rev-fable row instead
             if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
         else:
@@ -628,7 +628,7 @@ def codex_weekly_guard(now=None):
     c = dict(DEFAULT_CODEX_OVERFLOW, **(SETTINGS.get("codex_review_overflow") or {}))
     if c.get("enabled") is False: return False, ""
     now = now or time.time()
-    if time.time() < pause_until("codex"): return True, "codex pool paused"
+    if now < pause_until("codex"): return True, "codex pool paused"
     u = codex_usage_reading()
     if not u or now - u["at"] > float(c.get("max_age_h", 36)) * 3600: return False, ""
     if u["weekly_pct"] >= float(c.get("pct", 80)) and u["resets_at"] - now > float(c.get("min_hours_left", 24)) * 3600:
@@ -648,21 +648,21 @@ def codex_review_overflow(it, r):
     if not to: return r
     return dict(to, overflow_from=r.get("key"), overflow_why=why)
 REBIND_AUTO_NOTE_RE = re.compile(r"new commits since the (?:last review|review or approval)")
-def rebind_candidates():
-    """Master Scaling Plan (auto rebind): done/done-blocked rows with a PR whose note is the label step's "new commits since the
+def rebind_candidates(include_blocked=True):
+    """Master Scaling Plan (auto rebind): done (and, with include_blocked, done-blocked) rows with a PR whose note is the label step's "new commits since the
     last review" note (and no owner hold). The rebind itself still runs all four queue-40 checks and refuses anything else."""
     out = []
     for it in parse_tsv(QUEUE_TSV):
         id = it["id"]
-        if status(id) not in ("done", "done-blocked") or not sget(id, "pr"): continue
+        if status(id) not in (("done", "done-blocked") if include_blocked else ("done",)) or not sget(id, "pr"): continue
         note = sget(id, "note") or ""
         if REBIND_AUTO_NOTE_RE.search(note) and not OWNER_NOTE_RE.search(note): out.append(id)
     return out
-def rebind_all(apply=False, who="", skip_tried=False):
+def rebind_all(apply=False, who="", skip_tried=False, include_blocked=True):
     """[(id, rc, lines)] for every rebind candidate. skip_tried: skip a row whose last refused --apply attempt saw the same note
     (the note names the PR head, so a new head is tried again); state/<id>/rebind-auto-tried keeps that note."""
     res = []
-    for id in rebind_candidates():
+    for id in rebind_candidates(include_blocked):
         note = sget(id, "note") or ""
         if skip_tried and sget(id, "rebind-auto-tried") == note: continue
         rc, lines = rebind(id, apply=apply, who=who)

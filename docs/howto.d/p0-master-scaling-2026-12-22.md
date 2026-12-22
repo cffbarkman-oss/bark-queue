@@ -40,10 +40,11 @@ the last one. Codex prints no weekly figure in `codex exec --json`, so T3 record
 `bqueue rebind --all [--apply] [--skip-tried] [--by who]` runs the queue-40 rebind on every done/done-blocked row whose note is the
 label step's "new commits since the last review" note (no owner hold). Every queue-40 check still runs; a refusal changes nothing.
 `--skip-tried` skips a row already refused on the same note (the note names the PR head, so a new head is tried again). T3's
-merge loop runs `bqueue rebind --all --apply --skip-tried --by auto-rebind` every 10 minutes.
+merge loop runs `bqueue rebind --all --apply --skip-tried --done-only --by auto-rebind` every 10 minutes.
 
 ## Carried live hand fixes (live equals main)
 
 - `bqlib/settings.py`: the seed-words secret pattern ignores word runs with short or common English words (false positives).
 - `bqlib/github.py`: a codex unit gets its own private `/tmp` (TemporaryFileSystem) instead of the item tmp bind.
-- `hooks/main-watch.sh`: Fix A (21 Dec 2026): registers-stale is never MAIN-RED in live operation unless REGSTALE_MAX_S is set.
+- `hooks/main-watch.sh`: Fix A (Charlie-approved 21 Dec 2026 03:03 CET workflow plan): registers-stale is never MAIN-RED in live operation unless REGSTALE_MAX_S is set.
+- Review of this PR (fresh Opus session): BIP39 words removed from the seed-words skip list, C6 route always gets the Fable seat, auto rebind runs `--done-only`, `codex-usage` requires an offset.

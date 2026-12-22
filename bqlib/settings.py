@@ -286,7 +286,7 @@ def ss_scan(text):
     for m in SS_HEX_KEY.finditer(text): hits.append((m.start(1), m.end(1), "hex-key"))
     skip = set(SETTINGS.get("secret_scan_skip_kinds") or [])   # a dated owner or T3 decision in settings.json; empty by default
     return [h for h in hits if h[2] not in skip]
-_SS_NON_BIP39 = frozenset({"the", "and", "for", "with", "that", "from", "this", "was", "were", "only"})
+_SS_NON_BIP39 = frozenset({"the", "and", "for", "with", "from", "was", "were"})   # none of these is a BIP39 word ("that", "this", "only" are, so they stay)
 def _ss_is_seed_words(c):
     if not SS_WORD_RUN.fullmatch(c): return False
     ws = c.split()
