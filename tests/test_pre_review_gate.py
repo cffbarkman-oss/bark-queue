@@ -6,8 +6,10 @@ for _fn in ("models.json", "settings.json"):
     if os.path.isfile(os.path.join(ROOT, _fn)): shutil.copy(os.path.join(ROOT, _fn), os.path.join(TMP, _fn))
 os.environ["BQ_HOME"] = TMP
 os.environ["BQ_DRY"] = "1"
+os.environ["BQ_MD"] = os.path.join(TMP, "QUEUE.md")
 sys.path.insert(0, ROOT)
 import bqueue as bq
+bq.QUEUE_MD = os.path.join(TMP, 'QUEUE.md'); bq.sync_md = lambda: None
 
 fails = []
 def check(name, ok):
