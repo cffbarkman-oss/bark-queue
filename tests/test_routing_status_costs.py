@@ -36,7 +36,7 @@ def item(id, **kw):
     return next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == id)
 def revs(it):
     return [r["model"] for r in bq.reviewers_for(it, bq.resolve_model(it["model"]))]
-ARGON, OPUS = bq.resolve_model("go-review")["model"], "opus"
+ARGON, OPUS = bq.resolve_model(bq.resolve_model("simple").get("review", "go-review"))["model"], "opus"   # Master Scaling Plan 22 Dec 2026: astra-review (was go-review/Argon)
 
 # ---- (1) routing ----
 x = item("rt-title", title="money-curve-011 execution-017 wallet key fees")
@@ -65,7 +65,7 @@ check("1 (c) review_model=simple on an OpenCode docs item keeps Gemini Argon", r
 x = item("rt-down-runner", model="opus", areas="bqueue.py,guard/,settings.json", review_model="simple")
 check("1 review_model=simple on an Opus runner/guard item keeps the Opus review", revs(x) == [MM, OPUS])
 x = item("rt-down-guard", model="opus", areas="guard/gh.v2", review_model="go-review")
-check("1 review_model=go-review on an Opus guard item keeps the Opus review", revs(x) == [ARGON, OPUS])
+check("1 review_model=go-review on an Opus guard item keeps the Opus review", revs(x) == [bq.resolve_model("go-review")["model"], OPUS])
 saved = dict(bq.SETTINGS)
 try:
     bq.SETTINGS.update(review_same_model=True, second_review={"rt-down-vault*": "fable"})

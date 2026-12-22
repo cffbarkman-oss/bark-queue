@@ -11,7 +11,7 @@ from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, kind_of, pars
 from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, _ci_ts, ci_full_run_state, ci_run_full_pass,
     ci_run_two_tier, ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
 from bqlib.overlap import admission_warnings, ignore_key_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
-from bqlib.models import ci_recheck, fable_pace_mode, label_owners, rebind, setstatus, sync_merge_label
+from bqlib.models import ci_recheck, codex_usage_reading, fable_pace_mode, label_owners, rebind, rebind_all, setstatus, sync_merge_label
 from bqlib.refill import add_check, append_rows, refill_report
 from bqlib.agents import (OPENCODE_CONFIG, TB_REPO_RE, TB_REQ_RE, TB_SHA_RE, TB_ID_RE, TMUX, claude_perms, install_opencode_config, tb_cfg, tb_dir,
     tb_drop_target, tb_final, tb_queue_load, tb_ready, tb_request_write, tb_slug, tb_status_line, vc_cfg, vc_dir, vc_find, vc_inputs)
@@ -288,9 +288,32 @@ def cmd_rebind(a):
     """queue-40 (rev-fable-mig-14 L4, rev-bq-08 L4): after T3 merged main into a reviewed PR branch, check that the new head is
     only that merge with the PR's own diff unchanged (bqlib/models.py rebind_checks); with --apply, move reviewed-sha, ready-sha and
     fable-reviewed-sha to the head. Dry run by default. Nothing is posted to GitHub here; `bqueue labels` syncs the label."""
+    if a.all:   # Master Scaling Plan (22 Dec 2026): every done/done-blocked row whose note is "new commits since the last review"
+        res = rebind_all(apply=a.apply, who=a.by or getpass.getuser(), skip_tried=a.skip_tried)
+        for _, _, lines in res: print("\n".join(lines))
+        ok = [i for i, rc, _ in res if rc == 0]
+        print(f"rebind --all{' --apply' if a.apply else ''}: {len(res)} candidate(s) checked, {len(ok)} passed"
+              + (" and moved" if a.apply else " (dry run)") + f", {len(res) - len(ok)} refused")
+        return
+    if not a.id: print("bqueue rebind: give an item id or --all", file=sys.stderr); sys.exit(2)
     rc, lines = rebind(a.id, apply=a.apply, who=a.by or getpass.getuser())
     print("\n".join(lines))
     if rc: sys.exit(rc)
+def cmd_codex_usage(a):
+    """Master Scaling Plan guardrail input: record the ChatGPT Pro 100 weekly reading (percent used, reset time) in
+    state/codex-usage.json; codex_review_overflow reads it. Without arguments: print the last reading."""
+    if a.pct is None:
+        u = codex_usage_reading()
+        print("no reading" if not u else f"Pro 100 week {u['weekly_pct']:.0f}% used, resets "
+              + datetime.datetime.fromtimestamp(u["resets_at"]).astimezone().strftime("%F %H:%M %Z") + ", read "
+              + datetime.datetime.fromtimestamp(u["at"]).astimezone().strftime("%F %H:%M %Z"))
+        return
+    try: reset = datetime.datetime.fromisoformat(a.resets).timestamp()
+    except (TypeError, ValueError): print("bqueue codex-usage: --resets needs an ISO time with its offset", file=sys.stderr); sys.exit(2)
+    if not 0 <= a.pct <= 100: print("bqueue codex-usage: pct must be 0-100", file=sys.stderr); sys.exit(2)
+    tmp = P("state", "codex-usage.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f: json.dump({"weekly_pct": a.pct, "resets_at": reset, "at": time.time()}, f)
+    os.replace(tmp, P("state", "codex-usage.json")); print(f"recorded: Pro 100 week {a.pct:.0f}% used, resets {a.resets}")
 def cmd_secret_clear(a):
     """T3, after reading the redacted files of an item blocked with "possible secret in transcript": the hit was a false alarm
     (or the secret has been rotated). Sets the marker aside and gives the item back the outcome it had before the block. The
@@ -841,8 +864,13 @@ def main():
     s.set_defaults(f=cmd_baseline_request)
     sp.add_parser("baseline-plan", help="queue-50, read-only: trunk baseline mode, inbox, pending requests and what the next pass would start").set_defaults(f=cmd_baseline_plan)
     s = sp.add_parser("rebind", help="move the review binding across a pure main merge once the PR diff is checked unchanged (queue-40); a dry run unless --apply")
-    s.add_argument("id"); s.add_argument("--apply", action="store_true", help="set the SHAs when every check passes")
+    s.add_argument("id", nargs="?"); s.add_argument("--apply", action="store_true", help="set the SHAs when every check passes")
+    s.add_argument("--all", action="store_true", help="every done/done-blocked row whose note is 'new commits since the last review'")
+    s.add_argument("--skip-tried", action="store_true", help="with --all: skip rows already refused on the same note (auto rebind)")
     s.add_argument("--by", default="", help="who (default: the login)"); s.set_defaults(f=cmd_rebind)
+    s = sp.add_parser("codex-usage", help="record (or show) the ChatGPT Pro 100 weekly reading for the codex review overflow guardrail")
+    s.add_argument("pct", nargs="?", type=float); s.add_argument("--resets", default=None, help="reset time, ISO with offset")
+    s.set_defaults(f=cmd_codex_usage)
     s = sp.add_parser("secret-clear"); s.add_argument("id"); s.add_argument("--note", default=""); s.set_defaults(f=cmd_secret_clear)
     s = sp.add_parser("recheck", help="drop the item's cached CI answers (ci-*, later-gates-*, job log parses); the next label sync reads CI again (queue-18)")
     s.add_argument("id"); s.set_defaults(f=cmd_recheck)

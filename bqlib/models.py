@@ -53,7 +53,8 @@ def resolve_model(spec):
         if m.group(1) == "codex": r["effort"] = "high"   # queue-65: a codex run is never above high (settings.capped_effort)
         return dict(r, key=spec)
     return None
-OC_MAX_VARIANT = {"kimi-k3.1-pro": "max", "qwen4-max": "xhigh", "minimax-m4": "max", "gemini-4-argon": "high", "deepseek-v4-pro": "max"}   # highest variant each model offers (opencode api GET /api/model, 9 Dec 2026)
+OC_MAX_VARIANT = {"kimi-k3.1-pro": "max", "qwen4-max": "xhigh", "minimax-m4": "max", "gemini-4-argon": "high", "deepseek-v4-pro": "max",
+                  "deepseek-v4.1-flash": "max"}   # deepseek-v4.1-flash (DeepSeek V4.1 Flash 1214): Master Scaling Plan, 22 Dec 2026   # highest variant each model offers (opencode api GET /api/model, 9 Dec 2026)
 def oc_model_arg(runner):
     """`provider/model#variant` for opencode run. Owner 9 Dec 21:04: every OpenCode model runs at its highest reasoning variant.
     settings.opencode_variant overrides the table above; a model with no known variant runs bare (logged once)."""
@@ -527,6 +528,9 @@ def run_effort(id, eff):
     Gates, docs and runner items stay high. settings pace.critical_xhigh = false turns off the CRITICAL part only."""
     if not eff or eff.get("runner") != "claude" or "haiku" in str(eff.get("model")): return None, ""
     if high_capped(eff.get("model"), eff.get("runner")): return None, ""
+    key = eff.get("key")   # Master Scaling Plan (Charlie, 22 Dec 2026): a models.json route that itself says xhigh (C3 sonnet-xhigh,
+    if key in MODELS and str((MODELS.get(key) or {}).get("effort") or "").lower() == "xhigh":   # the C4/C6 opus-xhigh reviewer)
+        return "xhigh", f"route {key}"   # runs at xhigh; an ad-hoc claude:<model> row is not a route and gets nothing here
     if boost_effort(eff.get("model")) in ("xhigh", "max"): return "xhigh", "boost"   # max is never used: a max boost grants xhigh
     if pace_boost_until(): return "xhigh", "last-day boost"
     if not pace_cfg()["critical_xhigh"]: return None, ""
@@ -610,7 +614,61 @@ def reviewers_for(it, runner):
         else:
             fx = resolve_model("fable")
             if fx: revs.append(fx)   # owner 9 Dec M10: a money/wallet/on-chain/authority PR gets one Fable review; R2 turns it off (rf7-004)
-    return revs
+    return [codex_review_overflow(it, r) for r in revs]
+def codex_usage_reading():
+    """Master Scaling Plan (22 Dec 2026): the last ChatGPT Pro 100 weekly reading, state/codex-usage.json
+    {"weekly_pct": N, "resets_at": epoch, "at": epoch} (bqueue codex-usage writes it), or None when missing or unreadable."""
+    try:
+        d = json.load(open(P("state", "codex-usage.json"), encoding="utf-8"))
+        return {"weekly_pct": float(d["weekly_pct"]), "resets_at": float(d["resets_at"]), "at": float(d.get("at") or 0)}
+    except Exception: return None
+def codex_weekly_guard(now=None):
+    """(on, why): True while the Pro 100 week is at codex_review_overflow.pct or more with more than min_hours_left to its reset,
+    on a reading not older than max_age_h; or while the codex pool is paused (a usage limit or a lost login)."""
+    c = dict(DEFAULT_CODEX_OVERFLOW, **(SETTINGS.get("codex_review_overflow") or {}))
+    if c.get("enabled") is False: return False, ""
+    now = now or time.time()
+    if time.time() < pause_until("codex"): return True, "codex pool paused"
+    u = codex_usage_reading()
+    if not u or now - u["at"] > float(c.get("max_age_h", 36)) * 3600: return False, ""
+    if u["weekly_pct"] >= float(c.get("pct", 80)) and u["resets_at"] - now > float(c.get("min_hours_left", 24)) * 3600:
+        return True, f"Pro 100 week at {u['weekly_pct']:.0f}% with {(u['resets_at'] - now) / 3600:.0f} h to the reset"
+    return False, ""
+DEFAULT_CODEX_OVERFLOW = {"enabled": True, "pct": 80, "min_hours_left": 24, "max_age_h": 36, "routes": ["astra-review"], "to": "sonnet"}
+def codex_review_overflow(it, r):
+    """Master Scaling Plan guardrail: a reviewer on one of codex_review_overflow.routes (the C1/C2 primary review, astra-review)
+    moves to route "to" (Sonnet 5.6 high) while codex_weekly_guard is on, or when the item's worktree is outside the bark-agent
+    sandbox (codex runs nowhere else). C5/C6 rows (money-astra, Fable and Opus reviews) are never moved."""
+    c = dict(DEFAULT_CODEX_OVERFLOW, **(SETTINGS.get("codex_review_overflow") or {}))
+    if not r or r.get("key") not in (c.get("routes") or []): return r
+    on, why = codex_weekly_guard()
+    if not on and not DRY and not in_agent_root(sget(it["id"], "wt-started") or ""): on, why = True, "worktree outside the bark-agent sandbox"
+    if not on: return r
+    to = resolve_model(str(c.get("to") or "sonnet"))
+    if not to: return r
+    return dict(to, overflow_from=r.get("key"), overflow_why=why)
+REBIND_AUTO_NOTE_RE = re.compile(r"new commits since the (?:last review|review or approval)")
+def rebind_candidates():
+    """Master Scaling Plan (auto rebind): done/done-blocked rows with a PR whose note is the label step's "new commits since the
+    last review" note (and no owner hold). The rebind itself still runs all four queue-40 checks and refuses anything else."""
+    out = []
+    for it in parse_tsv(QUEUE_TSV):
+        id = it["id"]
+        if status(id) not in ("done", "done-blocked") or not sget(id, "pr"): continue
+        note = sget(id, "note") or ""
+        if REBIND_AUTO_NOTE_RE.search(note) and not OWNER_NOTE_RE.search(note): out.append(id)
+    return out
+def rebind_all(apply=False, who="", skip_tried=False):
+    """[(id, rc, lines)] for every rebind candidate. skip_tried: skip a row whose last refused --apply attempt saw the same note
+    (the note names the PR head, so a new head is tried again); state/<id>/rebind-auto-tried keeps that note."""
+    res = []
+    for id in rebind_candidates():
+        note = sget(id, "note") or ""
+        if skip_tried and sget(id, "rebind-auto-tried") == note: continue
+        rc, lines = rebind(id, apply=apply, who=who)
+        if apply and rc: sset(id, "rebind-auto-tried", note)
+        res.append((id, rc, lines))
+    return res
 def astra_cross_reviewer(it, runner):
     """queue-65: the Astra runner entry that reviews this row instead of a fresh Opus session, or None. Only for a row that runs
     on Opus itself (not Fable, Haiku or OpenCode, and not a routed Astra row) while settings astra_cross_review names it, and only

@@ -119,13 +119,17 @@ class ModelsAndFlags(Base):
     def test_astra_entries_are_exact(self):
         m = json.load(open(os.path.join(ROOT, "models.json")))
         self.assertEqual(m["astra"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "high", "review": "opus"})
-        self.assertEqual(m["money-astra"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "high", "review": "fable"})
+        self.assertEqual(m["money-astra"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "review": "fable"})
+        self.assertEqual(m["money-astra-c6"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "review": "opus-xhigh"})
+        self.assertEqual(m["astra-review"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "high", "review": "opus"})
     def test_fable_stays_high_and_no_raised_keys(self):
         m = json.load(open(os.path.join(ROOT, "models.json")))
         self.assertEqual(m["fable"]["effort"], "high")
         for k in ("fable-xhigh", "fable-max", "astra-heavy", "astra-xhigh", "astra-max", "astra-ultra"): self.assertNotIn(k, m)
-        capped = {k: v for k, v in m.items() if any(x in str(v.get("model")) for x in ("fable", "astra")) or v.get("runner") == "codex"}
-        self.assertTrue(capped and all(v.get("effort") == "high" for v in capped.values()), capped)
+        fable = {k: v for k, v in m.items() if "fable" in str(v.get("model"))}
+        self.assertTrue(fable and all(v.get("effort") == "high" for v in fable.values()), fable)
+        codex = {k: v for k, v in m.items() if "astra" in str(v.get("model")) or v.get("runner") == "codex"}   # 22 Dec 2026: up to xhigh
+        self.assertTrue(codex and all(v.get("effort") in ("high", "xhigh") for v in codex.values()), codex)
     def test_flags_default_off(self):
         self.assertIs(bq.DEFAULT_SETTINGS["astra_money_path"], False)
         self.assertIs(bq.DEFAULT_SETTINGS["astra_cross_review"], False)
@@ -175,9 +179,12 @@ class Command(Base):
             self.assertFalse([a for a in opts if FAST.search(a)], role)
             self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", opts)
             self.assertEqual(opts.count("-c"), 2)   # the one override is the effort
-    def test_effort_capped_at_high(self):
+    def test_effort_capped_at_xhigh(self):   # Master Scaling Plan (Charlie, 22 Dec 2026): Astra/codex up to xhigh, never above
         a = bq.resolve_model("astra")
-        for e in ("xhigh", "max", "heavy", "ultra", "XHIGH", "", None, "bogus"):
+        for e in ("xhigh", "max", "heavy", "ultra", "persistent", "XHIGH"):
+            c, _ = self.cmd(eff=dict(a, effort=e))
+            self.assertIn("model_reasoning_effort=xhigh", c, e)
+        for e in ("", None, "bogus", "high"):
             c, _ = self.cmd(eff=dict(a, effort=e))
             self.assertIn("model_reasoning_effort=high", c, e)
         c, _ = self.cmd(eff=dict(a, effort="medium"))
@@ -391,6 +398,46 @@ class Loop(Base):
         self.assertEqual(bq.pause_until("codex"), 0.0)
 
 # ---- (6) effort cap ----
+class ScalingPlan(Base):   # Master Scaling Plan (Charlie, 22 Dec 2026)
+    def test_xhigh_routes_grant_xhigh(self):
+        write_queue([row("sp-c3", "sonnet-xhigh"), row("sp-c2", "sonnet"), row("sp-c1", "sonnet-medium")])
+        self.assertEqual(bq.run_effort("sp-c3", bq.resolve_model("sonnet-xhigh")), ("xhigh", "route sonnet-xhigh"))
+        self.assertEqual(bq.run_effort("sp-c3", bq.resolve_model("opus-xhigh")), ("xhigh", "route opus-xhigh"))
+        self.assertEqual(bq.run_effort("sp-c2", bq.resolve_model("sonnet")), (None, ""))
+        self.assertEqual(bq.run_effort("sp-c1", bq.resolve_model("sonnet-medium")), (None, ""))
+        self.assertEqual(bq.effective_effort(dict(bq.resolve_model("sonnet-medium"))), "medium")
+        self.assertEqual(bq.run_effort("sp-c3", bq.resolve_model("claude:some-model")), (None, ""))   # an ad-hoc row is no route
+    def test_opencode_flash_variant(self):
+        self.assertEqual(bq.OC_MAX_VARIANT.get("deepseek-v4.1-flash"), "max")
+        self.assertEqual(bq.resolve_model("easy")["model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(bq.resolve_model("easy")["review"], "astra-review")
+    def test_review_overflow(self):
+        write_queue([row("sp-ov", "sonnet")])
+        it = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-ov")
+        first = lambda: bq.reviewers_for(it, bq.resolve_model("sonnet"))[0]
+        self.assertEqual(first()["key"], "astra-review")
+        f = bq.P("state", "codex-usage.json")
+        json.dump({"weekly_pct": 81, "resets_at": time.time() + 48 * 3600, "at": time.time()}, open(f, "w"))
+        r = first(); self.assertEqual((r["key"], r["model"], r["effort"], r["overflow_from"]), ("sonnet", "sonnet", "high", "astra-review"))
+        json.dump({"weekly_pct": 81, "resets_at": time.time() + 10 * 3600, "at": time.time()}, open(f, "w"))
+        self.assertEqual(first()["key"], "astra-review")   # under 24 h to the reset: the last 20% may be spent
+        json.dump({"weekly_pct": 95, "resets_at": time.time() + 48 * 3600, "at": time.time() - 40 * 3600}, open(f, "w"))
+        self.assertEqual(first()["key"], "astra-review")   # a stale reading is ignored
+        json.dump({"weekly_pct": 50, "resets_at": time.time() + 48 * 3600, "at": time.time()}, open(f, "w"))
+        self.assertEqual(first()["key"], "astra-review")
+        json.dump({"weekly_pct": 99, "resets_at": time.time() + 48 * 3600, "at": time.time()}, open(f, "w"))
+        write_queue([row("sp-c5", "money-astra", MONEY)])
+        it5 = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-c5")
+        self.assertNotIn("sonnet", [r["key"] for r in bq.reviewers_for(it5, bq.resolve_model("money-astra"))])   # C5 is never moved
+        os.remove(f)
+    def test_rebind_candidates(self):
+        write_queue([row("sp-rb1", "opus"), row("sp-rb2", "opus"), row("sp-rb3", "opus")])
+        for i, note in (("sp-rb1", "new commits since the last review (reviewed aaaaaaaa, now bbbbbbbb)"), ("sp-rb2", "clean after review round 0"),
+                        ("sp-rb3", "new commits since the last review (reviewed aaaaaaaa, now bbbbbbbb)")):
+            bq.sset(i, "status", "done"); bq.sset(i, "pr", "https://github.com/o/r/pull/1"); bq.sset(i, "note", note)
+        bq.sset("sp-rb3", "status", "failed")
+        self.assertEqual(bq.rebind_candidates(), ["sp-rb1"])
+
 class EffortCap(Base):
     def setUp(self):
         super().setUp()
@@ -418,7 +465,11 @@ class EffortCap(Base):
     def test_effective_effort_reports_the_cap(self):
         self.assertEqual(bq.effective_effort(dict(self.FABLE, effort="xhigh", effort_grant="xhigh")), "high")
         self.assertEqual(bq.effective_effort(dict(self.OPUS, effort="xhigh", effort_grant="xhigh")), "xhigh")
-        for e in ("xhigh", "max", "heavy", "ultra"): self.assertEqual(bq.effective_effort(dict(self.ASTRA, effort=e)), "high")
+        for e in ("xhigh", "max", "heavy", "ultra"): self.assertEqual(bq.effective_effort(dict(self.ASTRA, effort=e)), "xhigh")
+        self.assertEqual(bq.effective_effort(dict(self.ASTRA, effort="high")), "high")
+        for e in ("xhigh", "max"): self.assertEqual(bq.effective_effort(dict(self.FABLE, effort=e)), "high")   # Fable stays capped at high
+        self.assertTrue(bq.high_capped("fable") and not bq.high_capped("gpt-6.3-astra") and not bq.high_capped("x", "codex"))
+        self.assertTrue(bq.xhigh_capped("gpt-6.3-astra") and bq.xhigh_capped("x", "codex") and not bq.xhigh_capped("fable", "codex"))
         self.assertEqual(bq.capped_effort("medium", "fable"), "medium")
         self.assertEqual(bq.capped_effort("xhigh", "opus"), "xhigh")
     def test_dry_fable_money_call_runs_high(self):

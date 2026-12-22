@@ -12,7 +12,7 @@ fails = []
 def check(name, cond):
     if not cond: fails.append(name)
 SHA = "ab" * 20
-def run_watch(output, verdict, head=SHA):
+def run_watch(output, verdict, head=SHA, env=None):
     open(os.path.join(tmp, "gh.out"), "w").write(output)
     open(os.path.join(bindir, "gh"), "w").write("#!/bin/bash\nif [ \"$1 $2\" = 'run view' ]; then echo " + head + "; exit 0; fi\ncat "
                                                  + os.path.join(tmp, "gh.out") + "\n")
@@ -22,7 +22,7 @@ def run_watch(output, verdict, head=SHA):
     vd = os.path.join(q, "registers-stale"); os.makedirs(vd, exist_ok=True)
     for f in os.listdir(vd): os.remove(os.path.join(vd, f))
     if verdict is not None: open(os.path.join(vd, head + ".verdict"), "w").write(verdict + "\n")
-    subprocess.run(["bash", SCRIPT], env=dict(os.environ, PATH=bindir + ":" + os.environ["PATH"], MAIN_WATCH_Q=q), capture_output=True, text=True, timeout=60)
+    subprocess.run(["bash", SCRIPT], env=dict(os.environ, PATH=bindir + ":" + os.environ["PATH"], MAIN_WATCH_Q=q, **(env or {})), capture_output=True, text=True, timeout=60)
 flag, stale = os.path.join(q, "MAIN-RED"), os.path.join(q, "REGISTERS-STALE")
 def runs(*specs):
     return json.dumps([{"databaseId": 900 + i, "name": n, "status": st, "conclusion": c, "headSha": SHA, "createdAt": "2026-12-16T03:00:00Z",
@@ -40,8 +40,10 @@ run_watch(ci_red, "unknown gh failed"); check("unknown verdict: RED", os.path.ex
 run_watch(ci_red, "stale-only " + SHA)
 old = open(stale).read().replace("since=", "since=1")   # pretend it has been stale since 1970
 open(stale, "w").write("\n".join("since=1000" if l.startswith("since=") else l for l in old.splitlines()) + "\n")
-run_watch(ci_red, "stale-only " + SHA); check("stale for longer than REGSTALE_MAX_S: RED", os.path.exists(flag))
-run_watch(ci_red, "stale-only " + SHA); check("timed out stays RED on the next tick (since= kept)", os.path.exists(flag) and os.path.exists(stale))
+run_watch(ci_red, "stale-only " + SHA); check("Fix A (21 Dec): without REGSTALE_MAX_S a long staleness is never MAIN-RED", not os.path.exists(flag) and os.path.exists(stale))
+MAXENV = {"REGSTALE_MAX_S": "21600"}   # Fix A (21 Dec 2026): the timeout escalates only when REGSTALE_MAX_S is set explicitly
+run_watch(ci_red, "stale-only " + SHA, env=MAXENV); check("stale for longer than REGSTALE_MAX_S: RED", os.path.exists(flag))
+run_watch(ci_red, "stale-only " + SHA, env=MAXENV); check("timed out stays RED on the next tick (since= kept)", os.path.exists(flag) and os.path.exists(stale))
 run_watch(ci_red, None, head=SHA)   # a new sha with no verdict yet: RED, but the old since= survives
 check("new sha pending keeps since=", os.path.exists(flag) and os.path.exists(stale) and "since=1000" in open(stale).read())
 run_watch(ci_red, "stale-only x", head="cd" * 20); check("sha mismatch: RED", os.path.exists(flag) and not os.path.exists(stale))
