@@ -47,6 +47,24 @@ try:
     ok, step, out = bq.run_pre_review_gate(it, wt, "main")
     check("pass path succeeds", ok is True and step == "" and out == "")
 
+    env_dump = os.path.join(TMP, "env-dump.json")
+    open(os.path.join(wt, "scripts", "secret-scan.mjs"), "w").write(
+        "import fs from 'node:fs'; fs.writeFileSync(" + json.dumps(env_dump) + ", JSON.stringify(process.env)); process.exit(0);\n"
+    )
+    os.environ["GIT_CONFIG_COUNT"] = "1"
+    os.environ["GIT_CONFIG_KEY_0"] = "core.autocrlf"
+    os.environ["GIT_CONFIG_VALUE_0"] = "false"
+    try:
+        ok_sd, _, _ = bq.run_pre_review_gate(it, wt, "main")
+    finally:
+        for _k in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"): os.environ.pop(_k, None)
+    seen_env = json.load(open(env_dump))
+    check("pre-review gate appends scoped safe.directory for worktree",
+          ok_sd is True and seen_env.get("GIT_CONFIG_COUNT") == "2"
+          and seen_env.get("GIT_CONFIG_KEY_1") == "safe.directory"
+          and seen_env.get("GIT_CONFIG_VALUE_1") == os.path.realpath(wt))
+    open(os.path.join(wt, "scripts", "secret-scan.mjs"), "w").write("process.exit(0);\n")
+
     open(os.path.join(wt, "scripts", "check-protected.mjs"), "w").write("console.error('protected region mismatch'); process.exit(1);\n")
     ok, step, out = bq.run_pre_review_gate(it, wt, "main")
     check("fail path catches check-protected", ok is False and step == "check-protected" and "protected region mismatch" in out)

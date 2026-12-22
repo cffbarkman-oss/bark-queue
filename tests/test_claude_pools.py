@@ -528,6 +528,27 @@ with bq.pool_scope(pool("pool1")): s1 = bq.fable_standin()
 check("the Opus stand-in counts where Fable is out", (w2, s2, s1) == (False, True, False))
 check("a Fable row goes where Fable is in", bq.pool_pick(row("fab-row", model="fable"), bq.pool_view({}))[0]["name"] == "pool1")
 check("a plain row takes the most allowance", bq.pool_pick(row("plain-row"), bq.pool_view({}))[0]["name"] == "pool2")
+# priority strategy: strict pool1-first drain, overflowing immediately to pool2 when pool1 is full or paused
+settings(claude_pools=TWO, claude_pool_strategy="priority")
+reading("pool1", 4, 60); reading("pool2", 4, 10)
+v_p1_busy = bq.pool_view({"r1": row("r1"), "r2": row("r2")})
+bq.sset("r1", "pool", "pool1"); bq.sset("r2", "pool", "pool1")
+v_p1_busy = bq.pool_view({"r1": row("r1"), "r2": row("r2")})
+check("priority strategy drains pool1 first even when pool1 has higher usage and less allowance",
+      bq.pool_pick(row("prio-a"), v_p1_busy)[0]["name"] == "pool1")
+for k in ("r3", "r4"): bq.sset(k, "pool", "pool1")
+v_p1_full = bq.pool_view({k: row(k) for k in ("r1", "r2", "r3", "r4")})
+check("priority strategy overflows immediately to pool2 when pool1 is at its lane cap",
+      bq.pool_pick(row("prio-b"), v_p1_full)[0]["name"] == "pool2")
+bq.set_pause(NOW + 3600, "claude", pool("pool1"))
+check("priority strategy overflows immediately to pool2 when pool1 is paused",
+      bq.pool_pick(row("prio-c"), bq.pool_view({}))[0]["name"] == "pool2")
+for n in pause_files(): os.remove(bq.P("state", n))
+bq.set_pause(NOW + 3600, "fable", pool("pool1"))
+check("priority strategy still avoids a Fable-paused pool1 for Fable rows",
+      bq.pool_pick(row("prio-fab", model="fable"), bq.pool_view({}))[0]["name"] == "pool2")
+for n in pause_files(): os.remove(bq.P("state", n))
+settings(claude_pools=TWO, fable_only=["rev-fable-*"], opus_for_fable_while_out=True)
 d = bq.pace_doc(); d.setdefault("pools", {}).setdefault("pool2", {})["fable_mode"] = "priority"; bq.pace_save(d, pool("pool1"))
 check("the paced Fable mode is per pool", bq.fable_pace_mode(pool("pool2")) == "priority" and bq.fable_pace_mode(pool("pool1")) == "all"
       and bq.fable_pace_mode() == "all" and bq.fable_priority_any())
