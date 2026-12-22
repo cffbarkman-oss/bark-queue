@@ -75,34 +75,10 @@ print(' '.join(str(r['databaseId']) for r in after if r.get('conclusion')=='succ
     fi
   fi
 fi
+# Zero-Waste B1 (22 Dec 2026): hooks/registers-stale.sh retired (archived under archive/retired-registers-stale-2026-12-22/).
+# BLOOM Fix A already emits a non-failing notice on main pushes, and BLOOM B1 computes register fragments in memory during --check.
 STALE=$Q/REGISTERS-STALE
-MAXS=${REGSTALE_MAX_S:-21600}
-RSD=$Q/registers-stale
-SRC=${REGSTALE_CHECKOUT:-/home/bark/code/BLOOM-host-runners}
-# queue-52: is a registers-stale.sh run (a verification or a --prove) holding its lock? flock exits 75 only for a held lock, so
-# a lock file that cannot be opened is not "busy" (registers-stale.sh then takes or reports the lock itself).
-lock_busy() { mkdir -p "$RSD"; flock -n -E 75 "$RSD/.lock" true 2>/dev/null; [ $? = 75 ]; }
 v=""
-if [ "$state" = RED ]; then
-  badlines=$(echo "$res" | sed -n '2,$p' | grep -v '^pending: ' | grep -v '^$')
-  if [ -n "$badlines" ] && [ "$(echo "$badlines" | wc -l)" = 1 ] && echo "$badlines" | grep -q '^CI [0-9a-f]* failure https://'; then
-    rid=$(echo "$badlines" | grep -oE '/runs/[0-9]+' | head -1 | cut -d/ -f3)
-    full=$(gh run view "$rid" -R $REPO --json headSha -q .headSha 2>/dev/null)
-    case "$full" in "$(echo "$badlines" | awk '{print $2}')"*)
-      if echo "$full" | grep -qE '^[0-9a-f]{40}$'; then
-        candidate=1
-        v=$(head -1 "$Q/registers-stale/$full.verdict" 2>/dev/null)
-        # queue-52: while a verification or a proof holds the lock, start nothing and log nothing (no "started" every tick).
-        if [ -z "$v" ] && ! lock_busy; then
-          setsid nohup timeout -k 60 1800 "$Q/hooks/registers-stale.sh" "$rid" "$full" >/dev/null 2>&1 < /dev/null &
-          started=1
-          echo "$(date '+%F %T %Z') registers-stale verification started for $full (run $rid); RED until it says stale-only" >> $LOG
-        fi
-        case "$v" in stale-only*) state=STALE;; esac
-      fi;;
-    esac
-  fi
-fi
 # T3 19 Dec 2026: auto-rerun transient actions/checkout network flakes once per run ID.
 # Fail-closed: MAIN-RED stays in place until the rerun actually passes. Only retries when EVERY failed job
 # failed exclusively at an actions/checkout step AND the failed log shows a GitHub network/TLS transport error.
@@ -170,29 +146,4 @@ elif [ "$state" = GREEN ]; then
 else
   echo "$(date '+%F %T %Z') main state UNKNOWN ($(echo "$res" | sed -n 2p | head -c 120)); MAIN-RED unchanged" >> $LOG
 fi
-# queue-52 (T3 owner decision under Charlie's delegation, 16 Dec 2026): start the local proof when main moves, not after main's CI
-# has failed. When the newest CI push run on main is not finished yet, its sha T is origin/main's tip, T has neither a .proof
-# nor a .verdict, no registers-stale.sh run holds the lock (and none was started above in this tick), and T's first-parent diff
-# touches docs/registers.d/ (the only way the aggregates go stale), start registers-stale.sh --prove T in the background. It
-# only writes registers-stale/T.proof, which the verification reads after hooks/regstale.py has classified the failed run; it
-# changes no state here. One log line when it starts.
-if [ "$state" != UNKNOWN ] && [ -z "${started:-}" ]; then
-  tip=$(printf '%s' "$out" | python3 -c "
-import json,re,sys
-try:
-    ci=[r for r in json.load(sys.stdin) if r.get('name')=='CI']   # newest first
-    r=ci[0]
-    if r.get('status')!='completed' and re.fullmatch('[0-9a-f]{40}', str(r.get('headSha',''))) and str(r.get('databaseId','')).isdigit():
-        print(r['headSha'], r['databaseId'], re.sub('[^a-z_]','',str(r.get('status'))))
-except Exception: pass
-" 2>/dev/null)
-  read -r T TR TS <<< "$tip"
-  if [ -n "${T:-}" ] && [ ! -e "$RSD/$T.proof" ] && [ ! -e "$RSD/$T.verdict" ] && ! lock_busy; then
-    [ "$(git -C "$SRC" rev-parse -q --verify refs/remotes/origin/main 2>/dev/null)" = "$T" ] || timeout -k 10 120 git -C "$SRC" fetch -q origin main 2>/dev/null
-    if [ "$(git -C "$SRC" rev-parse -q --verify refs/remotes/origin/main 2>/dev/null)" = "$T" ] \
-       && [ -n "$(git -C "$SRC" diff --name-only "$T^1" "$T" -- docs/registers.d/ 2>/dev/null | head -1)" ]; then
-      setsid nohup timeout -k 60 1800 "$Q/hooks/registers-stale.sh" --prove "$T" >/dev/null 2>&1 < /dev/null &
-      echo "$(date '+%F %T %Z') registers-stale proof started for $T (CI run $TR $TS; its merge touched docs/registers.d/) (queue-52)" >> $LOG
-    fi
-  fi
-fi
+# Zero-Waste B1 (22 Dec 2026): retired queue-52 registers-stale.sh --prove background precompute.

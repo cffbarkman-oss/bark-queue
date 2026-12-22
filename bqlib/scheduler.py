@@ -409,8 +409,8 @@ def pool_pick(it, view, now=None):
       A second pool needs an item in the sandbox (pool_sandbox_ok).
     - A Claude-lane item takes an open pool with free lanes.
       A Fable row prefers a pool where Fable is in.
-      Then the most allowance left wins (pool_left).
-      Then the fewest lanes in use, then the settings order.
+      Then the lowest lane utilization ratio (-used/lanes) and fewest lanes in use win so active lanes balance across pools.
+      Then the most allowance left (pool_left), then the settings order.
     - All candidates paused: a Claude or Haiku item waits (pause_reason).
       An OpenCode or codex item never waits for a Claude pool (queue-65: codex has its own pause).
       Its Claude reviewer waits in run_agent if it must.
@@ -423,7 +423,7 @@ def pool_pick(it, view, now=None):
     cands = [view[rec["name"]]] if locked else [v for v in view.values() if v["usable"] and (not v["pool"].get("config_dir") or pool_sandbox_ok(it))]
     cands = cands or [view[order[0]]]
     fable = fable_only(it["id"]) or "fable" in str((resolve_model(it.get("model", "")) or {}).get("model", it.get("model", "")))
-    rank = lambda v: (0 if fable and pause_until("fable", v["pool"]) > now else 1, v["left"], -v["used"], -order.index(v["pool"]["name"]))
+    rank = lambda v: (0 if fable and pause_until("fable", v["pool"]) > now else 1, -(v["used"] / max(1, v["lanes"])), -v["used"], v["left"], -order.index(v["pool"]["name"]))
     opened = [v for v in cands if not v["paused"]]
     if not opened:
         first_free = min(cands, key=lambda v: v["paused"])

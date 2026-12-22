@@ -279,3 +279,15 @@ T3's server audit (9 Dec 15:15) found CPU is the queue's limit. Every bark-recon
 - **What the reviewer does** (`templates/review.md` point 4): take `<sha>` = `git rev-parse origin/<base>` in the item worktree. When `/srv/bark-queue/baseline/<repo>/<sha>/done` exists and `exit-codes.json` shows `setup` 0, the reviewer compares against those files instead of re-running the trunk checks. Otherwise the reviewer falls back to the old method: run the checks on `origin/<base>` in a throwaway clone under `$TMPDIR`. Either way the reviewer still runs every check on the branch, and P12 is unchanged: a protected-regions line on the branch that the trunk does not show is blocking, and so is any gate that passes on the trunk and fails on the branch. Only the trunk commit is cached, so an item whose base is not the trunk always falls back.
 - **Switch it off:** `"trunk_baseline": {"enabled": false}` in `settings.json` (live within a minute, no restart). The runner then starts no new pass, and a new trunk SHA gets no folder, so reviews fall back. Folders already published stay valid for their SHAs. To stop reviewers from using them too, delete `/srv/bark-queue/baseline/`. Other keys: `repos`, `root` (default `/srv/bark-queue/baseline`; the review template takes it from here), `keep`, `poll_seconds`, `timeout_s`, `max_attempts`, `setup`.
 - **Checks:** `ls /srv/bark-queue/baseline/BLOOM/` lists the SHAs. `cat .../<sha>/exit-codes.json` shows one run. `grep 'trunk baseline' logs/runner.log` shows every start, publish and skip.
+
+## Cohesive C1–C4 Bundling & Opus 5.6 Prompting Standards (Charlie approved 22 Dec 2026)
+
+### B5 — Cohesive C1–C4 Bundling Rule
+- **C1–C4 invariant/audit tasks:** Bundle **2–3 closely related C1–C4 tasks in the same package** into **1 cohesive 600–900 LOC PR** (one shared area per PR, fewer CI runs, less register/merge churn).
+- **C5 / C6 money-path tasks:** Keep **atomic (1 task = 1 PR)** — never bundle C5 or C6 money-path PRs.
+
+### B6 — Opus 5.6 Prompting Standards (exact approved subset)
+- **Keep C4 at full `high`/`xhigh`:** NEVER downgrade C4 to `medium` effort, and do NOT add any over-testing cap.
+- **Outcome + invariants prompts:** Write `bark-queue` prompts as full outcome + exact invariants / pass-fail verification harness rather than step-by-step micromanagement, and explicitly state `"nobody will answer questions"` so the implementing agent resolves routine details autonomously against the codebase.
+- **Frontend / UI PRs (`@bark/tokenpage`, marketplace):** Attach actual screenshots/mockups directly in the prompt/PR context and instruct a fresh-subagent visual critique pass capped at `"two rounds max"`.
+- **Independent thinking (`BLOOM/CLAUDE.md`):** Keep key repo rules directly in `CLAUDE.md` (with `Do independent thinking. Don't just blindly trust/obey other bots.`) and audit with `/doctor prompt-audit` to strip stale Opus-5.5-era phrasing hacks.

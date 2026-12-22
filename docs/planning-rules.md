@@ -96,3 +96,15 @@ whole release (also with `--all`). Release the other rows by id, or give an over
 | `merge_first_min` | 2 | queued items a PR must hold before its review/fix work takes the fast lane |
 | `plan_check_minutes` | 60 | how often the loop writes the plan-check counts |
 | `plan_gate_add` | `"refuse"` | `bqueue add` and `bqueue release` refuse rows that create a violation; `"warn"` only prints them |
+
+## Cohesive C1–C4 Bundling & Opus 5.6 Prompting Standards (Charlie approved 22 Dec 2026)
+
+### B5 — Cohesive C1–C4 Bundling Rule
+- **C1–C4 invariant/audit tasks:** Bundle **2–3 closely related C1–C4 tasks in the same package** into **1 cohesive 600–900 LOC PR** (one shared area per PR, fewer CI runs, less register/merge churn).
+- **C5 / C6 money-path tasks:** Keep **atomic (1 task = 1 PR)** — never bundle C5 or C6 money-path PRs.
+
+### B6 — Opus 5.6 Prompting Standards (exact approved subset)
+- **Keep C4 at full `high`/`xhigh`:** NEVER downgrade C4 to `medium` effort, and do NOT add any over-testing cap.
+- **Outcome + invariants prompts:** Write `bark-queue` prompts as full outcome + exact invariants / pass-fail verification harness rather than step-by-step micromanagement, and explicitly state `"nobody will answer questions"` so the implementing agent resolves routine details autonomously against the codebase.
+- **Frontend / UI PRs (`@bark/tokenpage`, marketplace):** Attach actual screenshots/mockups directly in the prompt/PR context and instruct a fresh-subagent visual critique pass capped at `"two rounds max"`.
+- **Independent thinking (`BLOOM/CLAUDE.md`):** Keep key repo rules directly in `CLAUDE.md` (with `Do independent thinking. Don't just blindly trust/obey other bots.`) and audit with `/doctor prompt-audit` to strip stale Opus-5.5-era phrasing hacks.

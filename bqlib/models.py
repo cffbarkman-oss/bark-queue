@@ -614,7 +614,70 @@ def reviewers_for(it, runner):
         else:
             fx = resolve_model("fable")
             if fx: revs.append(fx)   # owner 9 Dec M10: a money/wallet/on-chain/authority PR gets one Fable review; R2 turns it off (rf7-004)
+    # Master Scaling A3: 5-PR Opus 5.6 xhigh shadow review on C5 (money-astra) alongside mandatory Fable high
+    if runner.get("key") == MONEY_ASTRA and c5_opus_shadow_active(it):
+        ox = resolve_model(c5_opus_shadow_cfg()["model"])
+        if ox and not any(r.get("model") == ox.get("model") and r.get("effort") == ox.get("effort") for r in revs):
+            revs.append(ox)
     return [codex_review_overflow(it, r) for r in revs]
+DEFAULT_C5_OPUS_SHADOW = {"enabled": False, "target": 5, "model": "opus-xhigh", "tracker": "/home/bark/bark-context/c5-opus-shadow-tracker.tsv"}
+C5_SHADOW_HEADER = "slot\titem_id\tpr_url\tcompleted_at\tfable_verdict\topus_xhigh_verdict\tagreement\tnotes\n"
+def c5_opus_shadow_cfg():
+    c = dict(DEFAULT_C5_OPUS_SHADOW, **(SETTINGS.get("c5_opus_shadow_review") or {}))
+    c["enabled"] = bool(c.get("enabled", False))
+    try: c["target"] = max(0, int(c.get("target", 5)))
+    except Exception: c["target"] = 5
+    c["model"] = str(c.get("model") or "opus-xhigh")
+    c["tracker"] = str(c.get("tracker") or DEFAULT_C5_OPUS_SHADOW["tracker"])
+    return c
+def c5_opus_shadow_entries(path=None):
+    p = path or c5_opus_shadow_cfg()["tracker"]
+    out = []
+    if not p or not os.path.isfile(p): return out
+    try:
+        for line in open(p, encoding="utf-8", errors="replace"):
+            s = line.strip()
+            if not s or s.startswith("#") or s.startswith("slot\t"): continue
+            parts = s.split("\t")
+            if len(parts) >= 2: out.append(parts)
+    except OSError: pass
+    return out
+def c5_opus_shadow_active(it):
+    """Master Scaling A3: while the 5-PR C5 Opus 5.6 xhigh shadow review cohort has < target completed entries
+    (or this item is already part of the cohort), add Opus 5.6 xhigh as a shadow reviewer alongside Fable high."""
+    c = c5_opus_shadow_cfg()
+    if not c["enabled"] or c["target"] <= 0: return False
+    rows = c5_opus_shadow_entries(c["tracker"])
+    item_id = (it or {}).get("id", "")
+    if any(r[1] == item_id for r in rows): return True
+    return len(rows) < c["target"]
+def c5_opus_shadow_record(it, pr, reviewed, rev_runners):
+    """Record a completed C5 (money-astra) dual Fable + Opus xhigh shadow review row idempotently."""
+    c = c5_opus_shadow_cfg()
+    if not c["enabled"] or c["target"] <= 0: return False
+    fable_v = opus_v = None
+    for ri, v, _txt in reviewed:
+        if ri >= len(rev_runners): continue
+        rr = rev_runners[ri] or {}
+        m = str(rr.get("model", ""))
+        if "fable" in m: fable_v = v
+        elif m == "opus" and str(rr.get("effort", "")) == "xhigh": opus_v = v
+    if fable_v is None or opus_v is None: return False
+    path = c["tracker"]
+    rows = c5_opus_shadow_entries(path)
+    item_id = (it or {}).get("id", "")
+    if any(r[1] == item_id for r in rows) or len(rows) >= c["target"]: return False
+    slot = f"{len(rows) + 1}/{c['target']}"
+    fv = f"b={fable_v[0]},h={fable_v[1]},o={fable_v[2]}"
+    ov = f"b={opus_v[0]},h={opus_v[1]},o={opus_v[2]}"
+    agree = "match" if (fable_v[0] == 0 and fable_v[1] == 0) == (opus_v[0] == 0 and opus_v[1] == 0) else "differ"
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    need_hdr = not os.path.isfile(path) or os.path.getsize(path) == 0
+    with open(path, "a", encoding="utf-8") as f:
+        if need_hdr: f.write(C5_SHADOW_HEADER)
+        f.write(f"{slot}\t{item_id}\t{pr or '-'}\t{now_s()}\t{fv}\t{ov}\t{agree}\tC5 shadow review (Fable high + Opus 5.6 xhigh)\n")
+    return True
+
 def codex_usage_reading():
     """Master Scaling Plan (22 Dec 2026): the last ChatGPT Pro 100 weekly reading, state/codex-usage.json
     {"weekly_pct": N, "resets_at": epoch, "at": epoch} (bqueue codex-usage writes it), or None when missing or unreadable."""

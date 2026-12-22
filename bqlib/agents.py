@@ -12,7 +12,8 @@ from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragme
 from bqlib.github import (AGENT_ROOT, AGENT_USER, CODEX_HOME_AGENT, AgentTokenRefused, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git,
     in_agent_root, is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, SandboxRefused, sandbox_cmd, sandbox_required, sh, stop_unit, token_cfg)
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
-from bqlib.models import (agent_track, bundle_push, codex_failure, codex_login_clear, codex_login_mark, codex_reset_after, CODEX_AUTH_RE, fable_only,
+from bqlib.models import (
+    c5_opus_shadow_record,agent_track, bundle_push, codex_failure, codex_login_clear, codex_login_mark, codex_reset_after, CODEX_AUTH_RE, fable_only,
     fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, gate_b_rereview, impl_pool_of, is_limit_error, is_overload, item_runner, money_item, oc_model_arg,
     open_pr, p4_money_areas, provider_of, record_route, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
     wait_pause, later_gates_leftovers)
@@ -1576,6 +1577,85 @@ def run_item(it):
             # queue-28: prepare_wt refused before it touched anything; the scheduler then holds the row by the same rule
             # (bark_run_reason in item_reason) until require_sandbox is off, or until the row can run in the sandbox.
             sset(id, "waiting", held); log(f"{id}: back in the queue, not started: {held}"); sdel(id, "status")
+
+# ---------- Zero-Waste B2: 15-30s $0 local pre-review gate (before push & LLM review) ----------
+DEFAULT_PRE_REVIEW_GATE = {"enabled": True, "step_timeout_s": 30, "total_timeout_s": 60, "max_fix_rounds": 1}
+def pre_review_gate_cfg():
+    c = dict(DEFAULT_PRE_REVIEW_GATE, **(SETTINGS.get("local_pre_review_gate") or {}))
+    c["enabled"] = bool(c.get("enabled", True))
+    for k, d in (("step_timeout_s", 30), ("total_timeout_s", 60), ("max_fix_rounds", 1)):
+        try: c[k] = max(0, int(c.get(k, d)))
+        except Exception: c[k] = d
+    return c
+def _changed_packages(wt, base):
+    r = git(wt, "diff", "--name-only", f"origin/{base}...HEAD")
+    if r.returncode != 0: return []
+    pkgs = set()
+    for line in (r.stdout or "").splitlines():
+        m = re.match(r"^packages/([^/]+)/", line.strip())
+        if m: pkgs.add(m.group(1))
+    return sorted(pkgs)
+def _scoped_package_test_files(wt, pkgs):
+    files = []
+    for pkg in pkgs:
+        d = os.path.join(wt, "packages", pkg, "dist")
+        if not os.path.isdir(d): continue
+        for root, _dirs, names in os.walk(d):
+            for n in sorted(names):
+                if n.endswith(".test.js") or n.endswith(".test.mjs"):
+                    files.append(os.path.relpath(os.path.join(root, n), wt))
+    return sorted(files)
+def pre_review_gate_steps(wt, base):
+    """Build the ordered fast local gate steps present in worktree wt."""
+    steps = []
+    if os.path.isfile(os.path.join(wt, "scripts", "secret-scan.mjs")):
+        steps.append(("secret-scan", ["node", "scripts/secret-scan.mjs", "--check"]))
+    if os.path.isfile(os.path.join(wt, "scripts", "check-commit-scope.mjs")):
+        steps.append(("check-commit-scope", ["node", "scripts/check-commit-scope.mjs", "--base", f"origin/{base}"]))
+    if os.path.isfile(os.path.join(wt, "scripts", "check-protected.mjs")):
+        steps.append(("check-protected", ["node", "scripts/check-protected.mjs"]))
+    pkg_json = os.path.join(wt, "package.json")
+    if os.path.isfile(pkg_json):
+        try:
+            if (json.load(open(pkg_json, encoding="utf-8")).get("scripts") or {}).get("typecheck"):
+                steps.append(("typecheck", ["npm", "run", "typecheck"]))
+        except Exception: pass
+    pkgs = _changed_packages(wt, base)
+    if pkgs:
+        steps.append(("scoped-tests", pkgs))
+    return steps
+def run_pre_review_gate(it, wt, base):
+    """Run the 15-30s $0 local pre-review gate in wt before push/review.
+    Returns (ok, failed_step, excerpt)."""
+    cfg = pre_review_gate_cfg()
+    steps = pre_review_gate_steps(wt, base)
+    if not steps: return True, "", ""
+    env = dict(os.environ, BARK_BASE_REF=f"origin/{base}", BARK_COMMIT_SCOPE_BASE=f"origin/{base}")
+    deadline = time.monotonic() + max(1, cfg["total_timeout_s"])
+    for name, spec in steps:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False, name, f"total pre-review gate budget ({cfg['total_timeout_s']}s) exhausted before {name}"
+        if name == "scoped-tests":
+            tfiles = _scoped_package_test_files(wt, spec)
+            if not tfiles: continue
+            cmd = ["node", "--test", *tfiles]
+        else:
+            cmd = spec
+        to = max(1, min(cfg["step_timeout_s"], int(rem)))
+        try:
+            r = subprocess.run(cmd, cwd=wt, env=env, capture_output=True, text=True, timeout=to)
+        except subprocess.TimeoutExpired:
+            return False, name, f"{name} timed out after {to}s"
+        except OSError as e:
+            return False, name, f"{name} exec error: {str(e)[:200]}"
+        if r.returncode != 0:
+            out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+            lines = [ln for ln in out.splitlines() if ln.strip()]
+            excerpt = "\n".join(lines[-20:])[-1500:]
+            return False, name, excerpt or f"{name} exited {r.returncode}"
+    return True, "", ""
+
 def _run_item(it):
     id = it["id"]; repo = REPOS[it["repo"]]
     base = repo["trunk"] if it["base"] in ("@trunk", "-", "") else it["base"]
@@ -1612,6 +1692,25 @@ def _run_item(it):
         sset(id, "warn", "worktree had uncommitted changes after implement; cleaned with git reset --hard HEAD && git clean -fd before push/review")
         git(wt, "reset", "--hard", "HEAD")
         git(wt, "clean", "-fd")
+    # Zero-Waste B2: 15-30s $0 local pre-review gate before push or LLM review
+    _prg = pre_review_gate_cfg()
+    if _prg["enabled"] and (not DRY or _prg.get("run_in_dry")):
+        for _attempt in range(_prg["max_fix_rounds"] + 1):
+            _gok, _gstep, _gout = run_pre_review_gate(it, wt, base)
+            if _gok:
+                log(f"{id}: local pre-review gate passed")
+                break
+            log(f"{id}: local pre-review gate failed at {_gstep} (attempt {_attempt + 1}/{_prg['max_fix_rounds'] + 1}): {_gout[:200]}")
+            if _attempt >= _prg["max_fix_rounds"]:
+                setstatus(id, "failed", f"local pre-review gate failed ({_gstep}): {_gout[:240]}"); return
+            setstatus(id, "pre-review-fix", f"fixing local pre-review gate failure ({_gstep})")
+            _fp = (fix_t + f"\n\n# LOCAL PRE-REVIEW GATE FAILURE ({_gstep})\n\n"
+                   f"Fix this local gate failure and commit your fix before push/review:\n\n~~~\n{_gout}\n~~~\n\n---\n\n# ITEM PROMPT\n\n" + item_prompt)
+            _fok, _ftxt = run_agent(id, "pre-review-fix", runner, wt, _fp, f"prereview-fix{_attempt + 1}", resume_note)
+            if is_dirty(wt):
+                git(wt, "reset", "--hard", "HEAD"); git(wt, "clean", "-fd")
+            if not _fok and commits_ahead(wt, base) == 0:
+                setstatus(id, "failed", f"local pre-review gate failed ({_gstep}); fix failed: {_ftxt[:160]}"); return
     vc_kick(it, wt, base, "implement")   # queue-51: one runner check per commit, read by the reviewers
     if not push(it, wt, branch):
         setstatus(id, "done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed"); return
@@ -1712,6 +1811,9 @@ def _run_item(it):
                 setstatus(id, "done-blocked", "review output unparsable; PR left draft for a human"); return
             verdict = tuple(sum(v[k] for v in verdicts) for k in range(3))  # combined: every reviewer must be clean
             blocking, high, owner_dec = verdict
+            if runner.get("key") == "money-astra":
+                try: c5_opus_shadow_record(it, pr, reviewed, rev_runners)
+                except Exception as e: log(f"{id}: c5 shadow tracker write failed: {str(e)[:120]}")
             if blocking == 0 and high == 0 and owner_dec == 0:
                 if seat_ok and re.fullmatch(r"[0-9a-f]{40}", rsha): sset(id, "fable-reviewed-sha", rsha)   # read by the label step (bq7-005)
                 setstatus(id, "done", f"clean after review round {rnd}"); return
