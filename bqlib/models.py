@@ -1913,12 +1913,10 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
         seen.add(id)
         if it["repo"] not in REPOS: errs.append(f"{loc}: unknown repo {it['repo']} (known: {', '.join(REPOS)})")
         if not resolve_model(it["model"]): errs.append(f"{loc}: unknown model {it['model']} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m> / codex:<m>)")
-        if it["model"] == "sonnet" or it["model"].endswith(":sonnet"): errs.append(f"{loc}: sonnet is not used (owner decision 7 Dec 20:24)")
         if haiku_retired(it["model"]) or haiku_retired((MODELS.get(it["model"]) or {}).get("model", "")): errs.append(f"{loc}: Haiku is retired (owner 9 Dec 22:28); use opus")
         rm = str(it.get("review_model") or "-").strip()   # queue-03: optional 12th column
         if rm not in ("", "-"):
             if not resolve_model(rm): errs.append(f"{loc}: unknown review_model {rm} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m> / codex:<m>)")
-            if rm == "sonnet" or rm.endswith(":sonnet"): errs.append(f"{loc}: review_model sonnet is not used (owner decision 7 Dec 20:24)")
             if haiku_retired(rm) or haiku_retired((MODELS.get(rm) or {}).get("model", "")): errs.append(f"{loc}: review_model Haiku is retired (owner 9 Dec 22:28)")
         if not areas_of(it) and kind_of(it) != "research": errs.append(f"{loc}: areas required")
         if not find_prompt(src_dir, it["prompt_file"]): errs.append(f"{loc}: prompt file {it['prompt_file']} not found")
