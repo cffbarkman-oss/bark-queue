@@ -38,7 +38,11 @@ DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds":
             #     Fable 5.2 high review (Gate B). Class 6 Hard Money Path (Fable rows) stays on Fable until Gate B passes.
             #   astra_cross_review: an Opus row's own reviewer is Astra (high) instead of a fresh Opus session.
             # codex_login_wait_min: how long the codex pool pauses after a 401 / token_expired ("codex login needed").
-            "codex_slots": 2, "astra_money_path": False, "astra_cross_review": False, "codex_login_wait_min": 60}
+            "codex_slots": 2, "astra_money_path": False, "astra_cross_review": False, "codex_login_wait_min": 60,
+            # codex_review_overflow (Master Scaling Plan, 22 Dec 2026): while state/codex-usage.json says the ChatGPT Pro 100 week is at
+            #   pct or more with more than min_hours_left to its reset (or the codex pool is paused), a primary review on one of the
+            #   routes moves to route "to", so the last 20% stays for C5/C6 xhigh. A reading older than max_age_h is ignored.
+            "codex_review_overflow": {"enabled": True, "pct": 80, "min_hours_left": 24, "max_age_h": 36, "routes": ["astra-review"], "to": "sonnet"}}
 def env_settings():
     """Overrides from the environment (tests and one-off runs); they win over settings.json on every reload."""
     o = {}
@@ -58,24 +62,33 @@ def boost_until():
     return u if time.time() < u else 0
 def boost_effort(model):
     """The effort a Claude run uses: the boost effort while a boost is active (not for Haiku), else None (keep the model's).
-    queue-65: never for Fable or Astra either, whose effort is capped at high (high_capped)."""
+    queue-65: never for Fable (high_capped) or Astra (xhigh_capped, 22 Dec 2026) either."""
     e = (SETTINGS.get("boost") or {}).get("effort")
-    return e if e and boost_until() and "haiku" not in str(model) and not high_capped(model) else None
-# ---------- effort cap (queue-65; owner 19 Dec 2026 17:27-17:28, standing effort cap rule) ----------
-# Fable 5.2 and Astra 6.3 (gpt-6.3-astra) run at high at most: never xhigh, max, heavy or ultra, whatever a boost, the pacer's
-# last-day boost, settings pace.critical_xhigh or a hand edit of models.json says. Opus 5.5 keeps xhigh for CRITICAL work.
-HIGH_CAP_MODELS = ("fable", "astra")
+    return e if e and boost_until() and "haiku" not in str(model) and not high_capped(model) and not xhigh_capped(model) else None
+# ---------- effort caps (queue-65, owner 19 Dec 2026 17:27-17:28; revised by the Master Scaling Plan, Charlie 22 Dec 2026 03:11) ----------
+# Fable 5.2 runs at high at most: never xhigh, max, heavy or ultra, whatever a boost, the pacer's last-day boost, settings
+# pace.critical_xhigh or a hand edit of models.json says. Astra 6.3 (gpt-6.3-astra) and every codex run may use xhigh (the plan's
+# C5/C6 routing) but never more: max, heavy, ultra and persistent run as xhigh. Opus keeps xhigh for CRITICAL work and xhigh routes.
+HIGH_CAP_MODELS = ("fable",)
+XHIGH_CAP_MODELS = ("astra",)
 EFFORTS_UP_TO_HIGH = ("minimal", "low", "medium", "high")
+EFFORTS_UP_TO_XHIGH = EFFORTS_UP_TO_HIGH + ("xhigh",)
+EFFORTS_ABOVE_XHIGH = ("max", "heavy", "ultra", "persistent")
 def high_capped(model, runner=None):
-    """True for a run whose effort may never go above high: a Fable or Astra model, or any codex run (fail closed: the codex
-    lane exists for Astra)."""
-    return runner == "codex" or any(m in str(model or "").lower() for m in HIGH_CAP_MODELS)
+    """True for a run whose effort may never go above high: a Fable model (22 Dec 2026: Astra and codex runs are xhigh_capped instead)."""
+    return any(m in str(model or "").lower() for m in HIGH_CAP_MODELS)
+def xhigh_capped(model, runner=None):
+    """True for a run whose effort may go up to xhigh but never above: an Astra model or any codex run (fail closed: the codex
+    lane exists for Astra). A Fable model is high_capped, the stricter cap."""
+    return not high_capped(model, runner) and (runner == "codex" or any(m in str(model or "").lower() for m in XHIGH_CAP_MODELS))
 def capped_effort(effort, model, runner=None):
-    """The effort a run may use. A capped run (high_capped) keeps minimal, low, medium or high; anything else (xhigh, max,
-    heavy, ultra, an empty or unknown value) becomes high. Other runs keep `effort` (high when empty)."""
+    """The effort a run may use. A high_capped run keeps minimal, low, medium or high; anything else (xhigh, max, heavy, ultra, an
+    empty or unknown value) becomes high. An xhigh_capped run also keeps xhigh; max, heavy, ultra and persistent become xhigh, an
+    empty or unknown value high. Other runs keep the effort (high when empty)."""
     e = str(effort or "high").strip().lower()
-    if not high_capped(model, runner): return e
-    return e if e in EFFORTS_UP_TO_HIGH else "high"
+    if high_capped(model, runner): return e if e in EFFORTS_UP_TO_HIGH else "high"
+    if xhigh_capped(model, runner): return e if e in EFFORTS_UP_TO_XHIGH else ("xhigh" if e in EFFORTS_ABOVE_XHIGH else "high")
+    return e
 def astra_flag(name, id=None):
     """queue-65: settings astra_money_path / astra_cross_review for one item. true: on for every row; a list of item-id globs:
     on for the rows it names (with id None, on when the list names any). false, absent or any other value: off."""
@@ -259,12 +272,12 @@ def ss_scan(text):
             if ma and ma.group(1).strip(): cands.append((pos + ma.start(1) + ma.group(1).find(ma.group(1).strip()), ma.group(1).strip()))
             cands += [(pos + q.start(q.lastindex), q.group(q.lastindex)) for q in SS_QUOTED.finditer(body)]
             for s, c in cands:
-                if SS_WORD_RUN.fullmatch(c) and len(c.split()) in SS_MNEMONIC_COUNTS: hits.append((s, s + len(c), "seed-words"))
+                if _ss_is_seed_words(c): hits.append((s, s + len(c), "seed-words"))
         if nl < 0: break
         pos = nl + 1
     for q in SS_QUOTED.finditer(text):   # a word run in multi-line quoted text
         c = q.group(q.lastindex)
-        if "\n" in c and SS_WORD_RUN.fullmatch(c) and len(c.split()) in SS_MNEMONIC_COUNTS: hits.append((q.start(q.lastindex), q.end(q.lastindex), "seed-words"))
+        if "\n" in c and _ss_is_seed_words(c): hits.append((q.start(q.lastindex), q.end(q.lastindex), "seed-words"))
     for m in SS_BYTE_ARRAY.finditer(text):
         if len(re.findall(r"[0-9]+", m.group(0))) == 32:
             pre = text[max(0, m.start() - 256):m.start()]
@@ -273,6 +286,12 @@ def ss_scan(text):
     for m in SS_HEX_KEY.finditer(text): hits.append((m.start(1), m.end(1), "hex-key"))
     skip = set(SETTINGS.get("secret_scan_skip_kinds") or [])   # a dated owner or T3 decision in settings.json; empty by default
     return [h for h in hits if h[2] not in skip]
+_SS_NON_BIP39 = frozenset({"the", "and", "for", "with", "from", "was", "were"})   # none of these is a BIP39 word ("that", "this", "only" are, so they stay)
+def _ss_is_seed_words(c):
+    if not SS_WORD_RUN.fullmatch(c): return False
+    ws = c.split()
+    if len(ws) not in SS_MNEMONIC_COUNTS: return False
+    return not any(len(w) < 3 or w in _SS_NON_BIP39 for w in ws)
 def _ss_marker(kinds): return "<redacted:" + "+".join(sorted(kinds)) + ">"   # inert under every rule above, so a second scan is clean
 def ss_redact(text):
     """(text with every secret-shaped span replaced by <redacted:kind>, kinds found). No hit: the text comes back unchanged.

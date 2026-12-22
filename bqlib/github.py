@@ -163,7 +163,7 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
     subprocess.run(["sudo", "-n", "install", "-d", "-m", "700", "-o", AGENT_USER, "-g", AGENT_USER, tdir], cwd="/", capture_output=True)
     ro = cfg.get("ro_paths", SANDBOX_RO_DEFAULT)
     home = "/tmp" if box else f"/home/{AGENT_USER}"
-    binds = ([] if box else [f"/home/{AGENT_USER}"]) + rw + [f"{tdir}:/tmp"] + ([] if box else [f"{HOME}/reports"])
+    binds = ([] if box else [f"/home/{AGENT_USER}"]) + rw + ([] if codex_home is not None else [f"{tdir}:/tmp"]) + ([] if box else [f"{HOME}/reports"])
     props = ["User=" + AGENT_USER, "Group=" + AGENT_USER, "WorkingDirectory=" + wt, "NoNewPrivileges=yes", "PrivateDevices=yes",
              "ProtectSystem=strict", "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes", "ProtectProc=invisible",
              "TemporaryFileSystem=" + " ".join(SANDBOX_HIDDEN),
@@ -177,7 +177,7 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
     if claude_dir is not None: props += ["Environment=CLAUDE_CONFIG_DIR=" + claude_dir, "UnsetEnvironment=" + " ".join(CLAUDE_TOKEN_VARS)]
     if codex_home is not None:
         # queue-65: the ChatGPT login in codex_home is the only one codex may use; an API key would bill OpenAI API spend instead
-        props += ["Environment=CODEX_HOME=" + codex_home, "UnsetEnvironment=" + " ".join(CODEX_KEY_VARS + CLAUDE_TOKEN_VARS)]
+        props += ["TemporaryFileSystem=/tmp:mode=1777", "Environment=CODEX_HOME=" + codex_home, "UnsetEnvironment=" + " ".join(CODEX_KEY_VARS + CLAUDE_TOKEN_VARS)]
         cmd = CODEX_STDIN_CLOSED + list(cmd)
     if etherscan and not box and os.path.exists(ETHERSCAN_ENV): props.append("EnvironmentFile=" + ETHERSCAN_ENV)
     it_ = next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None)

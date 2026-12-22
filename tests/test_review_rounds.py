@@ -99,7 +99,7 @@ r0b = read(R("rr-fix-b.round0.md")); restart(b); calls.clear(); run(b)
 check("2 the recorded verdict is reused: no second round-0 review, the fix runs", calls == ["fix1", "review1"])
 check("2 ends clean after round 1; round0.md untouched and posted once", S("rr-fix-b", "note") == "clean after review round 1"
       and read(R("rr-fix-b.round0.md")) == r0b and posted("rr-fix-b").count("reviews/rr-fix-b.round0.md") == 1)
-check("2 logged as kept", "rr-fix-b: review round 0 reviewer 1 (opus) kept from before the restart: reviews/rr-fix-b.round0.md" in read(bq.P("logs", "runner.log")))
+check("2 logged as kept", "rr-fix-b: review round 0 reviewer 1 (opus-xhigh) kept from before the restart: reviews/rr-fix-b.round0.md" in read(bq.P("logs", "runner.log")))
 check("2 fix count 1 after the end", S("rr-fix-b", "fix-rounds") == "1")
 
 # ---- (3) two reviewers; the restart comes during the second ----

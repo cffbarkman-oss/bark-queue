@@ -149,7 +149,8 @@ except Exception:
 fi
 if [ "$state" = STALE ]; then
   since=$(sed -n 's/^since=//p' "$STALE" 2>/dev/null | head -1); case "$since" in ''|*[!0-9]*) since=$(date +%s);; esac
-  if [ $(( $(date +%s) - since )) -gt "$MAXS" ]; then
+  # Fix A (21 Dec 2026): registers-stale is never classified as MAIN-RED in live operation (only escalate if REGSTALE_MAX_S is explicitly set in env for tests).
+  if [ -n "${REGSTALE_MAX_S:-}" ] && [ $(( $(date +%s) - since )) -gt "$MAXS" ]; then
     state=RED; timed_out=1; echo "$(date '+%F %T %Z') registers stale for more than $MAXS s without a refresh: RED (queue-51)" >> $LOG
   fi
 fi

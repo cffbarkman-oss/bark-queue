@@ -450,9 +450,10 @@ def effective_effort(eff):
         m = oc_model_arg(eff)
         return m.split("#", 1)[1] if "#" in m else "-"
     e = str(eff.get("effort") or "high")
+    if eff.get("runner") == "codex": return capped_effort(e, eff.get("model"), "codex")   # codex: no wrapper clamp; capped_effort decides (xhigh at most)
     if e in ("xhigh", "max"):
         e = "xhigh" if eff.get("effort_grant") == "xhigh" or (boost_effort(eff.get("model")) in ("xhigh", "max") and "effort_grant" not in eff) else "high"
-    return capped_effort(e, eff.get("model"), eff.get("runner"))   # queue-65: Fable and Astra (codex) never above high
+    return capped_effort(e, eff.get("model"), eff.get("runner"))   # queue-65: Fable never above high (Astra/codex: xhigh at most, 22 Dec 2026)
 def eff_pool(eff): return (eff or {}).get("pool") or provider_of(eff)   # claude / opencode / haiku (Haiku's own lane pool)
 def log_cost(id, phase, who, d, effort="", pool=""):
     u = d.get("usage") or {}

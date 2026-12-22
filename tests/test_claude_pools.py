@@ -196,7 +196,7 @@ try: cx = bq.sandbox_cmd("x-1", "/srv/bark-work/wt/bq-x-1", ["codex", "exec"], c
 finally: bq.subprocess.run = REAL_RUN
 check("a codex unit can still reach its own login folder", "InaccessiblePaths=-/home/bark-agent/.codex" not in cx
       and not any(p.startswith("InaccessiblePaths=") for p in cx) and "Environment=CODEX_HOME=/home/bark-agent/.codex" in cx
-      and f"BindPaths=/home/bark-agent /srv/bark-work/repos /srv/bark-work/wt {T}:/tmp {H}/reports" in cx)
+      and f"BindPaths=/home/bark-agent /srv/bark-work/repos /srv/bark-work/wt {H}/reports" in cx and "TemporaryFileSystem=/tmp:mode=1777" in cx)
 bq.sdir("one-a"); FakePopen.seen.clear(); bq.subprocess.run, bq.subprocess.Popen = fake_run(rec), FakePopen
 try: rc = bq.run_cmd(["claude", "-p", "x"], "/srv/bark-work/wt/bq-one-a", bq.P("logs", "one-a.json"), use_token=True, id="one-a")
 finally: bq.subprocess.run, bq.subprocess.Popen = REAL_RUN, REAL_POPEN

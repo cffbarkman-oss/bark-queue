@@ -9,6 +9,30 @@
     "runner": "claude",
     "model": "opus",
     "effort": "high",
+    "review": "opus-xhigh"
+  },
+  "opus-xhigh": {
+    "runner": "claude",
+    "model": "opus",
+    "effort": "xhigh",
+    "review": "opus-xhigh"
+  },
+  "sonnet": {
+    "runner": "claude",
+    "model": "sonnet",
+    "effort": "high",
+    "review": "astra-review"
+  },
+  "sonnet-medium": {
+    "runner": "claude",
+    "model": "sonnet",
+    "effort": "medium",
+    "review": "astra-review"
+  },
+  "sonnet-xhigh": {
+    "runner": "claude",
+    "model": "sonnet",
+    "effort": "xhigh",
     "review": "opus"
   },
   "astra": {
@@ -17,11 +41,23 @@
     "effort": "high",
     "review": "opus"
   },
-  "money-astra": {
+  "astra-review": {
     "runner": "codex",
     "model": "gpt-6.3-astra",
     "effort": "high",
+    "review": "opus"
+  },
+  "money-astra": {
+    "runner": "codex",
+    "model": "gpt-6.3-astra",
+    "effort": "xhigh",
     "review": "fable"
+  },
+  "money-astra-c6": {
+    "runner": "codex",
+    "model": "gpt-6.3-astra",
+    "effort": "xhigh",
+    "review": "opus-xhigh"
   },
   "volume": {
     "runner": "opencode",
@@ -43,14 +79,14 @@
   },
   "simple": {
     "runner": "opencode",
-    "model": "opencode-go/deepseek-v4-pro",
-    "review": "go-review",
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "review": "astra-review",
     "tier": "simple"
   },
   "easy": {
     "runner": "opencode",
-    "model": "opencode-go/deepseek-v4-pro",
-    "review": "go-review",
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "review": "astra-review",
     "tier": "simple"
   },
   "research": {
