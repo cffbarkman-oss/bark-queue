@@ -517,8 +517,11 @@ def hist(name, *commits, who="q"):
         for f, v in files.items():
             if v is None: g(WT, "rm", "-q", f)
             else: open(os.path.join(WT, f), "w").write(v); g(WT, "add", f)
-        DATE[0] += 60; env = dict(os.environ, GIT_AUTHOR_DATE=f"{DATE[0]} +0000", GIT_COMMITTER_DATE=f"{DATE[0]} +0000")
-        subprocess.run(["git", "-C", WT, "-c", f"user.name={who}", "commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m", msg], check=True, capture_output=True, env=env)
+        DATE[0] += 60
+        # GIT_AUTHOR_NAME wins over user.name; CI sets it, so the identity has to go in the environment.
+        env = dict(os.environ, GIT_AUTHOR_NAME=who, GIT_AUTHOR_EMAIL=f"{who}@x", GIT_COMMITTER_NAME=who, GIT_COMMITTER_EMAIL=f"{who}@x",
+                   GIT_AUTHOR_DATE=f"{DATE[0]} +0000", GIT_COMMITTER_DATE=f"{DATE[0]} +0000")
+        subprocess.run(["git", "-C", WT, "commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m", msg], check=True, capture_output=True, env=env)
     return inputs()
 MSG = "queue(vc-a): add h\n\nPrompt: p.md\nResult: done"; ONE = (MSG, {"h": "h1\n"}); TWO = ("queue(vc-a): more", {"h2": "x\n"})
 SECRET = "KEY=" + "Zq9" * 8
@@ -540,7 +543,9 @@ check("history HIT: identical tree, subjects, trailers and blobs under a new com
 note = bq.vc_review_note(it, WT, "main", h["head"]); code, line = CLI.verified_lookup("vc-a", WT)
 check("history HIT: nothing runs again, for the runner, the reviewers and `bqueue verified`", bq.vc_start("vc-a", h, WT) == "done" and STEPS == [] and f"`{DO}`" in note and code == 0 and line.startswith(f"done {DO} "))
 check("history HIT: both say which commit the check ran on", f"commit `{o['head']}`, which this commit repeats" in note and "exactly this commit" not in note.split("Inputs:")[0] and f"checked as commit {o['head']}" in line and f"commit {h['head']}," in line)
-g(WT, "commit", "-q", "--amend", "--no-edit", "--date=now"); am = inputs()
+subprocess.run(["git", "-C", WT, "commit", "-q", "--amend", "--no-edit", "--date=now"], check=True, capture_output=True,
+               env=dict(os.environ, GIT_AUTHOR_NAME="q", GIT_AUTHOR_EMAIL="q@x", GIT_COMMITTER_NAME="q", GIT_COMMITTER_EMAIL="q@x"))
+am = inputs()
 check("history HIT: an amend that changes nothing but the id", am["head"] != h["head"] and (F(am, WT) or {}).get("key") == o["key"])
 def miss(name, inp, same_tree=True):
     STEPS.clear()
