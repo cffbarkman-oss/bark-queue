@@ -108,12 +108,12 @@ An approval covers the plan as it is at that moment:
 The code default is off.
 T3 switches it on in the live `settings.json` after the deploy:
 
-    "auto_refill": {"enabled": true, "max_per_day": 20, "plan_glob": "reports/*/plan-*-rows.tsv"}
+    "auto_refill": {"enabled": true, "max_per_day": 120, "per_pass": 12, "plan_glob": "reports/*/plan-*-rows.tsv"}
 
 - Off: set `"enabled": false`, or delete the key.
 - The runner reads settings every pass; no restart is needed.
 - A malformed value means off; the runner logs why once.
-- `max_per_day` is a whole number from 0 to 20.
+- `max_per_day` is a whole number from 0 to 120. `per_pass` is a whole number from 1 to 12 (default 12).
 - `plan_glob` is a relative pattern ending in `-rows.tsv`.
 - Unknown keys are malformed; keys starting with `_` are notes.
 
@@ -123,7 +123,7 @@ It only reads; it lists what would happen to each row.
 ## What the runner does
 
 The refill runs at the end of each pass, after the supply check.
-It adds rows only while the Claude pool shows SUPPLY-LOW.
+It adds rows while the Claude pool shows SUPPLY-LOW, or while Claude `runnable < 1.5 * cap` (P1).
 That pass must also have counted the pool.
 A held pass adds nothing: STOP, a usage-limit pause, the legacy load guard.
 
@@ -173,7 +173,7 @@ When the planning gate cannot finish, nothing is refused.
 That happens on an unknown PR list.
 The pass stops, and the row is tried again at the next pass.
 
-Caps: at most 5 rows a pass, and `max_per_day` a day.
+Caps: at most `per_pass` (default 12) rows a pass, and `max_per_day` a day.
 The day is the local day in Europe/Stockholm.
 `state/auto-refill.json` counts each added row with its plan and sha256.
 

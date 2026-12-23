@@ -16,8 +16,8 @@ from bqlib.models import (codex_login_needed, fable_pace_mode, fable_rank, item_
     setstatus, sync_merge_label)
 from bqlib.mainred import diag_status_note, main_red_autodiagnose_tick
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, tb_status_line, trunk_baseline_tick
-from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, drain_deadline_passed, drain_requested,
-    emit_alert, fan_in_track, global_reason, host_cfg, host_hold_reason,
+from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, clear_alert_key, drain_deadline_passed, drain_requested,
+    emit_alert, fan_in_track, global_reason, host_cfg, host_hold_reason, owner_decision_count,
     host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
     pool_lanes_held, pool_pick, pool_view, prune_worktrees, read_drain_meta, requeue_interrupted, start_first_rank, supply_low_tick, unknown_repo_reasons, write_heartbeat)
 from bqlib.models import fable_priority_any   # queue-60
@@ -321,7 +321,12 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None,
          f"- Host: {host_line()}",
          f"- Last start: {max(0, int((time.time() - last_start_ts()) // 60))} min ago" + (f"; **{STALL_STATE['alert']}**" if STALL_STATE.get("alert") else ""),
          "- Waiting on: " + ("; ".join(f"{n} {k}" for k, n in sorted(blocker_summary(items).items(), key=lambda kv: -kv[1])) or "nothing queued"),
-         f"- Brake: {brake[0]} of {brake[1]} queue PRs wait on Charlie (ready-to-merge or needs-owner-decision); {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)"]
+         f"- Brake: {brake[0]} of {brake[1]} queue PRs ready-to-merge; {brake[2]} of {brake[3]} queue PRs open in total (no new code starts at either limit)"]
+    try:
+        nd = owner_decision_count(items, prs_by_repo or {})
+        L.append(f"- Owner decisions waiting: {nd} queue PRs labelled needs-owner-decision (digest alert at {int(SETTINGS.get('owner_decision_digest_threshold', 10) or 10)})")
+    except Exception:
+        pass
     try: L.append(tb_status_line())   # queue-50: trunk baseline mode, today's runs and the pending requests
     except Exception as e: L.append(f"- Trunk baseline: (unavailable: {type(e).__name__}: {str(e)[:100]})")
     try: fw = fable_warning_line()
@@ -436,8 +441,17 @@ def _loop_once(workers, running):
         total_cap = SETTINGS.get("brake_total_prs", SETTINGS["brake_open_prs"])
         brake = bool(brake_unknown) or ow >= SETTINGS["brake_open_prs"] or bc >= total_cap
         brake_why = (f"brake: open-PR list of {', '.join(brake_unknown)} never read, so the queue PR count is unknown (fail closed, queue-02)" if brake_unknown
-                     else f"brake: {ow} queue PRs wait on Charlie (limit {SETTINGS['brake_open_prs']})" if ow >= SETTINGS["brake_open_prs"]
+                     else f"brake: {ow} queue PRs ready-to-merge (limit {SETTINGS['brake_open_prs']})" if ow >= SETTINGS["brake_open_prs"]
                      else f"brake: {bc} queue PRs open in total (safety cap {total_cap})")
+        try:
+            nd = owner_decision_count(items, prs_by_repo)
+            thresh = int(SETTINGS.get("owner_decision_digest_threshold", 10) or 10)
+            if nd >= thresh:
+                emit_alert("owner-decision-digest", f"{nd} queue PRs need Charlie's decision (threshold {thresh})", severity="P2")
+            else:
+                clear_alert_key("owner-decision-digest")
+        except Exception as e:
+            log(f"owner-decision digest failed: {type(e).__name__}: {str(e)[:120]}")
         pool_used = {"claude": 0, "opencode": 0, "haiku": 0, "codex": 0}   # queue-65: + codex
         for i in workers: pool_used[item_provider(running[i])] += 1
         legacy_guard = not host_cfg()["enabled"]   # set host_guard.enabled=false to get the old load-average guard back

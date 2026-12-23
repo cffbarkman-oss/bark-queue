@@ -2,7 +2,7 @@
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import os, json, re, time, subprocess, threading, fnmatch, datetime, urllib.request, hashlib, importlib.util, shutil, tempfile, glob
-from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, now_s
+from bqlib.common import DRY, HELD_TSV, P, QUEUE_TSV, TERMINAL, _IS_RUNNER, drain_requested, now_s
 from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REPOS, SECRET_NOTE, SETTINGS, astra_flag, boost_effort, boost_until, log,
     claude_pools, high_capped, pace_boost_until, pace_cfg, pace_state, pool_note, scrub)
 from bqlib.state import LOCK, MONTHS, history_stamp, parse_reset, pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
@@ -11,7 +11,7 @@ from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, 
     ci_withdraw_before_push, full_ci_in_progress, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
     cancel_superseded, ci_full_gate, ci_full_tag, ci_full_words, ci_mode, ci_ordinary_run_state, ci_read_layout, ci_policy_repo, ci_request_block_note, ci_request_ok,
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
-    later_gates_from, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, _pr_files_cache, pr_files_note_base, pr_info,
+    later_gates_from, latest_worktree_mtime, main_red, main_red_note_sync, merge_signal_for, owner_ok, owner_waived_gates, pr_changed_files, _pr_files_cache, pr_files_note_base, pr_info,
     rerun_failed_once, sandbox_cmd, sandbox_required, sh, stop_unit, unknown_red_lines, waiver_tag, ci_job_read, gh_no_checks, repo_ci_none, _utc,
     AGENT_USER, agent_git_cmd, LATER_NODE_MISMATCH, LATER_NODE_MISMATCH_RE, agent_repo_path, agent_tmpdir, known_red_tag, stray_files,
     SHA_RE, AgentTokenRefused, agent_bundle, mirror_fetch, mirror_git, push_auth_env, push_branch_ok, push_mirror, push_mirror_root,
@@ -85,12 +85,21 @@ def opencode_usage_note():
         open(P("state", "opencode-usage.json"), "w").write(data)
     except Exception as e:
         log(f"opencode usage check failed: {e}")
+class DrainRestart(Exception):
+    """P1: drain-restart is active. wait_pause raises this so the worker requeues without failing the item."""
 def wait_pause(id=None, provider="claude", what=None):
     """Sleep while the provider's pool is paused. queue-03 (research-12 F2/F4): a running item that waits here shows why in
     state/<id>/waiting (STATUS.md and `bqueue status` show it for every non-terminal status), including the case where the
-    reviewer's pool is paused while the item's implementer runs in the other pool; the reason is cleared when the wait ends."""
+    reviewer's pool is paused while the item's implementer runs in the other pool; the reason is cleared when the wait ends.
+    P1: while state/drain-restart exists, yield immediately so a paused reviewer wait cannot block a drain until pool reset."""
     shown = False; extra = None
+    if drain_requested():
+        if id and sget(id, "waiting"): sset(id, "waiting", "")
+        raise DrainRestart("draining for restart")
     while time.time() < pause_until(provider):
+        if drain_requested():
+            if id and shown: sset(id, "waiting", "")
+            raise DrainRestart("draining for restart")
         if id:
             if extra is None:
                 ip = impl_pool_of(id)
@@ -100,7 +109,10 @@ def wait_pause(id=None, provider="claude", what=None):
                   datetime.datetime.fromtimestamp(pause_until(provider)).astimezone().strftime("%H:%M %Z") + extra
             if sget(id, "waiting") != msg: sset(id, "waiting", msg)
             shown = True
-        time.sleep(min(30, max(1, pause_until(provider) - time.time())))
+        time.sleep(min(1, max(0.05, pause_until(provider) - time.time())))
+        if drain_requested():
+            if id and shown: sset(id, "waiting", "")
+            raise DrainRestart("draining for restart")
     if id and shown: sset(id, "waiting", "")
 def pool_of_provider(provider): return "claude" if provider in ("claude", "fable", "haiku") else provider
 def impl_pool_of(id):
@@ -1026,7 +1038,8 @@ def later_gates_run(id, co, d, cmd, sandboxed, mark="", timeout=None):
     queue-20: a box unit, with no token and only the item's clone, read-only (github.py sandbox_cmd).
     Otherwise it runs in a process group of the runner's user. TMPDIR is the run's folder.
     After `timeout` seconds (default later_gates_timeout_s), the unit or the group is stopped: rc 124. queue-39's trial merge
-    passes its own stale_base_timeout_s.
+    passes its own stale_base_timeout_s. P1: a silent run (no stdout and no checkout writes) is also stopped after
+    later_gates_inactivity_min (default 20, falling back to agent_inactivity_min).
     queue-18 (bq4-009): outside the sandbox the group carries BQ_LATER_RUN=<id>:<mark> and its pid goes into the run record,
     so a restarted runner stops it (later_gates_leftovers) instead of running the gates a second time next to it."""
     if sandboxed:
@@ -1037,13 +1050,73 @@ def later_gates_run(id, co, d, cmd, sandboxed, mark="", timeout=None):
         p = subprocess.Popen(["bash", "-c", cmd], cwd=co, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              errors="replace", start_new_session=True, env=env)
         if mark: later_run_note(id, pid=p.pid)
-    try: o, _ = p.communicate(timeout=timeout or SETTINGS.get("later_gates_timeout_s", 5400)); return p.returncode, o or ""
-    except subprocess.TimeoutExpired:
-        if sandboxed: stop_unit(f"bqv-later-{id}")
-        else: kill_group(p.pid)
-        try: o, _ = p.communicate(timeout=60)
-        except Exception: o = ""
-        return 124, o or ""
+    return _wait_later_gates(p, id, co, sandboxed, timeout)
+def _later_poll_s():
+    try: return max(0.05, float(SETTINGS.get("agent_poll_seconds", 15)))
+    except Exception: return 15.0
+def _later_inactivity_s():
+    raw = SETTINGS.get("later_gates_inactivity_min", SETTINGS.get("agent_inactivity_min", 20))
+    try:
+        m = float(raw)
+        return m * 60 if m > 0 else 0.0
+    except Exception:
+        try: return max(0.0, float(SETTINGS.get("agent_inactivity_min", 20))) * 60
+        except Exception: return 20.0 * 60
+def _stop_later_gates(p, id, sandboxed):
+    if sandboxed:
+        try: stop_unit(f"bqv-later-{id}")
+        except Exception: pass
+    try: kill_group(p.pid)
+    except Exception: pass
+def _wait_later_gates(p, id, co, sandboxed, timeout):
+    """Poll later_gates until exit, wall-clock timeout, or inactivity. FakePopen in tests has no stdout: use communicate."""
+    wall = float(timeout or SETTINGS.get("later_gates_timeout_s", 5400) or 5400)
+    idle = _later_inactivity_s(); poll = _later_poll_s(); started = time.time()
+    stdout = getattr(p, "stdout", None)
+    if stdout is None or not hasattr(stdout, "read"):
+        try:
+            o, _ = p.communicate(timeout=wall); return p.returncode, o or ""
+        except subprocess.TimeoutExpired:
+            _stop_later_gates(p, id, sandboxed)
+            try: o, _ = p.communicate(timeout=60)
+            except Exception: o = ""
+            return 124, o or ""
+    chunks = []; lock = threading.Lock()
+    def _read():
+        try:
+            while True:
+                data = stdout.read(4096)
+                if not data: break
+                with lock: chunks.append(data)
+        except Exception: pass
+    th = threading.Thread(target=_read, daemon=True); th.start()
+    last_n, last_mt, last_activity, last_out = 0, latest_worktree_mtime(co), started, started
+    scan_after = min(60.0, idle / 2) if idle else 60.0
+    while th.is_alive():
+        left = wall - (time.time() - started)
+        th.join(min(poll, max(0.05, left if left > 0 else 0.05)))
+        with lock: n = sum(len(c) for c in chunks)
+        now = time.time()
+        if n > last_n:
+            last_n, last_activity, last_out = n, now, now
+        elif now - last_out >= scan_after:
+            mt = latest_worktree_mtime(co)
+            if mt > last_mt:
+                last_mt, last_activity = mt, now
+        if now - started >= wall or (idle and now - last_activity >= idle):
+            why = "wall-clock timeout" if now - started >= wall else f"inactivity ({idle / 60:g} min with no stdout or checkout writes)"
+            log(f"{id}: later_gates {why}; stopping the run")
+            _stop_later_gates(p, id, sandboxed)
+            th.join(60)
+            try: p.wait(timeout=60)
+            except Exception: pass
+            with lock: o = "".join(chunks)
+            return 124, o or ""
+    try: p.wait(timeout=60)
+    except Exception: pass
+    with lock: o = "".join(chunks)
+    rc = p.returncode if p.returncode is not None else 1
+    return rc, o or ""
 def verify_later_gates(id, head, stopped_at, jobs=None):
     """CI stopped at a known red (or owner-waived) gate: run `check-all.mjs --from <next gate>` at the same head,
     one at a time, in the background. `jobs`: the masked names per failed job when they differ (later_gates_from).

@@ -13,8 +13,8 @@ Opus review for OpenCode items, the extra Opus for Haiku items; queue-33b, T3 t2
 
 | Module | Concern | Main functions |
 |---|---|---|
-| `common.py` | Paths under the queue home, queue columns, terminal states, flags every module shares | `P`, `HOME`, `DRY`, `COLS`, `TERMINAL`, `now_s`, `_IS_RUNNER` |
-| `settings.py` | `SETTINGS`, `REPOS`, `MODELS`, config loading, boost and pace readers; `log()` and the secret-shape scrub it applies | `load_json`, `reload_settings`, `boost_until`, `pace_cfg`, `pace_state`, `pace_lanes`, `log`, `rotate_log`, `scrub`, `ss_scan`, `ss_redact_doc`, `ss_scan_file` |
+| `common.py` | Paths under the queue home, queue columns, terminal states, flags every module shares | `P`, `HOME`, `DRY`, `COLS`, `TERMINAL`, `now_s`, `_IS_RUNNER`, `drain_requested` |
+| `settings.py` | `SETTINGS`, `REPOS`, `MODELS`, config loading, boost and pace readers; `log()` and the secret-shape scrub it applies | `load_json`, `reload_settings` (also reloads `models.json` and `repos.json` in place), `boost_until`, `pace_cfg`, `pace_state`, `pace_lanes`, `log`, `rotate_log`, `scrub`, `ss_scan`, `ss_redact_doc`, `ss_scan_file` |
 | `state.py` | `state/<id>` reads and writes, the pause file, report paths, the runner lock, an item's secret markers | `sget`, `sset`, `sdel`, `status`, `pause_until`, `set_pause`, `parse_reset`, `report_path`, `acquire_runner_lock`, `secret_sweep`, `secret_gate`, `fix_rounds_used` |
 | `tsv.py` | `queue.tsv` and `queue-held.tsv` parsing, the QUEUE.md and areas mirrors, gate-11 subjects, row writing, retry | `parse_tsv`, `areas_of`, `deps_of`, `kind_of`, `sync_md`, `write_areas_file`, `bloom_subject_plan`, `rewrite_subjects`, `find_prompt`, `write_rows`, `retry_item` |
 | `github.py` | gh and git wrappers, the bark-agent process wrappers, PR, label and CI reads, reruns, CI policy state, MAIN-RED | `sh`, `git`, `is_dirty`, `sandbox_cmd`, `agent_git_cmd`, `open_prs`, `pr_info`, `pr_changed_files`, `pr_comment`, `post_agent_text`, `ensure_merge_labels`, `rerun_failed_once`, `cancel_superseded`, `later_gates_cmd`, `ci_mode`, `ci_full_gate`, `ci_withdraw_before_push`, `main_red_tick` |
@@ -57,7 +57,7 @@ calls, the function sits at the lowest layer that can hold it:
   The code stays in `models.py`, not in a new `bqlib/stale_base.py`: a new module changes `ORDER` in `bqlib/__init__.py`.
 - The run loop (`run_loop`, `_loop_once`) ends each pass by rendering STATUS.md, so it is in `status.py`; everything it
   decides with (lanes, load guard, pacing, wait reasons) is in `scheduler.py`.
-- `wait_pause` needs the item's provider: `models.py`; the pause file itself is in `state.py`.
+- `wait_pause` needs the item's provider: `models.py`; the pause file itself is in `state.py`. P1: `wait_pause` also reads `drain_requested()` from `common.py` so a drain-restart yields without importing `scheduler.py`.
 - The bark-agent process wrappers (`sandbox_cmd`, `stop_unit`, `kill_group`) are next to `sh` in `github.py`, because the
   CI later-gates run uses them.
 - The trunk baseline (`tb_*`) is in `agents.py`: `build_prompts` reads its configuration.

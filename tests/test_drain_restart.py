@@ -35,6 +35,7 @@ def row(id):
 def write_queue(rows):
     open(bq.QUEUE_TSV, "w").write(bq.HEADER + "".join("\t".join(r[c] for c in bq.COLS) + "\n" for r in rows))
 bq.resolve_model = lambda m: {"runner": "claude", "model": "opus", "key": "opus"}
+_REAL_RUN_ITEM = bq.run_item
 
 # ---- CLI flag parsing and sentinel JSON; never touches STOP ----
 r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "bqueue.py"), "drain-restart", "--max-wait-min", "12",
@@ -127,6 +128,37 @@ wr = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "bqueue.py"), "dra
                      "--reason", "wait-probe", "--wait"], capture_output=True, text=True, env=dict(os.environ), timeout=20)
 # the CLI writes a new sentinel then waits; the background remove may race. Accept either complete or timeout only if wait ran.
 check("CLI --wait ran", wr.returncode in (0, 1) and ("drain-restart" in (wr.stdout + wr.stderr)))
+
+# ---- P1.3 wait_pause yields immediately on drain-restart ----
+if os.path.exists(bq.DRAINFILE): os.remove(bq.DRAINFILE)
+bq.set_pause(time.time() + 3600, "claude")
+bq.sdir("wait-1"); bq.sset("wait-1", "status", "reviewing"); bq.sset("wait-1", "waiting", "claude usage limit")
+bq.write_drain_restart(max_wait_min=45, reason="wait_pause yield")
+t0 = time.time(); raised = None
+try:
+    bq.wait_pause("wait-1", "claude", "review")
+except Exception as e:
+    raised = e
+elapsed = time.time() - t0
+check("wait_pause raises DrainRestart when drain-restart exists", type(raised).__name__ == "DrainRestart")
+check("wait_pause exits promptly on drain-restart", elapsed < 2)
+check("wait_pause clears the waiting reason when yielding", not bq.sget("wait-1", "waiting"))
+
+# run_item requeues without failing the item (the earlier loop probe stubbed bq.run_item)
+write_queue([row("wait-1")])
+bq.sset("wait-1", "status", "reviewing")
+_real_run = bq._run_item
+def _blocked(it):
+    bq.wait_pause(it["id"], "claude", "review")
+bq._run_item = _blocked
+try:
+    _REAL_RUN_ITEM(row("wait-1"))
+finally:
+    bq._run_item = _real_run
+check("drain yield does not mark the item failed", bq.status("wait-1") is None)
+check("drain yield leaves the item requeueable (status cleared)", bq.status("wait-1") not in ("failed", "done", "done-blocked", "no-changes"))
+check("drain yield parks the row with the drain reason", "drain" in str(bq.sget("wait-1", "parked") or "").lower() or "restart" in str(bq.sget("wait-1", "parked") or "").lower())
+if os.path.exists(bq.DRAINFILE): os.remove(bq.DRAINFILE)
 
 if fails:
     print("FAIL:", *fails, sep="\n  "); print("scratch home kept:", home); sys.exit(1)

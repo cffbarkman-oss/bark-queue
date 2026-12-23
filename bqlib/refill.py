@@ -72,9 +72,9 @@ def append_rows(rows, lines, src_dir, dest, via="add"):
 # So the approval lists the sha256 of each prompt too.
 # A row runs only the prompt bytes that T3 approved.
 # Plans are read in path order, and rows in file order.
-REFILL_DEFAULTS = {"enabled": False, "max_per_day": 20, "plan_glob": "reports/*/plan-*-rows.tsv"}   # off until T3 turns it on
-REFILL_MAX_DAY = 20        # owner Q2 A: at most 20 rows a local day,
-REFILL_PER_PASS = 5        # and 5 in one runner pass
+REFILL_DEFAULTS = {"enabled": False, "max_per_day": 120, "per_pass": 12, "plan_glob": "reports/*/plan-*-rows.tsv"}   # off until T3 turns it on
+REFILL_MAX_DAY = 120       # P1: 12-lane scale; settings auto_refill.max_per_day may be 0..REFILL_MAX_DAY
+REFILL_PER_PASS = 12       # and 12 in one runner pass (settings auto_refill.per_pass)
 REFILL_TZ = "Europe/Stockholm"   # the day the cap counts in
 REFILL_STATE = "auto-refill.json"   # under state/: rows added (plan file, sha256) and refused, per day
 REFILL_KEEP_DAYS = 14
@@ -105,7 +105,8 @@ def refill_cfg():
 
     (None, why) for a malformed value: the refill is off then.
     enabled must be true or false.
-    max_per_day is a whole number from 0 to 20 (owner's cap).
+    max_per_day is a whole number from 0 to 120 (owner's cap).
+    per_pass is a whole number from 1 to REFILL_PER_PASS (default 12).
     plan_glob is a relative pattern in the queue home.
     It must end in -rows.tsv.
     Unknown keys are malformed; keys starting with _ are notes."""
@@ -117,15 +118,24 @@ def refill_cfg():
     if not isinstance(c["enabled"], bool): return None, "auto_refill.enabled is not true or false"
     n = c["max_per_day"]
     if type(n) is not int or not 0 <= n <= REFILL_MAX_DAY: return None, f"auto_refill.max_per_day is not a whole number 0-{REFILL_MAX_DAY}"
+    pp = c.get("per_pass", REFILL_PER_PASS)
+    if type(pp) is not int or not 1 <= pp <= REFILL_PER_PASS: return None, f"auto_refill.per_pass is not a whole number 1-{REFILL_PER_PASS}"
+    c["per_pass"] = pp
     g = c["plan_glob"]
     if (not isinstance(g, str) or g != g.strip() or os.path.isabs(g) or ".." in g.split("/") or "\\" in g
             or not g.endswith("-rows.tsv")):
         return None, "auto_refill.plan_glob is not a relative *-rows.tsv pattern"
     return c, None
 def refill_raised(rec):
-    """True when supply_low_tick's record of the Claude pool for this pass has the alert up and was counted this pass. A held
-    pass (STOP, a usage-limit pause, the legacy load guard) keeps its old flag, and unknown state never adds a row."""
-    return isinstance(rec, dict) and rec.get("alerted") is True and not rec.get("held") and "lanes" in rec
+    """True when this pass should refill. A held pass (STOP, a usage-limit pause, the legacy load guard) never adds a row.
+    P1: refill also starts when runnable < 1.5 * cap (18 for 12 lanes), not only after the SUPPLY-LOW alert."""
+    if not (isinstance(rec, dict) and not rec.get("held") and "lanes" in rec): return False
+    if rec.get("alerted") is True: return True
+    try:
+        runnable, cap = float(rec.get("runnable")), float(rec.get("cap"))
+    except (TypeError, ValueError):
+        return False
+    return cap > 0 and runnable < 1.5 * cap
 def refill_day(now):
     return datetime.datetime.fromtimestamp(now, ZoneInfo(REFILL_TZ)).date().isoformat()
 def refill_load():
@@ -362,7 +372,7 @@ def refill_tick(rec, now=None):
 
     rec is this pass's record of the Claude pool.
     While auto_refill is on and its SUPPLY-LOW alert is up, add plan rows.
-    At most 5 this pass, and max_per_day (20) this local day.
+    At most per_pass (12) this pass, and max_per_day (120) this local day.
     Returns the ids added.
     Never raises: an error is logged once, and the pass adds no more."""
     now = time.time() if now is None else now
@@ -382,7 +392,7 @@ def _refill_pass(cfg, now):
     if bad:
         _refill_note("state", f"auto-refill: {bad} and so the day's count is unknown; nothing is added until T3 checks it (queue-61)"); return []
     today = st["days"].setdefault(day, {"added": [], "refused": {}})
-    left = min(REFILL_PER_PASS, cfg["max_per_day"] - len(today["added"]))
+    left = min(int(cfg.get("per_pass", REFILL_PER_PASS)), cfg["max_per_day"] - len(today["added"]))
     if left <= 0:
         _refill_note("cap", f"auto-refill: {len(today['added'])} of max_per_day {cfg['max_per_day']} rows added on {day}; none more today (queue-61)")
         return []
@@ -456,7 +466,7 @@ def refill_report(now=None):
     day = refill_day(now); st, sbad = refill_load()
     today = (st or {"days": {}})["days"].get(day) or {"added": [], "refused": {}}
     out = [f"auto-refill: {'on' if cfg['enabled'] else 'off'}, plans {cfg['plan_glob']}",
-           f"caps: {cfg['max_per_day']} rows a day, {REFILL_PER_PASS} a pass; the day is in {REFILL_TZ}",
+           f"caps: {cfg['max_per_day']} rows a day, {cfg.get('per_pass', REFILL_PER_PASS)} a pass; the day is in {REFILL_TZ}",
            "it adds rows only while the Claude pool shows SUPPLY-LOW",
            f"{day}: {sbad}" if sbad else f"{day}: {len(today['added'])} added, {len(today['refused'])} refused"]
     have = {i["id"] for i in parse_tsv(QUEUE_TSV) + parse_tsv(HELD_TSV)}

@@ -4,7 +4,7 @@ dry (run it with: python3 -I tests/test_supply_low.py).
 Twice on 16 Dec the lanes idled: every remaining row was blocked, and nobody noticed for hours. Probes, in a scratch BQ_HOME
 with a PR fixture (offline: no gh, no network, no sleep; the tick takes its clock as an argument):
  (1) the count per pool: runnable rows (lane wait, host throttle) against free-or-soon lanes (cap - in use + last stage);
- (2) the 20-minute hysteresis: nothing before 20 minutes of low supply, then SUPPLY-LOW and one P1 line; a dip that
+ (2) the configured hysteresis: nothing before supply_low.minutes of low supply, then SUPPLY-LOW and one P1 line; a dip that
      recovers in between starts the clock again;
  (3) removal: the file goes, with one log line, once each alerted pool has as many runnable rows as free-or-soon lanes;
  (4) reason ranking: the top 5 blocking reasons by row count, grouped without their trailing (...) detail;
@@ -316,9 +316,9 @@ for val in ("false", 0, None, "off"):
     check(f"6 enabled {val!r} is not a JSON false: on", bq.supply_cfg()["enabled"] is True)
 for val in ("abc", -1, True, float("nan"), float("inf"), None, [5]):
     settings(supply_low={"enabled": True, "minutes": val})
-    check(f"6 minutes {val!r}: the default 20", bq.supply_cfg()["minutes"] == 20.0)
+    check(f"6 minutes {val!r}: the default 5", bq.supply_cfg()["minutes"] == 5.0)
 settings(supply_low="yes")
-check("6 supply_low not an object: the defaults", bq.supply_cfg() == {"enabled": True, "minutes": 20.0})
+check("6 supply_low not an object: the defaults", bq.supply_cfg() == {"enabled": True, "minutes": 5.0})
 settings(supply_low={"enabled": True, "minutes": 0})
 check("6 minutes 0: the first low pass alerts", tickc(t0 + 1380, q, w, run) is not None and present())
 # a write that fails records nothing, so the next pass logs the P1 line just once
