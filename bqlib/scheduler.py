@@ -6,7 +6,7 @@ import os, json, re, time, math, subprocess, threading, fnmatch, datetime, shlex
 from zoneinfo import ZoneInfo
 from bqlib.common import DRY, DRAINFILE, P, PROMPTS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, _IS_RUNNER, drain_requested, now_s
 from bqlib.settings import (FABLE_WARN_EVERY, PACE_CUT_WAIT_BOUNDS, PACE_CUT_WAIT_DEFAULT, PACE_FAST, PACE_LOCK, PACE_SESSION_GUARD, PACE_SLOW,
-    PACE_STEP, REPOS, SETTINGS, boost_until, claude_pools, current_pool, first_pool, log, multi_pool, pace_cfg, pace_log, pace_save, pace_seed_boost,
+    PACE_STEP, REPOS, SETTINGS, boost_until, claude_pools, cloud_cfg, current_pool, first_pool, log, multi_pool, pace_cfg, pace_log, pace_save, pace_seed_boost,
     pace_start_slots, pace_state, pool_lanes, pool_named, pool_scope, relhome, scrub)
 from bqlib.state import item_pool, pause_until, sdir, sget, sset, status
 from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
@@ -17,6 +17,7 @@ from bqlib.models import SB_HOLD, fable_mode, fable_only, fable_wait, item_provi
 from bqlib.refill import refill_tick
 from bqlib.mainred import diag_first
 from bqlib.agents import CLAUDE, agent_mode_for, bark_run_reason, codex_run_reason, sweep_effort_grants
+from bqlib.claude_cloud import cloud_eligible, cloud_item, mark_cloud, mark_local
 
 _USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
 def usage_reset(text, now=None):
@@ -371,11 +372,40 @@ def pool_view(running, now=None):
     for p in claude_pools():
         ok, why = pool_usable(p); pu = pause_until("claude", p)
         out[p["name"]] = {"pool": p, "lanes": pool_lanes(p) if on else int(SETTINGS["claude_slots"]), "used": 0,
+                          "local_used": 0, "cloud_used": 0,
                           "paused": pu if pu > now else 0, "usable": ok, "why": why, "left": pool_left(p)}
     for i, it in running.items():
         n = item_pool(i)["name"]
-        if item_provider(it) == "claude" and n in out: out[n]["used"] += 1
+        if item_provider(it) == "claude" and n in out:
+            out[n]["used"] += 1   # local + cloud: both count toward pool_lanes (quota)
+            if cloud_item(i): out[n]["cloud_used"] += 1
+            else: out[n]["local_used"] += 1
     return out
+def cloud_lane_counts(running):
+    """(local_used, cloud_used) among running Claude items. Cloud items occupy running[] like local ones."""
+    local = cloud = 0
+    for i, it in (running or {}).items():
+        if item_provider(it) != "claude": continue
+        if cloud_item(i): cloud += 1
+        else: local += 1
+    return local, cloud
+def cloud_overflow_ready(it, running, pool_name, cap, host_held=False, local_full=False):
+    """True when this ready Claude item may start on Cloud overflow: enabled, eligible, slots free, quota free,
+    and (when overflow_only) local lanes are full or host_guard is holding local starts."""
+    cfg = cloud_cfg()
+    if not cfg["enabled"]: return False
+    if pool_name and pool_name not in cfg["pools"]: return False
+    if not cloud_eligible(it, item_runner(it), pool_name or "pool1"): return False
+    local, cloud = cloud_lane_counts(running)
+    if cloud >= cfg["max_slots"]: return False
+    try: cap_n = int(cap)
+    except Exception: cap_n = 0
+    if local + cloud >= cap_n: return False   # local + cloud <= pool_lanes
+    if cfg["overflow_only"] and not (host_held or local_full): return False
+    return True
+def note_cloud_or_local(id, cloud):
+    if cloud: mark_cloud(id)
+    else: mark_local(id)
 def pool_sandbox_ok(it):
     """queue-60: do the item's agents run in the bark-agent sandbox?
     Only there is a second pool's account reachable.
@@ -1093,6 +1123,12 @@ def supply_low_tick(pending, workers, running, reason=None, held_by_host=(), loa
         if opened is not None and p == "claude": cap = min(cap, sum(v["lanes"] for v in opened))   # queue-60: lanes a row can take now
         soon = sum(1 for i in busy if supply_last_stage(i, running[i]))
         lanes = max(0, cap - (len(busy) - soon))
+        if p == "claude" and cloud_cfg()["enabled"]:
+            # Cloud overflow can take host-held or locally-full work without adding Netcup CPU; count that spare quota
+            # so a host_guard hold does not look like SUPPLY-LOW while cloud slots remain.
+            _loc, cld = cloud_lane_counts(running)
+            spare = max(0, min(cloud_cfg()["max_slots"] - cld, cap - len(busy)))
+            if host or (len(busy) - cld) >= cap: lanes = max(lanes, spare)
         since = min(o["since"], now) if o.get("since") is not None else now
         low = runnable < lanes
         new[p] = {"since": since if low else None, "alerted": bool(low and (o.get("alerted") or now - since >= c["minutes"] * 60)),

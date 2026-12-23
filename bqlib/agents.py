@@ -18,6 +18,7 @@ from bqlib.models import (
     fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, gate_b_rereview, impl_pool_of, is_limit_error, is_overload, item_runner, money_item, oc_model_arg,
     open_pr, p4_money_areas, provider_of, record_route, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
     wait_pause, later_gates_leftovers, DrainRestart)
+from bqlib.claude_cloud import cloud_item, run_cloud_implement
 
 def agent_mode_for(it):
     """New items only: never an adopted worktree, only Claude- and codex-runner items, only those the rollout settings name.
@@ -1743,13 +1744,26 @@ def _run_item(it):
     else: impl_t_full = impl_t + "\n\n---\n\n# ITEM PROMPT\n\n" + item_prompt
     # implement (skip if a previous run already left commits and a PR exists)
     pr = sget(id, "pr"); text = ""
-    if not (pr and commits_ahead(wt, base)):
+    cloud_done = False
+    if cloud_item(id) and not (pr and commits_ahead(wt, base)):
+        setstatus(id, "implementing"); log(f"{id}: implement on Claude Cloud (overflow)")
+        with vc_watch(it, wt, base):
+            cres, ctext = run_cloud_implement(it, wt, base, branch, impl_t_full, runner)
+        if cres == "done":
+            cloud_done, ok, text = True, True, ctext
+        elif cres != "fallback":
+            setstatus(id, "failed", f"cloud implement failed: {str(ctext)[:160]}"); return
+        else:
+            log(f"{id}: Claude Cloud fallback to local implement")
+    if not cloud_done and not (pr and commits_ahead(wt, base)):
         setstatus(id, "implementing"); log(f"{id}: implement with {runner['key']}")
         with vc_watch(it, wt, base):   # queue-51: the runner's check starts once the agent's commit settles
             ok, text = run_agent(id, "implement", runner, wt, impl_t_full, "implement", resume_note)
         if ok and text.strip(): open(P("state", id, "implement-summary.md"), "w").write(text)
         if not ok and commits_ahead(wt, base) == 0:
             setstatus(id, "failed", f"implement failed: {text[:160]}"); return
+    elif cloud_done:
+        if ok and text.strip(): open(P("state", id, "implement-summary.md"), "w").write(text)
     n = commits_ahead(wt, base)
     if n == 0:
         if not is_dirty(wt):   # queue-49: an early stop for areas outside the item's scope reads as such for T3

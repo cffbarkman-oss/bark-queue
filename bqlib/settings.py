@@ -48,7 +48,38 @@ DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds":
             # live settings.json without them keeps working. alert_cmd / alert_webhook stay unset here (no secrets in git).
             "stop_alert_minutes": 30, "stall_alert_minutes": 30, "stall_alert_idle_minutes": 20, "zero_lanes_alert_minutes": 10,
             "alert_rate_limit_minutes": 30, "alert_cmd": None, "alert_webhook": None,
-            "owner_decision_digest_threshold": 10}
+            "owner_decision_digest_threshold": 10,
+            # Claude Cloud implement-only overflow (BRE-2026-12-23). enabled must be exactly true; false (the default) starts
+            # no cloud session and leaves runner behaviour unchanged. See docs/howto.d/pr-bq-d-claude-cloud.md.
+            "claude_cloud": {"enabled": False, "overflow_only": True, "max_slots": 4, "poll_seconds": 30, "timeout_min": 45,
+                             "quiesce_seconds": 90, "pools": ["pool1"], "environment_id": "", "allowed_classes": ["C2", "C3", "C4"],
+                             "deny_protected": True, "deny_kinds": ["research"], "fallback_to_local_on_timeout": True}}
+DEFAULT_CLAUDE_CLOUD = dict(DEFAULT_SETTINGS["claude_cloud"])
+def cloud_cfg():
+    """settings.claude_cloud with fail-closed defaults. Off unless `enabled` is really true: an odd value keeps it off.
+    max_slots is read on every call, so a settings.json edit applies on the next loop without restarting workers."""
+    raw = SETTINGS.get("claude_cloud")
+    c = dict(DEFAULT_CLAUDE_CLOUD)
+    if isinstance(raw, dict): c.update(raw)
+    def num(k, d, lo=0):
+        try: return max(lo, int(c.get(k, d)))
+        except Exception: return d
+    pools = c.get("pools") if isinstance(c.get("pools"), list) else list(DEFAULT_CLAUDE_CLOUD["pools"])
+    classes = c.get("allowed_classes") if isinstance(c.get("allowed_classes"), list) else list(DEFAULT_CLAUDE_CLOUD["allowed_classes"])
+    kinds = c.get("deny_kinds") if isinstance(c.get("deny_kinds"), list) else list(DEFAULT_CLAUDE_CLOUD["deny_kinds"])
+    env_id = c.get("environment_id")
+    return {"enabled": c.get("enabled") is True,
+            "overflow_only": c.get("overflow_only") is not False,
+            "max_slots": num("max_slots", 4, 0),
+            "poll_seconds": num("poll_seconds", 30, 1),
+            "timeout_min": num("timeout_min", 45, 1),
+            "quiesce_seconds": num("quiesce_seconds", 90, 0),
+            "pools": [p for p in pools if isinstance(p, str) and p],
+            "environment_id": env_id.strip() if isinstance(env_id, str) else "",
+            "allowed_classes": [x for x in classes if isinstance(x, str) and x],
+            "deny_protected": c.get("deny_protected") is not False,
+            "deny_kinds": [k for k in kinds if isinstance(k, str) and k],
+            "fallback_to_local_on_timeout": c.get("fallback_to_local_on_timeout") is not False}
 def env_settings():
     """Overrides from the environment (tests and one-off runs); they win over settings.json on every reload."""
     o = {}
