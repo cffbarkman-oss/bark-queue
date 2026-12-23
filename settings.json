@@ -262,7 +262,7 @@
     "overflow_only": true,
     "max_slots": 4,
     "poll_seconds": 30,
-    "timeout_min": 45,
+    "timeout_min": 90,
     "quiesce_seconds": 90,
     "pools": ["pool1"],
     "environment_id": "",

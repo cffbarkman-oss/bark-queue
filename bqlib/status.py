@@ -462,7 +462,10 @@ def _loop_once(workers, running):
         except Exception as e:
             log(f"owner-decision digest failed: {type(e).__name__}: {str(e)[:120]}")
         pool_used = {"claude": 0, "opencode": 0, "haiku": 0, "codex": 0}   # queue-65: + codex
-        for i in workers: pool_used[item_provider(running[i])] += 1
+        for i in workers:
+            prov = item_provider(running[i])
+            if prov == "claude" and cloud_item(i): continue   # cloud slots are independent of local pool_lanes
+            pool_used[prov] += 1
         legacy_guard = not host_cfg()["enabled"]   # set host_guard.enabled=false to get the old load-average guard back
         load_high = legacy_guard and load_per_cpu() > SETTINGS["max_load_per_cpu"]
         claude_load_high = legacy_guard and load_per_cpu() > SETTINGS.get("claude_max_load_per_cpu", 1.5)
@@ -507,6 +510,7 @@ def _loop_once(workers, running):
                 cap = SETTINGS.get(f"{pool}_slots", SETTINGS["claude_slots"])
                 full = pool_used[pool] >= cap or pool in started   # one start per pool per loop, so the load reading stays true (bq2-006)
                 pick = pool_pick(it, pools_on) if pools_on else None   # queue-60: (Claude pool, pause reason, lane reason)
+                passed_gates = False
                 if pick and pick[1]: r = pick[1]
                 elif (not pick or pool in ("opencode", "codex")) and time.time() < pause_until(pool):   # queue-60: pool_pick gives OpenCode and codex no pause
                     r = ("codex login needed: codex pool paused" if pool == "codex" and codex_login_needed() else f"{pool} usage-limit pause") + \
@@ -523,6 +527,7 @@ def _loop_once(workers, running):
                     if not full: adopt_own_pr(it, prs_by_repo.get(it["repo"]))
                     claims = {**running, **parked} if parked and it["id"] not in parked else running   # queue-60: see parked above
                     with pool_scope(pick[0] if pick else None): r = item_reason(it, items, claims, prs_by_repo)   # queue-60: on the pool it would run on
+                    passed_gates = not r   # overlap, max 1 PR/package, areas: cloud overflow must not bypass these
                 if not r and full: r = f"ready: waiting for a free {pool} lane ({cap} in use)"   # audit 2026-12-08: stale reasons stayed in the status
                 if not r and pick and pick[2]: r = pick[2]   # queue-60: the Claude pools it can use are full, though the total is not
                 host_held = False
@@ -531,7 +536,7 @@ def _loop_once(workers, running):
                     hr = host_hold_reason(pool)   # load guard v2: only an item that is otherwise ready can be held, and only as a throttle
                     if hr: held_by_host.append(it["id"]); host_held = True; r = hr
                 use_cloud = False
-                if pool == "claude" and r and cloud_cfg()["enabled"]:
+                if passed_gates and pool == "claude" and r and cloud_cfg()["enabled"]:
                     local_used, _cloud_n = cloud_lane_counts(running)
                     local_full = local_used >= cap
                     pool_name = (pick[0]["name"] if pick else None) or "pool1"
@@ -544,14 +549,14 @@ def _loop_once(workers, running):
                 sset(it["id"], "waiting", ""); sset(it["id"], "claimed", f"queue-runner {now_s()}")
                 if pick:   # queue-60: run_item runs the item on this pool, resumes too
                     sset(it["id"], "pool", pick[0]["name"])
-                    if pool == "claude": pools_on[pick[0]["name"]]["used"] += 1
+                    if pool == "claude" and not use_cloud: pools_on[pick[0]["name"]]["used"] += 1
                 if pool == "claude" and cloud_cfg()["enabled"]: note_cloud_or_local(it["id"], use_cloud)
                 bf = first.get(it["id"], (0, None)); mf = mfirst.get(it["id"], (0, None))
                 setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool" + (f"; Claude pool {pick[0]['name']}" if pick else "") + (", Claude Cloud overflow" if use_cloud else "") + ")"
                                                     + (f"; blocker-first: clears {blocker_label(bf[1])}, which holds {bf[0]} queued item(s)" if bf[0] else "")
                                                     + (f"; merge-first: works on {blocker_label(mf[1])}, which holds {mf[0]} queued item(s)" if mf[0] else ""))
                 t = threading.Thread(target=run_item, args=(it,), daemon=True); workers[it["id"]] = t; running[it["id"]] = it; t.start()
-                pool_used[pool] += 1
+                if not use_cloud: pool_used[pool] += 1
                 if not use_cloud: started.add(pool); host_note_start(pool)
                 note_start()
                 time.sleep(2)

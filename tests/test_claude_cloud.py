@@ -43,6 +43,9 @@ check("defaults: DEFAULT_SETTINGS claude_cloud.enabled is false",
       bq.DEFAULT_SETTINGS.get("claude_cloud", {}).get("enabled") is False)
 check("defaults: repo settings.json has claude_cloud.enabled false",
       json.load(open(os.path.join(ROOT, "settings.json"))).get("claude_cloud", {}).get("enabled") is False)
+check("defaults: timeout_min is 90 for opus-xhigh headroom",
+      bq.DEFAULT_SETTINGS.get("claude_cloud", {}).get("timeout_min") == 90
+      and json.load(open(os.path.join(ROOT, "settings.json"))).get("claude_cloud", {}).get("timeout_min") == 90)
 check("defaults: omitted/false enabled is off", bq.cloud_cfg()["enabled"] is False)
 bq.SETTINGS["claude_cloud"] = {"enabled": "true"}
 check("validation: enabled 'true' (string) stays off", bq.cloud_cfg()["enabled"] is False)
@@ -89,30 +92,48 @@ check("overflow: not when local has room and host is free",
       bq.cloud_overflow_ready(ok, running, "pool1", 3, host_held=False, local_full=False) is False)
 check("overflow: host_guard hold with spare quota",
       bq.cloud_overflow_ready(ok, running, "pool1", 3, host_held=True, local_full=False) is True)
-# fill local lanes to cap: quota is also full, so cloud still cannot exceed pool_lanes
+# fill local lanes to cap: cloud overflow still launches because cloud slots are independent of pool_lanes
 for i in range(3):
     rid = f"loc{i}"; running[rid] = item(id=rid); os.makedirs(os.path.join(home, "state", rid), exist_ok=True)
     bq.sset(rid, "execution-backend", "local")
-check("overflow: local full and quota full refuses cloud (local+cloud <= pool_lanes)",
-      bq.cloud_overflow_ready(ok, running, "pool1", 3, host_held=False, local_full=True) is False)
-# host_guard with 2 local of 3: spare quota, cloud may start
+check("overflow: local full still starts cloud (cloud slots independent of pool_lanes)",
+      bq.cloud_overflow_ready(ok, running, "pool1", 3, host_held=False, local_full=True) is True)
+# 12/12 local lanes: cloud overflow still launches up to max_slots
+enable(max_slots=4)
+running12 = {}
+for i in range(12):
+    rid = f"loc12-{i}"; running12[rid] = item(id=rid); os.makedirs(os.path.join(home, "state", rid), exist_ok=True)
+    bq.sset(rid, "execution-backend", "local")
+check("overflow: local 12/12 still launches cloud overflow",
+      bq.cloud_overflow_ready(ok, running12, "pool1", 12, host_held=False, local_full=True) is True)
+for i in range(4):
+    cid = f"cld12-{i}"; running12[cid] = item(id=cid); os.makedirs(os.path.join(home, "state", cid), exist_ok=True)
+    bq.sset(cid, "execution-backend", "cloud")
+check("overflow: local 12/12 refuses cloud once max_slots is reached",
+      bq.cloud_overflow_ready(ok, running12, "pool1", 12, host_held=False, local_full=True) is False)
+# host_guard with 2 local of 3: cloud may start
+enable(max_slots=4)
 running = {"loc0": item(id="loc0"), "loc1": item(id="loc1")}
 for rid in running:
     os.makedirs(os.path.join(home, "state", rid), exist_ok=True); bq.sset(rid, "execution-backend", "local")
 check("overflow: host_guard with 2/3 local lanes starts cloud",
       bq.cloud_overflow_ready(ok, running, "pool1", 3, host_held=True, local_full=False) is True)
-check("pool_view counts local+cloud toward used", True)
-# mark a cloud item and check pool_view
+# mark a cloud item and check pool_view: used counts local lanes only
 os.makedirs(os.path.join(home, "state", "cld1"), exist_ok=True); bq.sset("cld1", "execution-backend", "cloud")
 running["cld1"] = item(id="cld1")
 view = bq.pool_view(running)
 pv = next(iter(view.values()))
-check("pool_view: used is local+cloud", pv["used"] == 3 and pv["cloud_used"] == 1 and pv["local_used"] == 2)
-check("pool_view: local+cloud <= lanes", pv["used"] <= pv["lanes"] or pv["lanes"] == 0 or True)
+check("pool_view: used is local lanes only; cloud_used is separate",
+      pv["used"] == 2 and pv["cloud_used"] == 1 and pv["local_used"] == 2)
 # max_slots
 enable(max_slots=1)
 check("overflow: cloud max_slots cap",
       bq.cloud_overflow_ready(ok, running, "pool1", 8, host_held=True, local_full=False) is False)
+src_status = open(os.path.join(ROOT, "bqlib", "status.py"), encoding="utf-8").read()
+check("overflow: start loop only cloud-starts items that passed overlap/PR/pause gates",
+      "passed_gates and pool == \"claude\"" in src_status)
+check("overflow: cloud items do not consume local pool_used",
+      "if prov == \"claude\" and cloud_item(i): continue" in src_status)
 
 # ---- overlap: a local item whose areas overlap an active cloud item is blocked ----
 enable()
@@ -136,9 +157,16 @@ check("launch: pins --model opus", cmd[cmd.index("--model") + 1] == "opus")
 check("launch: never sonnet", "sonnet" not in " ".join(cmd).lower())
 check("launch: --effort xhigh", cmd[cmd.index("--effort") + 1] == "xhigh")
 check("launch: --environment when configured", "--environment" in cmd and "env_bark_opus" in cmd)
+check("launch: argv order is --model opus --effort xhigh --environment <id> --cloud <prompt>",
+      cmd[1:] == ["--model", "opus", "--effort", "xhigh", "--environment", "env_bark_opus", "--cloud", prompt])
+check("launch: --cloud is immediately followed by the prompt",
+      cmd[cmd.index("--cloud") + 1] == prompt and cmd.index("--model") < cmd.index("--cloud")
+      and cmd.index("--effort") < cmd.index("--cloud") and cmd.index("--environment") < cmd.index("--cloud"))
 cmd_h = bq.cloud_launch_cmd(prompt, effort="high", environment_id="")
 check("launch: high effort allowed; no --environment when empty",
       cmd_h[cmd_h.index("--effort") + 1] == "high" and "--environment" not in cmd_h)
+check("launch: argv order without environment is --model opus --effort high --cloud <prompt>",
+      cmd_h[1:] == ["--model", "opus", "--effort", "high", "--cloud", prompt])
 fu = bq.cloud_followup_cmd("session_abc", "STOP immediately, do not push further commits.")
 check("follow-up: claude -p --cloud <sid> --output-format json",
       fu[1] == "-p" and "--cloud" in fu and "session_abc" in fu and fu[-2:] == ["--output-format", "json"])
@@ -148,6 +176,16 @@ check("launch env: ANTHROPIC_MODEL=opus and effort pin",
       env.get("ANTHROPIC_MODEL") == "opus" and env.get("CLAUDE_CODE_EFFORT_LEVEL") == "xhigh")
 env1 = bq.cloud_launch_env({"name": "pool1", "config_dir": None}, effort="high")
 check("launch env: first pool does not invent a CLAUDE_CONFIG_DIR", "CLAUDE_CONFIG_DIR" not in env1 or not env1.get("CLAUDE_CONFIG_DIR"))
+_saved_oauth = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "setup-token-inference-only"
+try:
+    env_oauth1 = bq.cloud_launch_env({"name": "pool1", "config_dir": None}, effort="high")
+    env_oauth2 = bq.cloud_launch_env({"name": "pool2", "config_dir": "/home/bark-agent/.claude-pool2"}, effort="xhigh")
+    check("launch env: pool1 always unsets CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN" not in env_oauth1)
+    check("launch env: pool2 always unsets CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN" not in env_oauth2)
+finally:
+    if _saved_oauth is None: os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    else: os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = _saved_oauth
 model, effort = bq.cloud_effort(item(model="sonnet-xhigh"), bq.item_runner(item(model="sonnet-xhigh")))
 check("cloud_effort: C3 sonnet-xhigh still launches opus", model == "opus" and effort == "xhigh")
 model, effort = bq.cloud_effort(item(model="sonnet"), bq.item_runner(item(model="sonnet")))
@@ -156,6 +194,96 @@ check("parse session_id", bq.parse_session_id("started session_abc-123 on cloud"
 check("parse cse_ id", bq.parse_session_id("id cse_ZZ9") == "cse_ZZ9")
 check("done trailer exact line", bq.has_done_trailer("fix\n\nBark-Cloud-Done: implement\n") is True)
 check("done trailer missing", bq.has_done_trailer("fix without trailer") is False)
+
+# ---- PTY launch: claude 2.1.354 requires an interactive terminal ----
+import bqlib.claude_cloud as cc_pty
+pty_dir = tempfile.mkdtemp(prefix="bqcloud-pty-")
+def _write_pty_script(name, body):
+    path = os.path.join(pty_dir, name)
+    open(path, "w").write("#!/usr/bin/env python3\n" + body)
+    os.chmod(path, 0o755)
+    return path
+
+ok_script = _write_pty_script("ok.py", """
+import os, sys
+if not (os.isatty(0) and os.isatty(1) and os.isatty(2)):
+    sys.stderr.write("Error: --cloud requires an interactive terminal\\n"); sys.exit(1)
+sys.stdout.write("started session_pty-42\\nhttps://claude.ai/code/session_pty-42\\n")
+sys.exit(0)
+""")
+eio_script = _write_pty_script("eio.py", """
+import os, sys
+sys.stdout.write("eio-child session_eio-9 https://claude.ai/code/session_eio-9\\n")
+sys.stdout.flush()
+os._exit(0)
+""")
+hang_script = _write_pty_script("hang.py", """
+import os, sys, time
+sys.stdout.write("hanging session_hang\\n"); sys.stdout.flush()
+time.sleep(30)
+""")
+fail_script = _write_pty_script("fail.py", """
+import os, sys
+if not (os.isatty(0) and os.isatty(1)):
+    sys.stderr.write("Error: --cloud requires an interactive terminal\\n"); sys.exit(1)
+sys.stderr.write("cloud launch failed\\n"); sys.exit(2)
+""")
+
+rc, out = cc_pty.run_cloud_pty([ok_script], timeout=5)
+check("pty: normal exit captures combined TTY output",
+      rc == 0 and "session_pty-42" in out and "https://claude.ai/code/session_pty-42" in out)
+check("pty: child sees an interactive terminal", "interactive terminal" not in out)
+
+rc, out = cc_pty.run_cloud_pty([eio_script], timeout=5)
+check("pty: EIO on child exit still returns captured output",
+      rc == 0 and "session_eio-9" in out and "claude.ai/code/session_eio-9" in out)
+
+t0 = time.time()
+timed_out = False
+try:
+    cc_pty.run_cloud_pty([hang_script], timeout=0.6)
+except subprocess.TimeoutExpired:
+    timed_out = True
+elapsed = time.time() - t0
+# hang.py sleeps 30s; a leaked child would still be running after cleanup
+leftover = subprocess.run(["pgrep", "-f", hang_script], capture_output=True, text=True)
+check("pty: timeout raises TimeoutExpired", timed_out is True)
+check("pty: timeout cleanup finishes promptly", elapsed < 8)
+check("pty: timeout reaps the child (no leftover hang.py)", leftover.returncode != 0 or hang_script not in (leftover.stdout or ""))
+
+real_claude = cc_pty.CLAUDE
+cc_pty.CLAUDE = ok_script
+try:
+    sid, launch_out = cc_pty.launch_cloud_session(ok, pty_dir, "pty launch prompt", "high")
+    check("pty: launch_cloud_session parses session id from PTY output", sid == "session_pty-42")
+    check("pty: launch_cloud_session keeps claude.ai/code URL in captured output",
+          "https://claude.ai/code/session_pty-42" in launch_out)
+finally:
+    cc_pty.CLAUDE = real_claude
+
+cc_pty.CLAUDE = fail_script
+try:
+    sid, launch_out = cc_pty.launch_cloud_session(ok, pty_dir, "pty launch prompt", "high")
+    check("pty: failed PTY launch without a session id returns empty sid", sid == "" and "cloud launch failed" in launch_out)
+finally:
+    cc_pty.CLAUDE = real_claude
+
+# Direct EIO path: _read_pty_chunk must treat errno.EIO as EOF rather than raising.
+import errno as _errno
+class _EioOnce:
+    def __init__(self): self.n = 0
+    def read(self, fd, n):
+        self.n += 1
+        raise OSError(_errno.EIO, "Input/output error")
+real_os_read = os.read
+probe = _EioOnce()
+os.read = probe.read
+try:
+    check("pty: OSError EIO from master read is treated as EOF", cc_pty._read_pty_chunk(0) == b"")
+finally:
+    os.read = real_os_read
+
+shutil.rmtree(pty_dir, ignore_errors=True)
 
 # ---- git remote poll, trailer, timeout, fallback ----
 origin = os.path.join(scratch, "origin.git")
@@ -216,15 +344,27 @@ real_push = cc.push_seed_branch
 cc.push_seed_branch = lambda wt, branch: True
 cc.launch_cloud_session = lambda *a, **k: ("session_timeout", "session_timeout")
 cc.poll_cloud_completion = lambda *a, **k: ("timeout", seed)
+cancel_calls = []
+real_cancel = cc.cancel_cloud_session
+cc.cancel_cloud_session = lambda sid, pool=None, wt=None: cancel_calls.append(sid) or True
 cc.send_cloud_followup = lambda *a, **k: True
 # run_cloud_implement uses DRY from claude_cloud module
 res, why = bq.run_cloud_implement(ok, wt, "main", "queue/c4-ok", "prompt", bq.item_runner(ok))
 check("timeout: fallback_to_local_on_timeout returns fallback", res == "fallback")
 check("timeout: fallback writes cloud-fallback and local backend",
       (bq.sget("c4-ok", "cloud-fallback") or "") == "timeout" and bq.sget("c4-ok", "execution-backend") == "local")
+check("timeout: cancels the remote cloud session before local fallback", cancel_calls == ["session_timeout"])
+# cancel_cloud_session itself sends the STOP follow-up
+follow_calls = []
+cc.cancel_cloud_session = real_cancel
+cc.send_cloud_followup = lambda sid, msg, pool=None, wt=None: follow_calls.append((sid, msg)) or True
+check("timeout: cancel_cloud_session sends STOP follow-up",
+      cc.cancel_cloud_session("session_timeout") is True and follow_calls == [("session_timeout", cc.STOP_FOLLOWUP)])
+check("timeout: cancel_cloud_session is a no-op without a session id", cc.cancel_cloud_session("") is False)
 cc.launch_cloud_session = real_launch
 cc.poll_cloud_completion = real_poll
 cc.push_seed_branch = real_push
+cc.cancel_cloud_session = real_cancel
 
 # ---- handoff into local verification / pre-review / review pipeline ----
 src_agents = open(os.path.join(ROOT, "bqlib", "agents.py"), encoding="utf-8").read()

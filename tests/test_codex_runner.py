@@ -330,7 +330,7 @@ class Events(Base):
 class Loop(Base):
     def run_with(self, stream, rc, err=""):
         seen = []
-        def fake_run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None, codex=False):
+        def fake_run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None, codex=False, sid=None):
             seen.append({"cmd": cmd, "codex": codex, "stdin_text": stdin_text, "use_token": use_token, "env": env_extra})
             open(json_out, "w").write(stream); open(json_out[:-5] + ".err", "w").write(err); return rc
         write_queue([row("cx-impl", "astra", MONEY)])
@@ -424,9 +424,11 @@ class ScalingPlan(Base):   # Master Scaling Plan (Charlie, 22 Dec 2026)
         it = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-ov")
         first = lambda: bq.reviewers_for(it, bq.resolve_model("sonnet"))[0]
         self.assertEqual(first()["key"], "astra-review")
+        self.assertEqual(bq.DEFAULT_CODEX_OVERFLOW.get("to"), "opus-xhigh")
+        self.assertEqual(bq.DEFAULT_SETTINGS.get("codex_review_overflow", {}).get("to"), "opus-xhigh")
         f = bq.P("state", "codex-usage.json")
         json.dump({"weekly_pct": 81, "resets_at": time.time() + 48 * 3600, "at": time.time()}, open(f, "w"))
-        r = first(); self.assertEqual((r["key"], r["model"], r["effort"], r["overflow_from"]), ("sonnet", "sonnet", "high", "astra-review"))
+        r = first(); self.assertEqual((r["key"], r["model"], r["effort"], r["overflow_from"]), ("opus-xhigh", "opus", "xhigh", "astra-review"))
         json.dump({"weekly_pct": 81, "resets_at": time.time() + 10 * 3600, "at": time.time()}, open(f, "w"))
         self.assertEqual(first()["key"], "astra-review")   # under 24 h to the reset: the last 20% may be spent
         json.dump({"weekly_pct": 95, "resets_at": time.time() + 48 * 3600, "at": time.time() - 40 * 3600}, open(f, "w"))
@@ -437,7 +439,7 @@ class ScalingPlan(Base):   # Master Scaling Plan (Charlie, 22 Dec 2026)
         write_queue([row("sp-c5", "money-astra", MONEY)])
         it5 = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-c5")
         k5 = [r["key"] for r in bq.reviewers_for(it5, bq.resolve_model("money-astra"))]
-        self.assertNotIn("sonnet", k5); self.assertIn("fable", k5)   # C5 is never moved and keeps the Fable seat
+        self.assertNotIn("sonnet", k5); self.assertNotIn("opus-xhigh", k5); self.assertIn("fable", k5)   # C5 is never moved and keeps the Fable seat
         write_queue([row("sp-c6", "money-astra-c6", "docs/x/")])   # even with areas the money test does not see, C6 gets Fable + Opus xhigh
         it6 = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-c6")
         k6 = [r["key"] for r in bq.reviewers_for(it6, bq.resolve_model("money-astra-c6"))]

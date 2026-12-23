@@ -709,17 +709,17 @@ def codex_weekly_guard(now=None):
     if u["weekly_pct"] >= float(c.get("pct", 80)) and u["resets_at"] - now > float(c.get("min_hours_left", 24)) * 3600:
         return True, f"Pro 100 week at {u['weekly_pct']:.0f}% with {(u['resets_at'] - now) / 3600:.0f} h to the reset"
     return False, ""
-DEFAULT_CODEX_OVERFLOW = {"enabled": True, "pct": 80, "min_hours_left": 24, "max_age_h": 36, "routes": ["astra-review"], "to": "sonnet"}
+DEFAULT_CODEX_OVERFLOW = {"enabled": True, "pct": 80, "min_hours_left": 24, "max_age_h": 36, "routes": ["astra-review"], "to": "opus-xhigh"}
 def codex_review_overflow(it, r):
     """Master Scaling Plan guardrail: a reviewer on one of codex_review_overflow.routes (the C1/C2 primary review, astra-review)
-    moves to route "to" (Sonnet 5.6 high) while codex_weekly_guard is on, or when the item's worktree is outside the bark-agent
+    moves to route "to" (Opus xhigh) while codex_weekly_guard is on, or when the item's worktree is outside the bark-agent
     sandbox (codex runs nowhere else). C5/C6 rows (money-astra, Fable and Opus reviews) are never moved."""
     c = dict(DEFAULT_CODEX_OVERFLOW, **(SETTINGS.get("codex_review_overflow") or {}))
     if not r or r.get("key") not in (c.get("routes") or []): return r
     on, why = codex_weekly_guard()
     if not on and not DRY and not in_agent_root(sget(it["id"], "wt-started") or ""): on, why = True, "worktree outside the bark-agent sandbox"
     if not on: return r
-    to = resolve_model(str(c.get("to") or "sonnet"))
+    to = resolve_model(str(c.get("to") or "opus-xhigh"))
     if not to: return r
     return dict(to, overflow_from=r.get("key"), overflow_why=why)
 REBIND_AUTO_NOTE_RE = re.compile(r"new commits since the (?:last review|review or approval)")

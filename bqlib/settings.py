@@ -43,7 +43,7 @@ DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds":
             # codex_review_overflow (Master Scaling Plan, 22 Dec 2026): while state/codex-usage.json says the ChatGPT Pro 100 week is at
             #   pct or more with more than min_hours_left to its reset (or the codex pool is paused), a primary review on one of the
             #   routes moves to route "to", so the last 20% stays for C5/C6 xhigh. A reading older than max_age_h is ignored.
-            "codex_review_overflow": {"enabled": True, "pct": 80, "min_hours_left": 24, "max_age_h": 36, "routes": ["astra-review"], "to": "sonnet"},
+            "codex_review_overflow": {"enabled": True, "pct": 80, "min_hours_left": 24, "max_age_h": 36, "routes": ["astra-review"], "to": "opus-xhigh"},
             # P0 zero-silent-stall (22-23 Dec 2026): stall clocks, STOP TTL escalation, push alerts. New keys have defaults so a
             # live settings.json without them keeps working. alert_cmd / alert_webhook stay unset here (no secrets in git).
             "stop_alert_minutes": 30, "stall_alert_minutes": 30, "stall_alert_idle_minutes": 20, "zero_lanes_alert_minutes": 10,
@@ -51,7 +51,7 @@ DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds":
             "owner_decision_digest_threshold": 10,
             # Claude Cloud implement-only overflow (BRE-2026-12-23). enabled must be exactly true; false (the default) starts
             # no cloud session and leaves runner behaviour unchanged. See docs/howto.d/pr-bq-d-claude-cloud.md.
-            "claude_cloud": {"enabled": False, "overflow_only": True, "max_slots": 4, "poll_seconds": 30, "timeout_min": 45,
+            "claude_cloud": {"enabled": False, "overflow_only": True, "max_slots": 4, "poll_seconds": 30, "timeout_min": 90,
                              "quiesce_seconds": 90, "pools": ["pool1"], "environment_id": "", "allowed_classes": ["C2", "C3", "C4"],
                              "deny_protected": True, "deny_kinds": ["research"], "fallback_to_local_on_timeout": True}}
 DEFAULT_CLAUDE_CLOUD = dict(DEFAULT_SETTINGS["claude_cloud"])
@@ -72,7 +72,7 @@ def cloud_cfg():
             "overflow_only": c.get("overflow_only") is not False,
             "max_slots": num("max_slots", 4, 0),
             "poll_seconds": num("poll_seconds", 30, 1),
-            "timeout_min": num("timeout_min", 45, 1),
+            "timeout_min": num("timeout_min", 90, 1),
             "quiesce_seconds": num("quiesce_seconds", 90, 0),
             "pools": [p for p in pools if isinstance(p, str) and p],
             "environment_id": env_id.strip() if isinstance(env_id, str) else "",

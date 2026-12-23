@@ -15,8 +15,8 @@ protected / P4 / money-path / research flags.
 
 Cloud VMs never open a PR (`gh pr` is blocked by Anthropic's GitHub proxy). The cloud prompt forbids PR creation and
 requires the commit trailer `Bark-Cloud-Done: implement`. Netcup polls `git ls-remote origin refs/heads/<branch>` until
-that trailer appears (or `quiesce_seconds` after the last push) or `timeout_min` (default 45) expires. On timeout the
-runner sends a best-effort stop follow-up and falls back to local implement.
+that trailer appears (or `quiesce_seconds` after the last push) or `timeout_min` (default 90) expires. On timeout the
+runner best-effort cancels the remote cloud session, then falls back to local implement so pool1 is not billed twice.
 
 After the cloud branch is fetched, Netcup runs the existing gates unchanged: areas / allowed-files scope,
 `check-protected.mjs`, `run_pre_review_gate`, PR creation, a fresh local `opus-xhigh` `second_review`, CI and
@@ -35,7 +35,7 @@ Cloud never defaults to or launches Sonnet.
   "overflow_only": true,
   "max_slots": 4,
   "poll_seconds": 30,
-  "timeout_min": 45,
+  "timeout_min": 90,
   "quiesce_seconds": 90,
   "pools": ["pool1"],
   "environment_id": "",
@@ -46,11 +46,14 @@ Cloud never defaults to or launches Sonnet.
 }
 ```
 
-`enabled` must be exactly `true`. `max_slots` is re-read every loop. Cloud lanes count toward the pool's `pool_lanes`
-quota (`local + cloud <= pool_lanes`) and have their own `max_slots` cap. Cloud starts bypass `host_guard`.
+`enabled` must be exactly `true`. `max_slots` is re-read every loop. Cloud slots are capped by `max_slots` alone and
+do not consume local `pool_lanes`, so overflow can still start when local lanes are full (for example 12/12).
+Cloud starts bypass `host_guard`. Overlap, pool pause, and max 1 open PR per package still apply.
 
-Launch (from the item worktree, pool `CLAUDE_CONFIG_DIR` when the pool has one):
+Launch (from the item worktree, pool `CLAUDE_CONFIG_DIR` when the pool has one). `claude 2.1.354` requires
+`--model` / `--effort` / optional `--environment` **before** `--cloud`, with the prompt immediately after
+`--cloud`, and it requires an interactive terminal, so the runner starts the process on a POSIX PTY:
 
-`claude --cloud --model opus --effort <high|xhigh> [--environment <id>] "<wrapped prompt>"`
+`claude --model opus --effort <high|xhigh> [--environment <id>] --cloud "<wrapped prompt>"`
 
 Follow-up / timeout stop: `claude -p "<msg>" --cloud <session_id> --output-format json`.
