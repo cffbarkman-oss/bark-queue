@@ -2,7 +2,7 @@
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import os, re, sys, json, time, subprocess, shutil, datetime, fcntl, argparse, getpass, calendar, decimal, fractions
-from bqlib.common import DRY, HELD_TSV, HOME, P, PROMPTS, QUEUE_TSV, STATE, STOPFILE, TERMINAL, now_s
+from bqlib.common import DRY, DRAINFILE, HELD_TSV, HOME, P, PROMPTS, QUEUE_TSV, STATE, STOPFILE, TERMINAL, now_s
 from bqlib.settings import (REPOS, SETTINGS, claude_pools, first_pool, log, multi_pool, pace_boost_until, pace_cfg, pace_lanes, pace_state, paced_total,
     pool_lanes, relhome)
 from bqlib.state import pause_file, pause_until, report_dir, sget, sset, status
@@ -15,7 +15,9 @@ from bqlib.models import ci_recheck, codex_usage_reading, fable_pace_mode, label
 from bqlib.refill import add_check, append_rows, refill_report
 from bqlib.agents import (OPENCODE_CONFIG, TB_REPO_RE, TB_REQ_RE, TB_SHA_RE, TB_ID_RE, TMUX, claude_perms, install_opencode_config, tb_cfg, tb_dir,
     tb_drop_target, tb_final, tb_queue_load, tb_ready, tb_request_write, tb_slug, tb_status_line, vc_cfg, vc_dir, vc_find, vc_inputs)
-from bqlib.scheduler import HEARTBEAT_FILE, host_cfg, host_sample, host_update, last_start_ts, pace_apply, prune_worktrees, read_pool_usage, read_usage
+from bqlib.scheduler import (HEARTBEAT_FILE, drain_deadline_passed, drain_requested, emit_alert, host_cfg, host_sample, host_update,
+    last_start_ts, pace_apply, prune_worktrees, read_drain_meta, read_pool_usage, read_stop_meta, read_usage, stop_active, stop_age_seconds,
+    stop_expired, write_drain_restart, write_stop)
 from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note, supply_low_line
 
 def cmd_ci_load(a):
@@ -152,7 +154,17 @@ def cmd_status(a):
     items = parse_tsv(QUEUE_TSV)
     counts = {}
     for it in items: counts[status(it["id"]) or "queued"] = counts.get(status(it["id"]) or "queued", 0) + 1
-    print("counts:", counts, "| held:", len(parse_tsv(HELD_TSV)), "| STOP:", os.path.exists(STOPFILE), "| pause-until:", datetime.datetime.fromtimestamp(pause_until()).astimezone().strftime("%F %H:%M %Z") if pause_until() > time.time() else "-",
+    stop_meta = read_stop_meta()
+    stop_txt = "False"
+    if stop_meta:
+        stop_txt = "True"
+        if stop_meta.get("reason"): stop_txt += f" ({stop_meta['reason']})"
+        if stop_meta.get("expires_at"):
+            stop_txt += " TTL until " + datetime.datetime.fromtimestamp(float(stop_meta["expires_at"])).astimezone().strftime("%F %H:%M %Z")
+        elif not stop_meta.get("legacy"): stop_txt += " (no TTL)"
+    drain_meta = read_drain_meta()
+    print("counts:", counts, "| held:", len(parse_tsv(HELD_TSV)), "| STOP:", stop_txt, "| pause-until:", datetime.datetime.fromtimestamp(pause_until()).astimezone().strftime("%F %H:%M %Z") if pause_until() > time.time() else "-",
+          *(["| drain-restart:", (drain_meta.get("reason") or "yes")] if drain_meta else []),
           *(["| Claude pools:", ", ".join(f"{p['name']} " + (datetime.datetime.fromtimestamp(pause_until("claude", p)).astimezone().strftime("paused until %F %H:%M %Z")
                                                              if pause_until("claude", p) > time.time() else "-") for p in claude_pools())] if multi_pool() else []))   # queue-60
     try:
@@ -245,19 +257,73 @@ def cmd_pause(a):
         open(pause_file("claude", p), "w").write(f"{t.timestamp()}\n")
         print(f"{name} " "paused (no new Claude starts, " "running Claude items wait before their next agent call) until", t.strftime("%F %H:%M %Z"),
               "| OpenCode keeps running; `bqueue stop` holds every pool")
+def cmd_stop(a):
+    """`bqueue stop [--reason ...] [--ttl-min N]`: JSON STOP metadata. Plain `touch STOP` stays valid."""
+    rec = write_stop(reason=getattr(a, "reason", "") or "", ttl_min=getattr(a, "ttl_min", None))
+    extra = ""
+    if rec.get("reason"): extra += f"; reason: {rec['reason']}"
+    if rec.get("ttl_min") is not None: extra += f"; TTL {rec['ttl_min']} min"
+    print("STOP set: no new starts; running items finish" + extra)
+def cmd_resume(a):
+    if os.path.exists(STOPFILE): os.remove(STOPFILE)
+    print("STOP removed")
+def _runner_pid():
+    try: return int(open(P("state", "runner.lock")).read().strip() or "0")
+    except Exception: return 0
+def cmd_drain_restart(a):
+    """`bqueue drain-restart [--max-wait-min 45] [--reason ...] [--wait]`. Writes state/drain-restart; never touches STOP."""
+    max_wait = float(getattr(a, "max_wait_min", 45) or 45)
+    rec = write_drain_restart(max_wait_min=max_wait, reason=getattr(a, "reason", "") or "")
+    print(f"drain-restart requested: no new starts; runner execv-restarts when active workers reach 0 "
+          f"(deadline in {max_wait:g} min). STOP is not touched.")
+    if not getattr(a, "wait", False): return 0
+    pid0 = _runner_pid(); deadline = float(rec["deadline"])
+    while True:
+        if not drain_requested():
+            print("drain-restart complete (sentinel removed)"); return 0
+        pid = _runner_pid()
+        if pid0 and pid and pid != pid0:
+            print(f"drain-restart complete (runner pid {pid0} -> {pid})"); return 0
+        if time.time() > deadline:
+            msg = f"P0 drain-restart deadline expired while waiting (workers may still be active; reason: {rec.get('reason') or '-'})"
+            log(msg); emit_alert("drain-restart-deadline", msg, severity="P0")
+            print(msg); return 1
+        time.sleep(2)
 def cmd_watchdog(a):
     """Cron, every 5 minutes and at boot: start the runner if it is not running while unfinished items wait (audit 2026-12-08:
-    a crash or a reboot left the queue idle until someone noticed). Never starts while STOP exists; never adds prompts."""
+    a crash or a reboot left the queue idle until someone noticed). Never starts while a valid non-expired STOP exists; never
+    adds prompts. P0.4: heartbeat, stall-alert and long STOP escalate through emit_alert even when tmux is alive."""
     try: open(P("state", "watchdog-last"), "w").write(now_s() + "\n")   # heartbeat: shows cron really runs it
     except Exception: pass
+    tmux_alive = subprocess.run(TMUX + ["has-session", "-t", "bqueue"], capture_output=True).returncode == 0
     try:   # a runner whose loop stopped beating is alive but doing nothing (never restarted automatically: that would stop running agents)
         age = time.time() - float(open(HEARTBEAT_FILE).read().strip())
-        if age > 600 and subprocess.run(TMUX + ["has-session", "-t", "bqueue"], capture_output=True).returncode == 0:
-            open(P("state", "stall-alert"), "w").write(f"STALL: the runner loop has not completed a pass for {int(age // 60)} min (hung?). Check logs/runner.log; do not restart while agents run.\n")
+        if age > 600 and tmux_alive:
+            msg = f"STALL: the runner loop has not completed a pass for {int(age // 60)} min (hung?). Check logs/runner.log; do not restart while agents run."
+            open(P("state", "stall-alert"), "w").write(msg + "\n")
             log(f"watchdog: runner loop heartbeat is {int(age // 60)} min old; stall alert written")
+            emit_alert("heartbeat", msg, severity="P0")
     except Exception: pass
-    if os.path.exists(STOPFILE): return
-    if subprocess.run(TMUX + ["has-session", "-t", "bqueue"], capture_output=True).returncode == 0: return
+    stall_path = P("state", "stall-alert")
+    try:
+        if os.path.exists(stall_path) and time.time() - os.path.getmtime(stall_path) > 600:
+            emit_alert("stall-alert-stale", open(stall_path).read().strip() or "stall-alert older than 10 min", severity="P0")
+    except Exception as e: log(f"watchdog: stall-alert check failed: {type(e).__name__}: {str(e)[:120]}")
+    meta = read_stop_meta()
+    if meta and stop_expired(meta):
+        try: os.remove(STOPFILE)
+        except OSError: pass
+        log("STOP TTL expired; resuming"); meta = None
+    if meta and meta.get("expires_at") is None:
+        mins = float(SETTINGS.get("stop_alert_minutes", 30) or 30)
+        if stop_age_seconds(meta) > mins * 60:
+            why = meta.get("reason") or ("legacy STOP" if meta.get("legacy") else "no reason")
+            emit_alert("stop-held", f"P0 STOP present for {int(stop_age_seconds(meta) // 60)} min without TTL ({why})", severity="P0")
+    if drain_requested() and drain_deadline_passed():
+        d = read_drain_meta() or {}
+        emit_alert("drain-restart-deadline", f"P0 drain-restart deadline expired (reason: {d.get('reason') or '-'})", severity="P0")
+    if stop_active(): return
+    if tmux_alive: return
     try:
         fh = open(P("state", "runner.lock"), "a"); fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(fh, fcntl.LOCK_UN); fh.close()
     except OSError: return   # a runner holds the lock outside tmux
@@ -846,8 +912,16 @@ def main():
     sp.add_parser("watchdog").set_defaults(f=cmd_watchdog)
     s = sp.add_parser("bloom-subjects", help="after the bark-recon import: BLOOM rows docs(<id>) -> ci(<id>) (dry run unless --apply)")
     s.add_argument("--apply", action="store_true"); s.set_defaults(f=cmd_bloom_subjects)
-    sp.add_parser("stop").set_defaults(f=lambda a: (open(STOPFILE, "w").write(now_s() + "\n"), print("STOP set: no new starts; running items finish")))
-    sp.add_parser("resume").set_defaults(f=lambda a: (os.path.exists(STOPFILE) and os.remove(STOPFILE), print("STOP removed")))
+    s = sp.add_parser("stop", help="hold every pool (STOP file); --reason and optional --ttl-min write JSON metadata")
+    s.add_argument("--reason", default="", help="why starts are held"); s.add_argument("--ttl-min", type=float, default=None, dest="ttl_min",
+                   help="minutes until STOP expires and starts resume automatically")
+    s.set_defaults(f=cmd_stop)
+    sp.add_parser("resume").set_defaults(f=cmd_resume)
+    s = sp.add_parser("drain-restart", help="drain active workers then execv-restart the runner; never touches STOP")
+    s.add_argument("--max-wait-min", type=float, default=45, dest="max_wait_min", help="deadline minutes (default 45); expiry alerts, does not kill workers")
+    s.add_argument("--reason", default="", help="why the restart was requested")
+    s.add_argument("--wait", action="store_true", help="poll until the sentinel is removed or the runner PID changes, or the deadline expires")
+    s.set_defaults(f=cmd_drain_restart)
     s = sp.add_parser("pause", help="Claude pool only (Haiku included); OpenCode keeps running; `stop` holds everything"); s.add_argument("hhmm"); s.set_defaults(f=cmd_pause)
     s.add_argument("--pool", default="", help="queue-60: pause only this Claude pool (settings claude_pools name); default: every Claude pool")
     s = sp.add_parser("retry", help="queue a failed or no-changes item again (owner Q3 8 Dec 2026); branch and PR are kept")
