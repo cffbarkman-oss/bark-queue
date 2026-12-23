@@ -31,7 +31,7 @@ rows written as `opus-medium` (or legacy `sonnet-medium`) stay on Claude. T3 wri
 
 While `state/codex-usage.json` says the Pro 100 week is at 80% or more with more than 24 h to its reset (a reading at most 36 h
 old), or while the codex pool is paused, or when the item's worktree is outside the bark-agent sandbox, a reviewer on route
-`astra-review` (the C1/C2 primary review) becomes `sonnet` (Sonnet 5.6 high). C5/C6 rows are never moved, so the last 20% stays
+`astra-review` (the C1/C2 primary review) becomes `opus-xhigh` (Opus 5.6 xhigh). C5/C6 rows are never moved, so the last 20% stays
 for C5/C6 xhigh. Record a reading with `bqueue codex-usage <pct> --resets <ISO time with offset>`; `bqueue codex-usage` prints
 the last one. Codex prints no weekly figure in `codex exec --json`, so T3 records it (telemetry routine) until a reader exists.
 

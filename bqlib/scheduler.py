@@ -377,9 +377,10 @@ def pool_view(running, now=None):
     for i, it in running.items():
         n = item_pool(i)["name"]
         if item_provider(it) == "claude" and n in out:
-            out[n]["used"] += 1   # local + cloud: both count toward pool_lanes (quota)
             if cloud_item(i): out[n]["cloud_used"] += 1
-            else: out[n]["local_used"] += 1
+            else:
+                out[n]["local_used"] += 1
+                out[n]["used"] += 1   # local lanes only: cloud slots are capped by claude_cloud.max_slots
     return out
 def cloud_lane_counts(running):
     """(local_used, cloud_used) among running Claude items. Cloud items occupy running[] like local ones."""
@@ -390,17 +391,16 @@ def cloud_lane_counts(running):
         else: local += 1
     return local, cloud
 def cloud_overflow_ready(it, running, pool_name, cap, host_held=False, local_full=False):
-    """True when this ready Claude item may start on Cloud overflow: enabled, eligible, slots free, quota free,
-    and (when overflow_only) local lanes are full or host_guard is holding local starts."""
+    """True when this ready Claude item may start on Cloud overflow: enabled, eligible, cloud slots free,
+    and (when overflow_only) local lanes are full or host_guard is holding local starts.
+    Cloud slots are independent of local pool_lanes: local 12/12 can still launch up to max_slots cloud items.
+    `cap` is kept for the caller signature (local lane cap) and is not a cloud quota."""
     cfg = cloud_cfg()
     if not cfg["enabled"]: return False
     if pool_name and pool_name not in cfg["pools"]: return False
     if not cloud_eligible(it, item_runner(it), pool_name or "pool1"): return False
-    local, cloud = cloud_lane_counts(running)
+    _local, cloud = cloud_lane_counts(running)
     if cloud >= cfg["max_slots"]: return False
-    try: cap_n = int(cap)
-    except Exception: cap_n = 0
-    if local + cloud >= cap_n: return False   # local + cloud <= pool_lanes
     if cfg["overflow_only"] and not (host_held or local_full): return False
     return True
 def note_cloud_or_local(id, cloud):
@@ -1127,7 +1127,7 @@ def supply_low_tick(pending, workers, running, reason=None, held_by_host=(), loa
             # Cloud overflow can take host-held or locally-full work without adding Netcup CPU; count that spare quota
             # so a host_guard hold does not look like SUPPLY-LOW while cloud slots remain.
             _loc, cld = cloud_lane_counts(running)
-            spare = max(0, min(cloud_cfg()["max_slots"] - cld, cap - len(busy)))
+            spare = max(0, cloud_cfg()["max_slots"] - cld)   # cloud slots are independent of local pool_lanes
             if host or (len(busy) - cld) >= cap: lanes = max(lanes, spare)
         since = min(o["since"], now) if o.get("since") is not None else now
         low = runnable < lanes

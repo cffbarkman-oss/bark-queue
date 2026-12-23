@@ -134,6 +134,104 @@ check("latest_worktree_mtime of a missing dir is 0", bq.latest_worktree_mtime(os
 check("latest_worktree_mtime of None is 0", bq.latest_worktree_mtime(None) == 0.0)
 check("latest_worktree_mtime baseline was readable", base_mt > 0)
 
+# ---- (d) CPU progress keeps a silent but working process alive ----
+wt5 = os.path.join(home, "wt-cpu"); os.makedirs(wt5)
+json_out5 = os.path.join(home, "logs", "cpu.json")
+script_cpu = (
+    "python3 -c \""
+    "import time\n"
+    "end=time.time()+1.2\n"
+    "x=0\n"
+    "while time.time()<end:\n"
+    "    x+=1\n"
+    "\""
+)
+t0 = time.time()
+rc = bq.run_cmd(["bash", "-c", script_cpu], wt5, json_out5, id=None, poll_s=0.1, inactivity_min=0.4 / 60)
+elapsed = time.time() - t0
+check("d CPU-busy silent run is not killed", rc == 0)
+check("d CPU-busy run lasted long enough to have been killed if CPU did not count", elapsed >= 1.0)
+
+# ---- (e) Claude transcript writes keep a silent run alive ----
+cfg = os.path.join(home, "claude-cfg")
+proj = os.path.join(cfg, "projects", "demo")
+os.makedirs(proj)
+sid_tx = "sid-transcript-1"
+tx = os.path.join(proj, sid_tx + ".jsonl")
+open(tx, "w").write("{}\n")
+other = os.path.join(proj, "other-session.jsonl")
+open(other, "w").write("{}\n")
+_saved_cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+os.environ["CLAUDE_CONFIG_DIR"] = cfg
+wt6 = os.path.join(home, "wt-tx"); os.makedirs(wt6)
+json_out6 = os.path.join(home, "logs", "tx.json")
+script_tx = (
+    "python3 -c \""
+    "import time,sys\n"
+    "p=sys.argv[1]\n"
+    "for i in range(8):\n"
+    "    open(p,'a').write(str(i)+chr(10)); time.sleep(0.15)\n"
+    "\" " + tx
+)
+try:
+    rc = bq.run_cmd(["bash", "-c", script_tx], wt6, json_out6, id=None, poll_s=0.1, inactivity_min=0.4 / 60, sid=sid_tx)
+    check("e transcript writes keep a silent run alive", rc == 0)
+    # another session's transcript must not keep a wedged run alive
+    wt6b = os.path.join(home, "wt-tx-other"); os.makedirs(wt6b)
+    json_out6b = os.path.join(home, "logs", "tx-other.json")
+    stop_other = os.path.join(home, "stop-other")
+    writer = subprocess.Popen(["python3", "-c",
+                               "import time,sys,os\n"
+                               "p,stop=sys.argv[1],sys.argv[2]\n"
+                               "i=0\n"
+                               "while not os.path.exists(stop):\n"
+                               "    open(p,'a').write(str(i)+chr(10)); i+=1; time.sleep(0.1)\n",
+                               other, stop_other])
+    try:
+        t0 = time.time()
+        rc = bq.run_cmd(["bash", "-c", "sleep 30"], wt6b, json_out6b, id=None, poll_s=0.1, inactivity_min=0.03, sid=sid_tx)
+        elapsed = time.time() - t0
+        check("e another session transcript does not keep a silent run alive", rc == 124)
+        check("e unmatched transcript kill is prompt", elapsed < 20)
+    finally:
+        open(stop_other, "w").write("1")
+        try: writer.wait(timeout=5)
+        except Exception: writer.kill()
+finally:
+    if _saved_cfg is None: os.environ.pop("CLAUDE_CONFIG_DIR", None)
+    else: os.environ["CLAUDE_CONFIG_DIR"] = _saved_cfg
+
+# ---- (f) stream-json result parsing stays equivalent to classic json ----
+classic = os.path.join(home, "logs", "classic.json")
+json.dump({"is_error": False, "result": "REVIEW COMPLETE", "usage": {"input_tokens": 9}}, open(classic, "w"))
+check("f classic json object still parses", bq.read_result(classic).get("result") == "REVIEW COMPLETE")
+stream = os.path.join(home, "logs", "stream.json")
+open(stream, "w").write(
+    '{"type":"system","subtype":"init"}\n'
+    '{"type":"assistant","message":{"content":"working"}}\n'
+    '{"type":"result","subtype":"success","is_error":false,"result":"REVIEW COMPLETE","usage":{"input_tokens":9}}\n'
+)
+parsed = bq.read_result(stream)
+check("f stream-json prefers the final result event",
+      parsed.get("type") == "result" and parsed.get("result") == "REVIEW COMPLETE" and parsed.get("is_error") is False)
+check("f agent_cmd uses stream-json --verbose",
+      bq.agent_cmd("idle-rev", "review", {"runner": "claude", "model": "opus", "effort": "xhigh"},
+                   {"runner": "claude", "model": "opus", "effort": "xhigh"}, wt5, "review", "sid-1", False)[0][-5:]
+      == ["--output-format", "stream-json", "--verbose", "--session-id", "sid-1"])
+check("f settings.json keeps agent_timeout_min 180",
+      json.load(open(os.path.join(ROOT, "settings.json"))).get("agent_timeout_min") == 180)
+
+# wall-clock ceiling still kills a CPU-busy run. kill_group waits up to 10s after SIGTERM.
+bq.SETTINGS["agent_timeout_min"] = 0.02
+wt7 = os.path.join(home, "wt-wall"); os.makedirs(wt7)
+json_out7 = os.path.join(home, "logs", "wall.json")
+t0 = time.time()
+rc = bq.run_cmd(["bash", "-c", script_cpu.replace("1.2", "30")], wt7, json_out7, id=None, poll_s=0.1, inactivity_min=20)
+elapsed = time.time() - t0
+check("wall-clock timeout still returns rc 124", rc == 124)
+check("wall-clock timeout fires before the CPU-busy run finishes", elapsed < 20)
+bq.SETTINGS["agent_timeout_min"] = 5
+
 if fails:
     print("FAIL:", *fails, sep="\n  "); print("scratch home kept:", home); sys.exit(1)
 shutil.rmtree(home, ignore_errors=True)

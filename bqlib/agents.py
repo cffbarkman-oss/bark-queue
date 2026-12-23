@@ -133,7 +133,9 @@ def agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report=None):
         cmd = [CLAUDE, "-p", RESUME_PROMPT if resuming else p, "--model", eff["model"], "--effort", eff.get("effort", "high"),
                "--permission-mode", "acceptEdits", "--allowedTools"] + allow + ["--disallowedTools"] + deny
         for d in dirs: cmd += ["--add-dir", d]
-        return cmd + ["--output-format", "json"] + (["--resume", sid] if resuming else ["--session-id", sid]), None
+        # stream-json emits NDJSON while the agent works; --output-format json stays silent until exit and
+        # made read-only opus-xhigh reviews look idle. --verbose is required with stream-json.
+        return cmd + ["--output-format", "stream-json", "--verbose"] + (["--resume", sid] if resuming else ["--session-id", sid]), None
     # opencode volume runner. The rules are in the configuration install_opencode_config writes; the PATH shim (guard/) stays as
     # a second layer. OpenCode's shared background service does not get the caller's environment, so the shim only reaches the
     # tools of a private server: --standalone (settings opencode_standalone = false turns it off).
@@ -263,6 +265,83 @@ def _file_mtime(path):
 def agent_progress_mtime(json_out, err_file, wt):
     """max(mtime(json_out), mtime(err_file), latest worktree mtime). Missing paths count as 0."""
     return max(_file_mtime(json_out), _file_mtime(err_file), latest_worktree_mtime(wt))
+_CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+CPU_PROGRESS_NSEC = 50_000_000   # 50 ms: ignore scheduler noise from a sleeping wedged process
+def claude_config_dir():
+    """Host path of the active Claude config dir (pool config_dir, else CLAUDE_CONFIG_DIR, else ~/.claude)."""
+    cdir = (current_pool() or {}).get("config_dir")
+    if cdir: return cdir
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+def pool_config_dir_off_limits():
+    """True when the active pool's config_dir lives in the agent home. The runner must not open, list or stat it."""
+    return bool((current_pool() or {}).get("config_dir"))
+def item_claude_sids(id=None, sid=None):
+    """Session ids whose transcripts count as progress for this run."""
+    out = []
+    if sid: out.append(str(sid))
+    if id:
+        try:
+            for fn in os.listdir(P("state", id)):
+                if not fn.startswith("session-"): continue
+                try: v = open(P("state", id, fn), encoding="utf-8").read().strip()
+                except Exception: continue
+                if v and v not in out: out.append(v)
+        except Exception:
+            pass
+    return out
+def claude_transcript_mtime(config_dir=None, sid=None, sids=None):
+    """Newest mtime of Claude session transcripts under <config>/projects/. 0 when none exist.
+    When sid/sids are given, only those session files count, so another agent's writes cannot keep a wedged run alive."""
+    want = [str(s) for s in (sids or []) if s]
+    if sid: want.append(str(sid))
+    if not config_dir and pool_config_dir_off_limits():
+        return 0.0   # second-pool transcripts stay in the agent home; CPU and stream-json still count as progress
+    root = os.path.join(config_dir or claude_config_dir(), "projects")
+    newest = 0.0
+    if not os.path.isdir(root): return 0.0
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fn in filenames:
+                if not fn.endswith(".jsonl"): continue
+                if want and not any(s in fn for s in want): continue
+                newest = max(newest, _file_mtime(os.path.join(dirpath, fn)))
+    except OSError:
+        return newest
+    return newest
+def _pid_cpu_nsec(pid):
+    try:
+        stat = open(f"/proc/{int(pid)}/stat", "rb").read().decode("utf-8", "replace")
+        fields = stat.rsplit(")", 1)[-1].split()
+        ticks = int(fields[11]) + int(fields[12])   # utime + stime
+        return int(ticks * 1_000_000_000 / max(1, _CLK_TCK))
+    except Exception:
+        return 0
+def agent_cpu_nsec(p, id=None, sandboxed=False):
+    """CPU time of the agent run in nanoseconds: systemd CPUUsageNSec for a sandbox unit, else the process group."""
+    if sandboxed and id:
+        try:
+            r = subprocess.run(["sudo", "-n", "systemctl", "show", f"bqa-{id}.service", "-p", "CPUUsageNSec", "--value"],
+                               capture_output=True, text=True, timeout=5)
+            v = (r.stdout or "").strip()
+            if r.returncode == 0 and v.isdigit(): return int(v)
+        except Exception:
+            pass
+    pgid = getattr(p, "pid", None)
+    if not pgid: return 0
+    total = 0
+    try:
+        for name in os.listdir("/proc"):
+            if not name.isdigit(): continue
+            try:
+                st = open(f"/proc/{name}/stat", "rb").read().decode("utf-8", "replace")
+                fields = st.rsplit(")", 1)[-1].split()
+                if len(fields) > 12 and fields[2] == str(pgid):
+                    total += _pid_cpu_nsec(int(name))
+            except Exception:
+                continue
+    except Exception:
+        return _pid_cpu_nsec(pgid)
+    return total or _pid_cpu_nsec(pgid)
 def _agent_poll_s(poll_s=None):
     if poll_s is not None:
         try: return max(0.05, float(poll_s))
@@ -284,9 +363,10 @@ def _stop_agent_run(p, id, sandboxed):
     except Exception: pass
     try: p.wait(timeout=60)
     except Exception: pass
-def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, inactivity_min=None):
+def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, inactivity_min=None, sid=None, watch_transcripts=False):
     """Wait for an agent with a wall-clock ceiling (agent_timeout_min) and an inactivity guard (agent_inactivity_min).
-    Progress is max(mtime(json_out), mtime(err_file), latest worktree mtime). rc 124 on either timeout."""
+    Progress is stdout/stderr, worktree writes, Claude transcript writes, or CPU growth. rc 124 on either timeout.
+    The hard agent_timeout_min ceiling is unchanged."""
     err_file = (json_out[:-5] + ".err") if json_out and str(json_out).endswith(".json") else (str(json_out) + ".err" if json_out else None)
     poll = _agent_poll_s(poll_s)
     try: wall = float(SETTINGS.get("agent_timeout_min", 300)) * 60
@@ -295,6 +375,10 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
     started = time.time()
     last_io = max(_file_mtime(json_out), _file_mtime(err_file), started)
     last_prog = last_io
+    last_cpu = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
+    tx_sids = item_claude_sids(id, sid) if (watch_transcripts or sid) else []
+    watch_tx = bool(watch_transcripts or sid or tx_sids)
+    last_tx = claude_transcript_mtime(sids=tx_sids or None) if watch_tx else 0.0
     scan_after = min(60.0, idle / 2) if idle else 60.0
     while True:
         left = wall - (time.time() - started)
@@ -310,14 +394,21 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
             elif time.time() - last_io >= scan_after:
                 wt_now = latest_worktree_mtime(wt)
                 if wt_now > last_prog: last_prog = wt_now
+            cpu_now = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
+            if cpu_now >= last_cpu + CPU_PROGRESS_NSEC:
+                last_cpu = cpu_now; last_prog = time.time()
+            if watch_tx:
+                tx_now = claude_transcript_mtime(sids=tx_sids or None)
+                if tx_now > last_tx:
+                    last_tx = tx_now; last_prog = max(last_prog, tx_now)
             if idle and time.time() - last_prog >= idle:
-                log(f"{id or '?'}: agent inactivity kill after {idle / 60:g} min with no stdout, stderr or worktree writes; rc 124")
+                log(f"{id or '?'}: agent inactivity kill after {idle / 60:g} min with no stdout, stderr, worktree writes, transcript writes or CPU progress; rc 124")
                 _stop_agent_run(p, id, sandboxed); return 124
         except Exception:
             # FakePopen.wait in tests returns immediately and never raises TimeoutExpired
             try: return p.wait(timeout=0)
             except Exception: return getattr(p, "returncode", 1) or 0
-def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None, codex=False, poll_s=None, inactivity_min=None):
+def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None, codex=False, poll_s=None, inactivity_min=None, sid=None):
     """stdin_text (queue-21): one line written to the agent's stdin, then closed (the effort-grant nonce the claude wrapper reads).
     codex (queue-65): a codex call. It runs only in the bark-agent sandbox, as a codex unit (sandbox_cmd codex_home), with
     stdin /dev/null; anywhere else it does not start (fail closed): as bark it would find no login, or bark's own."""
@@ -343,7 +434,7 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
             p = subprocess.Popen(cmd, cwd="/", stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
             feed_stdin(p, stdin_text)
             open(pf, "w").write(f"{p.pid}\n")
-            try: return wait_agent_process(p, json_out, wt, id=id, sandboxed=True, poll_s=poll_s, inactivity_min=inactivity_min)
+            try: return wait_agent_process(p, json_out, wt, id=id, sandboxed=True, poll_s=poll_s, inactivity_min=inactivity_min, sid=sid, watch_transcripts=use_token)
             finally:
                 try: os.remove(pf)
                 except Exception: pass
@@ -372,7 +463,7 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
         p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
         feed_stdin(p, stdin_text)
         if pf: open(pf, "w").write(f"{p.pid}\n")
-        try: return wait_agent_process(p, json_out, wt, id=id, sandboxed=False, poll_s=poll_s, inactivity_min=inactivity_min)
+        try: return wait_agent_process(p, json_out, wt, id=id, sandboxed=False, poll_s=poll_s, inactivity_min=inactivity_min, sid=sid, watch_transcripts=use_token)
         finally:
             if pf:
                 try: os.remove(pf)
@@ -425,18 +516,27 @@ def pool_hand_back(id, kind):
     at = datetime.datetime.fromtimestamp(pause_until(kind)).astimezone().strftime("%H:%M %Z"); name = current_pool()["name"]
     raise PoolPaused(f"Claude pool {name} is paused until {at}" if kind == "claude" else f"Fable is out on the Claude pool {name} until {at}")
 def read_result(json_out):
+    """Parse Claude output. Accepts the classic single JSON object (`--output-format json`) and
+    stream-json NDJSON, preferring the final `type=result` event so existing callers keep the same fields."""
     try: raw = open(json_out, encoding="utf-8", errors="replace").read()
     except Exception: return {}
-    try: d = json.loads(raw)
+    try:
+        d = json.loads(raw)
+        if isinstance(d, dict): return d
     except Exception:
-        d = {}
-        for line in raw.splitlines():
-            line = line.strip()
-            if line.startswith("{"):
-                try: d = json.loads(line)
-                except Exception: pass
-        if not d: return {"result": raw[-4000:]}
-    return d if isinstance(d, dict) else {"result": raw[-4000:]}
+        pass
+    last, result_ev = {}, None
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("{"): continue
+        try: obj = json.loads(line)
+        except Exception: continue
+        if not isinstance(obj, dict): continue
+        last = obj
+        if obj.get("type") == "result": result_ev = obj
+    d = result_ev or last
+    if d: return d
+    return {"result": raw[-4000:]}
 def read_codex(json_out):
     """queue-65: `codex exec --json` prints one JSON event per line (codex-cli 0.179.0): thread.started, turn.started,
     item.started / item.updated / item.completed, turn.completed (with usage), turn.failed (error.message) and error (message).
@@ -633,7 +733,7 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
                     json.dump({"cmd": cmd, "env": env_extra, "cwd": wt, "effort_grant": " ".join(open(grant).read().split()[:3]) if grant else None}, f)
                 rc = dry_agent(id, role, json_out, attempt)
             elif runner["runner"] == "claude":
-                rc = run_cmd(cmd, wt, json_out, use_token=True, id=id, stdin_text=nonce + "\n" if nonce else None)
+                rc = run_cmd(cmd, wt, json_out, use_token=True, id=id, stdin_text=nonce + "\n" if nonce else None, sid=sid)
             elif codex:
                 rc = run_cmd(cmd, wt, json_out, id=id, codex=True)
             else:

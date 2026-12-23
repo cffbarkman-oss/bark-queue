@@ -3,7 +3,7 @@
 Off unless settings.claude_cloud.enabled is exactly true. Cloud VMs run the implement phase only: they never open a PR.
 Netcup keeps the lock, polls origin for the Bark-Cloud-Done: implement trailer, then runs the existing local gates.
 Cloud launches always pin Opus (never Sonnet). Design: docs/howto.d/pr-bq-d-claude-cloud.md."""
-import os, re, time, subprocess
+import os, re, time, subprocess, errno, select, signal, pty
 from bqlib.common import DRY, P
 from bqlib.settings import REPOS, cloud_cfg, current_pool, log, scrub
 from bqlib.state import item_pool, sget, sset
@@ -119,13 +119,15 @@ def wrap_cloud_prompt(it, branch, prompt):
     )
 
 def cloud_launch_cmd(prompt, effort="xhigh", environment_id=None):
-    """argv for `claude --cloud`. Never uses `-p` (creation rejects that combination). Always `--model opus`."""
+    """argv for `claude --cloud`. Never uses `-p` (creation rejects that combination). Always `--model opus`.
+    claude 2.1.354 treats `--cloud [description]` as consuming the next argv, so `--model` / `--effort` /
+    optional `--environment` come first and the prompt sits immediately after `--cloud`."""
     cfg = cloud_cfg()
     env_id = cfg["environment_id"] if environment_id is None else (environment_id or "")
     effort = effort if effort in ("high", "xhigh") else "high"
-    cmd = [CLAUDE, "--cloud", "--model", "opus", "--effort", effort]
+    cmd = [CLAUDE, "--model", "opus", "--effort", effort]
     if env_id: cmd += ["--environment", env_id]
-    cmd.append(prompt)
+    cmd += ["--cloud", prompt]
     return cmd
 
 def cloud_followup_cmd(sid, msg):
@@ -141,7 +143,10 @@ def cloud_launch_env(pool=None, effort="xhigh"):
     cdir = (pool or {}).get("config_dir")
     if cdir: env["CLAUDE_CONFIG_DIR"] = cdir
     else: env.pop("CLAUDE_CONFIG_DIR", None)
-    for k in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+    # Always drop the inference-only setup-token: on Netcup it overrides ~/.claude/.credentials.json
+    # and Claude Cloud environment/session APIs then return HTTP 403. Cloud needs the stored claude.ai login.
+    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
         if cdir: env.pop(k, None)
     return env
 
@@ -203,17 +208,127 @@ def send_cloud_followup(sid, msg, pool=None, wt=None):
         log(f"cloud follow-up failed: {type(e).__name__}: {str(e)[:120]}")
         return False
 
+def cancel_cloud_session(sid, pool=None, wt=None):
+    """Best-effort cancel of a remote Claude Cloud session before local fallback, so pool1 is not billed twice.
+    The launch PTY is already reaped when the session id was captured; this asks the CLI to stop the remote VM."""
+    if not sid: return False
+    ok = send_cloud_followup(sid, STOP_FOLLOWUP, pool=pool, wt=wt)
+    log(f"cloud session {sid}: cancel {'accepted' if ok else 'best-effort failed'}")
+    return ok
+
+def _close_pty_fd(fd):
+    if fd is None: return
+    try: os.close(fd)
+    except OSError: pass
+
+def _reap_cloud_pty(proc, grace=2.0):
+    """Terminate and reap a PTY child (and its session) so a timeout cannot leak the process."""
+    if proc is None: return None
+    if proc.poll() is None:
+        try: os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try: proc.terminate()
+            except OSError: pass
+        try: proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            try: os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try: proc.kill()
+                except OSError: pass
+            try: proc.wait(timeout=grace)
+            except Exception: pass
+    else:
+        try: proc.wait(timeout=grace)
+        except Exception: pass
+    return proc.returncode
+
+def _read_pty_chunk(master_fd):
+    """Read one master-fd chunk. Linux raises OSError EIO when the slave closes; treat that as EOF (b'')."""
+    try:
+        return os.read(master_fd, 8192)
+    except OSError as e:
+        if getattr(e, "errno", None) in (errno.EIO, errno.EBADF): return b""
+        raise
+
+def run_cloud_pty(cmd, cwd=None, env=None, timeout=120):
+    """Run argv on a POSIX pseudo-terminal. Returns (returncode, combined_text).
+    claude 2.1.354 rejects `--cloud` unless stdin/stdout/stderr are a TTY. Combined PTY output keeps
+    session-id and claude.ai/code URL parsing identical to the old piped capture. Raises
+    subprocess.TimeoutExpired after killing and reaping the child. Master/slave fds close in finally."""
+    if os.name != "posix": raise OSError("claude --cloud PTY launch requires POSIX")
+    master_fd = slave_fd = None
+    proc = None
+    chunks = []
+    try:
+        master_fd, slave_fd = pty.openpty()
+        proc = subprocess.Popen(
+            list(cmd), cwd=cwd or None, env=env,
+            stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+            start_new_session=True, close_fds=True,
+        )
+        _close_pty_fd(slave_fd); slave_fd = None
+        deadline = None if timeout is None else (time.monotonic() + float(timeout))
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _reap_cloud_pty(proc)
+                    out = b"".join(chunks).decode("utf-8", "replace")
+                    raise subprocess.TimeoutExpired(cmd, timeout, output=out)
+                wait = min(remaining, 0.25)
+            else:
+                wait = 0.25
+            try:
+                ready, _, _ = select.select([master_fd], [], [], wait)
+            except (InterruptedError, OSError):
+                ready = []
+            if master_fd in ready:
+                data = _read_pty_chunk(master_fd)
+                if not data: break
+                chunks.append(data)
+                continue
+            if proc.poll() is not None:
+                # Child exited; drain anything still buffered, then stop on EOF/EIO.
+                try: ready, _, _ = select.select([master_fd], [], [], 0)
+                except OSError: break
+                if master_fd not in ready: break
+        rc = proc.poll()
+        if rc is None:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                rc = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                _reap_cloud_pty(proc)
+                out = b"".join(chunks).decode("utf-8", "replace")
+                raise subprocess.TimeoutExpired(cmd, timeout, output=out)
+        else:
+            proc.wait()
+        while True:
+            try: ready, _, _ = select.select([master_fd], [], [], 0)
+            except OSError: break
+            if master_fd not in ready: break
+            data = _read_pty_chunk(master_fd)
+            if not data: break
+            chunks.append(data)
+        return rc, b"".join(chunks).decode("utf-8", "replace")
+    except Exception:
+        if proc is not None and proc.poll() is None: _reap_cloud_pty(proc)
+        raise
+    finally:
+        _close_pty_fd(slave_fd)
+        _close_pty_fd(master_fd)
+
 def launch_cloud_session(it, wt, prompt, effort, pool=None):
-    """Start `claude --cloud` from the worktree. Returns (session_id, output). Empty session_id on failure."""
+    """Start `claude --cloud` from the worktree on a PTY. Returns (session_id, output). Empty session_id on failure."""
     cmd = cloud_launch_cmd(prompt, effort=effort)
     env = cloud_launch_env(pool or current_pool(), effort=effort)
     try:
-        r = subprocess.run(cmd, cwd=wt, env=env, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        rc, out = run_cloud_pty(cmd, cwd=wt, env=env, timeout=120)
     except Exception as e:
         return "", f"{type(e).__name__}: {e}"
-    out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+    out = str(out or "").strip()
     sid = parse_session_id(out)
-    if r.returncode != 0 and not sid: return "", out or f"claude --cloud exited {r.returncode}"
+    if rc != 0 and not sid: return "", out or f"claude --cloud exited {rc}"
     return sid, out
 
 def poll_cloud_completion(it, wt, branch, seed_sha, timeout_s=None, clock=None, sleeper=None):
@@ -270,7 +385,7 @@ def run_cloud_implement(it, wt, base, branch, prompt, runner=None):
     log(f"{id}: Claude Cloud session {sid} (opus {effort})")
     status, sha = poll_cloud_completion(it, wt, branch, seed)
     if status != "done":
-        send_cloud_followup(sid, STOP_FOLLOWUP, pool=pool, wt=wt)
+        cancel_cloud_session(sid, pool=pool, wt=wt)
         sset(id, "cloud-fallback", status)
         why = f"cloud implement {status} after {cfg['timeout_min']} min"
         log(f"{id}: {why}; falling back to local Netcup implement" if cfg["fallback_to_local_on_timeout"] else f"{id}: {why}")
