@@ -59,6 +59,12 @@ PROGRAMS_RO_DEFAULT = ["/home/bark/.cargo", "/home/bark/.rustup", "/home/bark/.a
 # .git/config read-only (git on the host, bark-agent-git, reads both), and no other worktree or clone.
 UNIT_PREFIXES = ("bqa", "bqs", "bqv")
 BOX_PREFIXES = ("bqs", "bqv")
+# PR-BQ-A: background setup/verify units yield CPU and IO to interactive agent units. Isolation (B1) is unchanged.
+BOX_CPU_PROPS = ("CPUWeight=25", "Nice=10", "IOSchedulingClass=best-effort", "IOSchedulingPriority=6")
+AGENT_CPU_PROPS = ("CPUWeight=100",)
+# Per-unit V8 bytecode cache. /tmp is the unit's own bind (or TemporaryFileSystem for a codex unit), never a shared
+# writable folder across bark and bark-agent.
+NODE_COMPILE_CACHE = "/tmp/v8-compile-cache"
 BOX_ITEM_KINDS = ("later-", "verify-")   # bqv-later-<item>, bqv-verify-<item>
 BOX_REPO_KIND = "baseline-"              # bqv-baseline-<repo>
 BOX_DROP_KEYS = frozenset(("EnvironmentFile", "LoadCredential", "LoadCredentialEncrypted", "SetCredential", "SetCredentialEncrypted",
@@ -171,9 +177,10 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
              "BindReadOnlyPaths=" + " ".join((box_safe(ro) if box else list(ro)) + ro_own),
              f"TemporaryFileSystem={HOME}/state {HOME}/logs",
              *([] if box or codex_home is not None else ["InaccessiblePaths=-" + CODEX_HOME_AGENT]),
-             f"Environment=HOME={home} USER={AGENT_USER} PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}",
+             f"Environment=HOME={home} USER={AGENT_USER} PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id} NODE_COMPILE_CACHE={NODE_COMPILE_CACHE}",
              *["EnvironmentFile=" + p for p in envf],
-             "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120)] + (box_extra if box else list)(cfg.get("extra_properties", []))
+             "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120),
+             *(BOX_CPU_PROPS if prefix in BOX_PREFIXES else AGENT_CPU_PROPS)] + (box_extra if box else list)(cfg.get("extra_properties", []))
     if claude_dir is not None: props += ["Environment=CLAUDE_CONFIG_DIR=" + claude_dir, "UnsetEnvironment=" + " ".join(CLAUDE_TOKEN_VARS)]
     if codex_home is not None:
         # queue-65: the ChatGPT login in codex_home is the only one codex may use; an API key would bill OpenAI API spend instead

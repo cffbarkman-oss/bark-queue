@@ -89,9 +89,10 @@ def legacy(id, wt, prefix, envf=True):
           "ProtectSystem=strict", "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes", "ProtectProc=invisible",
           "TemporaryFileSystem=/home /srv", f"BindPaths=/home/bark-agent {AGROOT}/repos {AGROOT}/wt {T}:/tmp {H}/reports",
           "BindReadOnlyPaths=" + " ".join(RO), f"TemporaryFileSystem={H}/state {H}/logs", "InaccessiblePaths=-/home/bark-agent/.codex",
-          f"Environment=HOME=/home/bark-agent USER=bark-agent PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id}"]
+          f"Environment=HOME=/home/bark-agent USER=bark-agent PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM={id} NODE_COMPILE_CACHE=/tmp/v8-compile-cache"]
     ps += ["EnvironmentFile=/home/bark-agent/.config/bark-agent/claude.env", "EnvironmentFile=/home/bark-agent/.config/bark-agent/github.env"] if envf else []
     ps += ["RuntimeMaxSec=" + str(bq.SETTINGS["agent_timeout_min"] * 60 + 120)]
+    ps += (["CPUWeight=25", "Nice=10", "IOSchedulingClass=best-effort", "IOSchedulingPriority=6"] if prefix in ("bqs", "bqv") else ["CPUWeight=100"])
     out = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec", f"--unit={prefix}-{id}"]
     for p in ps: out += ["-p", p]
     return out + ["--", "true"]
