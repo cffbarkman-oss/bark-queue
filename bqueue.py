@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bark queue runner. Reads prompt items from queue.tsv, runs at most N at once, fresh-session
-review, max 2 fix rounds, one DRAFT PR per item. Never merges, never pushes to trunk/main, never
-generates new prompts. See HOWTO.md.
+review, max 2 fix rounds, one DRAFT PR per item. Never pushes to trunk/main, never generates new prompts.
+Auto-merge is off unless settings auto_merge.enabled is true (PR-BQ-C). See HOWTO.md.
 
 queue-33: this file is the entry point only. The code lives in the package bqlib/, one module per concern
 (docs/bqueue-modules.md). A new runner item declares the bqlib/ module files it touches, not this file. The source checks in

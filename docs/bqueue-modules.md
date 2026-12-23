@@ -25,13 +25,14 @@ Opus review for OpenCode items, the extra Opus for Haiku items; queue-33b, T3 t2
 | `mainred.py` | The diagnosis row when BLOOM main stays red (queue-64): the red's age from main-watch.log, the row and its prompt, once per red sha | `diag_cfg`, `watch_time`, `red_since`, `diag_prompt`, `diag_line`, `diag_first`, `main_red_autodiagnose_tick`, `diag_status_note` |
 | `agents.py` | Building and running implement, review, fix and research agent calls: prompts, worktrees, permissions, costs, the trunk baseline | `run_item`, `run_research`, `run_agent`, `run_cmd`, `agent_cmd`, `claude_perms`, `install_opencode_config`, `build_prompts`, `prepare_wt`, `push`, `log_cost`, `write_effort_grant`, `trunk_baseline_tick` |
 | `scheduler.py` | Lane accounting, the load guard, usage pacing, brake and wait reasons, the start-first order, the stall check, worktree pruning, STOP/drain-restart metadata and push alerts | `start_first_rank`, `item_reason`, `global_reason`, `brake_counts`, `host_sample`, `host_hold_reason`, `host_starts_held`, `load_per_cpu`, `pace_tick`, `pace_apply`, `read_usage`, `fan_in_track`, `check_stall`, `emit_alert`, `requeue_interrupted`, `prune_worktrees` |
+| `auto_merge.py` | Opt-in fail-closed auto-merge and merge-main review-binding carry (PR-BQ-C) | `am_cfg`, `am_decide`, `am_evaluate`, `am_tick`, `am_rebind_tick`, `am_check_report`, `am_status_line`, `am_merge` |
 | `status.py` | STATUS.md, status notes, the cost and CI-load reports, and the run loop | `render_status`, `status_note`, `ready_items`, `host_line`, `fan_in_status_lines`, `ci_load_report`, `read_costs`, `run_loop`, `_loop_once`, `drain_complete_restart` |
-| `cli.py` | argparse and the `cmd_*` functions | `main`, `cmd_add`, `cmd_release`, `cmd_status`, `cmd_plan_check`, `cmd_retry`, `cmd_labels`, `cmd_ci_load`, `cmd_pace`, `cmd_watchdog`, `cmd_cache_refresh`, `cmd_stop`, `cmd_drain_restart` |
+| `cli.py` | argparse and the `cmd_*` functions | `main`, `cmd_add`, `cmd_release`, `cmd_status`, `cmd_plan_check`, `cmd_retry`, `cmd_labels`, `cmd_ci_load`, `cmd_pace`, `cmd_watchdog`, `cmd_cache_refresh`, `cmd_auto_merge_check`, `cmd_stop`, `cmd_drain_restart` |
 
 ## Layers
 
 Imports point downward only, in this order: `common`, `settings`, `state`, `tsv`, `github`, `build_cache`, `overlap`, `models`, `refill`,
-`mainred`, `agents`, `scheduler`, `status`, `cli` (`bqlib/__init__.py` `ORDER`). A module imports names from the modules before it, never from a
+`mainred`, `agents`, `scheduler`, `auto_merge`, `status`, `cli` (`bqlib/__init__.py` `ORDER`). A module imports names from the modules before it, never from a
 later one and never inside a function; `tests/test_modules.py` checks this. Where a function's concern sits below a function it
 calls, the function sits at the lowest layer that can hold it:
 
@@ -58,6 +59,8 @@ calls, the function sits at the lowest layer that can hold it:
   The code stays in `models.py`, not in a new `bqlib/stale_base.py`: a new module changes `ORDER` in `bqlib/__init__.py`.
 - The run loop (`run_loop`, `_loop_once`) ends each pass by rendering STATUS.md, so it is in `status.py`; everything it
   decides with (lanes, load guard, pacing, wait reasons) is in `scheduler.py`.
+- PR-BQ-C: auto-merge needs `stale_base_gate` and `rebind` (`models.py`) and `emit_alert` (`scheduler.py`), so
+  `auto_merge.py` sits after `scheduler.py` and before `status.py`. The run loop calls its ticks; STATUS.md reads its line.
 - `wait_pause` needs the item's provider: `models.py`; the pause file itself is in `state.py`. P1: `wait_pause` also reads `drain_requested()` from `common.py` so a drain-restart yields without importing `scheduler.py`.
 - The bark-agent process wrappers (`sandbox_cmd`, `stop_unit`, `kill_group`) are next to `sh` in `github.py`, because the
   CI later-gates run uses them.

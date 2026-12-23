@@ -20,6 +20,7 @@ from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_c
     emit_alert, fan_in_track, global_reason, host_cfg, host_hold_reason, owner_decision_count,
     host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
     pool_lanes_held, pool_pick, pool_view, prune_worktrees, read_drain_meta, requeue_interrupted, start_first_rank, supply_low_tick, unknown_repo_reasons, write_heartbeat)
+from bqlib.auto_merge import am_rebind_tick, am_status_line, am_tick
 from bqlib.models import fable_priority_any   # queue-60
 
 def pace_status_note():
@@ -329,6 +330,8 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None,
         pass
     try: L.append(tb_status_line())   # queue-50: trunk baseline mode, today's runs and the pending requests
     except Exception as e: L.append(f"- Trunk baseline: (unavailable: {type(e).__name__}: {str(e)[:100]})")
+    try: L.append(am_status_line())   # PR-BQ-C: auto-merge is off unless settings.auto_merge.enabled is true
+    except Exception as e: L.append(f"- Auto-merge: (unavailable: {type(e).__name__}: {str(e)[:100]})")
     try: fw = fable_warning_line()
     except Exception as e: fw = f"- **WARNING: Fable pacing state unreadable** ({type(e).__name__})"
     if fw: L.append(fw)
@@ -537,6 +540,10 @@ def _loop_once(workers, running):
         if time.time() - _resync[0] > SETTINGS.get("label_resync_seconds", 600):
             _resync[0] = time.time()
             resync_labels(items, prs_by_repo)
+        try: am_rebind_tick()   # PR-BQ-C: carry reviewed-sha across a clean merge-main; retry transient failures
+        except Exception as e: log(f"auto-rebind tick failed: {type(e).__name__}: {str(e)[:150]}")
+        try: am_tick()   # PR-BQ-C: no-op unless auto_merge.enabled is true
+        except Exception as e: log(f"auto-merge tick failed: {type(e).__name__}: {str(e)[:150]}")
         try:
             lanes_n = sum(int(SETTINGS.get(f"{p}_slots", SETTINGS.get("claude_slots", 0)) or 0) for p in ("claude", "opencode", "haiku", "codex"))
         except Exception: lanes_n = None
