@@ -109,6 +109,110 @@ try:
     finally:
         bq.prepare_wt, bq.push, bq.build_prompts, bq.run_agent = real_prep, real_push, real_bp, real_ra
     check("local pre-review-fix repairs gate and proceeds to push", fix_calls == ["prereview-fix1"] and len(pushed) == 1)
+
+    # Non-sandbox: tempfile worktrees stay on the runner user (unit tests / local dev).
+    recorded = []
+    agents_mod = sys.modules["bqlib.agents"]
+    real_run = agents_mod.subprocess.run
+    def rec_run(cmd, *a, **k):
+        recorded.append({"cmd": list(cmd) if isinstance(cmd, (list, tuple)) else cmd, "cwd": k.get("cwd"),
+                         "timeout": k.get("timeout"), "env": k.get("env")})
+        return real_run(cmd, *a, **k)
+    agents_mod.subprocess.run = rec_run
+    try:
+        ok, step, out = bq.run_pre_review_gate(it, wt, "main")
+    finally:
+        agents_mod.subprocess.run = real_run
+    gate_cmds = [c["cmd"] for c in recorded if c["cmd"] and c["cmd"][0] in ("node", "npm")]
+    check("non-sandbox gate still passes", ok is True and step == "" and out == "")
+    check("non-sandbox typecheck runs directly as the runner user",
+          ["npm", "run", "typecheck"] in gate_cmds and not any(c and c[0] == "sudo" for c in (x["cmd"] for x in recorded)))
+    check("non-sandbox steps keep cwd=worktree and a timeout",
+          all(c["cwd"] == wt and isinstance(c["timeout"], (int, float)) and c["timeout"] >= 1
+              for c in recorded if c["cmd"] and c["cmd"][0] in ("node", "npm")))
+
+    # Sandbox: worktree under AGENT_ROOT must wrap every node/npm step as bark-agent.
+    AGROOT = os.path.join(TMP, "srv-bark-work")
+    os.makedirs(os.path.join(AGROOT, "wt"), exist_ok=True)
+    sand_wt = mk_wt()
+    sand_dest = os.path.join(AGROOT, "wt", "bq-prg-sand")
+    shutil.move(sand_wt, sand_dest)
+    sand_wt = sand_dest
+    prev_root = bq.AGENT_ROOT
+    bq.AGENT_ROOT = AGROOT
+    real_git = bq.git
+    def fake_git(gwt, *args, **kw):
+        class R:
+            returncode = 0
+            stdout = "packages/demo/README.md\n" if args[:2] == ("diff", "--name-only") else ""
+            stderr = ""
+        if args[:2] == ("diff", "--name-only"): return R()
+        return real_git(gwt, *args, **kw)
+    bq.git = fake_git
+    sand_calls = []
+    def sand_run(cmd, *a, **k):
+        sand_calls.append({"cmd": list(cmd) if isinstance(cmd, (list, tuple)) else cmd, "cwd": k.get("cwd"),
+                           "timeout": k.get("timeout"), "env": k.get("env")})
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    agents_mod.subprocess.run = sand_run
+    try:
+        inv_cmd, inv_cwd, inv_env = bq.pre_review_gate_invocation(["npm", "run", "typecheck"], sand_wt, {"PATH": "/usr/bin", "BARK_BASE_REF": "origin/main"})
+        check("sandbox invocation wraps typecheck as bark-agent",
+              inv_cmd[:6] == ["sudo", "-n", "-u", bq.AGENT_USER, "-H", "--"]
+              and inv_cmd[6:9] == ["env", "-C", os.path.realpath(sand_wt)]
+              and inv_cmd[-3:] == ["npm", "run", "typecheck"]
+              and inv_cwd == "/" and inv_env is None
+              and "BARK_BASE_REF=origin/main" in inv_cmd
+              and not any(p.startswith("GH_TOKEN=") or p.startswith("GITHUB_TOKEN=") for p in inv_cmd))
+        ok, step, out = bq.run_pre_review_gate(it, sand_wt, "main")
+        wrapped = [c["cmd"] for c in sand_calls]
+        def is_wrapped(cmd, tail):
+            return (cmd[:4] == ["sudo", "-n", "-u", bq.AGENT_USER] and "-H" in cmd and "env" in cmd
+                    and "-C" in cmd and cmd[-len(tail):] == tail)
+        check("sandboxed gate passes with wrapped commands", ok is True and step == "" and out == "")
+        check("sandboxed typecheck runs as bark-agent", any(is_wrapped(c, ["npm", "run", "typecheck"]) for c in wrapped))
+        check("sandboxed secret-scan runs as bark-agent",
+              any(is_wrapped(c, ["node", "scripts/secret-scan.mjs", "--check"]) for c in wrapped))
+        check("sandboxed check-commit-scope runs as bark-agent",
+              any(c[:4] == ["sudo", "-n", "-u", bq.AGENT_USER] and "scripts/check-commit-scope.mjs" in c for c in wrapped))
+        check("sandboxed check-protected runs as bark-agent",
+              any(is_wrapped(c, ["node", "scripts/check-protected.mjs"]) for c in wrapped))
+        check("sandboxed scoped-tests run as bark-agent",
+              any(c[:4] == ["sudo", "-n", "-u", bq.AGENT_USER] and "--test" in c for c in wrapped))
+        check("sandboxed steps keep timeout and drop runner env",
+              all(isinstance(c["timeout"], (int, float)) and c["timeout"] >= 1 and c["cwd"] == "/" and c["env"] is None
+                  for c in sand_calls))
+
+        def timeout_run(cmd, *a, **k):
+            raise subprocess.TimeoutExpired(cmd, k.get("timeout") or 1)
+        agents_mod.subprocess.run = timeout_run
+        ok, step, out = bq.run_pre_review_gate(it, sand_wt, "main")
+        check("sandboxed timeout path fails cleanly", ok is False and step == "secret-scan" and "timed out" in out)
+
+        def fail_run(cmd, *a, **k):
+            sand_calls.append({"cmd": list(cmd), "cwd": k.get("cwd"), "timeout": k.get("timeout"), "env": k.get("env")})
+            if list(cmd)[-3:] == ["npm", "run", "typecheck"]:
+                return subprocess.CompletedProcess(cmd, 2, "", "error TS5033: Could not write file 'docs/oracles/staged/dist/x.js'")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        agents_mod.subprocess.run = fail_run
+        ok, step, out = bq.run_pre_review_gate(it, sand_wt, "main")
+        check("sandboxed typecheck failure is reported, not skipped",
+              ok is False and step == "typecheck" and "TS5033" in out)
+
+        def oserr_run(cmd, *a, **k):
+            raise OSError("sudo: a password is required")
+        agents_mod.subprocess.run = oserr_run
+        ok, step, out = bq.run_pre_review_gate(it, sand_wt, "main")
+        check("sandboxed exec error fails closed", ok is False and "exec error" in out)
+    finally:
+        agents_mod.subprocess.run = real_run
+        bq.git = real_git
+        bq.AGENT_ROOT = prev_root
+
+    # Direct invocation helper: a path outside AGENT_ROOT is never wrapped.
+    direct_cmd, direct_cwd, direct_env = bq.pre_review_gate_invocation(["npm", "run", "typecheck"], wt, {"PATH": "/usr/bin"})
+    check("non-sandbox invocation stays direct",
+          direct_cmd == ["npm", "run", "typecheck"] and direct_cwd == wt and isinstance(direct_env, dict))
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
