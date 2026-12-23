@@ -15,7 +15,9 @@ A scratch BQ_HOME, a local origin and clone, and a fake sandbox step (vc_run_ste
       with no reuse; a stale running status is none; the runner-start sweep; the watch checks a resumed agent's own head;
  (11) review fix round 2: one check per head across origin/<trunk> moves: a moved tip neither cancels, repeats nor discards the
       head's check; the helper, the review note and a later reviewer read it, naming its base; a base older than the fork point,
-      off origin/<trunk>, or for another node is never reused."""
+      off origin/<trunk>, or for another node is never reused;
+ (12) PR-BQ-B: vc_history_key: the same tree and the same commits (messages, trailers, identities, paths, blobs) under new ids read the
+      green result; a changed subject or trailer, an add-then-revert of a secret blob, a red or untrusted result do not."""
 import os, sys, tempfile, importlib.util, json, shutil, stat, subprocess, threading, time, io, contextlib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqverified-")
@@ -504,6 +506,81 @@ bq.vc_set_status("vr", k, "published", item="vc-a", head=H16, tree=i16["tree"], 
 f16 = F(i16b, WT)
 check("fork point: a check pinned exactly to the fork point, behind the moved tip, is reused (control)",
       i16b["base"] != FORK16 and f16 and f16["state"] == "done" and f16["key"] == k and f16["base"] == FORK16)
+g(WT, "checkout", "-q", "queue/vc-a")
+
+# (12) PR-BQ-B: vc_history_key: another commit id with the same tree and the same base..HEAD history reads the green result; nothing else
+DATE = [1700000000]
+def hist(name, *commits, who="q"):
+    """A branch on origin/main with these (message, {file: text or None}) commits, each made at a new time. The inputs of its head."""
+    g(WT, "checkout", "-q", "-B", name, "origin/main")
+    for msg, files in commits:
+        for f, v in files.items():
+            if v is None: g(WT, "rm", "-q", f)
+            else: open(os.path.join(WT, f), "w").write(v); g(WT, "add", f)
+        DATE[0] += 60; env = dict(os.environ, GIT_AUTHOR_DATE=f"{DATE[0]} +0000", GIT_COMMITTER_DATE=f"{DATE[0]} +0000")
+        subprocess.run(["git", "-C", WT, "-c", f"user.name={who}", "commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m", msg], check=True, capture_output=True, env=env)
+    return inputs()
+MSG = "queue(vc-a): add h\n\nPrompt: p.md\nResult: done"; ONE = (MSG, {"h": "h1\n"}); TWO = ("queue(vc-a): more", {"h2": "x\n"})
+SECRET = "KEY=" + "Zq9" * 8
+for bc_, hr, want in ((None, None, False), ({"enabled": False}, None, False), ({"enabled": True}, None, True), ({"enabled": True}, False, False), (None, True, True), (None, "yes", False)):
+    if bc_ is None: bq.SETTINGS.pop("build_cache", None)
+    else: bq.SETTINGS["build_cache"] = bc_
+    if hr is None: bq.SETTINGS["verified_cache"].pop("history_reuse", None)
+    else: bq.SETTINGS["verified_cache"]["history_reuse"] = hr
+    check(f"history: build_cache {bc_} and history_reuse {hr} give {want}", bq.vc_cfg()["history_reuse"] is want)
+bq.SETTINGS.pop("build_cache", None); del bq.SETTINGS["verified_cache"]["history_reuse"]
+o = hist("h-0", ("queue(vc-a): off", {"h0": "0\n"})); run_once(o)
+check("history: off by default, nothing is stored and nothing is reused", "history_key" not in bq.vc_status("vr", o["key"]) and F(hist("h-1", ("queue(vc-a): off", {"h0": "0\n"})), WT) is None)
+bq.SETTINGS["verified_cache"]["history_reuse"] = True
+o = hist("h-a", ONE, TWO); STEPS.clear(); run_once(o); DO = bq.vc_dir("vr", o["key"]); stO = bq.vc_status("vr", o["key"])
+check("history: the key is stored with the result and in its status", bq.VC_KEY_RE.fullmatch(stO.get("history_key", "")) and json.load(open(os.path.join(DO, "inputs.json")))["history_key"] == stO["history_key"])
+h = hist("h-b", ONE, TWO); f = F(h, WT); STEPS.clear()
+check("history HIT: identical tree, subjects, trailers and blobs under a new commit id", h["head"] != o["head"] and h["tree"] == o["tree"] and h["key"] != o["key"]
+      and bq.vc_own_history_key(h, WT) == stO["history_key"] and f and f["state"] == "done" and f["key"] == o["key"] and f["ran"] == o["head"])
+note = bq.vc_review_note(it, WT, "main", h["head"]); code, line = CLI.verified_lookup("vc-a", WT)
+check("history HIT: nothing runs again, for the runner, the reviewers and `bqueue verified`", bq.vc_start("vc-a", h, WT) == "done" and STEPS == [] and f"`{DO}`" in note and code == 0 and line.startswith(f"done {DO} "))
+check("history HIT: both say which commit the check ran on", f"commit `{o['head']}`, which this commit repeats" in note and "exactly this commit" not in note.split("Inputs:")[0] and f"checked as commit {o['head']}" in line and f"commit {h['head']}," in line)
+g(WT, "commit", "-q", "--amend", "--no-edit", "--date=now"); am = inputs()
+check("history HIT: an amend that changes nothing but the id", am["head"] != h["head"] and (F(am, WT) or {}).get("key") == o["key"])
+def miss(name, inp, same_tree=True):
+    STEPS.clear()
+    check(f"history MISS: {name}", (inp["tree"] == o["tree"]) == same_tree and inp["head"] != o["head"] and F(inp, WT) is None and CLI.verified_lookup("vc-a", WT)[0] == 1 and STEPS == [])
+miss("a changed subject", hist("h-c", (MSG.replace("add h", "add  h"), ONE[1]), TWO))
+miss("a changed trailer", hist("h-d", (MSG.replace("Result: done", "Result: partial"), ONE[1]), TWO))
+miss("a removed trailer", hist("h-e", (MSG.split("\n\n")[0], ONE[1]), TWO))
+miss("a trailer that differs only by a carriage return", hist("h-f", (MSG.replace("p.md", "p.md\r"), ONE[1]), TWO))
+miss("another author", hist("h-g", ONE, TWO, who="r"))
+miss("the commits in another order", hist("h-h", TWO, ONE))
+miss("the same change as one commit", hist("h-i", (MSG, {"h": "h1\n", "h2": "x\n"})))
+sec = hist("h-j", ONE, ("queue(vc-a): more", {"h2": "x\n", "leak": SECRET + "\n"}), ("queue(vc-a): drop", {"leak": None}))
+check("history: the secret blob is in the range, not in the tree", SECRET in g(WT, "log", "-p", "origin/main..HEAD") and not os.path.exists(os.path.join(WT, "leak")))
+miss("add-then-revert of a secret blob, identical tree", sec)
+two = hist("h-k", ONE, TWO, ("queue(vc-a): try", {"leak": SECRET + "\n"}), ("queue(vc-a): drop", {"leak": None})); STEPS.clear(); run_once(two)
+miss("add-then-revert where only the reverted blob differs", hist("h-l", ONE, TWO, ("queue(vc-a): try", {"leak": SECRET + "2\n"}), ("queue(vc-a): drop", {"leak": None})))
+miss("another tree", hist("h-m", ONE, ("queue(vc-a): more", {"h2": "y\n"})), same_tree=False)
+hist("h-b", ONE, TWO); h = inputs()
+bq.SETTINGS["verified_cache"]["history_reuse"] = False; check("history: off switch", F(h, WT) is None); bq.SETTINGS["verified_cache"]["history_reuse"] = True
+NODE[0] = 24; check("history MISS: another node major", F(inputs(), WT) is None); NODE[0] = 22
+bq.SETTINGS["verified_cache"]["version"] = 2; check("history MISS: another version", F(inputs(), WT) is None); del bq.SETTINGS["verified_cache"]["version"]
+bq.vc_set_status("vr", h["key"], "not-published", why="withheld", item="vc-a", head=h["head"], tree=h["tree"], base=h["base"], node=22)
+check("history: a head whose own check ended without a result keeps that answer", F(h, WT)["state"] == "ended"); os.remove(bq.vc_status_path("vr", h["key"]))
+bq.vc_set_status("vr", o["key"], "published", **{k: v for k, v in stO.items() if k in ("item", "head", "tree", "base", "node")})
+check("history: a result stored without a history key is not reused", F(h, WT) is None)
+bq.vc_set_status("vr", o["key"], "published", **{k: v for k, v in stO.items() if k not in ("state", "key", "at")}); check("history: control, the restored record is", F(h, WT) is not None)
+os.chmod(os.path.join(DO, "check.txt"), 0o664); check("history: an untrusted folder is not reused", F(h, WT) is None); os.chmod(os.path.join(DO, "check.txt"), 0o644)
+RED = ("queue(vc-a): red", {"red": "r\n"}); r1 = hist("h-n", RED); MODE["check_rc"] = 1; run_once(r1); MODE["check_rc"] = 0
+check("history: a red result is never reused", bq.vc_ready("vr", r1["key"]) and F(hist("h-o", RED), WT) is None)
+c1 = hist("h-p", ONE); cite = c1["head"][:9]; hist("h-p", ONE)   # the same commit again (new date), then a commit that names one of its own range
+g(WT, "reset", "-q", "--hard", c1["head"]); open(os.path.join(WT, "log"), "w").write(f"reviewed at {cite}\n"); g(WT, "add", "log"); g(WT, "commit", "-q", "-m", "log")
+check("history: no key when a changed line names a commit of the range", bq.vc_history_digest(WT, c1["base"], g(WT, "rev-parse", "HEAD")) == "")
+g(WT, "reset", "-q", "--hard", c1["head"]); g(WT, "commit", "-q", "--allow-empty", "-m", f"see {cite.upper()}")
+check("history: no key when a message names a commit of the range", bq.vc_history_digest(WT, c1["base"], g(WT, "rev-parse", "HEAD")) == "")
+check("history: no key for an empty range or a bad id", bq.vc_history_digest(WT, c1["base"], c1["base"]) == "" and bq.vc_history_digest(WT, "main", c1["head"]) == "" and bq.vc_history_digest(WT, c1["base"], "0" * 40) == "")
+g(WT, "checkout", "-q", "-B", "h-q", "origin/main"); g(WT, "commit", "-q", "--allow-empty", "-m", "side"); g(WT, "checkout", "-q", "-B", "h-r", c1["head"]); g(WT, "merge", "-q", "--no-ff", "-m", "merge side", "h-q")
+check("history: a merge has a digest, and its parents count", bq.VC_KEY_RE.fullmatch(bq.vc_history_digest(WT, c1["base"], g(WT, "rev-parse", "HEAD"))))
+D0 = "f" * 64; hk = bq.vc_history_key("vr", A, B, 22, C, "1", D0)
+check("history key changes with every input and is never a vc_key", len({hk, k0, bq.vc_history_key("vs", A, B, 22, C, "1", D0), bq.vc_history_key("vr", B, B, 22, C, "1", D0), bq.vc_history_key("vr", A, A, 22, C, "1", D0),
+      bq.vc_history_key("vr", A, B, 24, C, "1", D0), bq.vc_history_key("vr", A, B, 22, C + " x", "1", D0), bq.vc_history_key("vr", A, B, 22, C, "2", D0), bq.vc_history_key("vr", A, B, 22, C, "1", "e" * 64)}) == 9)
 g(WT, "checkout", "-q", "queue/vc-a")
 
 shutil.rmtree(T, ignore_errors=True); shutil.rmtree(home, ignore_errors=True)
