@@ -641,6 +641,28 @@ def pr_merged(url):
     if ok: _save_merged_disk(url)
     return ok
 _merged = {}
+def latest_worktree_mtime(wt):
+    """Newest mtime under `wt`, or 0 when the path is missing or unreadable. Never raises."""
+    latest = 0.0
+    if not wt:
+        return latest
+    try:
+        latest = os.path.getmtime(wt)
+    except OSError:
+        return 0.0
+    if not os.path.isdir(wt):
+        return latest
+    try:
+        for root, dirs, files in os.walk(wt):
+            for name in files:
+                try: latest = max(latest, os.path.getmtime(os.path.join(root, name)))
+                except OSError: pass
+            for name in dirs:
+                try: latest = max(latest, os.path.getmtime(os.path.join(root, name)))
+                except OSError: pass
+    except OSError:
+        pass
+    return latest
 def kill_group(pid):
     """Stop an agent and everything it started (test runs, builds): TERM, then KILL after 10 seconds."""
     try: os.killpg(pid, signal.SIGTERM)

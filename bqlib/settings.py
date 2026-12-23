@@ -14,6 +14,7 @@ def load_json(name, default):
 DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds": 120,
             "wait_for_processes": ["review-fixes/run.sh"], "overlap_ignore_prs": [], "overlap_ignore_by_item": {}, "max_fix_rounds": 2,
             "rate_limit_max_retries": 8, "agent_timeout_min": 300,
+            "agent_inactivity_min": 20, "later_gates_inactivity_min": 20, "agent_poll_seconds": 15,
             "claude_slots": 3, "opencode_slots": 4, "max_load_per_cpu": 2.0,
             "fan_in_alert": 5, "fan_in_alert_minutes": 60, "fan_in_show": 5, "max_chain": 4,   # queue-26 (owner t193u, 10 Dec 2026)
             # queue-29 (T3 t242/t246, Charlie 12 Dec 03:09/03:40): planning gate. plan_max_fan_in = N of `bqueue plan-check`;
@@ -46,7 +47,8 @@ DEFAULT_SETTINGS = {"brake_open_prs": 10, "poll_seconds": 30, "gh_poll_seconds":
             # P0 zero-silent-stall (22-23 Dec 2026): stall clocks, STOP TTL escalation, push alerts. New keys have defaults so a
             # live settings.json without them keeps working. alert_cmd / alert_webhook stay unset here (no secrets in git).
             "stop_alert_minutes": 30, "stall_alert_minutes": 30, "stall_alert_idle_minutes": 20, "zero_lanes_alert_minutes": 10,
-            "alert_rate_limit_minutes": 30, "alert_cmd": None, "alert_webhook": None}
+            "alert_rate_limit_minutes": 30, "alert_cmd": None, "alert_webhook": None,
+            "owner_decision_digest_threshold": 10}
 def env_settings():
     """Overrides from the environment (tests and one-off runs); they win over settings.json on every reload."""
     o = {}
@@ -115,6 +117,8 @@ def reload_settings():
         fresh = dict(DEFAULT_SETTINGS); fresh.update(new); fresh.update(env_settings())
         SETTINGS.update(fresh)
         for k in [k for k in SETTINGS if k not in fresh]: SETTINGS.pop(k, None)
+    _reload_mapping("models.json", MODELS)
+    _reload_mapping("repos.json", REPOS)
     u = boost_until()
     if u: SETTINGS.update({k: v for k, v in SETTINGS["boost"].items() if k in BOOST_KEYS})
     PACE_BASE[0] = SETTINGS.get("claude_slots")   # queue-60: where a pool's pacing starts (pace_start_slots)
@@ -126,6 +130,19 @@ def reload_settings():
 SETTINGS.update(env_settings())
 REPOS = load_json("repos.json", {})
 MODELS = load_json("models.json", {})
+def _reload_mapping(name, dest):
+    """Re-read a JSON object into `dest` in place. Invalid or missing files keep the last known-good contents (fail closed).
+    Other modules that imported MODELS/REPOS keep the same dict identity."""
+    try:
+        with open(P(name), encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except Exception as e:
+        log(f"{name} unreadable or invalid ({type(e).__name__}: {str(e)[:120]}); keeping the last good copy")
+        return False
+    dest.clear(); dest.update(data)
+    return True
 def log(msg):
     # queue-08: every log line passes the secret-shape scrub, so an error text that quotes a token never reaches runner.log
     line = f"{datetime.datetime.now().astimezone().strftime('%F %T %Z')} {scrub(msg)}"

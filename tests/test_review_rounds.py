@@ -155,6 +155,7 @@ check("5 a stale fix record does not run the fix again", calls == ["review1"] an
 FX = os.path.join(home, "prs.json"); os.environ["BQ_FIXTURE_PRS"] = FX
 json.dump({"prs": {"r": None, "s": []}, "states": {}}, open(FX, "w"))   # r: gh failed; s: read
 bq.REPOS["s"] = {"path": "/nonexistent", "slug": "o/s", "trunk": "main", "check": "true"}
+json.dump(dict(bq.REPOS), open(os.path.join(home, "repos.json"), "w"))   # P1: reload_settings re-reads repos.json
 def row(id, repo, areas="docs/y/", kind="-"):
     return {"id": id, "repo": repo, "base": "@trunk", "model": "opus", "prompt_file": "p.md", "areas": areas, "depends": "-",
             "commit_subject": f"queue({id}): x", "title": "t", "adopt": "-", "kind": kind}

@@ -12,7 +12,7 @@ Probes:
  (3) approval: drafts, changed plans, bad or moved approvals add nothing.
  (4) hard refusals: money, fees, custody, mainnet, legal, workflows, Fable, hard-tier.
  (5) the checks and planning gate of `bqueue add` decide.
- (6) caps: 5 a pass, 20 a local day; no duplicates.
+ (6) caps: 12 a pass, 120 a local day; no duplicates.
  (7) trigger: no SUPPLY-LOW, no refill (the real supply_low_tick).
  (8) fail closed: broken state, an error, a swapped plan.
  (9) the report reads only; the stage line; prompts changed later."""
@@ -103,10 +103,10 @@ ON = {"enabled": True}
 # ---- (1) settings ----
 GROUP = "1"
 reset(); plan("a", [row("one-1")])
-check("the code default is off, 20 a day, the plan glob", bq.REFILL_DEFAULTS == {"enabled": False, "max_per_day": 20, "plan_glob": "reports/*/plan-*-rows.tsv"})
+check("the code default is off, 120 a day, 12 a pass, the plan glob", bq.REFILL_DEFAULTS == {"enabled": False, "max_per_day": 120, "per_pass": 12, "plan_glob": "reports/*/plan-*-rows.tsv"})
 check("off by default: nothing is added", tick() == [] and ids() == [])
 check("off by default: no state file written", state() is None and not LOG)
-for bad in ("yes", None, {"enabled": "true"}, {"enabled": 1}, {"enabled": True, "max_per_day": 21}, {"enabled": True, "max_per_day": -1},
+for bad in ("yes", None, {"enabled": "true"}, {"enabled": 1}, {"enabled": True, "max_per_day": 121}, {"enabled": True, "max_per_day": -1},
             {"enabled": True, "max_per_day": 2.0}, {"enabled": True, "max_per_day": True}, {"enabled": True, "plan_glob": "/abs/plan-*-rows.tsv"},
             {"enabled": True, "plan_glob": "../x/plan-*-rows.tsv"}, {"enabled": True, "plan_glob": "reports/*/plan-*.tsv"},
             {"enabled": True, "plan_glob": 7}, {"enabled": True, "max_per_pass": 9}):
@@ -118,7 +118,7 @@ for bad in ("yes", None, {"enabled": "true"}, {"enabled": 1}, {"enabled": True, 
 settings(auto_refill={"enabled": True, "_note": "T3 18 Dec"})
 check("a key starting with _ is a note, not an error", bq.refill_cfg()[0] is not None and bq.refill_cfg()[0]["enabled"] is True)
 settings(auto_refill={"enabled": False, "max_per_day": 0})
-check("enabled false with other keys is off and well formed", bq.refill_cfg() == ({"enabled": False, "max_per_day": 0, "plan_glob": "reports/*/plan-*-rows.tsv"}, None))
+check("enabled false with other keys is off and well formed", bq.refill_cfg() == ({"enabled": False, "max_per_day": 0, "per_pass": 12, "plan_glob": "reports/*/plan-*-rows.tsv"}, None))
 
 # ---- (2) on: rows are added exactly as `bqueue add` adds them ----
 GROUP = "2"
@@ -152,7 +152,7 @@ check("queue.tsv was backed up first", any(f.startswith("queue.tsv.bak-") for f 
 check("the queue line bqueue stages reads is logged", "one-1: queued by bqueue auto-refill" in LOG and "by-hand: queued by bqueue add" in LOG)
 sha = hashlib.sha256(open(p, "rb").read()).hexdigest()
 check("the runner log names the plan file and its full sha256",
-      ("auto-refill: one-1 added from reports/2026-12-18/plan-a-rows.tsv as row 1 of max_per_day 20" + f" on 2026-12-18 with sha256 {sha} (queue-61)") in LOG)
+      ("auto-refill: one-1 added from reports/2026-12-18/plan-a-rows.tsv as row 1 of max_per_day 120" + f" on 2026-12-18 with sha256 {sha} (queue-61)") in LOG)
 t = today()
 check("state/auto-refill.json counts it with the plan file and its sha256",
       [(a["id"], a["plan"], a["sha256"]) for a in t["added"]] == [("one-1", "reports/2026-12-18/plan-a-rows.tsv", sha), ("one-2", "reports/2026-12-18/plan-a-rows.tsv", sha)])
@@ -447,14 +447,14 @@ check("a prompt name prompts/ already uses for other text is refused", tick() ==
 # ---- (6) caps and duplicates ----
 GROUP = "6"
 reset(); settings(auto_refill=ON)
-plan("a", [row(f"cap-{i}") for i in range(1, 8)])
-check("at most 5 rows in one pass", tick() == [f"cap-{i}" for i in range(1, 6)])
-check("the rest at the next pass", tick() == ["cap-6", "cap-7"])
-reset(); settings(auto_refill=ON)
+plan("a", [row(f"cap-{i}") for i in range(1, 15)])
+check("at most 12 rows in one pass", tick() == [f"cap-{i}" for i in range(1, 13)])
+check("the rest at the next pass", tick() == ["cap-13", "cap-14"])
+reset(); settings(auto_refill={"enabled": True, "max_per_day": 20, "per_pass": 5})
 st = {"days": {"2026-12-18": {"added": [{"id": f"old-{i}"} for i in range(17)], "refused": {}}}}
 json.dump(st, open(os.path.join(home, "state", "auto-refill.json"), "w"))
 plan("a", [row(f"day-{i}") for i in range(1, 9)])
-check("20 a day: with 17 counted, 3 more are added", tick() == ["day-1", "day-2", "day-3"] and len(today()["added"]) == 20)
+check("configured 20 a day: with 17 counted, 3 more are added", tick() == ["day-1", "day-2", "day-3"] and len(today()["added"]) == 20)
 check("at 20 nothing more that day", tick() == [] and tick(NOW + 11 * 3600 + 59 * 60) == [] and said("20 of max_per_day 20 rows added on 2026-12-18") == 1)
 LATE = datetime.datetime(2026, 12, 18, 23, 59, 30, tzinfo=TZ).timestamp()
 check("23:59 Stockholm time is still the same day", tick(LATE) == [])
@@ -479,22 +479,26 @@ check("and is not added at a later pass or day", tick() == [] and tick(NOW + 864
 GROUP = "7"
 reset(); settings(auto_refill=ON)
 plan("a", [row("tr-1")])
-for what, rec in (("an alert that is not up", dict(UP, alerted=False)), ("a held pass", dict(UP, held="global hold: STOP")),
+for what, rec in (("an alert that is not up and supply is healthy", dict(UP, alerted=False, runnable=10, cap=3)),
+                  ("a held pass", dict(UP, held="global hold: STOP")),
                   ("a pool not fed this pass", {}), ("no record", None), ("a record that was not counted", {"alerted": True})):
     check(f"{what}: nothing added", bq.refill_tick(rec, NOW) == [] and ids() == [])
+check("proactive: runnable < 1.5 * cap adds even when SUPPLY-LOW is not alerted",
+      bq.refill_tick(dict(UP, alerted=False), NOW) == ["tr-1"] and ids() == ["tr-1"])
+reset(); settings(auto_refill=ON); plan("a", [row("tr-1")])
 write_queue([row("wait-1", areas="src/wait.ts")]); bq.sset("wait-1", "waiting", "depends on dep: x (not merged yet)")
 pending = bq.parse_tsv(bq.QUEUE_TSV)
 bq.supply_low_tick(pending, {}, {}, None, (), None, now=NOW)
-check("supply_low_tick: low but not yet 20 minutes, no refill", ids() == ["wait-1"])
+check("supply_low_tick: proactive refill when runnable < 1.5 * cap, even before SUPPLY-LOW minutes", ids() == ["wait-1", "tr-1"])
 bq.supply_low_tick(pending, {}, {}, "STOP file present", (), None, now=NOW + 1300)
-check("supply_low_tick: a global hold adds nothing", ids() == ["wait-1"])
+check("supply_low_tick: a global hold adds nothing", ids() == ["wait-1", "tr-1"])
 settings(supply_low={"enabled": False})
 bq.supply_low_tick(pending, {}, {}, None, (), None, now=NOW + 1300)
-check("supply_low_tick: SUPPLY-LOW switched off adds nothing", ids() == ["wait-1"])
+check("supply_low_tick: SUPPLY-LOW switched off adds nothing", ids() == ["wait-1", "tr-1"])
 settings(supply_low={"enabled": True})
 bq.supply_low_tick(pending, {}, {}, None, (), None, now=NOW)
 bq.supply_low_tick(pending, {}, {}, None, (), None, now=NOW + 1300)
-check("supply_low_tick: alert up, the plan's row is added", os.path.exists(bq.SUPPLY_LOW_FILE) and ids() == ["wait-1", "tr-1"])
+check("supply_low_tick: alert up, the plan's row stays added", os.path.exists(bq.SUPPLY_LOW_FILE) and ids() == ["wait-1", "tr-1"])
 unset("supply_low")
 
 # ---- (8) fail closed ----
@@ -529,7 +533,7 @@ p = plan("a", [row("rp-ok"), row("rp-tbl", title="fee row"), row("rp-np")], miss
 plan("b", [row("rp-draft")], approved=False)
 snap = sorted((dp, sorted(fn)) for dp, _d, fn in os.walk(home))
 out = "\n".join(bq.refill_report(NOW))
-check("the report says on, and both caps", out.startswith("auto-refill: on, plans reports/*/plan-*-rows.tsv\n") and "\ncaps: 20 rows a day, 5 a pass; the day is in Europe/Stockholm\n" in out)
+check("the report says on, and both caps", out.startswith("auto-refill: on, plans reports/*/plan-*-rows.tsv\n") and "\ncaps: 120 rows a day, 12 a pass; the day is in Europe/Stockholm\n" in out)
 check("the report lists the approved plan and its rows",
       "reports/2026-12-18/plan-a-rows.tsv: approved " in out and "rp-ok\tcandidate: the planning gate decides at add time" in out
       and "rp-tbl\tleft for T3 by hand: it names fee" in out and "rp-np\tleft for T3 by hand: no prompt file plan-a-prompts/rp-np.md" in out)

@@ -164,7 +164,8 @@ check("git on agent worktree runs as bark-agent", bq.agent_git_cmd(["-C", "/srv/
 _qpu = bq.queue_pr_urls; bq.queue_pr_urls = lambda items: {"u1", "u2", "u3"}
 prs = {"r": [{"url": "u1", "labels": ["ready-to-merge"]}, {"url": "u2", "labels": ["in-progress"]},
              {"url": "u3", "labels": ["needs-owner-decision"]}, {"url": "u4", "labels": ["ready-to-merge"]}]}
-check("owner-wait counts only queue PRs waiting on Charlie", bq.owner_wait_count([], prs) == 2)
+check("owner-wait counts only queue PRs labelled ready-to-merge", bq.owner_wait_count([], prs) == 1)
+check("needs-owner-decision is counted separately from the merge brake", bq.owner_decision_count([], prs) == 1)
 check("owner-wait tolerates unlabelled", bq.owner_wait_count([], {"r": [{"url": "u1"}]}) == 0)
 bq.queue_pr_urls = _qpu
 # allowance boost (owner 9 Dec ~15:40): timed overlay, xhigh only while active, never for Haiku

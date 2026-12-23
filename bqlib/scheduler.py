@@ -4,7 +4,7 @@
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import os, json, re, time, math, subprocess, threading, fnmatch, datetime, shlex, urllib.request
 from zoneinfo import ZoneInfo
-from bqlib.common import DRY, DRAINFILE, P, PROMPTS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, _IS_RUNNER, now_s
+from bqlib.common import DRY, DRAINFILE, P, PROMPTS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, _IS_RUNNER, drain_requested, now_s
 from bqlib.settings import (FABLE_WARN_EVERY, PACE_CUT_WAIT_BOUNDS, PACE_CUT_WAIT_DEFAULT, PACE_FAST, PACE_LOCK, PACE_SESSION_GUARD, PACE_SLOW,
     PACE_STEP, REPOS, SETTINGS, boost_until, claude_pools, current_pool, first_pool, log, multi_pool, pace_cfg, pace_log, pace_save, pace_seed_boost,
     pace_start_slots, pace_state, pool_lanes, pool_named, pool_scope, relhome, scrub)
@@ -534,8 +534,6 @@ def read_drain_meta():
     data = _read_json_file(DRAINFILE)
     if isinstance(data, dict): return data
     return {"requested_at": os.path.getmtime(DRAINFILE), "deadline": None, "reason": "", "by": ""}
-def drain_requested():
-    return os.path.exists(DRAINFILE)
 def write_drain_restart(max_wait_min=45, reason="", by="", now=None):
     """Write state/drain-restart. Never touches STOP."""
     now = now or time.time()
@@ -781,16 +779,22 @@ def last_start_ts():
         try: _LAST_START[0] = float(open(LAST_START_FILE).read().strip())
         except Exception: _LAST_START[0] = time.time()
     return _LAST_START[0]
-OWNER_WAIT_LABELS = ("ready-to-merge", "needs-owner-decision")
+OWNER_WAIT_LABELS = ("ready-to-merge",)
+OWNER_DECISION_LABELS = ("needs-owner-decision",)
 def brake_count(items, openurls):
     return len([u for u in queue_pr_urls(items) if u in openurls])
 def owner_wait_count(items, prs_by_repo):
-    """Queue PRs that wait on Charlie (merge or decision). Brake audit 9 Dec: Charlie's review load is the
-    real limit, so the main brake counts only these; agent-owned PRs (in-progress, needs-attention) count
-    only toward the higher safety cap `brake_total_prs`."""
+    """Queue PRs labelled ready-to-merge. P1: brake_open_prs is the merge-loop throughput brake, so
+    needs-owner-decision PRs are counted separately and do not halt unrelated packages. Agent-owned PRs
+    (in-progress, needs-attention) count only toward the higher safety cap `brake_total_prs`."""
     q = queue_pr_urls(items)
     return len([p for ps in prs_by_repo.values() if ps for p in ps
                 if p["url"] in q and any(l in OWNER_WAIT_LABELS for l in p.get("labels") or [])])
+def owner_decision_count(items, prs_by_repo):
+    """Queue PRs labelled needs-owner-decision. Tracked in STATUS.md; a digest alert fires at the threshold."""
+    q = queue_pr_urls(items)
+    return len([p for ps in prs_by_repo.values() if ps for p in ps
+                if p["url"] in q and any(l in OWNER_DECISION_LABELS for l in p.get("labels") or [])])
 def unknown_repo_reasons(prs_by_repo):
     """queue-02 (research-12 F5): {repo: reason} for every repo whose open-PR list is unknown this poll. Nothing starts there."""
     return {r: f"open-PR list for {r} unknown (gh failed, timed out or this poll's gh budget ran out); starting nothing in {r} until it is read (fail closed, queue-02)"
@@ -977,7 +981,7 @@ def check_stall(items, ready_free, held_by_host, global_reason_text, workers=Non
 # no gh call, and writes only SUPPLY-LOW (queue home) and state/supply-low.json, which no scheduling decision reads.
 SUPPLY_LOW_FILE = P("SUPPLY-LOW")
 SUPPLY_STATE = "supply-low.json"   # under state/; per pool: the low clock, the alert flag and the last count
-SUPPLY_DEFAULTS = {"enabled": True, "minutes": 20}
+SUPPLY_DEFAULTS = {"enabled": True, "minutes": 5}
 SUPPLY_POOLS = ("claude", "opencode", "haiku", "codex")   # the loop's pool_used keys (queue-65: + codex)
 SUPPLY_TOP = 5   # blocking reasons named in the line
 SUPPLY_COUNTS = ("queued", "runnable", "cap", "used", "soon", "lanes")
@@ -985,7 +989,7 @@ LANE_WAIT = "ready: waiting for a free"   # the loop's reason for a row that pas
 _REVIEW_STATUS = re.compile(r"(?:reviewing|re-review-(\d+))(?: \(.*\))?")   # run_item: round 0, round N; " (<key>)" for reviewer 2+
 def supply_cfg():
     """settings supply_low = {"enabled", "minutes"} over SUPPLY_DEFAULTS. Only a JSON false turns the alert off, and minutes that
-    are not a finite number >= 0 read as 20: a bad value fails towards alerting, never towards silence."""
+    are not a finite number >= 0 read as 5: a bad value fails towards alerting, never towards silence."""
     c = dict(SUPPLY_DEFAULTS); s = SETTINGS.get("supply_low")
     if isinstance(s, dict): c.update(s)
     m = c.get("minutes")
@@ -1044,7 +1048,7 @@ def supply_low_tick(pending, workers, running, reason=None, held_by_host=(), loa
     """queue-54: the supply check after one scheduling pass (bqlib/status.py _loop_once); returns the SUPPLY-LOW line or None.
     Per pool: runnable = queued rows that would start if a lane were free (their wait reason is LANE_WAIT, or they are otherwise
     ready and only throttled by the host guard: held_by_host); lanes = free-or-soon lanes = cap - (in use - in their last stage,
-    supply_last_stage), never below 0. A pool is low while runnable < lanes. Once it has been low for supply_low.minutes (20) on
+    supply_last_stage), never below 0. A pool is low while runnable < lanes. Once it has been low for supply_low.minutes (5) on
     end it is alerted: SUPPLY-LOW gets one line (supply_line) and one P1 line is logged; the file goes when no pool is alerted.
     Fail closed: a pass that cannot count a pool (global hold `reason`: STOP or a wait-for-process gate; the pool's usage-limit
     pause; the legacy load guard, `load_held`) changes nothing for it, so an unknown state never starts, ends or clears a low

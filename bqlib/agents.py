@@ -10,13 +10,13 @@ from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_ins
 from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragment_id, item_fragments, item_implicit_areas, kind_of, parse_tsv,
     queue_row, scope_areas, sync_md, write_rows)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, CODEX_HOME_AGENT, AgentTokenRefused, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git,
-    in_agent_root, is_dirty, kill_group, merge_main_hold, open_prs, post_agent_text, SandboxRefused, sandbox_cmd, sandbox_required, sh, stop_unit, token_cfg)
+    in_agent_root, is_dirty, kill_group, latest_worktree_mtime, merge_main_hold, open_prs, post_agent_text, SandboxRefused, sandbox_cmd, sandbox_required, sh, stop_unit, token_cfg)
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
 from bqlib.models import (
     c5_opus_shadow_record,agent_track, bundle_push, codex_failure, codex_login_clear, codex_login_mark, codex_reset_after, CODEX_AUTH_RE, fable_only,
     fable_pace_mode, fable_reserve_item, fable_seat_counts, fable_standin, gate_b_rereview, impl_pool_of, is_limit_error, is_overload, item_runner, money_item, oc_model_arg,
     open_pr, p4_money_areas, provider_of, record_route, resolve_model, review_order, reviewers_for, run_effort, setstatus, sync_merge_label,
-    wait_pause, later_gates_leftovers)
+    wait_pause, later_gates_leftovers, DrainRestart)
 
 def agent_mode_for(it):
     """New items only: never an adopted worktree, only Claude- and codex-runner items, only those the rollout settings name.
@@ -255,7 +255,61 @@ def feed_stdin(p, text):
     if not text or not p.stdin: return
     try: p.stdin.write(text.encode()); p.stdin.close()
     except Exception: pass
-def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None, codex=False):
+def _file_mtime(path):
+    try: return os.path.getmtime(path) if path else 0.0
+    except OSError: return 0.0
+def agent_progress_mtime(json_out, err_file, wt):
+    """max(mtime(json_out), mtime(err_file), latest worktree mtime). Missing paths count as 0."""
+    return max(_file_mtime(json_out), _file_mtime(err_file), latest_worktree_mtime(wt))
+def _agent_poll_s(poll_s=None):
+    if poll_s is not None:
+        try: return max(0.05, float(poll_s))
+        except Exception: pass
+    try: return max(0.05, float(SETTINGS.get("agent_poll_seconds", 15)))
+    except Exception: return 15.0
+def _agent_inactivity_s(inactivity_min=None):
+    raw = SETTINGS.get("agent_inactivity_min", 20) if inactivity_min is None else inactivity_min
+    try:
+        m = float(raw)
+        return m * 60 if m > 0 else 0.0
+    except Exception:
+        return 20.0 * 60
+def _stop_agent_run(p, id, sandboxed):
+    if id:
+        try: stop_unit(f"bqa-{id}")
+        except Exception: pass
+    try: kill_group(p.pid)
+    except Exception: pass
+    try: p.wait(timeout=60)
+    except Exception: pass
+def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, inactivity_min=None):
+    """Wait for an agent with a wall-clock ceiling (agent_timeout_min) and an inactivity guard (agent_inactivity_min).
+    Progress is max(mtime(json_out), mtime(err_file), latest worktree mtime). rc 124 on either timeout."""
+    err_file = (json_out[:-5] + ".err") if json_out and str(json_out).endswith(".json") else (str(json_out) + ".err" if json_out else None)
+    poll = _agent_poll_s(poll_s)
+    try: wall = float(SETTINGS.get("agent_timeout_min", 300)) * 60
+    except Exception: wall = 300.0 * 60
+    idle = _agent_inactivity_s(inactivity_min)
+    started = time.time()
+    last_prog = max(agent_progress_mtime(json_out, err_file, wt), started)
+    while True:
+        left = wall - (time.time() - started)
+        if left <= 0:
+            log(f"{id or '?'}: agent wall-clock timeout after {SETTINGS.get('agent_timeout_min', 300)} min; stopping")
+            _stop_agent_run(p, id, sandboxed); return 124
+        try:
+            return p.wait(timeout=min(poll, max(0.05, left)))
+        except subprocess.TimeoutExpired:
+            now_prog = agent_progress_mtime(json_out, err_file, wt)
+            if now_prog > last_prog: last_prog = now_prog
+            if idle and time.time() - last_prog >= idle:
+                log(f"{id or '?'}: agent inactivity kill after {idle / 60:g} min with no stdout, stderr or worktree writes; rc 124")
+                _stop_agent_run(p, id, sandboxed); return 124
+        except Exception:
+            # FakePopen.wait in tests returns immediately and never raises TimeoutExpired
+            try: return p.wait(timeout=0)
+            except Exception: return getattr(p, "returncode", 1) or 0
+def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_text=None, codex=False, poll_s=None, inactivity_min=None):
     """stdin_text (queue-21): one line written to the agent's stdin, then closed (the effort-grant nonce the claude wrapper reads).
     codex (queue-65): a codex call. It runs only in the bark-agent sandbox, as a codex unit (sandbox_cmd codex_home), with
     stdin /dev/null; anywhere else it does not start (fail closed): as bark it would find no login, or bark's own."""
@@ -281,12 +335,7 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
             p = subprocess.Popen(cmd, cwd="/", stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
             feed_stdin(p, stdin_text)
             open(pf, "w").write(f"{p.pid}\n")
-            try: return p.wait(timeout=SETTINGS["agent_timeout_min"] * 60)
-            except subprocess.TimeoutExpired:
-                stop_unit(f"bqa-{id}")
-                try: p.wait(timeout=60)
-                except Exception: pass
-                return 124
+            try: return wait_agent_process(p, json_out, wt, id=id, sandboxed=True, poll_s=poll_s, inactivity_min=inactivity_min)
             finally:
                 try: os.remove(pf)
                 except Exception: pass
@@ -315,9 +364,7 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
         p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
         feed_stdin(p, stdin_text)
         if pf: open(pf, "w").write(f"{p.pid}\n")
-        try: return p.wait(timeout=SETTINGS["agent_timeout_min"] * 60)
-        except subprocess.TimeoutExpired:
-            kill_group(p.pid); return 124
+        try: return wait_agent_process(p, json_out, wt, id=id, sandboxed=False, poll_s=poll_s, inactivity_min=inactivity_min)
         finally:
             if pf:
                 try: os.remove(pf)
@@ -1551,6 +1598,7 @@ def run_item(it):
     try:
         with pool_scope(item_pool(id)): _run_item(it)   # queue-60: every agent call of the item runs on its Claude pool (state/<id>/pool)
     except PoolPaused as e: back = str(e)   # queue-60: the row goes back to the queue (end of finally)
+    except DrainRestart as e: back = str(e) or "draining for restart"   # P1: drain-restart; requeue without failing
     except SandboxRequired as e: held = str(e)   # queue-28: nothing ran as bark; the row waits in the queue (end of finally)
     except Exception as e:
         log(f"{id}: worker crashed: {e}")
