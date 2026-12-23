@@ -1,7 +1,7 @@
 """bqlib/agents.py: building and running implement, review, fix and research agent calls: prompts, worktrees, permissions, costs, the trunk baseline.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex, tempfile
+import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex, tempfile, hashlib
 from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, TERMINAL, _IS_RUNNER, now_s
 from bqlib.settings import (REPOS, SECRET_NOTE, SETTINGS, boost_effort, capped_effort, claude_pools, current_pool, first_pool, log, multi_pool,
     plain_under_home, pool_note, pool_rescope, pool_scope, relhome, scrub, ss_redact)
@@ -11,6 +11,7 @@ from bqlib.tsv import (GATE11_SUBJECT_RE, bloom_imported, declared_areas, fragme
     queue_row, scope_areas, sync_md, write_rows)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, CODEX_HOME_AGENT, AgentTokenRefused, agent_git_cmd, agent_repo_path, agent_tmpdir, ci_withdraw_before_push, git,
     in_agent_root, is_dirty, kill_group, latest_worktree_mtime, merge_main_hold, open_prs, post_agent_text, SandboxRefused, sandbox_cmd, sandbox_required, sh, stop_unit, token_cfg)
+from bqlib.build_cache import BC_INSTALL, BC_RO_RE, BcPlan, bc_cfg, bc_plan, git_raw
 from bqlib.overlap import base_of, file_in_area, is_glob, lit, live_running, overlap_blocks
 from bqlib.models import (
     c5_opus_shadow_record,agent_track, bundle_push, codex_failure, codex_login_clear, codex_login_mark, codex_reset_after, CODEX_AUTH_RE, fable_only,
@@ -893,7 +894,14 @@ def prepare_wt(it, base, resume):
     sset(id, "branch", branch)
     if repo.get("setup") and in_agent_root(wt):   # B1: no hard links into bark's files; install as bark-agent in the sandbox (queue-20: no token)
         if not os.path.isdir(os.path.join(wt, "node_modules")):
-            r = subprocess.run(sandbox_cmd(id, wt, ["bash", "-c", "npm ci --no-audit --no-fund && mkdir -p dist"], "bqs"), cwd="/", capture_output=True, text=True, timeout=1800)
+            def setup(plan):
+                return subprocess.run(sandbox_cmd(id, wt, ["bash", "-c", plan.setup(BC_INSTALL) + " && mkdir -p dist"], "bqs", **plan.kw()), cwd="/", capture_output=True, text=True, timeout=1800)
+            plan = bc_plan(it["repo"], wt, vc_node_major() if bc_cfg()["enabled"] else None, BC_INSTALL, mount=False)
+            try: r = setup(plan)
+            finally: plan.close()
+            if r.returncode != 0 and plan.warm:
+                log(f"{id}: setup with the build cache failed rc={r.returncode}: {scrub(' '.join((r.stderr or r.stdout).split())[-200:])}; again without it (PR-BQ-B)")
+                r = setup(BcPlan())
             if r.returncode != 0: raise RuntimeError("sandbox setup (npm ci) failed: " + (r.stderr or r.stdout)[-300:])
     elif repo.get("setup"):
         r = sh(["bash", P(repo["setup"]), wt]);
@@ -1922,6 +1930,9 @@ TB_SETUP = "npm ci --no-audit --no-fund && npm run build"
 TB_CHECKS = (("protected", "protected.txt", "node scripts/check-protected.mjs"),
              ("check-from-audit-status", "check-from-audit-status.txt", "node scripts/check-all.mjs --from audit-status"))
 TB_SHA_RE = re.compile(r"[0-9a-f]{40}")
+class BcColdRerun(Exception):
+    """PR-BQ-B: a run on the build cache went wrong in a way the cache could have caused; the caller runs it once more, cold."""
+def bc_blames_mount(plan, rc, out, err): return bool(rc not in (0, 124) and plan.golden and BC_RO_RE.search((out or "") + (err or "")))
 def tb_pinned(cmd, sha):
     """queue-10b (review finding round 2 r2 of queue-10): every baseline step runs with BARK_BASE_REF and BARK_COMMIT_SCOPE_BASE
     pinned to the trunk SHA itself. Without them check-protected.mjs and base-ref.mjs fall back to origin/main, a ref in the shared
@@ -2026,11 +2037,11 @@ def tb_prune(repo, root=None, keep=None):
             gone.append(s)
         except OSError as e: log(f"trunk baseline {repo}: could not remove {s[:12]}: {str(e)[:120]}")
     return gone
-def tb_run_step(repo, wt, cmd, timeout):
+def tb_run_step(repo, wt, cmd, timeout, **kw):
     """One command in the baseline worktree as bark-agent in the sandbox (like verify_later_gates' bqv unit). (rc, stdout, stderr);
-    rc 124 on a timeout."""
+    rc 124 on a timeout. kw: the build cache's binds (BcPlan.kw), nothing without it."""
     id = f"baseline-{repo}"
-    full = sandbox_cmd(id, tb_sandbox_path(repo, wt), ["bash", "-c", cmd], "bqv")
+    full = sandbox_cmd(id, tb_sandbox_path(repo, wt), ["bash", "-c", cmd], "bqv", **kw)
     cpus = agent_cpus(id)
     if cpus: full = full[:full.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + full[full.index("--"):]
     p = subprocess.Popen(full, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
@@ -2043,11 +2054,12 @@ def tb_run_step(repo, wt, cmd, timeout):
 def tb_output(repo, sha, cmd, rc, out, err):
     return (f"# bark-queue trunk baseline (queue-10): {repo} at {sha}\n# command: {cmd}\n# base: BARK_BASE_REF={sha} BARK_COMMIT_SCOPE_BASE={sha}\n# exit code: {rc}\n"
             f"# --- stdout ---\n{out}{'' if not out or out.endswith(chr(10)) else chr(10)}# --- stderr ---\n{err}")
-def tb_compute(repo, sha):
+def tb_compute(repo, sha, cold=False):
     """Make a fresh worktree at `sha`, run the setup and the two trunk checks in it, and publish. Returns "published",
     "setup-failed", "timeout", "moved" (HEAD changed during the run) or "withheld" (a secret-shaped span in the output: nothing is
     published, the reviewers fall back to running the trunk checks themselves), or "changed" (a tracked or untracked, not ignored,
-    file differs from the commit after the run: nothing is published, like verify_later_gates' bq4-003 guard (i))."""
+    file differs from the commit after the run: nothing is published, like verify_later_gates' bq4-003 guard (i)).
+    PR-BQ-B: with build_cache on, the setup may use the store; a run that fails with it is done again with `cold`, without it."""
     c = tb_cfg(); rpath = tb_repo_path(repo); wt = tb_worktree(repo); tdir = agent_tmpdir(f"baseline-{repo}")
     private = wt.startswith(tdir + "/")
     if private:   # the unit's own tmp (bark-agent, 700): the runner (bark) cannot look inside, so everything there runs as bark-agent
@@ -2060,17 +2072,29 @@ def tb_compute(repo, sha):
     if git(wt, "rev-parse", "HEAD").stdout.strip() != sha: raise RuntimeError(f"baseline worktree {wt} is not at {sha[:12]}")
     started = time.time()
     log(f"trunk baseline {repo}: running the trunk checks once at {sha[:12]} (setup, check-protected, check-all --from audit-status; queue-10)")
+    plan = BcPlan(); setup = c["setup"]
+    if setup == TB_SETUP and not cold and bc_cfg()["enabled"]:
+        inst, build = TB_SETUP.split(" && "); plan = bc_plan(repo, wt, vc_node_major(), inst, build); setup = f"{plan.install(inst)} && {plan.build(build)}"
+    try: return tb_checks(repo, sha, c, wt, plan, setup, started)
+    except BcColdRerun as e: log(f"trunk baseline {repo} at {sha[:12]}: {e} with the build cache; again without it (PR-BQ-B)")
+    finally: plan.close()
+    return tb_compute(repo, sha, cold=True)
+def tb_checks(repo, sha, c, wt, plan, setup, started):
+    """tb_compute's steps in the worktree it made. Raises BcColdRerun when a run on the build cache must be done again without it."""
     codes = {"repo": repo, "sha": sha, "started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-             "commands": {"setup": c["setup"], **{k: cmd for k, _, cmd in TB_CHECKS}},
+             "commands": {"setup": setup, **{k: cmd for k, _, cmd in TB_CHECKS}},
              "base": {"BARK_BASE_REF": sha, "BARK_COMMIT_SCOPE_BASE": sha}}
-    rc, o, e = tb_run_step(repo, wt, tb_pinned(c["setup"], sha), c["timeout_s"])
+    if plan.enabled: codes["build_cache"] = plan.record()
+    rc, o, e = tb_run_step(repo, wt, tb_pinned(setup, sha), c["timeout_s"], **plan.kw())
     codes["setup"] = rc
+    if rc not in (0, 124) and plan.warm: raise BcColdRerun(f"setup failed rc={rc}: {scrub(' '.join((e or o).split())[-200:])}")
     if rc != 0:
         log(f"trunk baseline {repo} at {sha[:12]}: setup failed rc={rc}: {scrub(' '.join((e or o).split())[-300:])}; reviewers fall back to running the trunk checks")
         return "timeout" if rc == 124 else "setup-failed"
     outputs = {}
     for key, fname, cmd in TB_CHECKS:
-        rc, o, e = tb_run_step(repo, wt, tb_pinned(cmd, sha), c["timeout_s"])
+        rc, o, e = tb_run_step(repo, wt, tb_pinned(cmd, sha), c["timeout_s"], **plan.kw())
+        if bc_blames_mount(plan, rc, o, e): raise BcColdRerun(f"{key} could not write to node_modules")
         if rc == 124:
             log(f"trunk baseline {repo} at {sha[:12]}: {cmd} timed out; nothing published"); return "timeout"
         codes[key] = rc; outputs[fname] = tb_output(repo, sha, cmd, rc, o, e)
@@ -2080,6 +2104,7 @@ def tb_compute(repo, sha):
     changed = [x[3:] for x in st.stdout.splitlines() if x.strip()]
     if st.returncode != 0 or changed:   # review finding (round 0): a result from a tree that is not the trunk commit is never published
         why = f"git status rc={st.returncode}" if st.returncode != 0 else f"{len(changed)} changed or untracked file(s), first {changed[0][:80]}"
+        if plan.warm: raise BcColdRerun(f"the tree changed during the run ({scrub(why)})")
         log(f"trunk baseline {repo} at {sha[:12]}: the tree changed during the run ({scrub(why)}); nothing published, reviewers fall back"); return "changed"
     codes["finished"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     codes["seconds"] = int(time.time() - started)
@@ -2460,6 +2485,12 @@ def tb_status_line(now=None):
 # Consumers: the review prompt gets a runner note naming the folder (vc_review_note); implement and fix prompts tell the agent to
 # read `bqueue verified <id>` for its final full check (vc_agent_note). Everything fails closed to the old flow: a dirty worktree,
 # a HEAD that is not the key's, a missing or untrusted folder means the agent runs the check itself.
+# History-aware reuse (PR-BQ-B): the commit stays in the key. A new commit id with no check of its own may also use a green result of
+# another commit when tree, base, node, command, version and everything the gates read from base..HEAD are the same: each commit's
+# subject, trailers and whole message, identities, tree, parents, changed paths, modes and blob SHAs (vc_history_digest), as after an
+# amend or re-commit with the same content. That equality is a second hash, vc_history_key, stored with the result when it is
+# published; readers are told which commit the check ran on. verified_cache.history_reuse is true or false; without it, it is on
+# only while build_cache.enabled is.
 # Off switch: settings verified_cache.enabled = false. Invalidate everything: bump verified_cache.version.
 VC_ROOT = "/srv/bark-queue/verified"
 VC_REPOS = {"BLOOM": {"install": "npm ci --no-audit --no-fund", "build": "npm run build", "check": "npm run check",
@@ -2486,7 +2517,7 @@ def vc_cfg():
             "keep": num("keep", 200), "root": str(c.get("root") or VC_ROOT), "repos": repos,
             "timeout_s": num("timeout_s", SETTINGS.get("later_gates_timeout_s", 5400)), "settle_s": num("settle_s", 60),
             "poll_s": num("poll_s", 20), "max_running": num("max_running", 4), "max_attempts": num("max_attempts", 2),
-            "node": str(c.get("node") or "")}
+            "node": str(c.get("node") or ""), "history_reuse": c["history_reuse"] is True if "history_reuse" in c else bc_cfg()["enabled"]}
 def vc_command(rc):
     """The whole command one key stands for: install && build && check (each step also runs on its own, pinned to the base)."""
     return f"{rc['install']} && {rc['build']} && {rc['check']}"
@@ -2499,6 +2530,39 @@ def vc_key(repo, commit, tree, base, node, command, version):
     blob = json.dumps({"repo": repo, "commit": commit, "tree": tree, "base": base, "node": int(node), "command": command, "version": str(version)},
                       sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode()).hexdigest()
+def vc_history_key(repo, tree, base, node, command, version, digest):
+    """PR-BQ-B: vc_key with the commit id replaced by vc_history_digest of base..commit. Never a folder name, only compared."""
+    if not VC_KEY_RE.fullmatch(str(digest)): raise ValueError(f"bad history digest {digest!r}")
+    return hashlib.sha256(f"history\0{digest}\0{vc_key(repo, '0' * 40, tree, base, node, command, version)}".encode()).hexdigest()
+VC_HISTORY_MAX = 200
+def vc_history_digest(wt, base, head):
+    """sha256 over what a gate can read from the commits of base..head besides their ids and dates, in topological order: message,
+    author and committer, tree, parents (a parent inside the range by its place, one outside by its id) and, against each parent, the
+    changed paths with modes and blob SHAs. "" (no reuse) when the range is empty, longer than VC_HISTORY_MAX or unreadable, and when
+    a message or a changed line names one of its commits (7 hex digits or more): a gate may look that id up, and it differs."""
+    if not (TB_SHA_RE.fullmatch(str(base)) and TB_SHA_RE.fullmatch(str(head))): return ""
+    rng = [f"{base}..{head}"]
+    def out(*a):
+        r = _vc_git_raw(wt, *a)
+        if r.returncode != 0: raise ValueError(f"git {a[0]} failed")
+        return r.stdout
+    try:
+        rows = [x.split() for x in out("rev-list", "--topo-order", "--parents", f"--max-count={VC_HISTORY_MAX + 1}", *rng).decode("ascii").splitlines()]
+        if not rows or len(rows) > VC_HISTORY_MAX: return ""
+        place = {r[0]: f"#{i}" for i, r in enumerate(rows)}
+        log_ = ["log", "--topo-order", "--no-show-signature", "--no-notes", "--no-color", "--encoding=UTF-8"]
+        short = [s[:7] for s in place]
+        text = out(*log_, "--no-patch", "--format=%B", *rng).lower()
+        if any(s.encode() in text for s in short): return ""
+        if out(*log_, "-m", "--text", "--no-ext-diff", "--no-textconv", "-i", "-G" + "|".join(short), "--format=%H", "--name-only", *rng).strip(): return ""
+        h = hashlib.sha256(json.dumps([[place.get(p, p) for p in r[1:]] for r in rows]).encode())
+        h.update(out(*log_, "-m", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "-z", "--format=%x00%T%x00%an%x00%ae%x00%cn%x00%ce%x00%e%x00%B%x00", *rng))
+        return h.hexdigest()
+    except (OSError, ValueError, subprocess.SubprocessError): return ""
+def vc_own_history_key(inp, wt):
+    """The history key of a checkout at inp's commit, or None (switched off, or no digest)."""
+    d = vc_history_digest(wt, inp["base"], inp["head"]) if vc_cfg()["history_reuse"] else ""
+    return vc_history_key(inp["repo"], inp["tree"], inp["base"], inp["node"], inp["command"], inp["version"], d) if d else None
 def vc_dir(repo, key, root=None):
     if not TB_REPO_RE.fullmatch(str(repo)) or not VC_KEY_RE.fullmatch(str(key)): raise ValueError(f"bad verified-cache key {repo!r} {key!r}")
     return os.path.join(root or vc_cfg()["root"], repo, key)
@@ -2526,6 +2590,10 @@ def _vc_git(wt, *a):
     inside the sandbox, where sudo is not allowed)."""
     if _vc_as_agent(): return subprocess.run(["git", "-C", wt] + list(a), capture_output=True, text=True, timeout=120)
     return git(wt, *a)
+def _vc_git_raw(wt, *a):
+    """_vc_git as bytes and without replace refs (build_cache.git_raw)."""
+    if _vc_as_agent(): return subprocess.run(["git", "--no-replace-objects", "-C", wt] + list(a), capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+    return git_raw(wt, *a)
 def vc_inputs(repo, wt, trunk, cfg=None):
     """(inputs, "") for the worktree's current HEAD, or (None, why). No inputs, so no reuse, for: the cache off or the repo not
     configured; untracked files that are not ignored or uncommitted changes (a dirty tree is never the commit); a HEAD, tree or
@@ -2684,7 +2752,8 @@ def vc_find(inp, wt, cfg=None):
     fix round 2): {"state", "key", "base", "status"} or None. state: "done" (published and trusted), "pending" (queued or running),
     "stale" (a running record left by a runner that died) or "ended" (finished without a usable result). A record counts only when
     it is the runner's own status file, its key is vc_key of this commit, tree, node, command and version with the record's base,
-    and that base passes vc_base_ok. Order: done, pending, stale, ended; within one state the newest record."""
+    and that base passes vc_base_ok. Order: done, pending, stale, ended; within one state the newest record.
+    PR-BQ-B: when the head has none of these but a stale one, vc_find_history may give another commit's green result ("ran": its id)."""
     c = cfg or vc_cfg(); repo, root = inp["repo"], c["root"]
     cands = {inp["key"]: (vc_status(repo, inp["key"], root) or {}, inp["base"])}   # the current tip's own key, with or without a record
     sdir_ = os.path.join(root, repo, "status")
@@ -2708,18 +2777,39 @@ def vc_find(inp, wt, cfg=None):
         else: state = "ended"
         if b not in ok: ok[b] = b == inp["base"] or vc_base_ok(wt, inp["trunk"], inp["head"], b)
         if ok[b]: found.setdefault(state, []).append({"state": state, "key": k, "base": b, "status": s})
-    for state in ("done", "pending", "stale", "ended"):
+    for state in ("done", "pending", "history", "stale", "ended"):
+        if state == "history":
+            f = vc_find_history(inp, wt, c, names) if not found.get("ended") else None
+            if f: return f
         if found.get(state): return max(found[state], key=lambda f: (_vc_at(f["status"]), f["base"] == inp["base"]))
     return None
+def vc_find_history(inp, wt, c, names):
+    """PR-BQ-B: the newest published, trusted and green check of another commit with the same tree, node, command and version whose
+    stored history key equals the one of this head against that check's own base. Fails closed: no key, no match, no reuse."""
+    repo, root = inp["repo"], c["root"]; hits = []; mine = {}
+    if not c["history_reuse"]: return None
+    for n in names:
+        k = n[:-5] if n.endswith(".json") else ""
+        s = vc_status(repo, k, root) if VC_KEY_RE.fullmatch(k) else None
+        if not s or s.get("state") != "published" or s.get("tree") != inp["tree"] or s.get("head") == inp["head"] or not VC_KEY_RE.fullmatch(str(s.get("history_key"))): continue
+        try:
+            if vc_key(repo, s.get("head"), inp["tree"], s.get("base"), inp["node"], inp["command"], inp["version"]) != k or not vc_ready(repo, k, root): continue
+            if open(os.path.join(vc_dir(repo, k, root), "exit-code"), encoding="utf-8").read() != "0\n": continue
+        except (OSError, ValueError): continue
+        b = s["base"]
+        if b not in mine: mine[b] = vc_own_history_key(dict(inp, base=b), wt) if vc_base_ok(wt, inp["trunk"], inp["head"], b) else None
+        if mine[b] == s["history_key"]: hits.append({"state": "done", "key": k, "base": b, "status": s, "ran": s["head"]})
+    return max(hits, key=lambda f: _vc_at(f["status"])) if hits else None
 def vc_worktree(id):
     """In the unit's own private tmp (bark-agent, 700; bound as /tmp only into bqv-verify-<id>), like the baseline's: no agent
     sandbox can change the tree under the run."""
     return f"{agent_tmpdir('verify-' + id)}/wt"
-def vc_run_step(id, wt, cmd, timeout, cancel=None):
+def vc_run_step(id, wt, cmd, timeout, cancel=None, **kw):
     """One command in the verify worktree as bark-agent in the sandbox (unit bqv-verify-<id>). (rc, stdout, stderr); rc 124 on a
-    timeout. A set `cancel` (a newer head of the item) stops the unit within seconds; rc is then whatever the stop left."""
+    timeout. A set `cancel` (a newer head of the item) stops the unit within seconds; rc is then whatever the stop left. kw: the build
+    cache's binds (BcPlan.kw), nothing without it."""
     uid = f"verify-{id}"; tdir = agent_tmpdir(uid)
-    full = sandbox_cmd(uid, "/tmp" + wt[len(tdir):] if wt.startswith(tdir + "/") else wt, ["bash", "-c", cmd], "bqv")
+    full = sandbox_cmd(uid, "/tmp" + wt[len(tdir):] if wt.startswith(tdir + "/") else wt, ["bash", "-c", cmd], "bqv", **kw)
     cpus = agent_cpus(uid)
     if cpus: full = full[:full.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + full[full.index("--"):]
     p = subprocess.Popen(full, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
@@ -2738,11 +2828,12 @@ def vc_output(inp, rc, out, err):
             f"# base: BARK_BASE_REF={inp['base']} BARK_COMMIT_SCOPE_BASE={inp['base']} (origin/{inp['trunk']} when the key was computed)\n"
             f"# node major: {inp['node']}\n# exit code: {rc}\n"
             f"# --- stdout ---\n{out}{'' if not out or out.endswith(chr(10)) else chr(10)}# --- stderr ---\n{err}")
-def vc_compute(id, inp, cancel=None):
+def vc_compute(id, inp, cancel=None, cold=False):
     """Make a fresh detached worktree at the key's commit, run node --version, install, build, check and read the gate summary in
     it, and publish. Returns "published", "setup-failed", "timeout", "node-mismatch", "no-summary", "moved" (HEAD or tree changed),
     "changed" (a tracked or untracked, not ignored, file differs after the run), "withheld" (secret-shaped output) or "superseded"
-    (a newer head of the item cancelled it). Only "published" writes a result folder."""
+    (a newer head of the item cancelled it). Only "published" writes a result folder.
+    PR-BQ-B: with build_cache on, install and build may use the store; a run that fails with it is done again with `cold`, without it."""
     c = vc_cfg(); repo, key = inp["repo"], inp["key"]; rc_ = c["repos"][repo]
     if vc_ready(repo, key, c["root"]): return "published"
     rpath = agent_repo_path(repo); wt = vc_worktree(id); tdir = agent_tmpdir(f"verify-{id}")
@@ -2753,7 +2844,7 @@ def vc_compute(id, inp, cancel=None):
         if private: subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", wt], cwd="/", capture_output=True)
         elif os.path.lexists(wt): shutil.rmtree(wt, ignore_errors=True)
         git(rpath, "worktree", "prune")
-    clear()
+    clear(); plan = BcPlan()
     try:
         git(rpath, "worktree", "add", "-q", "--detach", wt, inp["head"], check=True)
         if git(wt, "rev-parse", "HEAD").stdout.strip() != inp["head"] or git(wt, "rev-parse", "HEAD^{tree}").stdout.strip() != inp["tree"]:
@@ -2762,15 +2853,18 @@ def vc_compute(id, inp, cancel=None):
         vc_set_status(repo, key, "running", c["root"], item=id, head=inp["head"], tree=inp["tree"], base=inp["base"], node=inp["node"])
         log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: running `{inp['command']}` once for tree {inp['tree'][:8]} "
             f"(base {inp['base'][:8]}, node {inp['node']}, key {key[:12]})")
-        codes = {}; outputs = {}
-        steps = [("node", "node --version"), ("install", rc_["install"]), ("build", rc_["build"]), ("check", rc_["check"])]
+        codes = {}; outputs = {}; history = vc_own_history_key(inp, wt)
+        if not cold and bc_cfg()["enabled"]: plan = bc_plan(repo, wt, inp["node"], rc_["install"], rc_["build"])
+        steps = [("node", "node --version"), ("install", plan.install(rc_["install"])), ("build", plan.build(rc_["build"])), ("check", rc_["check"])]
         if rc_["summary"]: steps.append(("summary", "cat -- " + shlex.quote(rc_["summary"])))
         for name, cmd in steps:
             if cancel is not None and cancel.is_set(): return "superseded"
-            rc, o, e = vc_run_step(id, wt, tb_pinned(cmd, inp["base"]), max(1, int(end - time.time())), cancel)
+            rc, o, e = vc_run_step(id, wt, tb_pinned(cmd, inp["base"]), max(1, int(end - time.time())), cancel, **plan.kw())
             if cancel is not None and cancel.is_set(): return "superseded"
             if rc == 124: log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: {name} timed out; nothing published"); return "timeout"
             codes[name] = rc
+            if (name in ("install", "build") and rc != 0 and plan.warm) or bc_blames_mount(plan, rc, o, e):
+                raise BcColdRerun(f"{name} failed rc={rc}: {scrub(' '.join((e or o).split())[-200:])}")
             if name == "node":
                 m = re.search(r"\bv(\d{1,3})\.\d+\.\d+", o)
                 if rc != 0 or not m or int(m.group(1)) != inp["node"]:
@@ -2792,6 +2886,7 @@ def vc_compute(id, inp, cancel=None):
         changed = [x[3:] for x in st.stdout.splitlines() if x.strip()]
         if st.returncode != 0 or changed:
             why = f"git status rc={st.returncode}" if st.returncode != 0 else f"{len(changed)} changed or untracked file(s), first {changed[0][:80]}"
+            if plan.warm: raise BcColdRerun(f"the tree changed during the run ({scrub(why)})")
             log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: the tree changed during the run ({scrub(why)}); nothing published"); return "changed"
         kinds = sorted({k for t in outputs.values() for k in ss_redact(t)[1]})
         if kinds:
@@ -2800,10 +2895,14 @@ def vc_compute(id, inp, cancel=None):
         meta.update(item=id, exit_codes=codes, seconds=int(time.time() - started), steps={n: cmd for n, cmd in steps},
                     env={"BARK_BASE_REF": inp["base"], "BARK_COMMIT_SCOPE_BASE": inp["base"]},
                     finished=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+        if history: meta["history_key"] = history
+        if plan.enabled: meta["build_cache"] = plan.record()
         d = vc_publish(repo, key, outputs, meta, c["root"])
         log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: published {d} (check rc={codes['check']}, {meta['seconds']} s)")
         return "published"
-    finally: clear()
+    except BcColdRerun as e: log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: {e} with the build cache; again without it (PR-BQ-B)")
+    finally: plan.close(); clear()
+    return vc_compute(id, inp, cancel, cold=True)
 _vc = {"lock": threading.Lock(), "cond": threading.Condition(), "threads": {}, "by_item": {}, "tries": {}, "running": 0}
 def _vc_work(id, inp, cancel, prev):
     if prev is not None: prev.join()   # the item's superseded run stops first: one bqv-verify-<id> unit at a time
@@ -2823,7 +2922,10 @@ def _vc_work(id, inp, cancel, prev):
     if res != "published" or not vc_ready(repo, key, c["root"]):
         vc_set_status(repo, key, "superseded" if res == "superseded" else "not-published", c["root"], why=res, item=id, **info)
         if res == "superseded": log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: stopped, a newer head of the item replaces it")
-    else: vc_set_status(repo, key, "published", c["root"], item=id, path=vc_dir(repo, key, c["root"]), **info)
+    else:
+        try: history = json.load(open(os.path.join(vc_dir(repo, key, c["root"]), "inputs.json"), encoding="utf-8")).get("history_key")
+        except (OSError, ValueError, AttributeError): history = None
+        vc_set_status(repo, key, "published", c["root"], item=id, path=vc_dir(repo, key, c["root"]), **info, **({"history_key": history} if history else {}))
     try: vc_prune(repo, c["root"])
     except Exception as e: log(f"verified cache {repo}: prune failed: {str(e)[:120]}")
 def vc_start(id, inp, wt=None):
@@ -2907,9 +3009,12 @@ class vc_watch:
                 log(f"{self.it['id']}: runner check (queue-51) during the agent run at {inp['head'][:8]}: {res} (key {inp['key'][:12]})")
             except Exception as e: log(f"{self.it['id']}: runner check watch: {type(e).__name__}: {str(e)[:150]}")
 def vc_note(inp, d):
-    """inp: the head's inputs; base is the origin/<trunk> tip its published check was pinned to (it can be behind the tip)."""
+    """inp: the head's inputs; base is the origin/<trunk> tip its published check was pinned to (it can be behind the tip); ran: the
+    other commit the check ran on (vc_find_history), when it was not this one."""
     tb = os.path.join(tb_cfg()["root"], inp["repo"], inp["base"])
-    return (f"Runner note (queue-51): the runner has already run this repo's full check once on exactly this commit, in its own sandbox: "
+    where = "exactly this commit" if not inp.get("ran") else (f"commit `{inp['ran']}`, which this commit repeats (the same tree, and over base..HEAD the same messages, "
+        "identities, parents, changed paths and blobs: vc_history_key; only commit ids and dates differ, so its files name that commit)")
+    return (f"Runner note (queue-51): the runner has already run this repo's full check once on {where}, in its own sandbox: "
             f"`{d}` (`done` exists). Inputs: commit `{inp['head']}` (tree `{inp['tree']}`), base BARK_BASE_REF=BARK_COMMIT_SCOPE_BASE="
             f"`{inp['base']}` (the tip of origin/{inp['trunk']} when that check started; it may be behind origin/{inp['trunk']} now, as "
             f"CI pins a PR's base when its run starts), node {inp['node']}, command `{inp['command']}` in a fresh detached worktree. "
@@ -2943,7 +3048,7 @@ def vc_review_note(it, wt, trunk, rsha):
         return ""
     d = vc_dir(it["repo"], f["key"], c["root"])
     log(f"{id}: runner check (queue-51) at {rsha[:8]}: reviewers read {d}, pinned to base {f['base'][:8]}")
-    return vc_note(dict(again, base=f["base"], key=f["key"]), d)
+    return vc_note(dict(again, base=f["base"], key=f["key"], ran=f.get("ran")), d)
 def vc_agent_note(it, wt):
     """The runner line for the implement and fix prompts: how to read the runner's check for the final full check (task 3)."""
     if not vc_applies(it, wt): return ""

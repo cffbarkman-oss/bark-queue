@@ -1,6 +1,6 @@
 """Probe tests for queue-33 (T3 t245): bqueue.py split into the package bqlib/. Run: python3 -I tests/test_modules.py (no network,
 scratch BQ_HOME, never the live queue). Probes: (1) every bqlib module imports alone and loads only the modules below it;
-(2) imports point downward only, in the order of layers (common, settings, state, tsv, github, overlap, models, refill, mainred, agents, scheduler, status, cli),
+(2) imports point downward only, in the order of layers (common, settings, state, tsv, github, build_cache, overlap, models, refill, mainred, agents, scheduler, status, cli),
 so there is no cycle; (3) each top-level function and class is defined exactly once; (4) the entry points still run (bqueue.py
 and the bqueue wrapper: --help, status --help, plan-check --help, status and plan-check --offline in a scratch home);
 (5) bqueue.<name> reads and writes reach bqlib as in the one-file runner (every name the tests patch); (6) the source checks of
@@ -9,7 +9,7 @@ the older tests that read bqueue.py, run on bqlib/*.py where the code is now; (7
 (MONEY_RE: Argon plus Opus for OpenCode, the extra Opus for Haiku). queue-39 adds a check to (6): the load-guard slot SB_HOLD."""
 import os, sys, ast, glob, re, json, subprocess, tempfile, shutil, importlib.util, types
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ORDER = ["common", "settings", "state", "tsv", "github", "overlap", "models", "refill", "mainred", "agents", "scheduler", "status", "cli"]   # queue-61: + refill; queue-64: + mainred
+ORDER = ["common", "settings", "state", "tsv", "github", "build_cache", "overlap", "models", "refill", "mainred", "agents", "scheduler", "status", "cli"]   # queue-61: + refill; queue-64: + mainred; PR-BQ-B: + build_cache
 home = tempfile.mkdtemp(prefix="bqmod-")
 os.environ.update(BQ_HOME=home, BQ_QUEUE_MD=os.path.join(home, "QUEUE.md"), BQ_PUBLISHED_AREAS="")
 os.environ.pop("BQ_DRY", None)

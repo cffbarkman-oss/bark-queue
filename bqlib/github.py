@@ -45,6 +45,7 @@ PROGRAMS_RO_DEFAULT = ["/home/bark/.cargo", "/home/bark/.rustup", "/home/bark/.a
 #   bqa-<id>   an agent session, or the pool usage read: the only kind that loads token files: Claude, GitHub, and Etherscan for listed items.
 #   bqs-<id>   the setup (npm ci) in the item's worktree: it runs the install scripts of every package in the lockfile.
 #   bqv-later-<id>, bqv-verify-<id>, bqv-baseline-<repo>: the later gates, the runner's check, the trunk baseline (PR or trunk code).
+#   bqv-seed-<repo>: the trunk build whose dist/ becomes a build-cache seed (PR-BQ-B, bqlib/build_cache.py).
 # bqs and bqv are "box units". They need no token: npm reads the public registry and the gates are offline. So a box unit loads no
 # EnvironmentFile and no Claude login, and unsets the token names. It binds neither the reports folder nor the agent home, which
 # holds the token files, every pool's Claude login, ~/.gitconfig (git on the host reads it) and the npm cache agent units run npx
@@ -66,7 +67,7 @@ AGENT_CPU_PROPS = ("CPUWeight=100",)
 # writable folder across bark and bark-agent.
 NODE_COMPILE_CACHE = "/tmp/v8-compile-cache"
 BOX_ITEM_KINDS = ("later-", "verify-")   # bqv-later-<item>, bqv-verify-<item>
-BOX_REPO_KIND = "baseline-"              # bqv-baseline-<repo>
+BOX_REPO_KINDS = ("baseline-", "seed-")   # bqv-baseline-<repo>, bqv-seed-<repo>
 BOX_DROP_KEYS = frozenset(("EnvironmentFile", "LoadCredential", "LoadCredentialEncrypted", "SetCredential", "SetCredentialEncrypted",
                            "ImportCredential", "PassEnvironment"))   # extra_properties a box unit never takes: they load secrets
 BOX_UNSET = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "ETHERSCAN_API_KEY", "CLAUDE_CONFIG_DIR") + tuple(CLAUDE_TOKEN_VARS)
@@ -83,12 +84,12 @@ def own_worktree_only():
 def unit_repo(id, prefix):
     """queue-20: the repo whose agent clone a unit may see, from the unit name as the runner makes it (never from a file in a
     worktree, which bark-agent writes). bqa-<item> and bqs-<item>: the item's queue row. bqv-later-<item> and
-    bqv-verify-<item>: that item's row. bqv-baseline-<repo>: that repo. None unless it is a repo of repos.json."""
+    bqv-verify-<item>: that item's row. bqv-baseline-<repo> and bqv-seed-<repo>: that repo. None unless it is a repo of repos.json."""
     sid, repo = str(id or ""), ""
     if prefix == "bqv":
         kind = next((k for k in BOX_ITEM_KINDS if sid.startswith(k)), None)
         if kind: repo = str((item_row(sid[len(kind):]) or {}).get("repo") or "")
-        elif sid.startswith(BOX_REPO_KIND): repo = sid[len(BOX_REPO_KIND):]
+        else: repo = next((sid[len(k):] for k in BOX_REPO_KINDS if sid.startswith(k)), "")
     else: repo = str((item_row(sid) or {}).get("repo") or "")
     return repo if UNIT_REPO_RE.fullmatch(repo) and repo in REPOS else None
 def own_bind(path, under, what, kind="dir"):
@@ -137,10 +138,19 @@ def box_extra(props):
             p = f"{k.strip()}=" + " ".join(keep)
         out.append(p)
     return out
-def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, codex_home=None):
+def cache_binds(entries, what):
+    """PR-BQ-B: build-cache binds (`source` or `source:target`) of a box unit, read-only. Each side is a plain absolute path, no source
+    lies under AGENT_ROOT or shows the agent home, and a target is only ever node_modules of the unit's own checkout."""
+    for e in entries:
+        src, _, dst = str(e).partition(":")
+        if not BIND_PATH_RE.fullmatch(src) or os.path.normpath(src) != src or path_inside(src, AGENT_ROOT) or not box_safe([src]) \
+           or (":" in str(e) and dst != "/tmp/wt/node_modules"): raise SandboxRefused(f"{what}: {str(e)[:200]!r} is not a build-cache bind")
+    return list(entries)
+def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, codex_home=None, ro_binds=()):
     """cmd wrapped as a transient system service that runs as bark-agent (see above). Unit: <prefix>-<id>.service.
     queue-20: a box unit (bqs, bqv) gets no token and only its own item's paths; see the block above.
-    queue-65: codex_home makes it a codex unit (see CODEX_HOME_AGENT below)."""
+    queue-65: codex_home makes it a codex unit (see CODEX_HOME_AGENT below).
+    PR-BQ-B: ro_binds are build-cache entries, for a box unit only (cache_binds); without any the unit is the one from before."""
     # queue-60: claude_dir is a second Claude pool's config_dir.
     # It replaces the token file: the unit gets only that path.
     # The path goes in as CLAUDE_CONFIG_DIR; the token names are unset.
@@ -150,6 +160,8 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
     if claude_dir is not None and pool_dir_fault(claude_dir): raise ValueError("not a Claude pool config_dir: " + pool_dir_fault(claude_dir))
     if codex_home is not None and (codex_home != CODEX_HOME_AGENT or prefix != "bqa" or claude_dir is not None):
         raise SandboxRefused(f"unit {prefix}-{id}: a codex login is only ever {CODEX_HOME_AGENT}, for an agent unit (bqa) with no Claude login")
+    if ro_binds and prefix not in BOX_PREFIXES: raise SandboxRefused(f"unit {prefix}-{id}: only a setup or gate unit gets a build-cache bind")
+    ro_binds = cache_binds(ro_binds, f"unit {prefix}-{id}")
     cfg = SETTINGS.get("agent_user", {})
     box = prefix in BOX_PREFIXES and box_least_privilege()
     if box and claude_dir is not None: raise SandboxRefused(f"unit {prefix}-{id}: a box unit never gets a Claude login")
@@ -192,6 +204,7 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
         pt = cfg.get("programs_toolchain", {})   # Rust/Solana/Anchor read-only from bark's install; CARGO_HOME is per item (/tmp is the item's own folder)
         props += ["BindReadOnlyPaths=" + " ".join((box_safe if box else list)(pt.get("ro", PROGRAMS_RO_DEFAULT))),
                   "Environment=" + " ".join(pt.get("env", ["RUSTUP_HOME=/home/bark/.rustup", "CARGO_HOME=/tmp/cargo-home", "PATH=/home/bark/.cargo/bin:/home/bark/.local/share/solana/install/active_release/bin:/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin"]))]
+    if ro_binds: props.append("BindReadOnlyPaths=" + " ".join(ro_binds))
     if box: props.append("UnsetEnvironment=" + " ".join(BOX_UNSET))   # last, and systemd applies it after every Environment= anyway
     out = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec", f"--unit={prefix}-{id}"]
     for pr in props: out += ["-p", pr]

@@ -310,6 +310,18 @@ for name, u9 in (("bqs setup", unit("it-a", WTA, "bqs")), ("bqv later gates", un
 settings()
 for kw in ({"codex_home": CX.lstrip("-") + "/"}, {"codex_home": "/home/bark/.codex"}, {"codex_home": bq.CODEX_HOME_AGENT, "claude_dir": POOL2}):
     check(f"9 no other codex_home or mix opens the folder ({kw})", refused(lambda: unit("it-a", WTA, **kw)) is not None)
+
+# ---- (10) PR-BQ-B: build-cache binds ----
+NM, SEEDTAR = "/srv/bark-build-cache/node_modules/k-node22/node_modules", "/srv/bark-build-cache/seeds/rq/s/node22/seed.tar"
+for name, uid, wt_, pre in (("bqv check", "verify-it-b", "/tmp/wt", "bqv"), ("bqv baseline", "baseline-rz", "/tmp/wt", "bqv"), ("bqs setup", "it-a", WTA, "bqs")):
+    plain = unit(uid, wt_, pre); check(f"10 {name}: no cache binds, the unit of before word for word", unit(uid, wt_, pre, ro_binds=()) == plain)
+    b = [NM + (":/tmp/wt/node_modules" if pre == "bqv" else ""), SEEDTAR]; withb = unit(uid, wt_, pre, ro_binds=b); extra = "BindReadOnlyPaths=" + " ".join(b)
+    i = withb.index(extra); check(f"10 {name}: the only difference is one read-only bind property", withb[:i - 1] + withb[i + 1:] == plain and withb[i - 1] == "-p" and i < withb.index("--"))
+check("10 bqv-seed-<repo> sees that repo's clone read-only and nothing else", box_ok(unit("seed-rz", "/tmp/wt", "bqv"), [], [CL["rz"]], "bqv-seed-rz", bq.agent_tmpdir("seed-rz")))
+check("10 bqv-seed of an unknown repo is refused", "no clone is bound" in (refused(lambda: unit("seed-nope", "/tmp/wt", "bqv")) or ""))
+check("10 an agent unit never gets a cache bind", "only a setup or gate unit" in (refused(lambda: unit("it-a", WTA, ro_binds=[NM])) or ""))
+for bad in (NM + ":/tmp/wt", NM + ":/etc", NM + ":", NM + ":/tmp/wt/node_modules:rw", "-" + NM, "relative/x", "/srv/x y", "/srv/a/../b", AGROOT + "/wt/bq-it-b", AGROOT, bq.AGENT_HOME + "/.config", os.path.dirname(bq.AGENT_HOME), "/"):
+    check(f"10 refused as a cache bind: {bad}", "is not a build-cache bind" in (refused(lambda: unit("verify-it-b", "/tmp/wt", "bqv", ro_binds=[bad])) or ""))
 check("9 no real sudo or systemd ran", all(c[0] == "sudo" for c in SUDO) and bq.subprocess.run is fake_run)
 bq.subprocess.run = REAL_RUN
 
