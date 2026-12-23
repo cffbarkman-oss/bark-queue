@@ -1686,6 +1686,41 @@ def pre_review_gate_steps(wt, base):
     if pkgs:
         steps.append(("scoped-tests", pkgs))
     return steps
+def pre_review_as_agent(wt):
+    """True when gate commands must run as bark-agent: the worktree is under AGENT_ROOT and this process is not already that user.
+    Local/dev/unit-test worktrees stay on the runner user. Already running as bark-agent (no sudo in the sandbox) also stays direct."""
+    if not in_agent_root(wt): return False
+    import pwd
+    try: return pwd.getpwuid(os.geteuid()).pw_name != AGENT_USER
+    except Exception: return True   # fail closed: still invoke as bark-agent rather than write the worktree as the runner
+def pre_review_gate_env_pairs(env):
+    """KEY=VAL pairs a sandboxed gate command needs. sudo resets the environment, so these go on the argv, as agent_git_cmd does.
+    Only the gate's own vars and PATH/locale: runner tokens in os.environ never reach bark-agent."""
+    env = env or {}
+    out, seen = [], set()
+    path = env.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    out.append("PATH=" + path); seen.add("PATH")
+    for k in ("LANG", "LC_ALL", "LC_CTYPE", "TZ", "BARK_BASE_REF", "BARK_COMMIT_SCOPE_BASE"):
+        if k in env and env[k] is not None and k not in seen:
+            out.append(f"{k}={env[k]}"); seen.add(k)
+    try: n = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
+    except Exception: n = 0
+    if n > 0:
+        out.append(f"GIT_CONFIG_COUNT={n}")
+        for i in range(n):
+            for suf in ("KEY", "VALUE"):
+                k = f"GIT_CONFIG_{suf}_{i}"
+                if k in env and env[k] is not None: out.append(f"{k}={env[k]}")
+    return out
+def pre_review_gate_invocation(cmd, wt, env):
+    """(argv, cwd, env) for one pre-review gate command.
+    Agent-root worktrees are owned by bark-agent (B1). typecheck writes dist/, and every other step runs node (and git) in that
+    tree, so those commands run as bark-agent through `sudo -n -u`, the same host pattern as agent_git_cmd / as_agent.
+    cwd is applied with `env -C` because sudo may leave the worktree. Non-sandbox worktrees keep the direct invocation."""
+    cmd = list(cmd)
+    if not pre_review_as_agent(wt): return cmd, wt, env
+    argv = ["sudo", "-n", "-u", AGENT_USER, "-H", "--", "env", "-C", os.path.realpath(wt)] + pre_review_gate_env_pairs(env) + ["--"] + cmd
+    return argv, "/", None
 def run_pre_review_gate(it, wt, base):
     """Run the 15-30s $0 local pre-review gate in wt before push/review.
     Returns (ok, failed_step, excerpt)."""
@@ -1693,9 +1728,10 @@ def run_pre_review_gate(it, wt, base):
     steps = pre_review_gate_steps(wt, base)
     if not steps: return True, "", ""
     env = dict(os.environ, BARK_BASE_REF=f"origin/{base}", BARK_COMMIT_SCOPE_BASE=f"origin/{base}")
-    # T55 22 Dec: worktrees are owned by bark-agent (B1 sandbox) while the gate runs as the runner user, so git inside
+    # T55 22 Dec: worktrees are owned by bark-agent (B1 sandbox) while a non-sandbox gate runs as the runner user, so git inside
     # scripts/secret-scan.mjs hit "dubious ownership" and the scan reported "could not complete repository or allowlist read".
     # Trust exactly this worktree for the gate's git calls (env-only, appended to any existing GIT_CONFIG_COUNT); no check is skipped.
+    # Agent-root worktrees run the gate as bark-agent (pre_review_gate_invocation), which owns the tree, so tsc can write dist/.
     _n = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
     env.update({"GIT_CONFIG_COUNT": str(_n + 1), f"GIT_CONFIG_KEY_{_n}": "safe.directory", f"GIT_CONFIG_VALUE_{_n}": os.path.realpath(wt)})
     deadline = time.monotonic() + max(1, cfg["total_timeout_s"])
@@ -1710,8 +1746,9 @@ def run_pre_review_gate(it, wt, base):
         else:
             cmd = spec
         to = max(1, min(cfg["step_timeout_s"], int(rem)))
+        run_cmd, run_cwd, run_env = pre_review_gate_invocation(cmd, wt, env)
         try:
-            r = subprocess.run(cmd, cwd=wt, env=env, capture_output=True, text=True, timeout=to)
+            r = subprocess.run(run_cmd, cwd=run_cwd, env=run_env, capture_output=True, text=True, timeout=to)
         except subprocess.TimeoutExpired:
             return False, name, f"{name} timed out after {to}s"
         except OSError as e:
