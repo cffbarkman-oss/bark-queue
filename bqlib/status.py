@@ -2,23 +2,24 @@ import json as _json
 """bqlib/status.py: STATUS.md, status notes, the cost and CI-load reports, and the run loop (each pass ends by rendering STATUS.md).
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, time, threading, datetime, glob
-from bqlib.common import DRY, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, now_s
+import os, sys, time, threading, datetime, glob
+from bqlib.common import DRY, DRAINFILE, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, now_s
 from bqlib.settings import (REPOS, SETTINGS, claude_pools, log, multi_pool, pace_boost_until, pace_cfg, pace_state, pool_scope, pools_fault, relhome,
     reload_settings)
-from bqlib.state import acquire_runner_lock, pause_until, sget, sset, status
+from bqlib.state import acquire_runner_lock, pause_until, release_runner_lock, sget, sset, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
 from bqlib.github import sh as _sh
 from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
-    _merged, merge_signal_for, open_prs, owner_ok, pr_info)
+    _merged, merge_signal_for, open_prs, owner_ok, pr_info, pr_listed_open, prefetch_open_pr_lists)
 from bqlib.overlap import _pr_state, blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first, pr_ref_of
 from bqlib.models import (codex_login_needed, fable_pace_mode, fable_rank, item_provider, item_runner, label_owners, opencode_usage_note, resolve_model,
     setstatus, sync_merge_label)
 from bqlib.mainred import diag_status_note, main_red_autodiagnose_tick
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, tb_status_line, trunk_baseline_tick
-from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, fan_in_track, global_reason, host_cfg, host_hold_reason,
+from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, drain_deadline_passed, drain_requested,
+    emit_alert, fan_in_track, global_reason, host_cfg, host_hold_reason,
     host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
-    pool_lanes_held, pool_pick, pool_view, prune_worktrees, requeue_interrupted, start_first_rank, supply_low_tick, unknown_repo_reasons, write_heartbeat)
+    pool_lanes_held, pool_pick, pool_view, prune_worktrees, read_drain_meta, requeue_interrupted, start_first_rank, supply_low_tick, unknown_repo_reasons, write_heartbeat)
 from bqlib.models import fable_priority_any   # queue-60
 
 def pace_status_note():
@@ -177,15 +178,27 @@ def open_pr_map():
             out[slug] = True
         except Exception: out[slug] = None
     return out
-def ready_items(items, prmap=None):
-    if prmap is None: prmap = open_pr_map()
+def ready_items(items, prmap=None, prs_by_repo=None):
+    if prmap is None and prs_by_repo is None: prmap = open_pr_map()
     out = []
     for it in items:
         id = it["id"]; url = sget(id, "pr")
         if url and status(id) == "done" and kind_of(it) != "research" and url not in _final_prs:
             slug = "/".join(url.split("/")[3:5]) if url.startswith("https://github.com/") else ""
-            if prmap.get(slug) is True:
+            listed = pr_listed_open(url)
+            if listed is False:
+                _final_prs.add(url); continue   # P0.5: not in the bulk open list: settled, no gh pr view
+            if prmap is not None and prmap.get(slug) is True:
                 info = prmap.get(url) or {"state": "NOT_OPEN"}
+            elif listed is True and prs_by_repo is not None:
+                p = next((x for ps in prs_by_repo.values() for x in (ps or []) if isinstance(x, dict) and x.get("url") == url), None)
+                if p:
+                    labels = p.get("labels") or []
+                    labels = [{"name": n} if isinstance(n, str) else n for n in labels]
+                    info = {"state": "OPEN", "isDraft": bool(p.get("isDraft")), "labels": labels,
+                            "headRefOid": p.get("headRefOid") or ""}
+                else:
+                    info = pr_info(url)
             else:
                 info = pr_info(url)
             if info is not None and info.get("state") in ("MERGED", "CLOSED"): _final_prs.add(url)   # audit 2026-12-08: 30 gh calls per loop
@@ -318,10 +331,10 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None,
     except Exception as e: L.append(f"- Claude pools: (unavailable: {type(e).__name__}: {str(e)[:100]})")
     if fan_lines: L.append(fan_lines[0])
     if plan_line: L.append(plan_line)
-    L += [f"- STOP file: `touch {STOPFILE}` stops new starts; `rm` it to resume.", ""]
+    L += [f"- STOP file: `bqueue stop` / `touch {STOPFILE}` stops new starts; `bqueue resume` / `rm` it to resume. Drain-restart: `bqueue drain-restart` (never touches STOP).", ""]
     if fan_lines and fan_lines[1]: L += fan_lines[1]
     try:
-        ready = ready_items(items)
+        ready = ready_items(items, prs_by_repo=prs_by_repo)
         if ready:
             L += ["## Merge now (clean review: out of draft, labeled `ready-to-merge`)", ""] + \
                  [f"- {id}: {url}" + (" (still draft: run `bqueue labels`)" if info and info.get("isDraft") else "") for id, url, info in ready] + [""]
@@ -353,6 +366,19 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None,
         if oa and not oa_ok: note = "owner-approved file ignored (undated, or dated after tomorrow). " + (note or "")
         L.append(f"| {id} | {st} | {model_label(it)} | {sget(id,'pr') or '-'} | {(note or '').replace('|', '/')[:lim]} |")
     open(P("STATUS.md.tmp"), "w").write("\n".join(L) + "\n"); os.replace(P("STATUS.md.tmp"), P("STATUS.md"))
+def restart_runner():
+    """Replace this process with a fresh `bqueue run` (P0 drain-restart). Tests rebind this."""
+    os.execv(sys.executable, [sys.executable, P("bqueue.py"), "run"])
+def drain_complete_restart(pending):
+    """0 active workers and state/drain-restart present: remove the sentinel, release the lock, execv. pending may be non-empty."""
+    log("drain-restart complete (0 active workers); execv-restarting cleanly")
+    try:
+        if os.path.exists(DRAINFILE): os.remove(DRAINFILE)
+    except OSError as e: log(f"drain-restart: could not remove {DRAINFILE}: {e}")
+    release_runner_lock()
+    if DRY: return True
+    restart_runner()
+    return True
 def run_loop():
     lock = acquire_runner_lock()
     for d in (PROMPTS, STATE, LOGS, REVIEWS): os.makedirs(d, exist_ok=True)
@@ -371,8 +397,14 @@ def _loop_once(workers, running):
         reload_settings()
         for id in [i for i, t in workers.items() if not t.is_alive()]: workers.pop(id); running.pop(id, None)
         items = parse_tsv(QUEUE_TSV)
-        try: prune_worktrees(items)
-        except Exception as e: log(f"worktree prune failed: {str(e)[:150]}")
+        pending = [it for it in items if status(it["id"]) is None]
+        if drain_requested() and not workers:
+            return drain_complete_restart(pending)
+        if drain_requested() and workers and drain_deadline_passed():
+            meta = read_drain_meta() or {}
+            msg = (f"P0 drain-restart deadline expired with {len(workers)} active worker(s) still running"
+                   f" (reason: {meta.get('reason') or '-'}; deadline {meta.get('deadline')})")
+            log(msg); emit_alert("drain-restart-deadline", msg, severity="P0")
         try: sweep_tmp(items)
         except Exception as e: log(f"tmp sweep failed: {str(e)[:150]}")
         try: trunk_baseline_tick()   # queue-10/queue-50: a trunk-check run per requested SHA (every-sha: per new trunk SHA), in the background thread
@@ -388,9 +420,14 @@ def _loop_once(workers, running):
         if not pending and not workers:
             log("queue empty; stopping. No new prompts are generated automatically."); sync_md()
             render_status(items, "finished (list empty)", workers, (0, SETTINGS["brake_open_prs"], 0, SETTINGS.get("brake_total_prs", SETTINGS["brake_open_prs"]))); return True
-        reason = global_reason(items)   # STOP file / wait-for-process gate only (applies to every pool)
+        reason = global_reason(items)   # STOP file / drain-restart / wait-for-process gate (applies to every pool)
         gh_budget_reset()   # queue-02: at most gh_calls_per_poll scheduler gh calls in this poll
+        # P0.5: bulk open-PR lists first, before prune / resync / ready_items / per-PR gh pr view
+        repos_needed = sorted({it["repo"] for it in items if it["repo"] in REPOS})
+        prefetch_open_pr_lists(repos_needed)
         prs_by_repo = {r: open_prs(r) for r in sorted({it["repo"] for it in pending if it["repo"] in REPOS})}
+        try: prune_worktrees(items)   # after lists, so terminal PRs not on the open list skip gh pr view
+        except Exception as e: log(f"worktree prune failed: {str(e)[:150]}")
         unknown = unknown_repo_reasons(prs_by_repo)
         for r, why in unknown.items(): gh_note("unknown-prs:" + r, f"{r}: {why}")
         if _gh_budget["refused"]: gh_note("gh-budget", f"gh call budget for this poll used up ({SETTINGS.get('gh_calls_per_poll', 20)} calls, {_gh_budget['refused']} refused); the rest waits for the next poll")
@@ -485,8 +522,12 @@ def _loop_once(workers, running):
                 time.sleep(2)
         if time.time() - _resync[0] > SETTINGS.get("label_resync_seconds", 600):
             _resync[0] = time.time()
-            resync_labels(items)
-        try: write_heartbeat(); check_stall(items, ready_free if not reason else [], held_by_host, reason)
+            resync_labels(items, prs_by_repo)
+        try:
+            lanes_n = sum(int(SETTINGS.get(f"{p}_slots", SETTINGS.get("claude_slots", 0)) or 0) for p in ("claude", "opencode", "haiku", "codex"))
+        except Exception: lanes_n = None
+        try: write_heartbeat(); check_stall(items, ready_free if not reason else [], held_by_host, reason, workers=workers, pending=pending,
+                                           running=running, brake=brake, brake_why=brake_why, unknown=unknown, lanes=lanes_n)
         except Exception as e: log(f"stall check failed: {type(e).__name__}: {str(e)[:100]}")
         try: supply_low_tick(pending, workers, running, reason, held_by_host, {"claude": claude_load_high, "haiku": claude_load_high, "codex": claude_load_high, "opencode": load_high})   # queue-54: reads this pass's decisions, changes none
         except Exception as e: log(f"supply-low check failed (nothing recorded for this pass; the next pass counts again): {type(e).__name__}: {str(e)[:100]}")
@@ -497,14 +538,22 @@ def _loop_once(workers, running):
         render_status(items, reason, workers, (ow, SETTINGS["brake_open_prs"], bc, total_cap), fan_lines, plan_line, prs_by_repo=prs_by_repo); sync_md()
         return False
 _resync = [0.0]
-def resync_labels(items):
+def resync_labels(items, prs_by_repo=None):
     """The periodic label resync (settings label_resync_seconds) of the ended rows. A PR shared by several items (fold-11 then
     fold-11b on #11, audit 2026-12-09): only its label owner syncs it, the row that last worked on it (label_owners, queue-42;
-    before, the later row in file order). Returns the ids synced."""
+    before, the later row in file order). Returns the ids synced.
+    P0.5: a terminal PR that this poll's bulk open list does not name is settled: no gh pr view. A done-blocked row whose PR
+    GitHub says MERGED still upgrades to done (pr_merged, cached)."""
     owner_of = label_owners(items); done = []
     for it in items:
         i = it["id"]; u = sget(i, "pr")
         if u and owner_of.get(u) == i and u not in _final_prs and status(i) in TERMINAL_OK and kind_of(it) != "research":
+            listed = pr_listed_open(u)
+            if listed is False:
+                # Not on the bulk open list: closed or merged. No gh pr view and no label sync. Merge state for dependents
+                # is still read by pr_merged when a pending row depends on this PR (after the lists, against the budget).
+                _final_prs.add(u)
+                continue
             done.append(i)
             try:
                 if sync_merge_label(i) == "closed": _final_prs.add(u)

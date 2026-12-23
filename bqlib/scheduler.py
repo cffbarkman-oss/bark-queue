@@ -2,15 +2,15 @@
 (queue-54) and worktree pruning.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, json, re, time, math, subprocess, threading, fnmatch, datetime
+import os, json, re, time, math, subprocess, threading, fnmatch, datetime, shlex, urllib.request
 from zoneinfo import ZoneInfo
-from bqlib.common import DRY, P, PROMPTS, STATE, STOPFILE, TERMINAL, _IS_RUNNER, now_s
+from bqlib.common import DRY, DRAINFILE, P, PROMPTS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, _IS_RUNNER, now_s
 from bqlib.settings import (FABLE_WARN_EVERY, PACE_CUT_WAIT_BOUNDS, PACE_CUT_WAIT_DEFAULT, PACE_FAST, PACE_LOCK, PACE_SESSION_GUARD, PACE_SLOW,
     PACE_STEP, REPOS, SETTINGS, boost_until, claude_pools, current_pool, first_pool, log, multi_pool, pace_cfg, pace_log, pace_save, pace_seed_boost,
     pace_start_slots, pace_state, pool_lanes, pool_named, pool_scope, relhome, scrub)
 from bqlib.state import item_pool, pause_until, sdir, sget, sset, status
 from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
-from bqlib.github import AGENT_ROOT, AgentTokenRefused, agent_repo_path, agent_token_check, git, in_agent_root, last_open_prs, sandbox_cmd, sh, stop_unit, token_cfg
+from bqlib.github import AGENT_ROOT, AgentTokenRefused, agent_repo_path, agent_token_check, git, in_agent_root, last_open_prs, pr_listed_open, sandbox_cmd, sh, stop_unit, token_cfg
 from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
     plan_counts, plan_total)
 from bqlib.models import SB_HOLD, fable_mode, fable_only, fable_wait, item_provider, item_runner, opencode_ready, resolve_model
@@ -459,8 +459,155 @@ def gate_reason():
         if DRY and os.environ.get("BQ_GATE_BLOCK") == "1": return f"waiting for {pat} to finish (dry)"
     return None
 def queue_pr_urls(items): return {sget(i["id"], "pr") for i in items if sget(i["id"], "pr")}
+
+# ---------- P0: STOP metadata, drain-restart sentinel, push alerts ----------
+ALERTS_JSONL = P("state", "alerts.jsonl")
+ALERT_RATE_FILE = P("state", "alert-rate.json")
+def _read_json_file(path):
+    try:
+        with open(path, encoding="utf-8") as f: return json.load(f)
+    except Exception: return None
+def read_stop_meta(path=None):
+    """STOP file contents. JSON {requested_at, reason, ttl_min, expires_at} from `bqueue stop --reason/--ttl-min`, or a legacy
+    plain timestamp / `touch STOP`. None when the file is absent. Never raises."""
+    path = path or STOPFILE
+    if not os.path.exists(path): return None
+    try: text = open(path, encoding="utf-8", errors="replace").read()
+    except Exception: text = ""
+    meta = {"raw": text, "legacy": True, "reason": "", "requested_at": None, "ttl_min": None, "expires_at": None}
+    try: meta["mtime"] = os.path.getmtime(path)
+    except OSError: meta["mtime"] = time.time()
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, dict):
+                meta["legacy"] = False
+                meta["reason"] = str(data.get("reason") or "")
+                meta["requested_at"] = data.get("requested_at")
+                meta["ttl_min"] = data.get("ttl_min")
+                exp = data.get("expires_at")
+                try: meta["expires_at"] = float(exp) if exp is not None else None
+                except (TypeError, ValueError): meta["expires_at"] = None
+        except Exception: pass
+    if meta["requested_at"] is None: meta["requested_at"] = meta["mtime"]
+    return meta
+def stop_expired(meta=None, now=None):
+    meta = read_stop_meta() if meta is None else meta
+    if not meta or meta.get("expires_at") is None: return False
+    try: return (now or time.time()) >= float(meta["expires_at"])
+    except (TypeError, ValueError): return False
+def stop_active(now=None):
+    """True when STOP exists and is not an expired TTL. An expired TTL STOP is removed here."""
+    meta = read_stop_meta()
+    if not meta: return False
+    if stop_expired(meta, now):
+        try: os.remove(STOPFILE)
+        except OSError: pass
+        log("STOP TTL expired; resuming")
+        return False
+    return True
+def stop_age_seconds(meta=None, now=None):
+    meta = meta or read_stop_meta()
+    if not meta: return 0.0
+    now = now or time.time()
+    req = meta.get("requested_at")
+    try:
+        if isinstance(req, (int, float)): return max(0.0, now - float(req))
+        if isinstance(req, str) and req.strip():
+            try: return max(0.0, now - float(req))
+            except ValueError: pass
+    except Exception: pass
+    return max(0.0, now - float(meta.get("mtime") or now))
+def write_stop(reason="", ttl_min=None, now=None):
+    """Write STOP as JSON. Never used by drain-restart. ttl_min None: no expiry (manual off switch)."""
+    now = now or time.time()
+    rec = {"requested_at": now, "reason": str(reason or ""), "by": os.environ.get("SUDO_USER") or os.environ.get("USER") or ""}
+    if ttl_min is not None:
+        rec["ttl_min"] = float(ttl_min); rec["expires_at"] = now + float(ttl_min) * 60
+    tmp = STOPFILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f: json.dump(rec, f); f.write("\n")
+    os.replace(tmp, STOPFILE)
+    return rec
+def read_drain_meta():
+    if not os.path.exists(DRAINFILE): return None
+    data = _read_json_file(DRAINFILE)
+    if isinstance(data, dict): return data
+    return {"requested_at": os.path.getmtime(DRAINFILE), "deadline": None, "reason": "", "by": ""}
+def drain_requested():
+    return os.path.exists(DRAINFILE)
+def write_drain_restart(max_wait_min=45, reason="", by="", now=None):
+    """Write state/drain-restart. Never touches STOP."""
+    now = now or time.time()
+    rec = {"requested_at": now, "deadline": now + float(max_wait_min) * 60, "reason": str(reason or ""),
+           "by": by or os.environ.get("SUDO_USER") or os.environ.get("USER") or ""}
+    os.makedirs(STATE, exist_ok=True)
+    tmp = DRAINFILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f: json.dump(rec, f); f.write("\n")
+    os.replace(tmp, DRAINFILE)
+    return rec
+def drain_deadline_passed(meta=None, now=None):
+    meta = meta or read_drain_meta()
+    if not meta: return False
+    try: return (now or time.time()) > float(meta.get("deadline") or 0)
+    except (TypeError, ValueError): return False
+def _alert_rate():
+    data = _read_json_file(ALERT_RATE_FILE)
+    return data if isinstance(data, dict) else {}
+def emit_alert(key, message, severity="P0", now=None, force=False):
+    """Append one JSON line to state/alerts.jsonl and, when configured, run alert_cmd and/or POST alert_webhook.
+    Rate-limited to once per alert_rate_limit_minutes (default 30) per key until the key is cleared. Never raises:
+    a webhook or command failure is logged and recorded as delivery status. No secrets belong in git; the webhook URL
+    is read from settings.json on the host only."""
+    now = now or time.time(); key = str(key or "alert"); message = str(message or "")
+    try: os.makedirs(STATE, exist_ok=True)
+    except Exception: pass
+    limit = float(SETTINGS.get("alert_rate_limit_minutes", 30) or 30) * 60
+    rate = _alert_rate(); last = float(rate.get(key) or 0)
+    skipped = (not force) and last and (now - last) < limit
+    delivery = {"cmd": "skipped-rate-limit" if skipped else "not-configured", "webhook": "skipped-rate-limit" if skipped else "not-configured"}
+    if not skipped:
+        cmd = SETTINGS.get("alert_cmd")
+        if cmd:
+            try:
+                argv = cmd if isinstance(cmd, (list, tuple)) else shlex_split_alert(cmd)
+                env = dict(os.environ); env["BQ_ALERT_KEY"] = key; env["BQ_ALERT_SEVERITY"] = severity; env["BQ_ALERT_MESSAGE"] = message
+                r = subprocess.run(list(argv), capture_output=True, text=True, timeout=30, env=env)
+                delivery["cmd"] = "ok" if r.returncode == 0 else f"exit {r.returncode}"
+                if r.returncode != 0: log(f"alert_cmd failed ({r.returncode}): {(r.stderr or r.stdout or '')[:160]}")
+            except Exception as e:
+                delivery["cmd"] = f"error:{type(e).__name__}"; log(f"alert_cmd failed: {type(e).__name__}: {str(e)[:160]}")
+        hook = SETTINGS.get("alert_webhook")
+        if hook:
+            try:
+                body = json.dumps({"severity": severity, "key": key, "message": message, "ts": now}).encode()
+                req = urllib.request.Request(str(hook), data=body, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    delivery["webhook"] = f"http {getattr(resp, 'status', 200)}"
+            except Exception as e:
+                delivery["webhook"] = f"error:{type(e).__name__}"; log(f"alert_webhook failed: {type(e).__name__}: {str(e)[:160]}")
+        rate[key] = now
+        try:
+            tmp = ALERT_RATE_FILE + ".tmp"
+            json.dump(rate, open(tmp, "w")); os.replace(tmp, ALERT_RATE_FILE)
+        except Exception: pass
+    rec = {"ts": now, "time": now_s(), "severity": severity, "key": key, "message": message, "delivery": delivery, "rate_limited": bool(skipped)}
+    try:
+        with open(ALERTS_JSONL, "a", encoding="utf-8") as f: f.write(json.dumps(rec, sort_keys=True) + "\n")
+    except Exception as e: log(f"alerts.jsonl write failed: {type(e).__name__}: {str(e)[:120]}")
+    if not skipped: log(f"{severity} alert [{key}]: {message}")
+    return rec
+def shlex_split_alert(cmd):
+    return shlex.split(str(cmd))
+def clear_alert_key(key):
+    rate = _alert_rate()
+    if key in rate:
+        rate.pop(key, None)
+        try: json.dump(rate, open(ALERT_RATE_FILE, "w"))
+        except Exception: pass
 def global_reason(items):
-    if os.path.exists(STOPFILE): return "STOP file present"
+    if stop_active(): return "STOP file present"
+    if drain_requested(): return "draining for restart"
     g = gate_reason()
     if g: return g
     return agent_token_reason()
@@ -732,25 +879,95 @@ def plan_status_tick(items, running, prs_by_repo, fan, ctx, now=None):
     return _PLAN["line"]
 STALL_STATE = {"alert": "", "logged": 0.0}
 HEARTBEAT_FILE = P("state", "loop-heartbeat")
+ZERO_LANES_FILE = P("state", "zero-lanes-since")
 def write_heartbeat():
     open(HEARTBEAT_FILE, "w").write(f"{int(time.time())}\n")
-def check_stall(items, ready_free, held_by_host, global_reason_text):
-    """Start watchdog (owner 9 Dec: a stall must be visible, never silent). Alert when nothing has started for stall_alert_minutes
-    while runnable items wait for a free lane that exists, or the runner is held by a global reason (STOP, wait-for-process).
-    Shown at the top of STATUS.md / `bqueue status`, written to state/stall-alert and logged every 15 minutes."""
-    cfg = host_cfg(); idle_s = time.time() - last_start_ts(); msg = ""
-    if idle_s > cfg["stall_alert_minutes"] * 60:
-        if ready_free:
-            why = (f"{len(held_by_host)} held by the host guard" if held_by_host else "lanes free but not claimed (see the log)")
-            msg = f"STALL: nothing has started for {int(idle_s // 60)} min while {len(ready_free)} runnable item(s) wait ({why}): {', '.join(ready_free[:4])}"
-        elif global_reason_text:
-            msg = f"STALL: nothing has started for {int(idle_s // 60)} min; global hold: {global_reason_text}"
+def stall_limit_seconds(n_workers):
+    """No-start stall threshold: stall_alert_idle_minutes (default 20) when workers == 0, stall_alert_minutes (default 30) otherwise."""
+    if n_workers:
+        mins = SETTINGS.get("stall_alert_minutes", host_cfg().get("stall_alert_minutes", 30))
+    else:
+        mins = SETTINGS.get("stall_alert_idle_minutes", 20)
+    try: return max(0.0, float(mins) * 60)
+    except (TypeError, ValueError): return (30 if n_workers else 20) * 60
+def classify_stall_cause(pending, workers, running, reason, brake, brake_why, unknown, lanes, held_by_host, ready_free):
+    """One label for why nothing started. Order matches the loop's hold priority."""
+    r = str(reason or "")
+    if r == "STOP file present" or r.startswith("STOP"): return "STOP"
+    if "draining for restart" in r: return "drain-restart"
+    if r.startswith("waiting for "): return "wait_for_processes"
+    if "agent token" in r: return "agent_token_reason"
+    if unknown: return "unknown"
+    if brake: return "brake"
+    if lanes is not None and int(lanes) <= 0: return "lanes == 0"
+    if pending and all_needed_pools_paused(pending, time.time()): return "all Claude pools paused"
+    if held_by_host and not ready_free: return "host_guard"
+    waits = [(sget(it["id"], "waiting") or "") for it in pending]
+    if pending and waits and all(w and not w.startswith(LANE_WAIT) and not w.startswith("ready:") for w in waits):
+        if any("host busy" in w or "host memory" in w for w in waits): return "host_guard"
+        return "100%-blocked queue"
+    if ready_free: return "lanes free but not claimed"
+    return r or "unknown stall cause"
+def all_needed_pools_paused(pending, now=None):
+    """True when every pool a pending item would use is in a usage-limit / reset pause with a future end."""
+    now = now or time.time()
+    if not pending: return False
+    pools = set()
+    for it in pending:
+        try: pools.add(item_provider(it))
+        except Exception: pools.add("claude")
+    if not pools: return False
+    for p in pools:
+        if p in ("claude", "haiku"):
+            if multi_pool():
+                if not claude_pools() or not all(pause_until("claude", pool) > now for pool in claude_pools()): return False
+            elif pause_until("claude") <= now: return False
+        elif pause_until(p) <= now: return False
+    return True
+def check_stall(items, ready_free, held_by_host, global_reason_text, workers=None, pending=None, running=None,
+                brake=False, brake_why="", unknown=None, lanes=None):
+    """Start watchdog v2 (P0.3). Two independent clocks:
+    1. No-start stall: pending non-empty AND nothing started for stall_alert_minutes (20 idle / 30 busy), any cause.
+    2. ZERO-LANES-ACTIVE: 0 workers and pending > 0 for zero_lanes_alert_minutes (default 10), except an intentional pool reset pause.
+    Writes state/stall-alert, logs, and emit_alert (P0.4)."""
+    workers = workers or {}; pending = pending if pending is not None else [it for it in items if status(it["id"]) is None]
+    running = running or {}; unknown = unknown or {}; now = time.time()
+    idle_s = now - last_start_ts(); n_workers = len(workers); msgs = []
+    cause = classify_stall_cause(pending, workers, running, global_reason_text, brake, brake_why, unknown, lanes, held_by_host, ready_free)
+    if pending and idle_s > stall_limit_seconds(n_workers):
+        extra = f"; {len(ready_free)} runnable" if ready_free else ""
+        if held_by_host: extra += f"; {len(held_by_host)} held by the host guard"
+        msgs.append(f"STALL: nothing has started for {int(idle_s // 60)} min while {len(pending)} item(s) wait (cause: {cause}{extra})")
+    # ZERO-LANES-ACTIVE clock
+    zero_mins = SETTINGS.get("zero_lanes_alert_minutes", 10)
+    try: zero_s = max(0.0, float(zero_mins) * 60)
+    except (TypeError, ValueError): zero_s = 600
+    intentional = all_needed_pools_paused(pending, now)
+    if n_workers == 0 and pending and not intentional:
+        try: since = float(open(ZERO_LANES_FILE).read().strip())
+        except Exception:
+            since = now
+            try: os.makedirs(STATE, exist_ok=True); open(ZERO_LANES_FILE, "w").write(f"{since}\n")
+            except Exception: pass
+        if now - since > zero_s:
+            zmsg = (f"P0 ZERO-LANES-ACTIVE: 0 active workers and {len(pending)} pending item(s) for {int((now - since) // 60)} min "
+                    f"(cause: {cause})")
+            msgs.append(zmsg)
+            emit_alert("zero-lanes-active", zmsg, severity="P0", now=now)
+    else:
+        try:
+            if os.path.exists(ZERO_LANES_FILE): os.remove(ZERO_LANES_FILE)
+        except Exception: pass
+        clear_alert_key("zero-lanes-active")
+    msg = " | ".join(msgs)
     STALL_STATE["alert"] = msg
     try:
         if msg: open(P("state", "stall-alert"), "w").write(msg + "\n")
-        elif os.path.exists(P("state", "stall-alert")): os.remove(P("state", "stall-alert"))
+        elif os.path.exists(P("state", "stall-alert")): os.remove(P("state", "stall-alert")); clear_alert_key("stall")
     except Exception: pass
-    if msg and time.time() - STALL_STATE["logged"] > 900: STALL_STATE["logged"] = time.time(); log(msg)
+    if msg:
+        if time.time() - STALL_STATE["logged"] > 900: STALL_STATE["logged"] = time.time(); log(msg)
+        emit_alert("stall", msg, severity="P0" if "ZERO-LANES" in msg else "P1", now=now)
 
 # ---------- supply-low alert (queue-54, T3 16 Dec 2026 13:40 under Charlie's delegation) ----------
 # Why: twice on 16 Dec the lanes idled because every remaining row was blocked (held PRs, owner decisions, closed dependencies)
@@ -950,12 +1167,21 @@ def prune_worktrees(items, apply=True, force=False, now=None):
         else:
             closed = sget(id, "pr-closed-at")
             if not closed:
-                if DRY: add("wait", "PR state not read in a dry run (no pr-closed-at recorded)"); continue
-                r = sh(["gh", "pr", "view", sget(id, "pr"), "--json", "state,closedAt"], timeout=60)
-                try: info = json.loads(r.stdout)
-                except Exception: add("wait", "PR state unknown (gh failed)"); continue
-                if info.get("state") not in ("MERGED", "CLOSED") or not info.get("closedAt"): add("wait", f"PR is {str(info.get('state') or '?').lower()}"); continue
-                closed = info["closedAt"]; sset(id, "pr-closed-at", closed)   # a cache of a final GitHub fact, also in a dry run
+                url = sget(id, "pr")
+                listed = pr_listed_open(url) if url else None
+                if listed is True: add("wait", "PR is open"); continue
+                if listed is False:
+                    # P0.5: bulk open-PR list says this terminal PR is not open; skip gh pr view. First observation time
+                    # starts the keep-days clock when GitHub's closedAt was never cached.
+                    closed = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    sset(id, "pr-closed-at", closed)
+                else:
+                    if DRY: add("wait", "PR state not read in a dry run (no pr-closed-at recorded)"); continue
+                    r = sh(["gh", "pr", "view", url, "--json", "state,closedAt"], timeout=60)
+                    try: info = json.loads(r.stdout)
+                    except Exception: add("wait", "PR state unknown (gh failed)"); continue
+                    if info.get("state") not in ("MERGED", "CLOSED") or not info.get("closedAt"): add("wait", f"PR is {str(info.get('state') or '?').lower()}"); continue
+                    closed = info["closedAt"]; sset(id, "pr-closed-at", closed)   # a cache of a final GitHub fact, also in a dry run
             ended = datetime.datetime.fromisoformat(closed.replace("Z", "+00:00")).timestamp()
         if now - ended < keep: add("wait", f"ended {(now - ended) / 86400:.1f} of {days} days ago"); continue
         st = git(wt, "status", "--porcelain")

@@ -491,9 +491,11 @@ def fixture():
 # state keeps the dependency waiting.
 _gh_budget = {"left": None, "refused": 0}
 _gh_note_at = {}
+_gh_poll_id = [0]
 def gh_budget_reset():
     """Called at the start of every scheduler poll."""
     _gh_budget["left"] = int(SETTINGS.get("gh_calls_per_poll", 20)); _gh_budget["refused"] = 0
+    _gh_poll_id[0] += 1
 def gh_note(key, msg, every=60):
     """Log msg at most once per `every` seconds per key (the unknown-PR-list reason is logged once a minute)."""
     if time.time() - _gh_note_at.get(key, 0) >= every:
@@ -516,6 +518,63 @@ def last_open_prs(repo):
     repo's list is unknown; scheduling never does."""
     c = _prcache.get(repo)
     return c[1] if c else None
+_prlist_raw = {}   # repo -> (read_at, listed JSON, poll_id): bulk open-PR list, reused only inside the same poll
+_PR_URL_RE = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)/?$")
+def repo_of_pr_url(url):
+    """repos.json name whose slug matches a github.com PR URL, or None."""
+    m = _PR_URL_RE.match(str(url or "").strip())
+    if not m: return None
+    slug = m.group(1).casefold()
+    return next((n for n, r in REPOS.items() if isinstance(r, dict) and str(r.get("slug") or "").casefold() == slug), None)
+def fetch_open_pr_list(repo):
+    """The bulk `gh pr list --state open` of repo, cached gh_poll_seconds. None = unknown. Does not fetch files."""
+    fx = fixture()
+    if fx is not None: return fx.get("prs", {}).get(repo, [])
+    c = _prcache.get(repo)
+    if c and time.time() - c[0] < SETTINGS["gh_poll_seconds"]: return c[1]
+    raw = _prcache.get(("raw", repo))
+    # Reuse the bulk list only inside the same poll (prefetch then open_prs). A later poll re-lists, as before P0.5.
+    # Stored in _prcache so tests that clear _prcache also drop the raw list.
+    if raw and raw[2] == _gh_poll_id[0] and time.time() - raw[0] < SETTINGS["gh_poll_seconds"]: return raw[1]
+    slug = REPOS[repo]["slug"]
+    r = gh_sched(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName,labels"])
+    if r is None or r.returncode != 0:
+        if r is not None: log(f"gh pr list failed for {repo}: {r.stderr.strip()[:200]}")
+        _prlist_raw.pop(repo, None); _prcache.pop(("raw", repo), None)
+        return None
+    try: listed = json.loads(r.stdout)
+    except ValueError:
+        log(f"gh pr list for {repo} returned unreadable output (counted as unknown)")
+        _prlist_raw.pop(repo, None); _prcache.pop(("raw", repo), None); return None
+    if not isinstance(listed, list):
+        _prlist_raw.pop(repo, None); _prcache.pop(("raw", repo), None); return None
+    rec = (time.time(), listed, _gh_poll_id[0])
+    _prlist_raw[repo] = rec; _prcache[("raw", repo)] = rec
+    return listed
+def prefetch_open_pr_lists(repos):
+    """P0.5: read every needed repo's bulk open-PR list before any per-PR gh pr view or files call of this poll."""
+    out = {}
+    for r in repos:
+        if r in REPOS: out[r] = fetch_open_pr_list(r)
+    return out
+def cached_open_urls(repo):
+    """URLs of repo's fresh open-PR list (full cache or bulk list), or None when that list is unknown this poll."""
+    fx = fixture()
+    if fx is not None: return {p.get("url") for p in (fx.get("prs", {}).get(repo) or []) if isinstance(p, dict)}
+    c = _prcache.get(repo)
+    if c and isinstance(c[1], list) and time.time() - c[0] < SETTINGS["gh_poll_seconds"]:
+        return {p.get("url") for p in (c[1] or []) if isinstance(p, dict)}
+    raw = _prcache.get(("raw", repo))
+    if raw and time.time() - raw[0] < SETTINGS["gh_poll_seconds"]:
+        return {p.get("url") for p in (raw[1] or []) if isinstance(p, dict)}
+    return None
+def pr_listed_open(url):
+    """True when a fresh bulk/open list names url; False when that repo's fresh list lacks it; None when the list is unknown."""
+    repo = repo_of_pr_url(url)
+    if not repo: return None
+    urls = cached_open_urls(repo)
+    if urls is None: return None
+    return url in urls or str(url).rstrip("/") in urls
 def open_prs(repo):
     """[{number,url,files}] for open PRs of repo. Cached SETTINGS['gh_poll_seconds']. None = unknown (gh failed, timed out,
     or the poll's gh budget ran out): callers start nothing in the repo. A stale list is not returned in its place (queue-02)."""
@@ -523,14 +582,9 @@ def open_prs(repo):
     if fx is not None: return fx.get("prs", {}).get(repo, [])
     c = _prcache.get(repo)
     if c and time.time() - c[0] < SETTINGS["gh_poll_seconds"]: return c[1]
+    listed = fetch_open_pr_list(repo)
+    if listed is None: return None
     slug = REPOS[repo]["slug"]
-    r = gh_sched(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName,labels"])
-    if r is None or r.returncode != 0:
-        if r is not None: log(f"gh pr list failed for {repo}: {r.stderr.strip()[:200]}")
-        return None  # None = unknown; callers must not start anything on unknown
-    try: listed = json.loads(r.stdout)
-    except ValueError:
-        log(f"gh pr list for {repo} returned unreadable output (counted as unknown)"); return None
     read_at = time.time()   # queue-62: the PRs of this list were open when it was read (saved below)
     out = []
     for pr in listed:
@@ -546,18 +600,45 @@ def open_prs(repo):
     try: save_open_pr_list(repo, [p["url"] for p in out], read_at)   # queue-62: read by the areas writer of every process
     except (OSError, KeyError, TypeError, ValueError): pass
     return out
+def _merged_disk_path(): return P("state", "merged-prs.json")
+def _load_merged_disk():
+    try:
+        data = json.load(open(_merged_disk_path()))
+        if isinstance(data, list):
+            for u in data:
+                if isinstance(u, str): _merged[u] = True
+        elif isinstance(data, dict):
+            for u, v in data.items():
+                if v is True: _merged[u] = True
+    except Exception: pass
+def _save_merged_disk(url):
+    try:
+        os.makedirs(P("state"), exist_ok=True)
+        cur = []
+        try: cur = json.load(open(_merged_disk_path()))
+        except Exception: cur = []
+        if isinstance(cur, dict): cur = [k for k, v in cur.items() if v is True]
+        if not isinstance(cur, list): cur = []
+        if url not in cur: cur.append(url)
+        tmp = _merged_disk_path() + ".tmp"
+        json.dump(cur[-500:], open(tmp, "w")); os.replace(tmp, _merged_disk_path())
+    except Exception: pass
 def pr_merged(url):
     """True only when GitHub said MERGED. A merged PR stays merged, so True is kept; any other answer (open, closed, gh
     failure, timeout, budget used up) is kept for settings pr_merged_ttl_seconds (120 s) and counts as not merged, so the
-    dependency keeps waiting (fail closed). audit 2026-12-08 / research-12 F6: one gh call per dependency per loop."""
+    dependency keeps waiting (fail closed). audit 2026-12-08 / research-12 F6: one gh call per dependency per loop.
+    P0.5: a PR named by this poll's bulk open list is not merged, so no gh pr view; a persisted MERGED answer is reused."""
     fx = fixture()
     if fx is not None: return fx.get("states", {}).get(url) == "MERGED"
+    if not _merged: _load_merged_disk()
     c = _merged.get(url)
     if c is True or (c and time.time() - c < int(SETTINGS.get("pr_merged_ttl_seconds", 120))): return c is True
+    if pr_listed_open(url) is True: return False   # still open: not merged, no per-PR view
     r = gh_sched(["gh", "pr", "view", url, "--json", "state", "--jq", ".state"])
     if r is None: return False   # budget used up, gh not asked: not merged for now, and nothing cached, so the next poll asks
     ok = r.returncode == 0 and r.stdout.strip() == "MERGED"
     _merged[url] = True if ok else time.time()
+    if ok: _save_merged_disk(url)
     return ok
 _merged = {}
 def kill_group(pid):

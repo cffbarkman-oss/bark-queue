@@ -180,12 +180,22 @@ def report_written(rp, since=None):
 def fix_rounds_used(id):
     try: return max(0, int(sget(id, "fix-rounds") or 0))
     except ValueError: return 0
+_RUNNER_LOCK = [None]
 def acquire_runner_lock():
     os.makedirs(STATE, exist_ok=True)
     fh = open(P("state", "runner.lock"), "w")
     try: fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: print("bqueue runner already running"); sys.exit(0)
-    fh.write(str(os.getpid())); fh.flush(); _IS_RUNNER[0] = True; return fh
+    fh.write(str(os.getpid())); fh.flush(); _IS_RUNNER[0] = True; _RUNNER_LOCK[0] = fh; return fh
+def release_runner_lock():
+    """Drop the runner lock and close its fd so os.execv can start a new runner in the same tmux session (P0 drain-restart).
+    flock is released when the fd closes; leaving it open would make the execv'd process see 'already running'."""
+    fh = _RUNNER_LOCK[0]; _RUNNER_LOCK[0] = None; _IS_RUNNER[0] = False
+    if fh is None: return
+    try: fcntl.flock(fh, fcntl.LOCK_UN)
+    except Exception: pass
+    try: fh.close()
+    except Exception: pass
 def history_stamp(id, exts):
     """queue-40: (state/<id>/history, a stamp no file <stamp>.<ext> of `exts` uses yet). The stamp is the local time to the
     second, with -2, -3, ... added when two archives fall in the same second. The folder is made when missing."""

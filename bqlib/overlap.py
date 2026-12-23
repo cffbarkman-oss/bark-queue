@@ -6,7 +6,7 @@ from bqlib.common import HELD_TSV, P, PROMPTS, QUEUE_MD, QUEUE_TSV, TERMINAL, TE
 from bqlib.settings import REPOS, SETTINGS, log, relhome
 from bqlib.state import sget, status
 from bqlib.tsv import areas_of, deps_of, find_prompt, kind_of, overlap_areas, parse_tsv, supersedes_of
-from bqlib.github import _gh_budget, fixture, gh_sched, merge_signal_for, open_prs, pr_merged, sh
+from bqlib.github import _gh_budget, fixture, gh_sched, merge_signal_for, open_prs, pr_listed_open, pr_merged, sh
 
 # ---------- areas / overlap ----------
 def is_glob(a): return any(c in a for c in "*?[")
@@ -90,6 +90,9 @@ def pr_state(url):
         return st if st in PR_STATES else None
     hit = _pr_state.get(url)
     if hit and time.time() - hit[0] < int(SETTINGS.get("pr_merged_ttl_seconds", 120)): return hit[1]
+    listed = pr_listed_open(url)
+    if listed is True:
+        _pr_state[url] = (time.time(), "OPEN"); return "OPEN"
     r = gh_sched(["gh", "pr", "view", url, "--json", "state", "--jq", ".state"])
     if r is None: return None
     st = r.stdout.strip() if r.returncode == 0 else ""
