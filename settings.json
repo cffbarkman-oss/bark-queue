@@ -221,6 +221,12 @@
     "keep": 200,
     "_note": "queue-51 (T3 t321, load t320): the runner runs the full check once per (repo, commit, tree, origin/<trunk> tip as base, node major, command, version) in the bqv sandbox and publishes it read-only under /srv/bark-queue/verified/<repo>/<key>/; reviewers get a runner line naming the folder, implement and fix rounds read it with `bqueue verified <id>`. enabled=false is the old flow (every agent runs the check itself). Bump version to invalidate every result. keep = newest result folders per repo. docs/howto.d/queue-51-verified-tree-cache.md"
   },
+  "build_cache": {
+    "enabled": false,
+    "seed": true,
+    "keep": 3,
+    "_note": "PR-BQ-B: read-only build cache of the setup and gate units under /srv/bark-build-cache (root:root), filled by `bqueue cache-refresh`: node_modules by package-lock.json sha256 and node major, and a dist/ seed by trunk SHA. enabled must be exactly true; false (the default) is npm ci and npm run build in every unit, as before. seed=false keeps node_modules only. keep = newest entries kept of each kind. Warm the store before switching it on: docs/howto.d/pr-bq-b-build-cache.md"
+  },
   "fragment_areas": {
     "BLOOM": [
       {

@@ -10,11 +10,13 @@ from bqlib.tsv import (HEADER, bloom_imported, bloom_subject_plan, kind_of, pars
     write_rows)
 from bqlib.github import (AGENT_ROOT, AGENT_USER, CI_DISPATCH_WORDS, CI_RUNNING, CI_TIER_FULL_WORDS, _ci_head_runs, _ci_ts, ci_full_run_state, ci_run_full_pass,
     ci_run_two_tier, ensure_merge_labels, gh_dispatch_ok, main_red, sh, unlabeled_prs)
+from bqlib.build_cache import bc_cfg, bc_refresh
 from bqlib.overlap import admission_warnings, ignore_key_warnings, live_running, plan_check, plan_gate, plan_json, plan_prs, plan_table, plan_total
 from bqlib.models import ci_recheck, codex_usage_reading, fable_pace_mode, label_owners, rebind, rebind_all, setstatus, sync_merge_label
 from bqlib.refill import add_check, append_rows, refill_report
 from bqlib.agents import (OPENCODE_CONFIG, TB_REPO_RE, TB_REQ_RE, TB_SHA_RE, TB_ID_RE, TMUX, claude_perms, install_opencode_config, tb_cfg, tb_dir,
-    tb_drop_target, tb_final, tb_queue_load, tb_ready, tb_request_write, tb_slug, tb_status_line, vc_cfg, vc_dir, vc_find, vc_inputs)
+    tb_drop_target, tb_final, tb_queue_load, tb_ready, tb_request_write, tb_slug, tb_status_line, vc_cfg, vc_dir, vc_find, vc_inputs,
+    vc_node_major, VC_NODE_PATH)
 from bqlib.scheduler import (HEARTBEAT_FILE, drain_deadline_passed, drain_requested, emit_alert, host_cfg, host_sample, host_update,
     last_start_ts, pace_apply, prune_worktrees, read_drain_meta, read_pool_usage, read_stop_meta, read_usage, stop_active, stop_age_seconds,
     stop_expired, write_drain_restart, write_stop)
@@ -545,7 +547,8 @@ def verified_lookup(id, wt=None):
     key, base, s = (f["key"], f["base"], f["status"]) if f else (inp["key"], inp["base"], {})
     d = vc_dir(inp["repo"], key, c["root"])
     now = "" if base == inp["base"] else f", now {inp['base'][:12]}"
-    tail = (f"(commit {inp['head']}, tree {inp['tree'][:12]}, base BARK_BASE_REF=BARK_COMMIT_SCOPE_BASE={base} = origin/{inp['trunk']} "
+    ran = f" checked as commit {f['ran']}, same tree and history," if f and f.get("ran") else ""
+    tail = (f"(commit {inp['head']},{ran} tree {inp['tree'][:12]}, base BARK_BASE_REF=BARK_COMMIT_SCOPE_BASE={base} = origin/{inp['trunk']} "
             f"when the check started{now}, node {inp['node']}, key {key[:12]}; holds while HEAD prints this commit and the tree is clean)")
     if f and f["state"] == "done":
         try: rc = open(os.path.join(d, "exit-code"), encoding="utf-8").read().strip()
@@ -568,6 +571,18 @@ def cmd_verified(a):
         if not (code == 3 or pending) or time.time() >= end: break
         time.sleep(min(20, max(1, end - time.time())))
     print(line); sys.exit(code)
+
+def cmd_cache_refresh(a):
+    """`bqueue cache-refresh [--repo R]` (PR-BQ-B): bring the build cache up to date with the trunk tip: golden node_modules and npm cache
+    for its lockfile, a dist/ seed for its commit. Run it as the runner's user (it needs sudo), by hand or from a timer. It works while
+    build_cache.enabled is false. Exit code 0 when everything asked for is there, 1 otherwise; the runs then stay cold."""
+    v = vc_cfg(); node = vc_node_major(v); code = 0
+    path = ":".join(([os.path.dirname(v["node"])] if v["node"] else []) + [VC_NODE_PATH])
+    for repo in ([a.repo] if a.repo else bc_cfg()["repos"]):
+        rc = v["repos"].get(repo) or {}
+        ok, lines = bc_refresh(repo, node, path, rc.get("build"), (rc.get("summary"),))
+        print("\n".join(lines)); code = code or (0 if ok else 1)
+    sys.exit(code)
 
 # ---------- queue-50 (T3 t321, load t320): the trunk baseline on demand ----------
 # `bqueue baseline-request` is the reviewer's side of the on-demand trunk baseline (bqlib/agents.py, "trunk baseline on demand"):
@@ -933,6 +948,8 @@ def main():
     s = sp.add_parser("verified", help="the runner's one full check for the item's current HEAD (queue-51): done <folder> / running / none; read-only")
     s.add_argument("id"); s.add_argument("--wt", default=None, help="worktree (default: the item's)")
     s.add_argument("--wait", type=int, default=0, help="seconds to wait while the runner's check is queued or running"); s.set_defaults(f=cmd_verified)
+    s = sp.add_parser("cache-refresh", help="PR-BQ-B: build or renew the read-only build cache (node_modules, npm cache, dist/ seed) for the trunk tip; needs sudo")
+    s.add_argument("--repo", default="", help="one repo (default: settings build_cache.repos)"); s.set_defaults(f=cmd_cache_refresh)
     s = sp.add_parser("baseline-request", help="queue-50: ask for the trunk baseline of exactly <sha>, only after a gate failed on your branch: done <folder> / pending (ETA) / none")
     s.add_argument("repo"); s.add_argument("sha"); s.add_argument("--gate", required=True, help="the gate that failed on your branch (e.g. 11, commit-scope)")
     s.add_argument("--accept-newer", action="store_true", help="a newer trunk SHA's baseline may stand in (the answer names that SHA); default: exactly <sha>")
