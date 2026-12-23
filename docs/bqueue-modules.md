@@ -23,6 +23,7 @@ Opus review for OpenCode items, the extra Opus for Haiku items; queue-33b, T3 t2
 | `models.py` | Model resolution, routing, money items, reviewers, fable pacing, effort; and the merge-signal cycle | `resolve_model`, `item_provider`, `wait_pause`, `money_item`, `p4_money_areas`, `reviewers_for`, `review_order`, `fable_pace_mode`, `run_effort`, `setstatus`, `sync_merge_label`, `ci_policy_gate`, `ci_unexpected_failures`, `verify_later_gates`, `stale_base_gate` (queue-39), `wants_full_ci`, `open_pr`, `validate_rows` |
 | `refill.py` | `bqueue add` row checks and append, and the auto-refill (queue-61) | `add_check`, `append_rows`, `refill_cfg`, `refill_plan`, `refill_refusal`, `refill_gate`, `refill_tick`, `refill_report` |
 | `mainred.py` | The diagnosis row when BLOOM main stays red (queue-64): the red's age from main-watch.log, the row and its prompt, once per red sha | `diag_cfg`, `watch_time`, `red_since`, `diag_prompt`, `diag_line`, `diag_first`, `main_red_autodiagnose_tick`, `diag_status_note` |
+| `claude_cloud.py` | Claude Cloud implement-only overflow (BRE-2026-12-23): eligibility, launch, git poll, lease timeout and local fallback. Off unless `claude_cloud.enabled` is true | `cloud_cfg` (settings), `cloud_eligible`, `wrap_cloud_prompt`, `cloud_launch_cmd`, `run_cloud_implement`, `poll_cloud_completion`, `send_cloud_followup` |
 | `agents.py` | Building and running implement, review, fix and research agent calls: prompts, worktrees, permissions, costs, the trunk baseline | `run_item`, `run_research`, `run_agent`, `run_cmd`, `agent_cmd`, `claude_perms`, `install_opencode_config`, `build_prompts`, `prepare_wt`, `push`, `log_cost`, `write_effort_grant`, `trunk_baseline_tick` |
 | `scheduler.py` | Lane accounting, the load guard, usage pacing, brake and wait reasons, the start-first order, the stall check, worktree pruning, STOP/drain-restart metadata and push alerts | `start_first_rank`, `item_reason`, `global_reason`, `brake_counts`, `host_sample`, `host_hold_reason`, `host_starts_held`, `load_per_cpu`, `pace_tick`, `pace_apply`, `read_usage`, `fan_in_track`, `check_stall`, `emit_alert`, `requeue_interrupted`, `prune_worktrees` |
 | `auto_merge.py` | Opt-in fail-closed auto-merge and merge-main review-binding carry (PR-BQ-C) | `am_cfg`, `am_decide`, `am_evaluate`, `am_tick`, `am_rebind_tick`, `am_check_report`, `am_status_line`, `am_merge` |
@@ -32,7 +33,7 @@ Opus review for OpenCode items, the extra Opus for Haiku items; queue-33b, T3 t2
 ## Layers
 
 Imports point downward only, in this order: `common`, `settings`, `state`, `tsv`, `github`, `build_cache`, `overlap`, `models`, `refill`,
-`mainred`, `agents`, `scheduler`, `auto_merge`, `status`, `cli` (`bqlib/__init__.py` `ORDER`). A module imports names from the modules before it, never from a
+`mainred`, `claude_cloud`, `agents`, `scheduler`, `auto_merge`, `status`, `cli` (`bqlib/__init__.py` `ORDER`). A module imports names from the modules before it, never from a
 later one and never inside a function; `tests/test_modules.py` checks this. Where a function's concern sits below a function it
 calls, the function sits at the lowest layer that can hold it:
 
@@ -65,6 +66,9 @@ calls, the function sits at the lowest layer that can hold it:
 - The bark-agent process wrappers (`sandbox_cmd`, `stop_unit`, `kill_group`) are next to `sh` in `github.py`, because the
   CI later-gates run uses them.
 - The trunk baseline (`tb_*`) is in `agents.py`: `build_prompts` reads its configuration.
+- Claude Cloud overflow (`claude_cloud.py`) sits after `models` and before `agents`: eligibility needs the model/P4 classifiers,
+  and `_run_item` calls `run_cloud_implement` for a row the scheduler marked `execution-backend=cloud`. Cloud never opens a PR;
+  after the branch is fetched, the existing local gates run unchanged.
 
 ## The entry point
 

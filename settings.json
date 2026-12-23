@@ -256,5 +256,20 @@
   },
   "auto_test_areas": true,
   "_auto_test_areas_note": "queue-55 (T3 16 Dec 2026 13:40, under Charlie's delegation): when every owner item of a review is a DECISION widen-areas line naming test files of the item's own package (tests/test_*.py, <a>/<b>/test/*.test.ts or *.test.mjs), the runner adds them to the item's areas in queue.tsv (backup, one line in logs/runner.log and state/<id>/auto-decision), republishes the commit-scope areas and runs the fix round that adds the tests. Any other owner item keeps the needs-owner-decision stop, and so does a P4 money path or item. false turns it off; only true, or a missing key, keeps it on. docs/howto.d/queue-55-auto-test-areas.md",
-  "secret_block_on_logs": false
+  "secret_block_on_logs": false,
+  "claude_cloud": {
+    "enabled": false,
+    "overflow_only": true,
+    "max_slots": 4,
+    "poll_seconds": 30,
+    "timeout_min": 45,
+    "quiesce_seconds": 90,
+    "pools": ["pool1"],
+    "environment_id": "",
+    "allowed_classes": ["C2", "C3", "C4"],
+    "deny_protected": true,
+    "deny_kinds": ["research"],
+    "fallback_to_local_on_timeout": true,
+    "_note": "BRE-2026-12-23: Claude Cloud implement-only overflow. enabled must be exactly true; false (the default) starts no cloud session and leaves runner behaviour unchanged. Turn on only after the claude.ai/code environment is connected and smoke-tested. docs/howto.d/pr-bq-d-claude-cloud.md"
+  }
 }

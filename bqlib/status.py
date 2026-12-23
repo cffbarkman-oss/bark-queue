@@ -4,7 +4,7 @@ import json as _json
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import os, sys, time, threading, datetime, glob
 from bqlib.common import DRY, DRAINFILE, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, now_s
-from bqlib.settings import (REPOS, SETTINGS, claude_pools, log, multi_pool, pace_boost_until, pace_cfg, pace_state, pool_scope, pools_fault, relhome,
+from bqlib.settings import (REPOS, SETTINGS, claude_pools, cloud_cfg, log, multi_pool, pace_boost_until, pace_cfg, pace_state, pool_scope, pools_fault, relhome,
     reload_settings)
 from bqlib.state import acquire_runner_lock, pause_until, release_runner_lock, sget, sset, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
@@ -16,10 +16,12 @@ from bqlib.models import (codex_login_needed, fable_pace_mode, fable_rank, item_
     setstatus, sync_merge_label)
 from bqlib.mainred import diag_status_note, main_red_autodiagnose_tick
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, tb_status_line, trunk_baseline_tick
-from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, clear_alert_key, drain_deadline_passed, drain_requested,
+from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, clear_alert_key, cloud_lane_counts, cloud_overflow_ready,
+    drain_deadline_passed, drain_requested,
     emit_alert, fan_in_track, global_reason, host_cfg, host_hold_reason, owner_decision_count,
-    host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_start, pace_tick, claude_lanes_held, plan_status_tick,
+    host_note_start, host_sample, host_update, item_reason, last_start_ts, load_per_cpu, note_cloud_or_local, note_start, pace_tick, claude_lanes_held, plan_status_tick,
     pool_lanes_held, pool_pick, pool_view, prune_worktrees, read_drain_meta, requeue_interrupted, start_first_rank, supply_low_tick, unknown_repo_reasons, write_heartbeat)
+from bqlib.claude_cloud import cloud_item, cloud_status_counts
 from bqlib.auto_merge import am_rebind_tick, am_status_line, am_tick
 from bqlib.models import fable_priority_any   # queue-60
 
@@ -299,7 +301,7 @@ def status_note(id, st):
     if st == "queued": return sget(id, "waiting") or ""
     if st in TERMINAL: return sget(id, "note") or ""
     w = sget(id, "waiting"); n = sget(id, "note")
-    parts = ["phase: " + (sget(id, "phase") or f"{st} (no agent running)")]
+    parts = (["[cloud]"] if cloud_item(id) else []) + ["phase: " + (sget(id, "phase") or f"{st} (no agent running)")]
     if w: parts.append("WAITING: " + w)
     if n: parts.append(n)
     return "; ".join(parts)
@@ -337,6 +339,10 @@ def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None,
     if fw: L.append(fw)
     try: L += claude_pools_lines(items, workers)   # queue-60: the Claude pools line while several run, and any warning
     except Exception as e: L.append(f"- Claude pools: (unavailable: {type(e).__name__}: {str(e)[:100]})")
+    try:
+        used, mx, on = cloud_status_counts({it["id"]: it for it in items if it["id"] in workers})
+        if on: L.append(f"- Claude Cloud: [cloud] {used} of {mx} overflow slots in use (implement-only)")
+    except Exception as e: L.append(f"- Claude Cloud: (unavailable: {type(e).__name__}: {str(e)[:100]})")
     if fan_lines: L.append(fan_lines[0])
     if plan_line: L.append(plan_line)
     L += [f"- STOP file: `bqueue stop` / `touch {STOPFILE}` stops new starts; `bqueue resume` / `rm` it to resume. Drain-restart: `bqueue drain-restart` (never touches STOP).", ""]
@@ -519,10 +525,19 @@ def _loop_once(workers, running):
                     with pool_scope(pick[0] if pick else None): r = item_reason(it, items, claims, prs_by_repo)   # queue-60: on the pool it would run on
                 if not r and full: r = f"ready: waiting for a free {pool} lane ({cap} in use)"   # audit 2026-12-08: stale reasons stayed in the status
                 if not r and pick and pick[2]: r = pick[2]   # queue-60: the Claude pools it can use are full, though the total is not
+                host_held = False
                 if not r:
                     ready_free.append(it["id"])
-                    r = host_hold_reason(pool)   # load guard v2: only an item that is otherwise ready can be held, and only as a throttle
-                    if r: held_by_host.append(it["id"])
+                    hr = host_hold_reason(pool)   # load guard v2: only an item that is otherwise ready can be held, and only as a throttle
+                    if hr: held_by_host.append(it["id"]); host_held = True; r = hr
+                use_cloud = False
+                if pool == "claude" and r and cloud_cfg()["enabled"]:
+                    local_used, _cloud_n = cloud_lane_counts(running)
+                    local_full = local_used >= cap
+                    pool_name = (pick[0]["name"] if pick else None) or "pool1"
+                    if (host_held or local_full) and cloud_overflow_ready(
+                            it, running, pool_name, cap, host_held=host_held, local_full=local_full):
+                        use_cloud, r = True, None
                 if r:
                     if sget(it["id"], "waiting") != r: sset(it["id"], "waiting", r); log(f"{it['id']}: waiting - {r}")
                     continue
@@ -530,12 +545,15 @@ def _loop_once(workers, running):
                 if pick:   # queue-60: run_item runs the item on this pool, resumes too
                     sset(it["id"], "pool", pick[0]["name"])
                     if pool == "claude": pools_on[pick[0]["name"]]["used"] += 1
+                if pool == "claude" and cloud_cfg()["enabled"]: note_cloud_or_local(it["id"], use_cloud)
                 bf = first.get(it["id"], (0, None)); mf = mfirst.get(it["id"], (0, None))
-                setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool" + (f"; Claude pool {pick[0]['name']}" if pick else "") + ")"
+                setstatus(it["id"], "claimed"); log(f"{it['id']}: claimed and started ({pool} pool" + (f"; Claude pool {pick[0]['name']}" if pick else "") + (", Claude Cloud overflow" if use_cloud else "") + ")"
                                                     + (f"; blocker-first: clears {blocker_label(bf[1])}, which holds {bf[0]} queued item(s)" if bf[0] else "")
                                                     + (f"; merge-first: works on {blocker_label(mf[1])}, which holds {mf[0]} queued item(s)" if mf[0] else ""))
                 t = threading.Thread(target=run_item, args=(it,), daemon=True); workers[it["id"]] = t; running[it["id"]] = it; t.start()
-                pool_used[pool] += 1; started.add(pool); note_start(); host_note_start(pool)
+                pool_used[pool] += 1
+                if not use_cloud: started.add(pool); host_note_start(pool)
+                note_start()
                 time.sleep(2)
         if time.time() - _resync[0] > SETTINGS.get("label_resync_seconds", 600):
             _resync[0] = time.time()
