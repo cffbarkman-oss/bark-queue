@@ -158,10 +158,14 @@ def repo_path(it):
     repo = REPOS.get(it.get("repo") or "") or {}
     return repo.get("path") or ""
 
+def _git_safe_directory(path):
+    """git argv prefix that trusts this worktree when the runner user does not own it (bark vs bark-agent)."""
+    return ["git", "-c", f"safe.directory={os.path.realpath(path)}", "-C", path]
+
 def remote_branch_sha(path, branch):
     """SHA of origin/<branch> from `git ls-remote origin refs/heads/<branch>`, or ''."""
     if not path or not branch: return ""
-    r = sh(["git", "-C", path, "ls-remote", "origin", f"refs/heads/{branch}"])
+    r = sh(_git_safe_directory(path) + ["ls-remote", "origin", f"refs/heads/{branch}"])
     if r.returncode != 0: return ""
     line = (r.stdout or "").strip().splitlines()
     if not line: return ""
@@ -184,8 +188,12 @@ def fetch_cloud_branch(wt, branch):
     return rst.returncode == 0
 
 def push_seed_branch(wt, branch):
-    r = sh(["git", "-C", wt, "push", "-u", "origin", branch])
-    return r.returncode == 0
+    r = sh(_git_safe_directory(wt) + ["push", "-u", "origin", branch])
+    if r.returncode != 0:
+        tail = ((r.stderr or "") + ("\n" if (r.stderr or "").strip() and (r.stdout or "").strip() else "") + (r.stdout or "")).strip()
+        log(f"cloud seed push {branch} failed: {(tail or f'exit {r.returncode}')[-300:]}")
+        return False
+    return True
 
 def cloud_scope_ok(it, wt, base):
     """Changed files vs origin/<base> must sit in the item's declared areas. Fail closed when the diff cannot be read."""

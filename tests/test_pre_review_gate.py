@@ -164,6 +164,11 @@ try:
               and inv_cwd == "/" and inv_env is None
               and "BARK_BASE_REF=origin/main" in inv_cmd
               and not any(p.startswith("GH_TOKEN=") or p.startswith("GITHUB_TOKEN=") for p in inv_cmd))
+        _gate_env = {"PATH": "/usr/bin", "BARK_BASE_REF": "origin/main"}
+        _pairs = bq.pre_review_gate_env_pairs(_gate_env)
+        _after_pairs = inv_cmd[inv_cmd.index(_pairs[0]) + len(_pairs):]
+        check("sandbox invocation has no '--' after pre_review_gate_env_pairs",
+              _after_pairs == ["npm", "run", "typecheck"] and "--" not in _after_pairs)
         ok, step, out = bq.run_pre_review_gate(it, sand_wt, "main")
         wrapped = [c["cmd"] for c in sand_calls]
         def is_wrapped(cmd, tail):
