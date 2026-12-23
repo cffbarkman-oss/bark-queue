@@ -390,6 +390,51 @@ check("handoff: run_pre_review_gate is the existing local gate", callable(bq.run
 gate_src = src_agents.split("def run_pre_review_gate", 1)[1][:800]
 check("handoff: this change does not rewrite run_pre_review_gate", "TS5033" not in gate_src)
 
+# ---- safe.directory on seed push / ls-remote, and failure logging ----
+safe_cmds = []
+class _SafeR:
+    def __init__(self, rc=0, out="", err=""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+real_cc_sh, real_cc_log = cc.sh, cc.log
+def rec_safe_sh(cmd, **k):
+    safe_cmds.append(list(cmd))
+    if cmd[-4:] == ["push", "-u", "origin", "queue/c4-ok"] or (len(cmd) >= 4 and cmd[-4] == "push"):
+        return _SafeR(0)
+    return _SafeR(0, "a" * 40 + "\trefs/heads/queue/c4-ok\n")
+cc.sh = rec_safe_sh
+try:
+    sha_safe = cc.remote_branch_sha(wt, "queue/c4-ok")
+    pushed_safe = cc.push_seed_branch(wt, "queue/c4-ok")
+finally:
+    cc.sh = real_cc_sh
+real_wt = os.path.realpath(wt)
+ls_cmd = next((c for c in safe_cmds if "ls-remote" in c), [])
+push_cmd = next((c for c in safe_cmds if "push" in c), [])
+check("ls-remote: remote_branch_sha passes -c safe.directory=<realpath>",
+      sha_safe == "a" * 40
+      and ls_cmd[:5] == ["git", "-c", f"safe.directory={real_wt}", "-C", wt]
+      and "ls-remote" in ls_cmd)
+check("seed push: push_seed_branch passes -c safe.directory=<realpath>",
+      pushed_safe is True
+      and push_cmd[:5] == ["git", "-c", f"safe.directory={real_wt}", "-C", wt]
+      and push_cmd[-4:] == ["push", "-u", "origin", "queue/c4-ok"])
+src_cloud = open(os.path.join(ROOT, "bqlib", "claude_cloud.py"), encoding="utf-8").read()
+check("claude_cloud.py has no raw sh(['git', '-C'...]) without safe.directory",
+      'sh(["git", "-C"' not in src_cloud and "safe.directory=" in src_cloud)
+
+fail_logs = []
+def fail_push_sh(cmd, **k):
+    return _SafeR(128, "", "fatal: detected dubious ownership in repository at '" + wt + "'\n")
+cc.sh = fail_push_sh
+cc.log = lambda m: fail_logs.append(str(m))
+try:
+    push_failed = cc.push_seed_branch(wt, "queue/c4-ok")
+finally:
+    cc.sh, cc.log = real_cc_sh, real_cc_log
+check("seed push: non-zero git exit returns False", push_failed is False)
+check("seed push: failure logs the git stderr/stdout tail",
+      any("dubious ownership" in m and "queue/c4-ok" in m for m in fail_logs))
+
 # disabled default: overflow_ready is false even if host held
 bq.SETTINGS["claude_cloud"] = {"enabled": False}
 check("disabled: overflow_ready is false (zero live behaviour change)",

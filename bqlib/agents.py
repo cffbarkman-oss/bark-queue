@@ -1820,7 +1820,7 @@ def pre_review_gate_invocation(cmd, wt, env):
     cwd is applied with `env -C` because sudo may leave the worktree. Non-sandbox worktrees keep the direct invocation."""
     cmd = list(cmd)
     if not pre_review_as_agent(wt): return cmd, wt, env
-    argv = ["sudo", "-n", "-u", AGENT_USER, "-H", "--", "env", "-C", os.path.realpath(wt)] + pre_review_gate_env_pairs(env) + ["--"] + cmd
+    argv = ["sudo", "-n", "-u", AGENT_USER, "-H", "--", "env", "-C", os.path.realpath(wt)] + pre_review_gate_env_pairs(env) + cmd
     return argv, "/", None
 def run_pre_review_gate(it, wt, base):
     """Run the 15-30s $0 local pre-review gate in wt before push/review.
