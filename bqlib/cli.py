@@ -145,7 +145,7 @@ def cmd_start(a):
     # killed when the agent's tool call ended (03:00). Start the tmux server in its own user scope so it outlives
     # whoever ran `bqueue start`; fall back to plain tmux if the user manager is unreachable.
     env = dict(os.environ); env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    scoped = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit=bqueue-tmux-{int(time.time())}"] + tmux
+    scoped = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "CPUWeight=200", f"--unit=bqueue-tmux-{int(time.time())}"] + tmux
     if shutil.which("systemd-run") and subprocess.run(scoped, env=env, capture_output=True).returncode == 0:
         print("runner started (tmux session bqueue, own systemd user scope). Status: bqueue status"); return
     subprocess.run(tmux, check=True)

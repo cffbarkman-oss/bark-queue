@@ -184,9 +184,10 @@ PROPS = ["User=bark-agent", "Group=bark-agent", "WorkingDirectory=/srv/bark-work
          "ProtectSystem=strict", "ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes", "ProtectProc=invisible",
          "TemporaryFileSystem=/home /srv", f"BindPaths=/home/bark-agent /srv/bark-work/repos /srv/bark-work/wt {T}:/tmp {H}/reports",
          "BindReadOnlyPaths=" + " ".join(RO), f"TemporaryFileSystem={H}/state {H}/logs", "InaccessiblePaths=-/home/bark-agent/.codex",
-         "Environment=HOME=/home/bark-agent USER=bark-agent PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM=x-1",
+         "Environment=HOME=/home/bark-agent USER=bark-agent PATH=/home/bark/.local/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp LANG=C.UTF-8 BQ_ITEM=x-1 NODE_COMPILE_CACHE=/tmp/v8-compile-cache",
          "EnvironmentFile=/home/bark-agent/.config/bark-agent/claude.env", "EnvironmentFile=/home/bark-agent/.config/bark-agent/github.env",
-         "RuntimeMaxSec=" + str(bq.SETTINGS["agent_timeout_min"] * 60 + 120)]
+         "RuntimeMaxSec=" + str(bq.SETTINGS["agent_timeout_min"] * 60 + 120),
+         "CPUWeight=100"]
 GOLD = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec", "--unit=bqa-x-1"]
 for p_ in PROPS: GOLD += ["-p", p_]
 check("the agent unit is the one from before, word for word", sc == GOLD + ["--", "claude", "-p", "hi"])
