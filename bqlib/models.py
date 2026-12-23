@@ -1090,15 +1090,19 @@ def _wait_later_gates(p, id, co, sandboxed, timeout):
                 with lock: chunks.append(data)
         except Exception: pass
     th = threading.Thread(target=_read, daemon=True); th.start()
-    last_n, last_mt, last_activity = 0, latest_worktree_mtime(co), started
+    last_n, last_mt, last_activity, last_out = 0, latest_worktree_mtime(co), started, started
+    scan_after = min(60.0, idle / 2) if idle else 60.0
     while th.is_alive():
         left = wall - (time.time() - started)
         th.join(min(poll, max(0.05, left if left > 0 else 0.05)))
         with lock: n = sum(len(c) for c in chunks)
-        mt = latest_worktree_mtime(co)
         now = time.time()
-        if n > last_n or mt > last_mt:
-            last_n, last_mt, last_activity = n, mt, now
+        if n > last_n:
+            last_n, last_activity, last_out = n, now, now
+        elif now - last_out >= scan_after:
+            mt = latest_worktree_mtime(co)
+            if mt > last_mt:
+                last_mt, last_activity = mt, now
         if now - started >= wall or (idle and now - last_activity >= idle):
             why = "wall-clock timeout" if now - started >= wall else f"inactivity ({idle / 60:g} min with no stdout or checkout writes)"
             log(f"{id}: later_gates {why}; stopping the run")

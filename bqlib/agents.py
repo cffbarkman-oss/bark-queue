@@ -291,7 +291,9 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
     except Exception: wall = 300.0 * 60
     idle = _agent_inactivity_s(inactivity_min)
     started = time.time()
-    last_prog = max(agent_progress_mtime(json_out, err_file, wt), started)
+    last_io = max(_file_mtime(json_out), _file_mtime(err_file), started)
+    last_prog = last_io
+    scan_after = min(60.0, idle / 2) if idle else 60.0
     while True:
         left = wall - (time.time() - started)
         if left <= 0:
@@ -300,8 +302,12 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
         try:
             return p.wait(timeout=min(poll, max(0.05, left)))
         except subprocess.TimeoutExpired:
-            now_prog = agent_progress_mtime(json_out, err_file, wt)
-            if now_prog > last_prog: last_prog = now_prog
+            io_now = max(_file_mtime(json_out), _file_mtime(err_file))
+            if io_now > last_io:
+                last_io = io_now; last_prog = max(last_prog, io_now)
+            elif time.time() - last_io >= scan_after:
+                wt_now = latest_worktree_mtime(wt)
+                if wt_now > last_prog: last_prog = wt_now
             if idle and time.time() - last_prog >= idle:
                 log(f"{id or '?'}: agent inactivity kill after {idle / 60:g} min with no stdout, stderr or worktree writes; rc 124")
                 _stop_agent_run(p, id, sandboxed); return 124

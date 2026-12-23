@@ -43,13 +43,27 @@ check("REPOS identity preserved after valid reload", id(bq.REPOS) == repos_id an
 check("imported models.MODELS sees the update", models_mod.MODELS.get("sonnet-medium", {}).get("model") == "opus")
 check("imported github.REPOS sees the update", "BLOOM" in github_mod.REPOS)
 
+# removed keys drop; existing keys update in place (no empty dict between clear and update)
+json.dump({"opus": {"runner": "claude", "model": "opus", "effort": "low", "review": "opus"},
+           "sonnet-medium": {"runner": "claude", "model": "opus", "effort": "medium", "review": "opus-medium"}},
+          open(os.path.join(home, "models.json"), "w"))
+json.dump({"r": {"path": "/nonexistent", "slug": "o/r", "trunk": "main", "check": "changed"}},
+          open(os.path.join(home, "repos.json"), "w"))
+bq.reload_settings()
+check("removed models.json key is dropped", "opus-medium" not in bq.MODELS)
+check("existing models.json key updates in place", bq.MODELS.get("opus", {}).get("effort") == "low")
+check("removed repos.json key is dropped", "BLOOM" not in bq.REPOS)
+check("existing repos.json key updates in place", bq.REPOS.get("r", {}).get("check") == "changed")
+check("MODELS identity preserved after key drop", id(bq.MODELS) == models_id)
+check("REPOS identity preserved after key drop", id(bq.REPOS) == repos_id)
+
 # invalid JSON: fail closed, keep last known-good
 open(os.path.join(home, "models.json"), "w").write("{ not json")
 open(os.path.join(home, "repos.json"), "w").write("[1, 2]")
 LOG.clear()
 bq.reload_settings()
 check("invalid models.json keeps last good sonnet-medium route", bq.MODELS.get("sonnet-medium", {}).get("model") == "opus")
-check("invalid repos.json keeps last good BLOOM entry", "BLOOM" in bq.REPOS)
+check("invalid repos.json keeps last good r entry", "r" in bq.REPOS and bq.REPOS["r"].get("check") == "changed")
 check("invalid models.json logs a clear error", any("models.json unreadable or invalid" in m and "keeping the last good copy" in m for m in LOG))
 check("invalid repos.json logs a clear error", any("repos.json unreadable or invalid" in m and "keeping the last good copy" in m for m in LOG))
 check("identity preserved after invalid reload", id(bq.MODELS) == models_id and id(bq.REPOS) == repos_id)
@@ -60,7 +74,7 @@ os.remove(os.path.join(home, "repos.json"))
 LOG.clear()
 bq.reload_settings()
 check("missing models.json keeps last good copy", bq.MODELS.get("sonnet-medium", {}).get("model") == "opus")
-check("missing repos.json keeps last good copy", "BLOOM" in bq.REPOS)
+check("missing repos.json keeps last good copy", "r" in bq.REPOS and bq.REPOS["r"].get("check") == "changed")
 check("missing models.json logs a clear error", any("models.json unreadable or invalid" in m for m in LOG))
 check("missing repos.json logs a clear error", any("repos.json unreadable or invalid" in m for m in LOG))
 check("identity preserved after missing-file reload", id(bq.MODELS) == models_id and id(bq.REPOS) == repos_id)

@@ -141,7 +141,8 @@ def _reload_mapping(name, dest):
     except Exception as e:
         log(f"{name} unreadable or invalid ({type(e).__name__}: {str(e)[:120]}); keeping the last good copy")
         return False
-    dest.clear(); dest.update(data)
+    dest.update(data)
+    for k in [k for k in dest if k not in data]: dest.pop(k, None)
     return True
 def log(msg):
     # queue-08: every log line passes the secret-shape scrub, so an error text that quotes a token never reaches runner.log

@@ -109,6 +109,31 @@ bq.SETTINGS.pop("later_gates_inactivity_min", None)
 bq.SETTINGS["agent_inactivity_min"] = 0.03
 check("c fallback inactivity seconds uses agent_inactivity_min", abs(bq._later_inactivity_s() - 0.03 * 60) < 0.01)
 
+# ---- latest_worktree_mtime skips heavy dirs and survives missing paths ----
+wtm = os.path.join(home, "wt-mtime"); os.makedirs(os.path.join(wtm, "src"))
+os.makedirs(os.path.join(wtm, "node_modules", "pkg"))
+os.makedirs(os.path.join(wtm, ".git", "objects"))
+os.makedirs(os.path.join(wtm, "dist"))
+open(os.path.join(wtm, "src", "a.ts"), "w").write("a\n")
+open(os.path.join(wtm, "package-lock.json"), "w").write("{}\n")
+open(os.path.join(wtm, "node_modules", "pkg", "index.js"), "w").write("x\n")
+open(os.path.join(wtm, ".git", "objects", "pack"), "w").write("x\n")
+base_mt = bq.latest_worktree_mtime(wtm)
+future = time.time() + 3600
+os.utime(os.path.join(wtm, "node_modules", "pkg", "index.js"), (future, future))
+os.utime(os.path.join(wtm, ".git", "objects", "pack"), (future, future))
+check("latest_worktree_mtime ignores files changed inside node_modules/", bq.latest_worktree_mtime(wtm) < future - 10)
+check("latest_worktree_mtime ignores files changed inside .git/", bq.latest_worktree_mtime(wtm) < future - 10)
+os.utime(os.path.join(wtm, "src", "a.ts"), (future, future))
+check("latest_worktree_mtime still sees a source file write", bq.latest_worktree_mtime(wtm) >= future - 1)
+os.utime(os.path.join(wtm, "dist"), (future + 10, future + 10))
+check("latest_worktree_mtime still sees dist/", bq.latest_worktree_mtime(wtm) >= future + 9)
+os.utime(os.path.join(wtm, "package-lock.json"), (future + 20, future + 20))
+check("latest_worktree_mtime still sees package-lock.json", bq.latest_worktree_mtime(wtm) >= future + 19)
+check("latest_worktree_mtime of a missing dir is 0", bq.latest_worktree_mtime(os.path.join(home, "no-such-wt")) == 0.0)
+check("latest_worktree_mtime of None is 0", bq.latest_worktree_mtime(None) == 0.0)
+check("latest_worktree_mtime baseline was readable", base_mt > 0)
+
 if fails:
     print("FAIL:", *fails, sep="\n  "); print("scratch home kept:", home); sys.exit(1)
 shutil.rmtree(home, ignore_errors=True)

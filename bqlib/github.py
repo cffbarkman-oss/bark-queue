@@ -641,8 +641,11 @@ def pr_merged(url):
     if ok: _save_merged_disk(url)
     return ok
 _merged = {}
+_WT_MTIME_SKIP = frozenset(("node_modules", ".git", ".cache"))
 def latest_worktree_mtime(wt):
-    """Newest mtime under `wt`, or 0 when the path is missing or unreadable. Never raises."""
+    """Newest mtime under `wt`, or 0 when the path is missing or unreadable. Never raises.
+    Heavy static trees (`node_modules`, `.git`, `.cache`) are not walked; the worktree root, `dist/`
+    and `package-lock.json` still count so a build or lockfile write resets the inactivity clock."""
     latest = 0.0
     if not wt:
         return latest
@@ -652,8 +655,12 @@ def latest_worktree_mtime(wt):
         return 0.0
     if not os.path.isdir(wt):
         return latest
+    for extra in ("dist", "package-lock.json"):
+        try: latest = max(latest, os.path.getmtime(os.path.join(wt, extra)))
+        except OSError: pass
     try:
         for root, dirs, files in os.walk(wt):
+            dirs[:] = [d for d in dirs if d not in _WT_MTIME_SKIP]
             for name in files:
                 try: latest = max(latest, os.path.getmtime(os.path.join(root, name)))
                 except OSError: pass
