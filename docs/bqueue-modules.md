@@ -18,6 +18,7 @@ Opus review for OpenCode items, the extra Opus for Haiku items; queue-33b, T3 t2
 | `state.py` | `state/<id>` reads and writes, the pause file, report paths, the runner lock, an item's secret markers | `sget`, `sset`, `sdel`, `status`, `pause_until`, `set_pause`, `parse_reset`, `report_path`, `acquire_runner_lock`, `secret_sweep`, `secret_gate`, `fix_rounds_used` |
 | `tsv.py` | `queue.tsv` and `queue-held.tsv` parsing, the QUEUE.md and areas mirrors, gate-11 subjects, row writing, retry | `parse_tsv`, `areas_of`, `deps_of`, `kind_of`, `sync_md`, `write_areas_file`, `bloom_subject_plan`, `rewrite_subjects`, `find_prompt`, `write_rows`, `retry_item` |
 | `github.py` | gh and git wrappers, the bark-agent process wrappers, PR, label and CI reads, reruns, CI policy state, MAIN-RED | `sh`, `git`, `is_dirty`, `sandbox_cmd`, `agent_git_cmd`, `open_prs`, `pr_info`, `pr_changed_files`, `pr_comment`, `post_agent_text`, `ensure_merge_labels`, `rerun_failed_once`, `cancel_superseded`, `later_gates_cmd`, `ci_mode`, `ci_full_gate`, `ci_withdraw_before_push`, `main_red_tick` |
+| `build_cache.py` | The opt-in, root-owned build cache of the setup and gate units (PR-BQ-B): golden `node_modules`, npm cache, `dist/` seeds | `bc_cfg`, `bc_plan`, `BcPlan`, `bc_refresh`, `bc_build_golden`, `bc_build_seed`, `bc_path_fault`, `bc_seed_fits` |
 | `overlap.py` | Areas, overlap, fan-in, blocker-first and the planning gate (queue-29) | `area_overlap`, `any_overlap`, `overlap_blocks`, `dep_blocks`, `fan_in`, `blocker_first`, `admission_warnings`, `chain_warnings`, `plan_check`, `plan_table`, `plan_gate`, `merge_first` |
 | `models.py` | Model resolution, routing, money items, reviewers, fable pacing, effort; and the merge-signal cycle | `resolve_model`, `item_provider`, `wait_pause`, `money_item`, `p4_money_areas`, `reviewers_for`, `review_order`, `fable_pace_mode`, `run_effort`, `setstatus`, `sync_merge_label`, `ci_policy_gate`, `ci_unexpected_failures`, `verify_later_gates`, `stale_base_gate` (queue-39), `wants_full_ci`, `open_pr`, `validate_rows` |
 | `refill.py` | `bqueue add` row checks and append, and the auto-refill (queue-61) | `add_check`, `append_rows`, `refill_cfg`, `refill_plan`, `refill_refusal`, `refill_gate`, `refill_tick`, `refill_report` |
@@ -25,12 +26,12 @@ Opus review for OpenCode items, the extra Opus for Haiku items; queue-33b, T3 t2
 | `agents.py` | Building and running implement, review, fix and research agent calls: prompts, worktrees, permissions, costs, the trunk baseline | `run_item`, `run_research`, `run_agent`, `run_cmd`, `agent_cmd`, `claude_perms`, `install_opencode_config`, `build_prompts`, `prepare_wt`, `push`, `log_cost`, `write_effort_grant`, `trunk_baseline_tick` |
 | `scheduler.py` | Lane accounting, the load guard, usage pacing, brake and wait reasons, the start-first order, the stall check, worktree pruning, STOP/drain-restart metadata and push alerts | `start_first_rank`, `item_reason`, `global_reason`, `brake_counts`, `host_sample`, `host_hold_reason`, `host_starts_held`, `load_per_cpu`, `pace_tick`, `pace_apply`, `read_usage`, `fan_in_track`, `check_stall`, `emit_alert`, `requeue_interrupted`, `prune_worktrees` |
 | `status.py` | STATUS.md, status notes, the cost and CI-load reports, and the run loop | `render_status`, `status_note`, `ready_items`, `host_line`, `fan_in_status_lines`, `ci_load_report`, `read_costs`, `run_loop`, `_loop_once`, `drain_complete_restart` |
-| `cli.py` | argparse and the `cmd_*` functions | `main`, `cmd_add`, `cmd_release`, `cmd_status`, `cmd_plan_check`, `cmd_retry`, `cmd_labels`, `cmd_ci_load`, `cmd_pace`, `cmd_watchdog`, `cmd_stop`, `cmd_drain_restart` |
+| `cli.py` | argparse and the `cmd_*` functions | `main`, `cmd_add`, `cmd_release`, `cmd_status`, `cmd_plan_check`, `cmd_retry`, `cmd_labels`, `cmd_ci_load`, `cmd_pace`, `cmd_watchdog`, `cmd_cache_refresh`, `cmd_stop`, `cmd_drain_restart` |
 
 ## Layers
 
-Imports point downward only, in this order: `common`, `settings`, `state`, `tsv`, `github`, `overlap`, `models`, `refill`, `mainred`,
-`agents`, `scheduler`, `status`, `cli` (`bqlib/__init__.py` `ORDER`). A module imports names from the modules before it, never from a
+Imports point downward only, in this order: `common`, `settings`, `state`, `tsv`, `github`, `build_cache`, `overlap`, `models`, `refill`,
+`mainred`, `agents`, `scheduler`, `status`, `cli` (`bqlib/__init__.py` `ORDER`). A module imports names from the modules before it, never from a
 later one and never inside a function; `tests/test_modules.py` checks this. Where a function's concern sits below a function it
 calls, the function sits at the lowest layer that can hold it:
 
