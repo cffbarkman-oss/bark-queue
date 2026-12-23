@@ -20,6 +20,7 @@ from bqlib.agents import (OPENCODE_CONFIG, TB_REPO_RE, TB_REQ_RE, TB_SHA_RE, TB_
 from bqlib.scheduler import (HEARTBEAT_FILE, drain_deadline_passed, drain_requested, emit_alert, host_cfg, host_sample, host_update,
     last_start_ts, pace_apply, prune_worktrees, read_drain_meta, read_pool_usage, read_stop_meta, read_usage, stop_active, stop_age_seconds,
     stop_expired, write_drain_restart, write_stop)
+from bqlib.auto_merge import am_check_report, am_cfg
 from bqlib.status import _ts, ci_load_report, cost_totals, host_line, read_costs, ready_items, run_loop, status_note, supply_low_line
 
 def cmd_ci_load(a):
@@ -367,6 +368,17 @@ def cmd_rebind(a):
     rc, lines = rebind(a.id, apply=a.apply, who=a.by or getpass.getuser())
     print("\n".join(lines))
     if rc: sys.exit(rc)
+def cmd_auto_merge_check(a):
+    """PR-BQ-C: evaluate open PRs and print ELIGIBLE / DENY(<reason>). Never merges. Works while auto_merge.enabled is false."""
+    repo = a.repo or "BLOOM"
+    if repo not in REPOS: print(f"unknown repo {repo}"); return 1
+    cfg = am_cfg()
+    print(f"auto-merge-check {repo}: enabled={cfg['enabled']} (dry-run; nothing is merged)")
+    rows = am_check_report(repo)
+    if rows is None: print(f"DENY(API_ERROR)\topen PR list for {repo} unknown"); return 1
+    if not rows: print("(no open PRs)")
+    for _, _, line in rows: print(line)
+    return 0
 def cmd_codex_usage(a):
     """Master Scaling Plan guardrail input: record the ChatGPT Pro 100 weekly reading (percent used, reset time) in
     state/codex-usage.json; codex_review_overflow reads it. Without arguments: print the last reading."""
@@ -950,6 +962,10 @@ def main():
     s.add_argument("--wait", type=int, default=0, help="seconds to wait while the runner's check is queued or running"); s.set_defaults(f=cmd_verified)
     s = sp.add_parser("cache-refresh", help="PR-BQ-B: build or renew the read-only build cache (node_modules, npm cache, dist/ seed) for the trunk tip; needs sudo")
     s.add_argument("--repo", default="", help="one repo (default: settings build_cache.repos)"); s.set_defaults(f=cmd_cache_refresh)
+    s = sp.add_parser("auto-merge-check", help="PR-BQ-C: print ELIGIBLE / DENY(<reason>) for open PRs; never merges")
+    s.add_argument("--repo", default="BLOOM", help="repo name from repos.json (default BLOOM)")
+    s.add_argument("--dry-run", action="store_true", help="accepted for explicitness; this command never merges")
+    s.set_defaults(f=cmd_auto_merge_check)
     s = sp.add_parser("baseline-request", help="queue-50: ask for the trunk baseline of exactly <sha>, only after a gate failed on your branch: done <folder> / pending (ETA) / none")
     s.add_argument("repo"); s.add_argument("sha"); s.add_argument("--gate", required=True, help="the gate that failed on your branch (e.g. 11, commit-scope)")
     s.add_argument("--accept-newer", action="store_true", help="a newer trunk SHA's baseline may stand in (the answer names that SHA); default: exactly <sha>")

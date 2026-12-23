@@ -733,15 +733,21 @@ def rebind_candidates(include_blocked=True):
         note = sget(id, "note") or ""
         if REBIND_AUTO_NOTE_RE.search(note) and not OWNER_NOTE_RE.search(note): out.append(id)
     return out
+REBIND_TRANSIENT_RE = re.compile(
+    r"cannot read |Try again later|cannot be fetched|gave no head SHA|changed while the checks ran|origin/\S+:", re.I)
+def rebind_transient(lines):
+    """True when a rebind refusal is a transient gh/git/read error. Those must be retried, never kept as a one-shot skip."""
+    return bool(REBIND_TRANSIENT_RE.search("\n".join(lines or [])))
 def rebind_all(apply=False, who="", skip_tried=False, include_blocked=True):
     """[(id, rc, lines)] for every rebind candidate. skip_tried: skip a row whose last refused --apply attempt saw the same note
-    (the note names the PR head, so a new head is tried again); state/<id>/rebind-auto-tried keeps that note."""
+    (the note names the PR head, so a new head is tried again); state/<id>/rebind-auto-tried keeps that note.
+    PR-BQ-C: a transient refusal (GitHub unreadable, fetch failed) is not marked tried, so the next pass retries it."""
     res = []
     for id in rebind_candidates(include_blocked):
         note = sget(id, "note") or ""
         if skip_tried and sget(id, "rebind-auto-tried") == note: continue
         rc, lines = rebind(id, apply=apply, who=who)
-        if apply and rc: sset(id, "rebind-auto-tried", note)
+        if apply and rc and not rebind_transient(lines): sset(id, "rebind-auto-tried", note)
         res.append((id, rc, lines))
     return res
 def astra_cross_reviewer(it, runner):
