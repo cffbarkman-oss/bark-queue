@@ -119,10 +119,10 @@ def git_checks():
        sh("git", "cat-file", "-e", H + ":docs/registers.d/README.md", cwd=MC).returncode != 0:
         bad.append("branch predates the register fragments (#283): run ~/bin/t3-merge-main.sh, then full CI and a review")
 def main_protected():
-    """check-protected of origin/main itself. A pass is remembered for exactly this main commit (which holds the script and all it reads) and
-    this node, and used only when the checkout is clean at that commit. A failure is never remembered."""
+    """check-protected of origin/main itself. A pass is remembered for exactly this main commit (which holds the script and all it reads),
+    this node and these installed packages, and used only when the checkout is clean at that commit. A failure is never remembered."""
     sha = sh("git", "rev-parse", "origin/main", cwd=MC).stdout.strip()
-    k = [sha, sh("git", "rev-parse", "origin/main:scripts/check-protected.mjs", cwd=MC).stdout.strip(), sh("node", "--version", cwd=MC).stdout.strip()]
+    k = [sha, sh("git", "rev-parse", "origin/main:scripts/check-protected.mjs", cwd=MC).stdout.strip(), sh("node", "--version", cwd=MC).stdout.strip(), stamp(MC + "/node_modules/.package-lock.json")]
     st = sh("git", "status", "--porcelain", cwd=MC)
     here = sh("git", "rev-parse", "HEAD", cwd=MC).stdout.strip() == sha and st.returncode == 0 and not st.stdout.strip()
     if all(k) and here and remembered("main-protected").get("key") == k: return True

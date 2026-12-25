@@ -6,7 +6,7 @@ What changed on 25 Dec:
 
 - **Pattern.** Before a merge the full pattern runs, with everything about the PR read fresh. When a condition has already failed, the node checks are skipped, and the git checks too unless GitHub reports the merge state as something other than `CLEAN` or `UNSTABLE`.
 - **Backoff.** With `--merge`, a refusal is repeated for up to 15 minutes while everything it was read from is the same: head, draft state, labels, merge state, title, all CI runs of the head, MAIN-RED, the queue status, the review binding and the review files. Any change means a full check at once. Reasons that depend on something else (a missing required check, check-protected, a merge-tree conflict that GitHub does not report) never back off on their own. `--fresh` turns it off, and so does a run without `--merge`.
-- **Main check.** A pass of check-protected on `origin/main` itself is remembered for that main commit and node version. A failure is not. The trial merge is always checked.
+- **Main check.** A pass of check-protected on `origin/main` itself is remembered for that main commit, node version and installed packages. A failure is not. The trial merge is always checked.
 - **Prep.** A PR whose newest completed CI run on its head failed (job `CI result`) is not made ready or labelled. "Already prepped" works again, so the labels are not edited on every pass. A review that is already bound to the head is not bound again.
 - Memory: `~/.cache/bark/t3-merge/*.json`. Deleting it is safe.
 
