@@ -1725,7 +1725,7 @@ def run_item(it):
             if not DRY and os.path.isdir(agent_tmpdir(id)) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", id):
                 subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", agent_tmpdir(id)], cwd="/", capture_output=True)
             sdel(id, "review-round"); sdel(id, "fix-pending.json"); sdel(id, VERDICTS_FILE)   # fix-rounds stays: the cap is per item (queue-02)
-            for f in glob.glob(P("state", id, "session-*")):
+            for f in glob.glob(P("state", id, "session-*")) + glob.glob(P("state", id, "handoff-checkfix*")):   # TCW: hand-off marks are per run
                 try: os.remove(f)
                 except Exception: pass
         sset(id, "end", now_s()); sync_md()
@@ -1977,6 +1977,9 @@ def _run_item(it):
                           f"no fix round run; queue-55: {why}"); return
         else:
             texts = []; verdicts = []; seat_ok = False; reviewed = []
+            if vc_cfg()["handoff"]:   # TCW: the implement or fix agent ended after its commit; a red runner check is fixed before the review
+                end = vc_handoff_fix(it, wt, base, branch, runner, fix_t, item_prompt, resume_note, rnd)
+                if end: setstatus(id, *end); return
             rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
             sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
             rev_runners = reviewers_for(it, runner)
@@ -2650,6 +2653,10 @@ VC_NODE_PATH = "/usr/local/bin:/usr/bin:/bin"   # the sandbox's PATH without /ho
 VC_KEY_RE = re.compile(r"[0-9a-f]{64}")
 VC_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 VC_SUMMARY_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/-]*")
+# TCW: environment the runner may set for the check steps (verified_cache.env); whole numbers only. BLOOM reads both and refuses
+# out-of-range values itself (check-all.mjs gateJobs 1..16, test-concurrency.mjs 1..8).
+VC_ENV_KEYS = ("BARK_GATE_JOBS", "BARK_TEST_CONCURRENCY")
+VC_ENV_VAL_RE = re.compile(r"[1-9][0-9]?")
 def vc_cfg():
     """settings.verified_cache with its defaults. Only false (or 0, "false", "off", "no") switches it off. repos: {repo: {install,
     build, check, summary}}; a repo without all three commands is left out (no cache, old flow)."""
@@ -2664,11 +2671,28 @@ def vc_cfg():
         s = v.get("summary")
         repos[r] = {"install": v["install"].strip(), "build": v["build"].strip(), "check": v["check"].strip(),
                     "summary": s if isinstance(s, str) and VC_SUMMARY_RE.fullmatch(s) and ".." not in s.split("/") else None}
-    return {"enabled": c.get("enabled", True) not in (False, 0, "false", "off", "no"), "version": str(c.get("version", 1)),
+    def opt_int(k, lo, hi):   # TCW: an optional whole number in [lo, hi]; anything else (absent, bool, text) is None = today's behaviour
+        v = c.get(k)
+        return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else None
+    env = {k: str(v) for k, v in (c.get("env") if isinstance(c.get("env"), dict) else {}).items()
+           if k in VC_ENV_KEYS and not isinstance(v, bool) and VC_ENV_VAL_RE.fullmatch(str(v))}
+    version = str(c.get("version", 1))
+    # TCW: env is part of what the check ran with, so it is part of the key (through the version): another env never reads a result
+    # made without it. No env (the default) keeps the version, so every published key stays valid.
+    if env: version += "+env:" + ",".join(f"{k}={env[k]}" for k in sorted(env))
+    return {"enabled": c.get("enabled", True) not in (False, 0, "false", "off", "no"), "version": version,
             "keep": num("keep", 200), "root": str(c.get("root") or VC_ROOT), "repos": repos,
             "timeout_s": num("timeout_s", SETTINGS.get("later_gates_timeout_s", 5400)), "settle_s": num("settle_s", 60),
             "poll_s": num("poll_s", 20), "max_running": num("max_running", 4), "max_attempts": num("max_attempts", 2),
-            "node": str(c.get("node") or ""), "history_reuse": c["history_reuse"] is True if "history_reuse" in c else bc_cfg()["enabled"]}
+            "node": str(c.get("node") or ""), "history_reuse": c["history_reuse"] is True if "history_reuse" in c else bc_cfg()["enabled"],
+            # TCW (25 Dec 2026, agent-wait audit). Defaults: the first three on (low risk), the rest today's behaviour.
+            "order": "any" if c.get("order") == "any" else "fifo",           # check slots: first queued, first run ("any": the old free-for-all)
+            "review_wait_from_start": c.get("review_wait_from_start", True) is not False,   # the review's wait clock starts when the check runs
+            "green_answers_point4": c.get("green_answers_point4") is True,                  # a green check answers review point 4 (owner call on P12: off until Charlie turns it on)
+            "handoff": c.get("handoff") is True,                               # implement/fix agents end after their commit; no live wait
+            "handoff_fixes": opt_int("handoff_fixes", 0, 3) if opt_int("handoff_fixes", 0, 3) is not None else 1,
+            "cpus": opt_int("cpus", 0, 256),                                   # None: agent_cpus as before; 0: no pin; n: n CPUs per check slot
+            "cpu_weight": opt_int("cpu_weight", 1, 10000), "nice": opt_int("nice", 0, 19), "env": env}
 def vc_command(rc):
     """The whole command one key stands for: install && build && check (each step also runs on its own, pinned to the base)."""
     return f"{rc['install']} && {rc['build']} && {rc['check']}"
@@ -2955,14 +2979,38 @@ def vc_worktree(id):
     """In the unit's own private tmp (bark-agent, 700; bound as /tmp only into bqv-verify-<id>), like the baseline's: no agent
     sandbox can change the tree under the run."""
     return f"{agent_tmpdir('verify-' + id)}/wt"
+def vc_cpus(id):
+    """TCW: the CPU list of the item's check unit. verified_cache.cpus unset: agent_cpus of the unit, as before (a crc32 window, so
+    two checks may share CPUs while others idle). cpus = 0 (or every CPU): no pin. cpus = n: n CPUs from the check's own slot
+    (_vc slot_of, 0 .. max_running-1), so the checks that run at once get disjoint windows."""
+    n = vc_cfg()["cpus"]
+    if n is None: return agent_cpus(f"verify-{id}")
+    total = os.cpu_count() or 1
+    if n <= 0 or n >= total: return None
+    start = (_vc["slot_of"].get(id, 0) * n) % total
+    return ",".join(str((start + i) % total) for i in range(n))
+def vc_unit_props():
+    """TCW: verified_cache.cpu_weight / nice for the check unit, after every other property (systemd keeps the last), so a check
+    that implementers and reviewers sit waiting on need not yield to their own runs (PR-BQ-A gives box units CPUWeight 25,
+    agent_user.extra_properties may set others). Unset: nothing added (today's units)."""
+    c = vc_cfg()
+    return ([f"CPUWeight={c['cpu_weight']}"] if c["cpu_weight"] else []) + ([f"Nice={c['nice']}"] if c["nice"] is not None else [])
+def vc_pinned(cmd, base, cfg=None):
+    """tb_pinned plus verified_cache.env (TCW): `export BARK_BASE_REF=<base> BARK_COMMIT_SCOPE_BASE=<base> [K=V ...]; cmd`."""
+    env = (cfg or vc_cfg())["env"]
+    p = tb_pinned(cmd, base)
+    if not env: return p
+    head, rest = p.split("; ", 1)
+    return head + "".join(f" {k}={env[k]}" for k in sorted(env)) + "; " + rest
 def vc_run_step(id, wt, cmd, timeout, cancel=None, **kw):
     """One command in the verify worktree as bark-agent in the sandbox (unit bqv-verify-<id>). (rc, stdout, stderr); rc 124 on a
     timeout. A set `cancel` (a newer head of the item) stops the unit within seconds; rc is then whatever the stop left. kw: the build
     cache's binds (BcPlan.kw), nothing without it."""
     uid = f"verify-{id}"; tdir = agent_tmpdir(uid)
     full = sandbox_cmd(uid, "/tmp" + wt[len(tdir):] if wt.startswith(tdir + "/") else wt, ["bash", "-c", cmd], "bqv", **kw)
-    cpus = agent_cpus(uid)
-    if cpus: full = full[:full.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + full[full.index("--"):]
+    cpus = vc_cpus(id)
+    props = ([f"CPUAffinity={cpus.replace(',', ' ')}"] if cpus else []) + vc_unit_props()
+    if props: full = full[:full.index("--")] + [x for pr in props for x in ("-p", pr)] + full[full.index("--"):]
     p = subprocess.Popen(full, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     box = {}
     reader = threading.Thread(target=lambda: box.update(zip(("o", "e"), p.communicate())), daemon=True); reader.start()
@@ -3004,13 +3052,15 @@ def vc_compute(id, inp, cancel=None, cold=False):
         vc_set_status(repo, key, "running", c["root"], item=id, head=inp["head"], tree=inp["tree"], base=inp["base"], node=inp["node"])
         log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: running `{inp['command']}` once for tree {inp['tree'][:8]} "
             f"(base {inp['base'][:8]}, node {inp['node']}, key {key[:12]})")
-        codes = {}; outputs = {}; history = vc_own_history_key(inp, wt)
+        codes = {}; outputs = {}; history = vc_own_history_key(inp, wt); step_s = {}
         if not cold and bc_cfg()["enabled"]: plan = bc_plan(repo, wt, inp["node"], rc_["install"], rc_["build"])
         steps = [("node", "node --version"), ("install", plan.install(rc_["install"])), ("build", plan.build(rc_["build"])), ("check", rc_["check"])]
         if rc_["summary"]: steps.append(("summary", "cat -- " + shlex.quote(rc_["summary"])))
         for name, cmd in steps:
             if cancel is not None and cancel.is_set(): return "superseded"
-            rc, o, e = vc_run_step(id, wt, tb_pinned(cmd, inp["base"]), max(1, int(end - time.time())), cancel, **plan.kw())
+            t0 = time.time()
+            rc, o, e = vc_run_step(id, wt, vc_pinned(cmd, inp["base"], c), max(1, int(end - time.time())), cancel, **plan.kw())
+            step_s[name] = int(time.time() - t0)
             if cancel is not None and cancel.is_set(): return "superseded"
             if rc == 124: log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: {name} timed out; nothing published"); return "timeout"
             codes[name] = rc
@@ -3043,8 +3093,9 @@ def vc_compute(id, inp, cancel=None, cold=False):
         if kinds:
             log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: secret-shaped output ({', '.join(kinds)}; the value is not logged); not published"); return "withheld"
         meta = {k: inp[k] for k in ("repo", "trunk", "head", "tree", "base", "node", "command", "version", "key")}
-        meta.update(item=id, exit_codes=codes, seconds=int(time.time() - started), steps={n: cmd for n, cmd in steps},
-                    env={"BARK_BASE_REF": inp["base"], "BARK_COMMIT_SCOPE_BASE": inp["base"]},
+        meta.update(item=id, exit_codes=codes, seconds=int(time.time() - started), steps={n: cmd for n, cmd in steps}, step_seconds=step_s,
+                    queued_seconds=max(0, int(started - _vc["queued_at"].get(key, started))), cpus=vc_cpus(id) or "",
+                    env=dict(c["env"], BARK_BASE_REF=inp["base"], BARK_COMMIT_SCOPE_BASE=inp["base"]),
                     finished=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
         if history: meta["history_key"] = history
         if plan.enabled: meta["build_cache"] = plan.record()
@@ -3054,19 +3105,37 @@ def vc_compute(id, inp, cancel=None, cold=False):
     except BcColdRerun as e: log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: {e} with the build cache; again without it (PR-BQ-B)")
     finally: plan.close(); clear()
     return vc_compute(id, inp, cancel, cold=True)
-_vc = {"lock": threading.Lock(), "cond": threading.Condition(), "threads": {}, "by_item": {}, "tries": {}, "running": 0}
+_vc = {"lock": threading.Lock(), "cond": threading.Condition(), "threads": {}, "by_item": {}, "tries": {}, "running": 0,
+       "line": [], "seq": 0, "slots": set(), "slot_of": {}, "queued_at": {}, "run_at": {}}
+def _vc_admit(id, key, cancel, c):
+    """TCW: wait for a check slot. order fifo (default): the checks run in the order they were queued, so no check waits behind
+    later ones (the old loop let whichever thread woke first take a freed slot; 17-25 Dec the longest queue wait was 7.9 h,
+    and a replay of those arrivals first-in-first-out caps it at 2.6 h; the mean stays the same). order any: the old loop. True when admitted (the caller then holds a slot and its number in _vc slot_of[id]); False when cancelled first."""
+    with _vc["cond"]:
+        _vc["seq"] += 1; me = _vc["seq"]; _vc["line"].append(me)
+        try:
+            while not cancel.is_set() and (_vc["running"] >= vc_cfg()["max_running"] or (c["order"] == "fifo" and _vc["line"][0] != me)):
+                _vc["cond"].wait(15)
+        finally:
+            _vc["line"].remove(me); _vc["cond"].notify_all()   # the next in line may go (or move to the head of the line)
+        if cancel.is_set(): return False
+        _vc["running"] += 1
+        slot = next(i for i in range(len(_vc["slots"]) + 1) if i not in _vc["slots"])
+        _vc["slots"].add(slot); _vc["slot_of"][id] = slot; _vc["run_at"][key] = time.time()
+        return True
+def _vc_release(id, key):
+    with _vc["cond"]:
+        _vc["running"] -= 1; _vc["slots"].discard(_vc["slot_of"].pop(id, -1)); _vc["run_at"].pop(key, None); _vc["queued_at"].pop(key, None)
+        _vc["cond"].notify_all()
 def _vc_work(id, inp, cancel, prev):
     if prev is not None: prev.join()   # the item's superseded run stops first: one bqv-verify-<id> unit at a time
     c = vc_cfg(); repo, key = inp["repo"], inp["key"]; res = "superseded"
-    with _vc["cond"]:
-        while _vc["running"] >= c["max_running"] and not cancel.is_set(): _vc["cond"].wait(15)
-        if not cancel.is_set(): _vc["running"] += 1
-    if not cancel.is_set():
+    if _vc_admit(id, key, cancel, c):
         try: res = vc_compute(id, inp, cancel)
         except Exception as e:
             res = "error"; log(f"{id}: runner check (queue-51) at {inp['head'][:8]} failed: {type(e).__name__}: {scrub(str(e)[:200])}")
-        finally:
-            with _vc["cond"]: _vc["running"] -= 1; _vc["cond"].notify_all()
+        finally: _vc_release(id, key)
+    else: _vc["queued_at"].pop(key, None)
     if res == "withheld":
         with _vc["lock"]: _vc["tries"][inp["head"]] = c["max_attempts"]   # never retried, like the baseline
     info = {k: inp[k] for k in ("head", "tree", "base", "node")}   # vc_find matches a head's records by these (review fix round 2)
@@ -3099,7 +3168,8 @@ def vc_start(id, inp, wt=None):
         _vc["tries"][head] = _vc["tries"].get(head, 0) + 1
         if old and old[1].is_alive():
             old[2].set(); prev = old[1]
-        cancel = threading.Event()
+            with _vc["cond"]: _vc["cond"].notify_all()   # TCW: a cancelled check leaves the line now, not at its next 15 s wake-up
+        cancel = threading.Event(); _vc["queued_at"][key] = time.time()
         th = threading.Thread(target=_vc_work, args=(id, inp, cancel, prev), daemon=True, name=f"verify-{id}")
         _vc["threads"][key] = th; _vc["by_item"][id] = (key, th, cancel, head)
         vc_set_status(inp["repo"], key, "queued", c["root"], item=id, head=inp["head"], tree=inp["tree"], base=inp["base"], node=inp["node"])
@@ -3108,14 +3178,26 @@ def vc_start(id, inp, wt=None):
 def vc_cancel(id):
     """Stop the item's queued or running check (its unit stops within seconds; nothing is published). True when one was running."""
     with _vc["lock"]: old = _vc["by_item"].get(id)
-    if old and old[1].is_alive(): old[2].set(); return True
+    if old and old[1].is_alive():
+        old[2].set()
+        with _vc["cond"]: _vc["cond"].notify_all()
+        return True
     return False
-def vc_wait(id, head, timeout):
-    """Wait for the item's check of `head` (whatever base it was pinned to). True when none is left running."""
+def vc_wait(id, head, timeout, from_start=False):
+    """Wait for the item's check of `head` (whatever base it was pinned to). True when none is left running.
+    TCW from_start: the `timeout` clock starts when the check gets its slot, not while it waits in line, with a hard cap of four
+    timeouts. Before, a review waited timeout_s + 900 s from the moment it asked: a check that had queued for most of that was
+    given up ("no published result (queued)": 23 reviews, 15 more "running"), and those reviewers ran the full check themselves."""
     cur = _vc["by_item"].get(id)
     th = cur[1] if cur and cur[3] == head else None
-    if th: th.join(timeout)
-    return not (th and th.is_alive())
+    if not th: return True
+    if not from_start: th.join(timeout); return not th.is_alive()
+    t0 = time.time(); hard = t0 + 4 * timeout
+    while th.is_alive() and time.time() < hard:
+        ran = _vc["run_at"].get(cur[0])
+        if (ran or t0) + timeout <= time.time() and (ran or not _vc["queued_at"].get(cur[0])): break
+        th.join(min(5, max(0.05, hard - time.time())))
+    return not th.is_alive()
 def vc_applies(it, wt):
     """The runner check is for agent worktrees (the sandbox runs it as bark-agent) of a configured repo, while the cache is on."""
     c = vc_cfg()
@@ -3175,7 +3257,24 @@ def vc_note(inp, d):
             f"{inp['base']} BARK_COMMIT_SCOPE_BASE={inp['base']}`); for point 4's trunk side use `<sha>` = `{inp['base']}` when "
             f"`{tb}/done` exists, else point 4 applies as written. The note holds only while `git status --porcelain` in the worktree "
             f"prints nothing and `git rev-parse HEAD` prints `{inp['head']}`: otherwise, or when the folder cannot be read, run the full "
-            "check yourself. Targeted tests are still yours to run.")
+            "check yourself. Targeted tests are still yours to run." + vc_point4_note(inp, d))
+def vc_point4_note(inp, d):
+    """TCW (25 Dec 2026 agent-wait audit): what a published check already answers of review point 4. 94% of reviewed checks were
+    green (448 of 482 since 19 Dec), yet about 40% of reviewers still cloned origin/<trunk>, ran npm ci, build, check-protected and
+    check-all --from audit-status there and polled for it (about 25 reviewer-hours a day, and CPU the waited-on checks lacked).
+    Point 4 asks for the trunk only to tell a regression from a gate that is red on the trunk too; with every gate green there is
+    nothing to compare. Off: verified_cache.green_answers_point4 = false. "" when the exit code cannot be read."""
+    if not vc_cfg()["green_answers_point4"]: return ""
+    try: rc = open(os.path.join(d, "exit-code"), encoding="utf-8").read().strip()
+    except OSError: return ""
+    if rc == "0":
+        return (" Point 4 (TCW): that check is green (exit code 0: every gate passed, protected-regions and the history "
+                "secret scan included; item areas stay yours under point 2), so point 4 is answered by that folder: do not clone the trunk, do not run `check-protected.mjs` or "
+                "`check-all.mjs --from audit-status` at origin/" + inp["trunk"] + ", and do not run the full check again on this branch. "
+                "No gate can be a regression when none fails. Name the folder and its exit code in your review and spend the time on the diff.")
+    return (f" Point 4 (TCW): that check is red (exit code {rc}). Compare only the gates whose status is not `pass` in its "
+            f"`gate-summary.json` with the trunk, at base `{inp['base']}` (the base the check used, not a newer tip): run just those "
+            "gates there; every other gate passed on this branch and needs no trunk run.")
 def vc_review_note(it, wt, trunk, rsha):
     """The runner line for the review prompt of the round at head rsha: the result folder when the runner's check of exactly this
     clean commit is published (it waits for a check of the head that is queued or running), else "" (the reviewers run the check
@@ -3189,7 +3288,7 @@ def vc_review_note(it, wt, trunk, rsha):
         return ""
     if vc_start(id, inp, wt) in ("started", "running"):
         sset(id, "phase", f"runner check (queue-51) of {rsha[:8]}: waiting for the one full check the reviewers will read")
-        try: vc_wait(id, rsha, c["timeout_s"] + 900)
+        try: vc_wait(id, rsha, c["timeout_s"] + 900, from_start=c["review_wait_from_start"])
         finally: sdel(id, "phase")
     again, why = vc_inputs(it["repo"], wt, trunk)
     f = vc_find(again, wt, c) if again and again["head"] == rsha else None
@@ -3200,11 +3299,75 @@ def vc_review_note(it, wt, trunk, rsha):
     d = vc_dir(it["repo"], f["key"], c["root"])
     log(f"{id}: runner check (queue-51) at {rsha[:8]}: reviewers read {d}, pinned to base {f['base'][:8]}")
     return vc_note(dict(again, base=f["base"], key=f["key"], ran=f.get("ran")), d)
+def vc_red_gates(d):
+    """TCW: the gate names whose status is not `pass` in a published folder's gate-summary.json ([] when unreadable)."""
+    try: g = json.load(open(os.path.join(d, "gate-summary.json"), encoding="utf-8")).get("gates") or []
+    except (OSError, ValueError, AttributeError): return []
+    return [str(x.get("name"))[:80] for x in g if isinstance(x, dict) and x.get("status") != "pass"]
+def vc_handoff_fix(it, wt, base, branch, runner, fix_t, item_prompt, resume_note, rnd):
+    """TCW hand-off (verified_cache.handoff): before review round `rnd`, wait for the runner's check of HEAD without any agent
+    session; when it is published red, run up to handoff_fixes fresh fix sessions (tag checkfix<rnd>[-n]) that get the folder and
+    the failing gates, then push. Like the pre-review-gate fix, these are not review fix rounds: they stand in for the red-check
+    fixes the implementer used to make while it sat in `bqueue verified --wait`. A restart never repeats a session that started
+    (state/<id>/handoff-<tag>) and pushes what such a session committed. Returns None (go on to the review) or (status, note)."""
+    id = it["id"]; c = vc_cfg()
+    if not vc_applies(it, wt): return None
+    for n in range(c["handoff_fixes"]):
+        tag = f"checkfix{rnd}" + ("" if n == 0 else f"-{n + 1}")
+        head = git(wt, "rev-parse", "HEAD").stdout.strip()
+        if sget(id, f"handoff-{tag}"):   # started before a restart: push what it committed, never run it again
+            if head != (sget(id, "pushed-sha") or "") and not push(it, wt, branch):
+                return ("done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or "push failed after the check fix")
+            continue
+        inp, why = vc_inputs(it["repo"], wt, base)
+        if not inp: log(f"{id}: hand-off check before review round {rnd}: none ({why}); the reviewers read or run the check"); return None
+        if vc_start(id, inp, wt) in ("started", "running"):
+            sset(id, "phase", f"runner check (queue-51) of {inp['head'][:8]}: waiting, no agent session (hand-off)")
+            try: vc_wait(id, inp["head"], c["timeout_s"] + 900, from_start=c["review_wait_from_start"])
+            finally: sdel(id, "phase")
+        f = vc_find(inp, wt, c)
+        if not f or f["state"] != "done": return None   # no usable result: the review note falls back as before
+        d = vc_dir(it["repo"], f["key"], c["root"])
+        try: rc = open(os.path.join(d, "exit-code"), encoding="utf-8").read().strip()
+        except OSError: return None
+        if rc == "0": return None
+        red = vc_red_gates(d)
+        sset(id, f"handoff-{tag}", inp["head"])
+        setstatus(id, "check-fix", f"the runner's full check of {inp['head'][:8]} is red ({', '.join(red)[:160] or 'exit ' + rc}); fixing before review")
+        log(f"{id}: hand-off: the runner's check of {inp['head'][:8]} is red (exit {rc}; {', '.join(red)[:200] or 'no gate summary'}); {tag} before review round {rnd}")
+        prompt = (fix_t + f"\n\n# RUNNER FULL CHECK FAILURE ({tag})\n\nThe runner's full check of your commit `{inp['head']}` is red (exit code {rc}). "
+                  f"Read `{d}/check.txt` and `{d}/gate-summary.json` (read-only; base BARK_BASE_REF=BARK_COMMIT_SCOPE_BASE={f['base']}). "
+                  f"Failing gates: {', '.join(red) or 'see check.txt'}. Fix them with new commits, rerun those gates (pinned to that base) "
+                  "and their targeted tests, then end; do not run or wait for the full check (the runner checks your new commit).\n\n"
+                  "---\n\n# ITEM PROMPT\n\n" + item_prompt)
+        before = commits_ahead(wt, base)
+        with vc_watch(it, wt, base):
+            ok, _txt = run_agent(id, "fix", runner, wt, prompt, tag, resume_note)
+        if is_dirty(wt):
+            log(f"{id}: {tag} left uncommitted changes; dropped (git reset --hard HEAD && git clean -fd), as after a pre-review fix")
+            git(wt, "reset", "--hard", "HEAD"); git(wt, "clean", "-fd")
+        if commits_ahead(wt, base) == before:
+            log(f"{id}: {tag} made no commit (ok={ok}); the review reads the red check"); return None
+        vc_kick(it, wt, base, tag)
+        if not push(it, wt, branch):
+            return ("done-blocked" if sget(id, "merge-main-held") else "failed", sget(id, "merge-main-held") or f"push failed after {tag}")
+        vc_kick(it, wt, base, f"push after {tag}")
+    return None
 def vc_agent_note(it, wt):
     """The runner line for the implement and fix prompts: how to read the runner's check for the final full check (task 3)."""
     if not vc_applies(it, wt): return ""
     c = vc_cfg()
     q = f"python3 {HOME}/bqueue.py verified {it['id']} --wt {wt}"
+    if c["handoff"]:   # TCW: the agent ends after its commit; the runner waits for the check without a live session
+        fix = (f"If it is red, the runner starts a fix session with its failing gates (at most {c['handoff_fixes']} per round) before the "
+               "review" if c["handoff_fixes"] else "If it is red, the reviewers see it and the review round fixes it")
+        return (f"Runner note (queue-51, hand-off): the runner runs this repo's full check (`{vc_command(c['repos'][it['repo']])}`) once "
+                "per commit in its own sandbox, after you end. Do not run the full check yourself, do not wait or poll for the runner's "
+                f"check (`{q}` is for a resumed session only) and do not start background checks to wait for: commit your final work, "
+                "leave the worktree clean and give your final answer. The definition of done's full-check point is then met by the "
+                f"runner's check of your final commit, which the reviewers read. {fix}. Say `full check: left to the runner` in your "
+                "answer. Targeted tests (`node scripts/affected.mjs` and the tests it names, scoped package tests, typecheck) stay "
+                "yours to run before you commit.")
     return (f"Runner note (queue-51): the runner runs this repo's full check (`{vc_command(c['repos'][it['repo']])}`) once per commit "
             f"in its own sandbox, starting when your worktree is clean and HEAD has not moved for {c['settle_s']} s. For your final full "
             f"check, commit everything first, then run `{q} --wait 540` (Bash timeout 600000; run it again while it prints `running`). "
