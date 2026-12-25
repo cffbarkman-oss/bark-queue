@@ -46,7 +46,7 @@ def setv(**kw):
 
 # (1) defaults
 c = AG.vc_cfg()
-check("defaults: fifo, review wait from start, green note on", c["order"] == "fifo" and c["review_wait_from_start"] and c["green_answers_point4"])
+check("defaults: fifo, review wait from start, green note off (owner call)", c["order"] == "fifo" and c["review_wait_from_start"] and not c["green_answers_point4"])
 check("defaults: hand-off, cpus, weight, nice, env off; version unchanged",
       c["handoff"] is False and c["handoff_fixes"] == 1 and c["cpus"] is None and c["cpu_weight"] is None and c["nice"] is None
       and c["env"] == {} and c["version"] == "1")
@@ -165,6 +165,7 @@ finally:
 
 # (6) point 4 note
 D = os.path.join(home, "pub"); os.makedirs(D)
+setv(green_answers_point4=True)
 open(os.path.join(D, "exit-code"), "w").write("0\n")
 inp = {"repo": "vr", "trunk": "main", "head": "a" * 40, "tree": "c" * 40, "base": B, "node": 22, "command": "x", "key": "k" * 64}
 g4 = AG.vc_note(inp, D)
@@ -173,11 +174,12 @@ check("green: point 4 answered, no trunk clone or trunk checks", "point 4 is ans
 open(os.path.join(D, "exit-code"), "w").write("1\n")
 r4 = AG.vc_note(inp, D)
 check("red: only the failing gates, at the check's own base", "is red (exit code 1)" in r4 and f"at base `{B}`" in r4 and "point 4 is answered" not in r4)
-setv(green_answers_point4=False)
-check("off: the note from before", "Point 4 (TCW)" not in AG.vc_note(inp, D) and AG.vc_note(inp, D).endswith("Targeted tests are still yours to run."))
 setv(green_answers_point4=None)
+check("off: the note from before", "Point 4 (TCW)" not in AG.vc_note(inp, D) and AG.vc_note(inp, D).endswith("Targeted tests are still yours to run."))
+setv(green_answers_point4=True)
 os.remove(os.path.join(D, "exit-code"))
 check("unreadable exit code: the note from before", "Point 4 (TCW)" not in AG.vc_note(inp, D))
+setv(green_answers_point4=None)
 
 # (7) hand-off
 it = {"id": "ho-a", "repo": "vr", "base": "@trunk", "areas": "x/", "kind": "code", "prompt_file": "p.md", "model": "opus", "depends": "-",

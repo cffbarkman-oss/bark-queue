@@ -2688,7 +2688,7 @@ def vc_cfg():
             # TCW (25 Dec 2026, agent-wait audit). Defaults: the first three on (low risk), the rest today's behaviour.
             "order": "any" if c.get("order") == "any" else "fifo",           # check slots: first queued, first run ("any": the old free-for-all)
             "review_wait_from_start": c.get("review_wait_from_start", True) is not False,   # the review's wait clock starts when the check runs
-            "green_answers_point4": c.get("green_answers_point4", True) is not False,       # a green check answers review point 4
+            "green_answers_point4": c.get("green_answers_point4") is True,                  # a green check answers review point 4 (owner call on P12: off until Charlie turns it on)
             "handoff": c.get("handoff") is True,                               # implement/fix agents end after their commit; no live wait
             "handoff_fixes": opt_int("handoff_fixes", 0, 3) if opt_int("handoff_fixes", 0, 3) is not None else 1,
             "cpus": opt_int("cpus", 0, 256),                                   # None: agent_cpus as before; 0: no pin; n: n CPUs per check slot
