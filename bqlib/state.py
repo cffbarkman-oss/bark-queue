@@ -1,19 +1,42 @@
 """bqlib/state.py: state/<id> reads and writes, the pause file, report paths, the runner lock and the secret markers of an item.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, sys, json, re, time, threading, datetime, fcntl, glob
+import os, sys, json, re, time, threading, datetime, fcntl, glob, contextlib
 from zoneinfo import ZoneInfo
 from bqlib.common import P, STATE, TERMINAL_OK, _IS_RUNNER, now_s
 from bqlib.settings import SECRET_NOTE, SETTINGS, current_pool, first_pool, log, plain_under_home, pool_named, relhome, scrub, ss_scan_file
 
 LOCK = threading.RLock()
 def sdir(id): d = P("state", id); os.makedirs(d, exist_ok=True); return d
+_reads = threading.local()   # .cache: {(id, key): text or None} while this thread is inside state_reads_cached(), else unset or None
+@contextlib.contextmanager
+def state_reads_cached():
+    """cw-poll-state-cache: inside this scope the calling thread reads each state/<id>/<key> file once. Only for a pass that reads
+    many rows to order or show them (areas file, QUEUE.md, STATUS.md, the fan-in count), never around a decision to start, label,
+    rebind or merge: another process can write state files (bqueue, T3 by hand), and inside a scope such a write is seen by the next
+    scope only. Every scope starts empty, also one inside another, whose outer scope then starts again empty; other threads are not
+    affected, and the thread's own sset and sdel drop the entry. Usable as a decorator."""
+    outer = getattr(_reads, "cache", None); _reads.cache = {}
+    try: yield
+    finally: _reads.cache = None if outer is None else {}
+def _read_forget(id, key):
+    cache = getattr(_reads, "cache", None)
+    if cache: cache.pop((id, key), None)
+def _state_read(id, key):
+    try:
+        with open(os.path.join(P("state", id), key)) as f: return f.read().strip()
+    except Exception: return None
 def sget(id, key, default=None):
-    try: return open(os.path.join(P("state", id), key)).read().strip()
-    except Exception: return default
+    cache = getattr(_reads, "cache", None)
+    if cache is None: v = _state_read(id, key)
+    else:
+        if (id, key) not in cache: cache[(id, key)] = _state_read(id, key)
+        v = cache[(id, key)]
+    return default if v is None else v
 def sset(id, key, val):
     if key == "note": val = scrub(val)   # queue-08: notes go to STATUS.md, QUEUE.md and the PR's attention comment
     with open(os.path.join(sdir(id), key), "w") as f: f.write(str(val) + "\n")
+    _read_forget(id, key)
 def status(id): return sget(id, "status")
 def secret_hit_files(id):
     """The files (relative to the queue home) recorded in state/<id>/secret-hit."""
@@ -166,6 +189,7 @@ def path_inside(p, root):
 def sdel(id, key):
     try: os.remove(os.path.join(P("state", id), key))
     except Exception: pass
+    _read_forget(id, key)
 def report_dir():
     d = P("reports", datetime.date.today().isoformat()); os.makedirs(d, exist_ok=True); return d
 def report_path(id): return os.path.join(report_dir(), f"{id}.md")

@@ -4,7 +4,7 @@ Moved out of bqueue.py unchanged (queue-33); the module map and the layering rul
 import os, re, json, math, time, shutil, datetime, subprocess, threading
 from bqlib.common import COLS, DRY, HELD_TSV, HOME, MD_BEGIN, MD_END, OPT_COLS, P, PROMPTS, QUEUE_MD, QUEUE_TSV, STATE, TERMINAL, now_s
 from bqlib.settings import REPOS, SETTINGS, log, scrub
-from bqlib.state import LOCK, RETRYABLE, RETRY_ARCHIVE, fix_rounds_used, sdir, sget, sset, status
+from bqlib.state import LOCK, RETRYABLE, RETRY_ARCHIVE, fix_rounds_used, sdir, sget, sset, state_reads_cached, status
 
 # ---------- items and state ----------
 def parse_tsv(path):
@@ -334,6 +334,7 @@ def supersedes_of(it):
 PUBLISHED_AREAS_FILE = os.environ.get("BQ_PUBLISHED_AREAS") or ("/srv/bark-queue/commit-scope-areas.tsv" if os.path.realpath(HOME) == "/home/bark/code/bark-queue" else "")
 _areas_last = None
 _areas_glob_said = set()   # queue-41: (row id, areas) pairs already logged as glob rows by this process
+@state_reads_cached()
 def write_areas_file():
     """state/commit-scope-areas.tsv: item id -> declared areas, for bark-recon gate 11 (owner pick A7, 8 Dec 2026 23:10).
     CI on this server reads it; a PR cannot edit it. Written atomically; contains ids and paths only."""
@@ -386,6 +387,7 @@ def write_areas_file():
                 ptmp = pub + ".tmp"; open(ptmp, "w").write(text); os.chmod(ptmp, 0o644); os.replace(ptmp, pub)
             _areas_last = text
     except Exception as e: log(f"areas file not written: {e}")
+@state_reads_cached()
 def sync_md():
     write_areas_file()
     with LOCK:
