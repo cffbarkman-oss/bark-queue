@@ -36,6 +36,12 @@ read-only gh calls (pr_own_aggregates), so the runner and this script agree. A r
 "not"; so is a run that is not a pull_request run, or a PR that cannot be found at the run's head. See
 docs/howto.d/queue-56b-regstale-pr-mode.md.
 
+ci-30 (Charlie, 25 Dec 2026): BLOOM runs the gates in jobs named "shards (<node>, <shard>)", and gates (22)/(24) judge their
+results in the same step, "Run npm run check", with the output of one check-all. A shard with a failed gate is red too. So a
+failed shard job is accepted when its gate step is the only step that failed (shard_steps_reason) and the gates job of its Node
+version failed as well. That gates job still decides: it must show only aggregate staleness, and it fails every gate of a
+shard that left no result, which is not staleness. See docs/howto.d/ci-30-regstale-gate-shards.md.
+
 Fails closed: any other failed job or step, failed gate, detail line, missing or repeated final line, or a gh error is "not".
 A gh error while reading the PR's own diff raises PrDiffUnknown instead (the script prints "unknown"; the runner asks again).
 """
@@ -46,6 +52,7 @@ AGGREGATES = ("README.md", "docs/package-index.md", "docs/architecture.md", "doc
 STALE_GATES = frozenset({"index", "counts", "map", "selftest", "unit tests"})
 SELFTEST_STALE_KEYS = frozenset({"index", "map", "counts"})
 ALLOWED_FAILED_JOB_RE = re.compile(r"^(gates \((22|24)\)|CI result)$")
+SHARD_JOB_RE = re.compile(r"^shards \((22|24), ([a-z][a-z0-9-]*)\)$")   # ci-30: one shard of the gates on its own machine
 OK_CONCLUSIONS = ("success", "skipped", "neutral")
 SKIP_OK_JOBS = frozenset({"light"})   # the light tier job skips at job level on every push to main (ci-07)
 
@@ -103,13 +110,31 @@ def failed_jobs_reason(jobs):
     if not isinstance(jobs, list) or not jobs: return "no jobs readable"
     failed = [j.get("name", "?") for j in jobs if j.get("conclusion") == "failure"]
     if not failed: return "no failed job"
-    other = [n for n in failed if not ALLOWED_FAILED_JOB_RE.match(n)]
+    other = [n for n in failed if not ALLOWED_FAILED_JOB_RE.match(n) and not SHARD_JOB_RE.match(n)]
     if other: return "other failed jobs: " + ", ".join(sorted(other))
     bad = [j.get("name", "?") for j in jobs if j.get("conclusion") not in ("success", "failure")
            and not (j.get("conclusion") == "skipped" and j.get("name") in SKIP_OK_JOBS)]
     if bad: return "jobs neither passed nor failed: " + ", ".join(sorted(bad))
     if not any(n.startswith("gates (") for n in failed): return "no failed gates job"
+    unjudged = [n for n in failed if SHARD_JOB_RE.match(n) and "gates (" + SHARD_JOB_RE.match(n).group(1) + ")" not in failed]
+    if unjudged: return "failed shards whose gates job passed: " + ", ".join(sorted(unjudged))
     return ""
+
+
+def shard_steps_reason(job):
+    """'' when the failed shard job's only failed step is its own gate step (exactly one step has that name) and every other
+    step that is not a 'Post ...' step completed with success, or is an artifact upload that this shard skips; else why not."""
+    steps = job.get("steps") if isinstance(job, dict) else None
+    if not isinstance(steps, list) or not steps or not all(isinstance(s, dict) for s in steps): return "no steps readable"
+    name = lambda s: str(s.get("name", "?"))
+    gate = "Run node scripts/gate-shards.mjs run " + SHARD_JOB_RE.match(str(job.get("name", ""))).group(2)
+    if [name(s) for s in steps].count(gate) != 1: return "not exactly one '" + gate + "' step"
+    failed = [name(s) for s in steps if s.get("conclusion") == "failure"]
+    if failed != [gate]: return "failed steps are " + (", ".join(failed) or "none") + ", not only its gate step"
+    done = lambda s: s.get("conclusion") == "success" or name(s).startswith("Post ") or (
+        s.get("conclusion") == "skipped" and name(s).startswith("Run actions/upload-artifact@"))
+    bad = [name(s) + " " + str(s.get("conclusion")) for s in steps if name(s) != gate and (s.get("status") != "completed" or not done(s))]
+    return "other steps did not pass: " + ", ".join(bad)[:200] if bad else ""
 
 
 def steps_reason(job):
@@ -362,6 +387,10 @@ def verdict(jobs, log_text, pr_paths=None):
     it with pr_own_aggregates (read-only gh), which raises PrDiffUnknown when gh cannot answer now."""
     why = failed_jobs_reason(jobs)
     if why: return "not", why
+    for job in jobs:
+        if job.get("conclusion") == "failure" and SHARD_JOB_RE.match(str(job.get("name", ""))):
+            why = shard_steps_reason(job)
+            if why: return "not", job["name"] + ": " + why
     allg, modes, bases = set(), set(), set()
     for job in sorted((j for j in jobs if j.get("conclusion") == "failure" and j.get("name", "").startswith("gates (")),
                       key=lambda j: j["name"]):
