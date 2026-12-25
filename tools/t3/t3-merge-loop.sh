@@ -5,7 +5,7 @@
 # exact head, CLEAN, clean merge-tree, check-protected on main + trial merge, MAIN-RED absent, --match-head-commit).
 # Never --auto, never rebase, never force-push. DeepSeek experiment PRs excluded.
 cd ~/code/bark-queue
-LOG=/tmp/t3-merge-loop.log; PROG=reports/2026-12-16/t3-overnight-progress.md
+LOG=${T3_LOG:-/tmp/t3-merge-loop.log}; PROG=reports/2026-12-16/t3-overnight-progress.md
 END=$(( $(date +%s) + 28800 ))
 BATCH_MAX=${T3_BATCH_MAX:-8}
 LIST="$*"
@@ -38,7 +38,7 @@ train() {
   echo https://github.com/cffbarkman-oss/BLOOM/pull/$RP > state/docs-registers-refresh/pr
   if [ ! -f "$REP" ]; then setsid nohup ~/bin/t3-review.sh $RP $H docs-registers-refresh >> $LOG 2>&1 < /dev/null 9>&- & return; fi
   grep -qE '^REVIEW .* blocking=0 ' "$REP" || return
-  ~/bin/t3-prep.sh $RP >> $LOG 2>&1
+  # cw-merge-loop-backoff: no prep here; the next pass preps MAINFIX_PR right before its pattern run (it ran twice per pass)
   MAINFIX_PR=$RP; case " $LIST " in *" $RP "*) ;; *) LIST="$RP $LIST";; esac
 }
 
@@ -96,6 +96,10 @@ while [ $(date +%s) -lt $END ]; do
     [ "$st" = "OPEN" ] || { NEXT="$NEXT $pr"; continue; }
     extra=""; [ "$pr" = "$MAINFIX_PR" ] && { extra="--main-fix"; ~/bin/t3-prep.sh $pr >> $LOG 2>&1; sleep 5; }
     out=$(~/bin/t3-merge-pattern.py $pr --merge $extra 2>&1); rc=$?
+    # cw-merge-loop-backoff: nothing the last answer rests on changed, so its follow-up (prep, merge-main) has been done already
+    if [ $rc -eq 2 ] && echo "$out" | grep -q "^#$pr head [0-9a-f]* backoff:"; then
+      echo "$(date +%T) #$pr unchanged, backing off: $(echo "$out" | grep -m1 'NOT MERGING' | cut -c1-120)" >> $LOG; NEXT="$NEXT $pr"; continue
+    fi
     if [ $rc -ne 0 ] && echo "$out" | grep -q "mergeStateStatus UNKNOWN"; then
       sleep 15; out=$(~/bin/t3-merge-pattern.py $pr --merge $extra 2>&1); rc=$?
     fi
@@ -111,7 +115,10 @@ while [ $(date +%s) -lt $END ]; do
         H8=$(gh pr view $pr --repo cffbarkman-oss/BLOOM --json headRefOid -q '.headRefOid[0:8]'); IT=$(grep -lE "(^|/)$pr\s*$" state/*/pr 2>/dev/null | head -1 | cut -d/ -f2)
         if [ -n "$IT" ] && [ ! -f /tmp/t3mm-tried-$pr-$H8 ]; then touch /tmp/t3mm-tried-$pr-$H8; ~/bin/t3-mm-batch.sh $pr:$IT >> $LOG 2>&1; fi
       fi
-      if { [ ! -f MAIN-RED ] || [ "$pr" = "$MAINFIX_PR" ]; } && ! echo "$why" | grep -qE "failed (full|heavy/light)" && echo "$why" | grep -qE "draft|no ready-to-merge|no full-ci label"; then ~/bin/t3-prep.sh $pr >> $LOG 2>&1; fi
+      if { [ ! -f MAIN-RED ] || [ "$pr" = "$MAINFIX_PR" ]; } && ! echo "$why" | grep -qE "failed (full|heavy/light)" && echo "$why" | grep -qE "draft|no ready-to-merge|no full-ci label"; then
+        pout=$(~/bin/t3-prep.sh $pr 2>&1); echo "$pout" >> $LOG
+        echo "$pout" | grep -qE "label edit failed|bind failed|head unknown" && rm -f ~/.cache/bark/t3-merge/pr-$pr.json   # a GitHub hiccup: try again next pass
+      fi
     fi
   done
 
