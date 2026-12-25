@@ -227,13 +227,58 @@ ETHERSCAN_NOTE = ("\n\nEtherscan (owner pick B3, 9 Dec): `ETHERSCAN_API_KEY` is 
                   "quote the key or a URL that contains it (write `apikey=<redacted>` in reports).")
 def etherscan_item(id):
     return bool(id) and os.path.exists(ETHERSCAN_ENV) and any(fnmatch.fnmatch(id, g) for g in SETTINGS.get("etherscan_items", []))
+CPU_KEEP_S = 1800   # an id asked again within this time gets the same window (a check's steps, the inputs a check records)
+_cpu_lock = threading.Lock()
+_cpu_picks = {}   # id -> (window, when last asked): starts of the last minute are not in systemd's list yet
+def unit_cpu_windows():
+    """cw-check-cpu-placement: {unit id without its prefix: set of CPUs} of the running bqa-/bqs-/bqv- units that are pinned, from systemd
+    (one read-only call, about 10 ms). None when that is not known; the caller then places by hash as before."""
+    if DRY: return None
+    try:
+        r = subprocess.run(["systemctl", "show", "bqa-*", "bqs-*", "bqv-*", "-p", "Id,ActiveState,CPUAffinity"], capture_output=True, text=True, timeout=5)
+        if r.returncode != 0: return None
+        out = {}
+        for block in r.stdout.split("\n\n"):
+            d = dict(ln.split("=", 1) for ln in block.splitlines() if "=" in ln)
+            if d.get("ActiveState") not in ("active", "activating") or not d.get("CPUAffinity"): continue
+            cpus = set()
+            for part in re.split(r"[ ,]+", d["CPUAffinity"].strip()):
+                a, _, b = part.partition("-"); cpus.update(range(int(a), int(b or a) + 1))
+            uid = d.get("Id", "").split("-", 1)[-1].removesuffix(".service")
+            out[uid] = out.get(uid, set()) | cpus
+        return out
+    except Exception: return None
+def least_used_window(start, k, n, windows):
+    """First CPU of the k-CPU window (wrapping round n) that the fewest units share: smallest maximum per CPU, then smallest sum. Ties: a
+    start that is a multiple of k (leaves no single free CPUs), then the next one from `start` upwards, so the answer is deterministic."""
+    use = [0] * n
+    for w in windows:
+        for c in w:
+            if 0 <= c < n: use[c] += 1
+    def cost(s):
+        u = [use[(s + i) % n] for i in range(k)]
+        return max(u), sum(u), s % k != 0, (s - start) % n
+    return min(range(n), key=cost)
 def agent_cpus(id):
     """CPU list for one agent lane (settings agent_cpus = how many CPUs, 0 = no limit). node --test and other tools size their
-    worker pools from the affinity, so one lane's test burst no longer starts a process per CPU (audit 9 Dec: 15 per lane)."""
+    worker pools from the affinity, so one lane's test burst no longer starts a process per CPU (audit 9 Dec: 15 per lane).
+    cw-check-cpu-placement: the window is the one the fewest running units share. Before, it came from crc32(id) alone, so units piled up
+    on some CPUs while others had none. An unknown occupancy falls back to that hash. The number of CPUs is unchanged."""
     k = int(SETTINGS.get("agent_cpus", 0) or 0); n = os.cpu_count() or 1
     if not id or k <= 0 or k >= n: return None
     start = zlib.crc32(id.encode()) % n   # any of the n CPUs: lanes spread over the whole machine (was 4 windows)
-    return ",".join(str((start + i) % n) for i in range(k))
+    with _cpu_lock:   # one pick at a time, so two threads that start units together see each other
+        now = time.time(); running = unit_cpu_windows()
+        for x in [x for x, (_, t) in _cpu_picks.items() if now - t > CPU_KEEP_S and x not in (running or {})]: del _cpu_picks[x]
+        w = _cpu_picks.get(id, (None, 0))[0]
+        if w is None or len(w) != k:
+            if running is not None:
+                used = {x: set(p) for x, (p, t) in _cpu_picks.items() if now - t < 60}
+                used.update(running); used.pop(id, None)
+                start = least_used_window(start, k, n, used.values())
+            w = [(start + i) % n for i in range(k)]
+        if running is not None: _cpu_picks[id] = (w, now)
+    return ",".join(map(str, w))
 _swept = [0.0]
 def sweep_tmp(items, now=None):
     """Owner pick D6 (9 Dec): /tmp is RAM-backed. Once an hour, remove an item's leftover temp folders (its /tmp/bq-<id> and the
