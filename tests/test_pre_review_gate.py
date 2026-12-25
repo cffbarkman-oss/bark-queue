@@ -110,6 +110,55 @@ try:
         bq.prepare_wt, bq.push, bq.build_prompts, bq.run_agent = real_prep, real_push, real_bp, real_ra
     check("local pre-review-fix repairs gate and proceeds to push", fix_calls == ["prereview-fix1"] and len(pushed) == 1)
 
+    # cw-gate-infra-retry: an environment error is retried once and never starts a paid fix agent; a real finding still does.
+    am = sys.modules["bqlib.agents"]
+    E = lambda step, out, kind="exit", again=False, w=wt: am.pre_review_env_error(step, {"kind": kind, "out": out}, w, "main", again)
+    W = "/srv/bark-work/wt/x/packages/a/dist/x.js"
+    TS = f"error TS5033: Could not write file '{W}': EACCES: permission denied, open '{W}'."
+    BROKEN = "secret-scan: could not complete repository or allowlist read"
+    for nm, a in (("env", ("secret-scan", "env: \u2018--\u2019: No such file or directory")), ("sudo", ("typecheck", "sudo: a password is required")),
+                  ("scan", ("secret-scan", BROKEN)), ("tsc EACCES", ("typecheck", "> x@0.1.0 typecheck\n> tsc -b\n\n" + TS + "\n" + TS)),
+                  ("timeout", ("typecheck", "", "timeout")), ("timeout twice", ("typecheck", "", "timeout", True)),
+                  ("exec", ("secret-scan", "", "exec")), ("budget", ("typecheck", "", "budget")), ("first test timeout", ("scoped-tests", "", "timeout"))):
+        check(f"environment error: {nm}", bool(E(*a)))
+    for nm, a in (("a finding", ("secret-scan", "secret-scan: tree \"a.ts\":3 [token]")), ("a finding next to it", ("secret-scan", "secret-scan: tree \"a.ts\":3 [token]\n" + BROKEN)),
+                  ("another step says so", ("scoped-tests", BROKEN)), ("type error", ("typecheck", "a.ts(1,2): error TS2322: Type 'a'")),
+                  ("type error next to EACCES", ("typecheck", TS + "\na.ts(1,2): error TS2322: Type 'a'")),
+                  ("TS5033 with another reason", ("typecheck", "error TS5033: Could not write file 'x': ENOSPC")),
+                  ("a test that meets EACCES", ("scoped-tests", "not ok 1\nEACCES: permission denied, open 'x'")),
+                  ("env line inside other output", ("scoped-tests", "env: \u2018x\u2019: No such file or directory\nnot ok 1")),
+                  ("no output", ("check-protected", "")), ("unknown kind", ("typecheck", "", "")), ("test timeout twice", ("scoped-tests", "", "timeout", True)),
+                  ("git cannot tell", ("secret-scan", BROKEN, "exit", False, TMP + "/no-such-tree"))):
+        check(f"real failure: {nm}", E(*a) == "")
+    scan = os.path.join(wt, "scripts", "secret-scan.mjs")
+    open(scan, "w").write("// changed\nprocess.exit(0);\n"); subprocess.run(["git", "commit", "-qam", "scan"], cwd=wt, check=True)
+    check("real failure: the branch changes the scan itself", E("secret-scan", BROKEN) == "")
+
+    def drive(id, results, fixes=1):
+        """_run_item with the gate's results given in order; returns (gate runs, fix agents, pushes)."""
+        n = {"gate": 0, "fix": 0, "push": 0}
+        def gate(_it, _wt, _base, raw=None):
+            ok, step, kind, out = results[min(n["gate"], len(results) - 1)]; n["gate"] += 1
+            raw.clear(); raw.update(kind=kind, out=out); return ok, step, out
+        def agent(aid, role, *_a):
+            n["fix"] += role == "pre-review-fix"; return True, "ok"
+        keep = (bq.prepare_wt, bq.push, bq.build_prompts, bq.run_agent, bq.run_pre_review_gate)
+        bq.SETTINGS["local_pre_review_gate"] = {"enabled": True, "max_fix_rounds": fixes, "run_in_dry": True}
+        bq.prepare_wt = lambda _it, _b, _r: (wt, "queue/" + id)
+        bq.push = lambda *_a, **_k: (n.__setitem__("push", n["push"] + 1) or False)
+        bq.build_prompts = lambda *_a, **_k: ("p", "i", "r", "f", "res"); bq.run_agent = agent; bq.run_pre_review_gate = gate
+        try: bq._run_item(dict(it, id=id))
+        finally: bq.prepare_wt, bq.push, bq.build_prompts, bq.run_agent, bq.run_pre_review_gate = keep
+        return n["gate"], n["fix"], n["push"]
+    PASS, ENVE = (True, "", "", ""), (False, "typecheck", "timeout", "typecheck timed out after 150s")
+    REAL = (False, "check-protected", "exit", "protected region mismatch")
+    check("an environment error that goes away: no fix agent, pushed", drive("env-1", [ENVE, PASS]) == (2, 0, 1))
+    check("an environment error twice: no fix agent, no push", drive("env-2", [ENVE]) == (2, 0, 0))
+    check("... and the item fails with that reason", bq.status("env-2") == "failed" and "could not run (typecheck: the step timed out)" in bq.sget("env-2", "note"))
+    check("a real finding starts the fix round at once", drive("real-1", [REAL, PASS]) == (2, 1, 1))
+    check("a real finding on the retry starts the fix round", drive("real-2", [ENVE, REAL, PASS]) == (3, 1, 1))
+    check("a real finding that stays fails after the fix rounds", drive("real-3", [REAL]) == (2, 1, 0) and "failed (check-protected)" in bq.sget("real-3", "note"))
+
     # Non-sandbox: tempfile worktrees stay on the runner user (unit tests / local dev).
     recorded = []
     agents_mod = sys.modules["bqlib.agents"]
