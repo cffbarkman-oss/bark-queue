@@ -1822,9 +1822,31 @@ def pre_review_gate_invocation(cmd, wt, env):
     if not pre_review_as_agent(wt): return cmd, wt, env
     argv = ["sudo", "-n", "-u", AGENT_USER, "-H", "--", "env", "-C", os.path.realpath(wt)] + pre_review_gate_env_pairs(env) + cmd
     return argv, "/", None
-def run_pre_review_gate(it, wt, base):
+PRE_REVIEW_SCAN_BROKEN = "secret-scan: could not complete repository or allowlist read"
+PRE_REVIEW_SCAN_INPUTS = ("scripts/", "config/secret-scan-allowlist.json", "config/forbidden-source-allowlist.json")
+def pre_review_env_error(step, raw, wt, base, again=False):
+    """cw-gate-infra-retry: why a failed gate step could not run (the machine, not the change), or "" for a real failure. An agent cannot
+    fix such an error, so the gate is retried once and no paid fix agent starts. Only the texts below count, on the step's whole output;
+    everything else, and every doubt, is a real failure. raw is what run_pre_review_gate filled in; again: this is the retry."""
+    kind, out = raw.get("kind", ""), raw.get("out", "")
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if kind == "exec": return "the command did not start"
+    if kind == "budget": return "the time budget ran out"
+    if kind == "timeout": return "" if again and step == "scoped-tests" else "the step timed out"   # a test that hangs twice may be the change
+    if kind != "exit" or not lines: return ""
+    if all(re.fullmatch(r"env: .+: (No such file or directory|Permission denied)|sudo: .+", ln) for ln in lines): return "env or sudo did not start the command"
+    if step == "secret-scan" and lines == [PRE_REVIEW_SCAN_BROKEN]:
+        r = git(wt, "diff", "--name-only", f"origin/{base}...HEAD")   # a change to the scan or its lists can cause this itself
+        if r.returncode == 0 and not any(f.startswith(PRE_REVIEW_SCAN_INPUTS) for f in (r.stdout or "").splitlines()): return "the scan could not read the repository"
+        return ""
+    if step == "typecheck":   # tsc could not write its output; any other tsc error next to it is a real one
+        errs = [ln for ln in lines if re.search(r"\berror TS\d+", ln)]
+        if errs and all("error TS5033: Could not write file" in ln and "EACCES: permission denied" in ln for ln in errs): return "no permission to write the build output"
+    return ""
+def run_pre_review_gate(it, wt, base, raw=None):
     """Run the 15-30s $0 local pre-review gate in wt before push/review.
-    Returns (ok, failed_step, excerpt)."""
+    Returns (ok, failed_step, excerpt). raw (a dict): gets the kind of failure and the step's whole output, for pre_review_env_error."""
+    raw = {} if raw is None else raw; raw.clear()
     cfg = pre_review_gate_cfg()
     steps = pre_review_gate_steps(wt, base)
     if not steps: return True, "", ""
@@ -1839,6 +1861,7 @@ def run_pre_review_gate(it, wt, base):
     for name, spec in steps:
         rem = deadline - time.monotonic()
         if rem <= 0:
+            raw["kind"] = "budget"
             return False, name, f"total pre-review gate budget ({cfg['total_timeout_s']}s) exhausted before {name}"
         if name == "scoped-tests":
             tfiles = _scoped_package_test_files(wt, spec)
@@ -1851,11 +1874,14 @@ def run_pre_review_gate(it, wt, base):
         try:
             r = subprocess.run(run_cmd, cwd=run_cwd, env=run_env, capture_output=True, text=True, timeout=to)
         except subprocess.TimeoutExpired:
+            raw["kind"] = "timeout"
             return False, name, f"{name} timed out after {to}s"
         except OSError as e:
+            raw["kind"] = "exec"
             return False, name, f"{name} exec error: {str(e)[:200]}"
         if r.returncode != 0:
             out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+            raw.update(kind="exit", out=out)
             lines = [ln for ln in out.splitlines() if ln.strip()]
             excerpt = "\n".join(lines[-20:])[-1500:]
             return False, name, excerpt or f"{name} exited {r.returncode}"
@@ -1914,7 +1940,15 @@ def _run_item(it):
     _prg = pre_review_gate_cfg()
     if _prg["enabled"] and (not DRY or _prg.get("run_in_dry")):
         for _attempt in range(_prg["max_fix_rounds"] + 1):
-            _gok, _gstep, _gout = run_pre_review_gate(it, wt, base)
+            _raw = {}; _gok, _gstep, _gout = run_pre_review_gate(it, wt, base, raw=_raw)
+            _env = "" if _gok else pre_review_env_error(_gstep, _raw, wt, base)
+            if _env:   # cw-gate-infra-retry: the whole gate once more, then the item fails with the reason; no paid fix agent
+                log(f"{id}: local pre-review gate could not run at {_gstep} ({_env}); running it once more: {_gout[:200]}")
+                _gok, _gstep, _gout = run_pre_review_gate(it, wt, base, raw=_raw)
+                _env = "" if _gok else pre_review_env_error(_gstep, _raw, wt, base, again=True)
+                if _env:
+                    log(f"{id}: local pre-review gate could not run twice ({_gstep}: {_env}); no fix agent started")
+                    setstatus(id, "failed", f"local pre-review gate could not run ({_gstep}: {_env}), twice; no fix agent started: {_gout[:200]}"); return
             if _gok:
                 log(f"{id}: local pre-review gate passed")
                 break
