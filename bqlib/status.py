@@ -9,10 +9,10 @@ from bqlib.settings import (REPOS, SETTINGS, claude_pools, cloud_cfg, log, multi
 from bqlib.state import acquire_runner_lock, pause_until, release_runner_lock, sget, sset, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
 from bqlib.github import sh as _sh
-from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
+from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, listed_pr, main_red, main_red_runs, main_red_tick,
     _merged, merge_signal_for, open_prs, owner_ok, pr_info, pr_listed_open, prefetch_open_pr_lists)
 from bqlib.overlap import _pr_state, blocker_first, blocker_label, fan_ctx, fan_in, fan_in_alert, merge_first, pr_ref_of
-from bqlib.models import (codex_login_needed, fable_pace_mode, fable_rank, item_provider, item_runner, label_owners, opencode_usage_note, resolve_model,
+from bqlib.models import (codex_login_needed, fable_pace_mode, fable_rank, item_provider, item_runner, label_owners, label_settled, opencode_usage_note, resolve_model,
     setstatus, sync_merge_label)
 from bqlib.mainred import diag_status_note, main_red_autodiagnose_tick
 from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, tb_status_line, trunk_baseline_tick
@@ -587,7 +587,9 @@ def resync_labels(items, prs_by_repo=None):
     fold-11b on #11, audit 2026-12-09): only its label owner syncs it, the row that last worked on it (label_owners, queue-42;
     before, the later row in file order). Returns the ids synced.
     P0.5: a terminal PR that this poll's bulk open list does not name is settled: no gh pr view. A done-blocked row whose PR
-    GitHub says MERGED still upgrades to done (pr_merged, cached)."""
+    GitHub says MERGED still upgrades to done (pr_merged, cached).
+    cw-label-resync-bulk: a held draft PR whose label, draft state and comment already match (label_settled, read from the bulk
+    open list) is left alone without a gh pr view; every other PR gets the full sync with a fresh read."""
     owner_of = label_owners(items); done = []
     for it in items:
         i = it["id"]; u = sget(i, "pr")
@@ -600,6 +602,7 @@ def resync_labels(items, prs_by_repo=None):
                 continue
             done.append(i)
             try:
+                if label_settled(i, u, listed_pr(u)): continue   # cw-label-resync-bulk: nothing to change, so no gh pr view
                 if sync_merge_label(i) == "closed": _final_prs.add(u)
             except Exception as e: log(f"{i}: label resync failed: {str(e)[:150]}")
     return done

@@ -557,7 +557,7 @@ def fetch_open_pr_list(repo):
     # Stored in _prcache so tests that clear _prcache also drop the raw list.
     if raw and raw[2] == _gh_poll_id[0] and time.time() - raw[0] < SETTINGS["gh_poll_seconds"]: return raw[1]
     slug = REPOS[repo]["slug"]
-    r = gh_sched(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName,labels"])
+    r = gh_sched(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName,labels,isDraft"])
     if r is None or r.returncode != 0:
         if r is not None: log(f"gh pr list failed for {repo}: {r.stderr.strip()[:200]}")
         _prlist_raw.pop(repo, None); _prcache.pop(("raw", repo), None)
@@ -595,6 +595,12 @@ def pr_listed_open(url):
     urls = cached_open_urls(repo)
     if urls is None: return None
     return url in urls or str(url).rstrip("/") in urls
+def listed_pr(url):
+    """cw-label-resync-bulk: the PR's row in a fresh bulk open list (number, url, headRefOid, labels, isDraft, ...), at most gh_poll_seconds
+    old; None when that list is unknown or too old, or does not name the PR. Never calls gh."""
+    raw = _prcache.get(("raw", repo_of_pr_url(url)))
+    if not raw or time.time() - raw[0] >= SETTINGS["gh_poll_seconds"]: return None
+    return next((p for p in raw[1] if isinstance(p, dict) and p.get("url") == url), None)
 def open_prs(repo):
     """[{number,url,files}] for open PRs of repo. Cached SETTINGS['gh_poll_seconds']. None = unknown (gh failed, timed out,
     or the poll's gh budget ran out): callers start nothing in the repo. A stale list is not returned in its place (queue-02)."""

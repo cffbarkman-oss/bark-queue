@@ -1262,6 +1262,39 @@ def label_owners(items):
         key = label_key(it["id"]) + (n,)
         if url not in best or key > best[url][0]: best[url] = (key, it["id"])
     return {u: v[1] for u, v in best.items()}
+def label_want(id, st, note, want=None):
+    """The label the item's own state asks for, before the PR is read (moved out of sync_merge_label unchanged, cw-label-resync-bulk)."""
+    if not want and st in ("done", "done-blocked"):
+        # owner-approved lifts any blocked status (CI on the head is still read below, queue-23). cleared (T3's note) never lifts an item
+        # that waits on Charlie's decision (rev-bq-01 bq1-001).
+        if owner_ok(id) or (sget(id, "cleared") and not OWNER_NOTE_RE.search(note)): want = "ready-to-merge"
+    want = want or merge_signal_for(st, note)
+    if os.path.lexists(P("state", id, "secret-hit")) and want in ("ready-to-merge", "needs-owner-decision"):
+        # queue-08: while a possible secret is recorded for the item, its PR is never offered for merge and never sent to Charlie as
+        # a question; an owner approval or T3's `cleared` note does not lift it. T3 looks first: `bqueue secret-clear <id>`.
+        want = "needs-attention"
+    return want
+def label_settled(id, url, pr):
+    """cw-label-resync-bulk: the label the PR keeps when a full sync_merge_label would change nothing, else None (run the full sync).
+    pr is the PR's row in this poll's bulk open list (listed_pr). It answers only for a draft PR that already carries exactly the
+    held label its item asks for (needs-attention or needs-owner-decision), with the comment posted. It never answers for a PR that
+    is, or could turn, ready-to-merge, and writes nothing: every label, draft or note change goes through sync_merge_label, which
+    reads the PR again. A missing or odd field gives None."""
+    if not isinstance(pr, dict) or pr.get("url") != url or pr.get("isDraft") is not True: return None
+    head, labels = pr.get("headRefOid"), pr.get("labels")
+    if not isinstance(head, str) or not SHA_RE.fullmatch(head) or not isinstance(labels, list): return None
+    have = {l.get("name") if isinstance(l, dict) else None for l in labels}
+    if None in have or "on-hold" in have or sget(id, "on-hold"): return None
+    st = status(id); note = sget(id, "note") or ""
+    if not st or note == MAIN_RED_NOTE: return None
+    want = label_want(id, st, note)
+    if want == "ready-to-merge" and not owner_ok(id):
+        # the review binding of sync_merge_label: the head is not the reviewed one, and the note for this head is written already
+        rv = sget(id, "reviewed-sha") or ""
+        rs = rv or ("" if sget(id, "ready-sha") else sget(id, "pushed-sha")) or ""
+        if rs and rs != head and sget(id, "attention-reason") == f"{'reviewed' if rv else 'pushed'}-{head}": want = "needs-attention"
+    if want not in ("needs-attention", "needs-owner-decision") or not sget(id, "attention-commented"): return None
+    return want if have & set(MERGE_LABELS) == {want} else None
 _NOT_OWNER_LOGGED = set()
 def sync_merge_label(id, want=None):
     """Make the PR's merge-signal label (and draft state) match the item status. Never raises on gh errors; logs them.
@@ -1280,16 +1313,8 @@ def sync_merge_label(id, want=None):
     if any(x["id"] == id and kind_of(x) == "research" for x in rows): return None  # research items never label a PR (bq1-015)
     st = status(id) or "queued"
     note = sget(id, "note") or ""
-    if not want and st in ("done", "done-blocked"):
-        # owner-approved lifts any blocked status (CI on the head is still read below, queue-23). cleared (T3's note) never lifts an item
-        # that waits on Charlie's decision (rev-bq-01 bq1-001).
-        if owner_ok(id) or (sget(id, "cleared") and not OWNER_NOTE_RE.search(note)): want = "ready-to-merge"
-    want = want or merge_signal_for(st, note)
+    want = label_want(id, st, note, want)
     secret_hit = os.path.lexists(P("state", id, "secret-hit"))
-    if secret_hit and want in ("ready-to-merge", "needs-owner-decision"):
-        # queue-08: while a possible secret is recorded for the item, its PR is never offered for merge and never sent to Charlie as
-        # a question; an owner approval or T3's `cleared` note does not lift it. T3 looks first: `bqueue secret-clear <id>`.
-        want = "needs-attention"
     info = pr_info(url)
     if info is None: log(f"{id}: merge-label: cannot read {url}"); return None
     if info.get("state") != "OPEN":
