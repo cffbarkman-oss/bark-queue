@@ -6,7 +6,7 @@ import os, sys, time, threading, datetime, glob
 from bqlib.common import DRY, DRAINFILE, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, now_s
 from bqlib.settings import (REPOS, SETTINGS, claude_pools, cloud_cfg, log, multi_pool, pace_boost_until, pace_cfg, pace_state, pool_scope, pools_fault, relhome,
     reload_settings)
-from bqlib.state import acquire_runner_lock, pause_until, release_runner_lock, sget, sset, status
+from bqlib.state import acquire_runner_lock, pause_until, release_runner_lock, sget, sset, state_reads_cached, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
 from bqlib.github import sh as _sh
 from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
@@ -305,6 +305,7 @@ def status_note(id, st):
     if w: parts.append("WAITING: " + w)
     if n: parts.append(n)
     return "; ".join(parts)
+@state_reads_cached()
 def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None, prs_by_repo=None):
     """fan_lines (queue-26): (the "- Blockers:" header line, the "Waiting for Charlie / T3" fan-in alert section lines).
     plan_line (queue-29): the hourly plan-check counts line.
@@ -476,11 +477,12 @@ def _loop_once(workers, running):
         # queue-26: count what each blocker holds; a free lane goes first to the item that clears the biggest blocker
         fan, alerts, first, fctx, mfirst = {}, [], {}, None, {}
         try:
-            fctx = fan_ctx(items, prs_by_repo)
-            fan = fan_in(items, running, prs_by_repo, fctx)
-            alerts = fan_in_track(fan, items, running, prs_by_repo, complete=all(v is not None for v in prs_by_repo.values()), ctx=fctx)
-            first = {it["id"]: blocker_first(it, fan, fctx) for it in pending}
-            mfirst = {it["id"]: merge_first(it, fan, fctx) for it in pending}   # queue-29: review/fix work on a PR that holds >= 2 items
+            with state_reads_cached():   # cw-poll-state-cache: orders and shows items; item_reason below reads the files again
+                fctx = fan_ctx(items, prs_by_repo)
+                fan = fan_in(items, running, prs_by_repo, fctx)
+                alerts = fan_in_track(fan, items, running, prs_by_repo, complete=all(v is not None for v in prs_by_repo.values()), ctx=fctx)
+                first = {it["id"]: blocker_first(it, fan, fctx) for it in pending}
+                mfirst = {it["id"]: merge_first(it, fan, fctx) for it in pending}   # queue-29: review/fix work on a PR that holds >= 2 items
         except Exception as e: log(f"fan-in count failed (scheduling in file order): {type(e).__name__}: {str(e)[:150]}")
         # queue-29 merge-first fast lane: the review/fix work (continuations, rev-fable-*, an item's own PR) of a PR that holds
         # merge_first_min or more queued items sorts before any new implementation, so the first free lane of the loop (one start
