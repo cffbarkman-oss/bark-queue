@@ -1,0 +1,15 @@
+# cw-quiet-lane-walk: no worktree walk while the agent uses CPU
+
+The inactivity guard (`wait_agent_process`, bqlib/agents.py) looks at each agent every 15 seconds.
+Once an agent had printed nothing for 60 seconds, each look walked its whole worktree for the newest file time.
+Then it read the agent's CPU time. When that had grown, the clock was set to now and the result of the walk was thrown away.
+
+Now CPU is read first, and the walk runs only when CPU did not grow (less than 50 ms since the last growth).
+
+The kill decision is the same. An agent is still stopped (rc 124) only after `agent_inactivity_min` with no output,
+no worktree write, no transcript write and no CPU growth. `tests/test_quiet_lane_walk.py` runs the loop from before this change
+and the new one on the same scripted ticks and compares the outcome.
+
+The guard of the local later gates (bqlib/models.py) reads no CPU time and is unchanged.
+
+Rollback: revert the PR. There is no setting.

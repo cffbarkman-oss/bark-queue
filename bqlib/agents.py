@@ -389,13 +389,15 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
             return p.wait(timeout=min(poll, max(0.05, left)))
         except subprocess.TimeoutExpired:
             io_now = max(_file_mtime(json_out), _file_mtime(err_file))
+            # cw-quiet-lane-walk: CPU first. When it grew, last_prog becomes now below whatever the walk finds, so the walk is skipped
+            cpu_now = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
+            cpu_grew = cpu_now >= last_cpu + CPU_PROGRESS_NSEC
             if io_now > last_io:
                 last_io = io_now; last_prog = max(last_prog, io_now)
-            elif time.time() - last_io >= scan_after:
+            elif not cpu_grew and time.time() - last_io >= scan_after:
                 wt_now = latest_worktree_mtime(wt)
                 if wt_now > last_prog: last_prog = wt_now
-            cpu_now = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
-            if cpu_now >= last_cpu + CPU_PROGRESS_NSEC:
+            if cpu_grew:
                 last_cpu = cpu_now; last_prog = time.time()
             if watch_tx:
                 tx_now = claude_transcript_mtime(sids=tx_sids or None)
