@@ -2,7 +2,7 @@
 (queue-54) and worktree pruning.
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
-import os, json, re, time, math, subprocess, threading, fnmatch, datetime, shlex, urllib.request
+import os, json, re, time, math, glob, subprocess, threading, fnmatch, datetime, shlex, urllib.request
 from zoneinfo import ZoneInfo
 from bqlib.common import DRY, DRAINFILE, P, PROMPTS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, _IS_RUNNER, drain_requested, now_s
 from bqlib.settings import (FABLE_WARN_EVERY, PACE_CUT_WAIT_BOUNDS, PACE_CUT_WAIT_DEFAULT, PACE_FAST, PACE_LOCK, PACE_SESSION_GUARD, PACE_SLOW,
@@ -10,7 +10,7 @@ from bqlib.settings import (FABLE_WARN_EVERY, PACE_CUT_WAIT_BOUNDS, PACE_CUT_WAI
     pace_start_slots, pace_state, pool_lanes, pool_named, pool_scope, relhome, scrub)
 from bqlib.state import item_pool, pause_until, sdir, sget, sset, status
 from bqlib.tsv import areas_of, bloom_imported, kind_of, subject_needs_gate11
-from bqlib.github import AGENT_ROOT, AgentTokenRefused, agent_repo_path, agent_token_check, git, in_agent_root, last_open_prs, pr_listed_open, sandbox_cmd, sh, stop_unit, token_cfg
+from bqlib.github import AGENT_ROOT, AGENT_USER, AgentTokenRefused, agent_repo_path, agent_token_check, git, in_agent_root, last_open_prs, pr_listed_open, sandbox_cmd, sh, stop_unit, token_cfg
 from bqlib.overlap import (FAN_IN_FILE, _PLAN, blocker_label, blocker_reason, dep_blocks, fan_ctx, fan_in_alert, overlap_blocks, plan_check,
     plan_counts, plan_total)
 from bqlib.models import SB_HOLD, fable_mode, fable_only, fable_wait, item_provider, item_runner, opencode_ready, resolve_model
@@ -1173,6 +1173,93 @@ def worktree_kept(id):
     """queue-09: settings worktree_keep = item-id globs (fnmatch) whose worktrees are never pruned; ["*"] turns pruning off."""
     g = SETTINGS.get("worktree_keep") or []
     return any(fnmatch.fnmatch(id, x) for x in ([g] if isinstance(g, str) else g))
+def owning_clone(wt):
+    """cw-prune-temp-worktrees: the agent clone a worktree in the agent root was made from, read from the worktree itself, or None. The row's
+    repo can differ: three rows moved to BLOOM after their worktrees were made in the bark-recon clone, and `git worktree remove` in the
+    wrong clone failed every hour with "is not a working tree"."""
+    r = git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir"); d = (r.stdout or "").strip()
+    c = os.path.dirname(d)
+    return c if r.returncode == 0 and os.path.basename(d) == ".git" and os.path.dirname(c) == AGENT_ROOT + "/repos" and os.path.isdir(c) else None
+def agent_units_running():
+    """Names (without .service) of the loaded bqa-/bqs-/bqv- units, or None when systemd does not answer."""
+    try: r = subprocess.run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager", "bqa-*", "bqs-*", "bqv-*"], capture_output=True, text=True, timeout=10)
+    except Exception: return None
+    return {ln.split()[0].removesuffix(".service") for ln in r.stdout.splitlines() if ln.split()} if r.returncode == 0 else None
+def process_cwds():
+    """The working directory of every process, or None when they cannot be read (another user's processes need root)."""
+    try: r = subprocess.run(["sudo", "-n", "find", "/proc", "-maxdepth", "2", "-name", "cwd", "-printf", "%l\n"], capture_output=True, text=True, timeout=20)
+    except Exception: return None
+    return {ln.removesuffix(" (deleted)") for ln in r.stdout.splitlines() if ln.startswith("/")} or None   # rc 1: a process ended meanwhile
+def drop_agent_dir(path):
+    """Remove one folder directly under <AGENT_ROOT>/tmp as bark-agent (it owns them). True when it is gone."""
+    subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", path], cwd="/", capture_output=True)
+    return not os.path.lexists(path)
+PRUNE_LOOP_S = 60   # the hourly pass runs in the runner loop: after this many seconds the rest waits for the next hour
+def prune_leftovers(items, remove, now, keep_s, budget_s=None):
+    """cw-prune-temp-worktrees: what no row's prune reaches. Returns plan rows like prune_worktrees (temp folders as remove-temp / removed-temp).
+    (1) <AGENT_ROOT>/tmp/verify-<id>, the private temp folder of an item's runner check: removed once the item ended. The results are
+        published elsewhere and the check removes its own worktree; only temp files of the tests are left.
+    (2) <AGENT_ROOT>/wt/t3rev-<pr>-<head8>, the detached checkout of a T3 review, and its temp folder: removed when the review's report
+        exists, no review of it runs, the report is older than worktree_keep_days, no process works in it, the tree is clean and its commit
+        is on a remote branch or PR ref. Any doubt keeps it."""
+    plan = []; t0 = time.monotonic()
+    def add(name, path, action, why): plan.append({"id": name, "wt": path, "action": action, "why": why})
+    def names(sub, rx):
+        d = f"{AGENT_ROOT}/{sub}"
+        try: return [n for n in sorted(os.listdir(d)) if re.fullmatch(rx, n) and os.path.isdir(f"{d}/{n}") and not os.path.islink(f"{d}/{n}")]
+        except OSError: return []
+    checks = names("tmp", r"verify-[a-z0-9][a-z0-9-]*"); trees = names("wt", r"t3rev-[a-z0-9]+-[0-9a-f]{8}")
+    known = {it["id"] for it in items}
+    if not checks and not trees: return plan
+    units = agent_units_running(); cwds = process_cwds()
+    if units is None or cwds is None:
+        why = "running units or processes unknown"
+        for n in checks: add(n, f"{AGENT_ROOT}/tmp/{n}", "keep", why)
+        for n in trees: add(n, f"{AGENT_ROOT}/wt/{n}", "keep", why)
+        return plan
+    def used(path): return any(c == path or c.startswith(path + "/") for c in cwds)
+    def late(): return remove and budget_s is not None and time.monotonic() - t0 > budget_s
+    for n in checks:
+        id = n[len("verify-"):]; path = f"{AGENT_ROOT}/tmp/{n}"; st = status(id)
+        try: age = now - os.path.getmtime(P("state", id, "status") if st else path)
+        except OSError: continue
+        if st and st not in TERMINAL: add(n, path, "keep", f"item is {st}"); continue
+        if not st and id in known: add(n, path, "keep", "item is queued"); continue
+        if age < (600 if st else keep_s): add(n, path, "wait", "item ended minutes ago" if st else "no such item; newer than the keep days"); continue
+        if worktree_kept(id): add(n, path, "keep", "settings worktree_keep"); continue
+        if f"bqv-{n}" in units or used(path): add(n, path, "keep", "in use"); continue
+        if late(): add(n, path, "wait", "time limit of this pass"); continue
+        why = "temp folder of an ended item's check"
+        if not remove: add(n, path, "remove-temp", why)
+        elif drop_agent_dir(path): add(n, path, "removed-temp", why)
+        else: add(n, path, "failed", "rm failed")
+    for n in trees:
+        path = f"{AGENT_ROOT}/wt/{n}"; tmp = f"{AGENT_ROOT}/tmp/{n}"
+        reps = glob.glob(P("reports", "*", n + ".md"))
+        if glob.glob(P("reports", "*", n + ".md.tmp")): add(n, path, "keep", "its review is running"); continue
+        if not reps: add(n, path, "keep", "no review report"); continue
+        try: age = now - max(os.path.getmtime(r) for r in reps)
+        except OSError: continue
+        if age < keep_s: add(n, path, "wait", f"reviewed {age / 86400:.1f} of {keep_s / 86400:g} days ago"); continue
+        if worktree_kept(n): add(n, path, "keep", "settings worktree_keep"); continue
+        if f"bqa-{n}" in units or used(path) or used(tmp): add(n, path, "keep", "in use"); continue
+        if late(): add(n, path, "wait", "time limit of this pass"); continue
+        clone = owning_clone(path); head = git(path, "rev-parse", "HEAD"); sha = (head.stdout or "").strip()
+        if not clone or head.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", sha): add(n, path, "keep", "git does not know it"); continue
+        st = git(path, "status", "--porcelain")
+        if st.returncode != 0 or st.stdout.strip(): add(n, path, "keep", "uncommitted or untracked files" if st.returncode == 0 else "git status failed"); continue
+        on = git(clone, "for-each-ref", "--count=1", "--contains", sha, "refs/remotes")
+        if on.returncode != 0 or not on.stdout.strip(): add(n, path, "keep", "its commit is on no remote ref"); continue
+        why = f"clean, reviewed more than {keep_s / 86400:g} days ago"
+        if not remove: add(n, path, "remove", why); continue
+        r = git(clone, "worktree", "remove", "--force", path)   # --force only drops ignored files: the tree is clean
+        if r.returncode != 0: add(n, path, "failed", r.stderr.strip()[:150]); continue
+        if os.path.isdir(tmp) and not os.path.islink(tmp): drop_agent_dir(tmp)
+        add(n, path, "removed", why)
+    done = [p for p in plan if p["action"] in ("removed", "removed-temp")]; bad = [p for p in plan if p["action"] == "failed"]
+    if done: log(f"worktree prune: removed {sum(p['action'] == 'removed' for p in done)} review checkout(s) and {sum(p['action'] == 'removed-temp' for p in done)} check temp folder(s)")
+    if bad: log(f"worktree prune: {len(bad)} leftover(s) could not be removed, first {bad[0]['id']}: {bad[0]['why']}")
+    return plan
 def prune_worktrees(items, apply=True, force=False, now=None):
     """Owner pick B2 (9 Dec 2026): remove a runner-made worktree (/home/bark/code/wt/bq-<id>) 7 days (settings worktree_keep_days)
     after its PR merged or closed, or after a research item ended. Work is never lost: the PR's commits stay on GitHub
@@ -1231,8 +1318,10 @@ def prune_worktrees(items, apply=True, force=False, now=None):
             if remove and not sget(id, "wt-prune-skipped"): sset(id, "wt-prune-skipped", now_s()); log(f"{id}: worktree {wt} kept: {why}")
             continue
         if not remove: add("remove", f"clean, ended more than {days} days ago"); continue
-        r = git(agent_repo_path(it["repo"]) if in_agent_root(wt) else REPOS[it["repo"]]["path"], "worktree", "remove", "--force", wt)   # --force only drops ignored files (node_modules, dist): the tree is clean
+        r = git((owning_clone(wt) or agent_repo_path(it["repo"])) if in_agent_root(wt) else REPOS[it["repo"]]["path"], "worktree", "remove", "--force", wt)   # --force only drops ignored files (node_modules, dist): the tree is clean
         if r.returncode == 0:
             sset(id, "wt-removed", now_s()); log(f"{id}: worktree {wt} removed ({days} days after the item ended; owner B2)"); add("removed", f"ended more than {days} days ago")
-        else: log(f"{id}: worktree remove failed: {r.stderr.strip()[:150]}"); add("failed", r.stderr.strip()[:150])
-    return plan
+        else:
+            why = r.stderr.strip()[:150]; add("failed", why)
+            if sget(id, "wt-prune-failed") != why: sset(id, "wt-prune-failed", why); log(f"{id}: worktree remove failed: {why} (logged once; `bqueue worktrees` keeps showing it)")
+    return plan + prune_leftovers(items, remove, now, keep, None if force else PRUNE_LOOP_S)
