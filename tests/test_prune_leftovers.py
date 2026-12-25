@@ -74,7 +74,7 @@ S.git = lambda wt, *a, **k: subprocess.CompletedProcess(a, 128, "", "fatal: plan
 
 def snap(): return sorted(os.listdir(os.path.join(root, "wt"))), sorted(os.listdir(os.path.join(root, "tmp")))
 def run(apply): return {p["id"]: (p["action"], p["why"]) for p in S.prune_worktrees(items, apply=apply, force=True)}
-due_t = {R[k] for k in ("due", "ignored", "other")}; due_c = {"verify-ended", "verify-gone-old"}
+due_t = {R[k] for k in ("due", "ignored", "other")}; due_c = {"verify-ended"}
 before = snap(); plan = run(False)
 check("dry run removes nothing", snap() == before)
 check("dry run lists exactly the due review checkouts and the moved worktree", {i for i, a in plan.items() if a[0] == "remove"} == due_t | {"moved", "stuck"})
@@ -82,7 +82,7 @@ check("dry run lists exactly the due check temp folders", {i for i, a in plan.it
 for k, why in dict(recent="reviewed 3.0 of 7 days ago", noreport="no review report", dirty="uncommitted or untracked files", untracked="uncommitted or untracked files",
                    unpushed="its commit is on no remote ref", running="its review is running", unit="in use", shell="in use", keep="settings worktree_keep").items():
     check(f"review checkout kept: {k}", plan[R[k]][0] in ("keep", "wait") and plan[R[k]][1] == why)
-for n, why in {"just": "item ended minutes ago", "runs": "item is implementing", "unit": "in use", "shell": "in use", "queued": "item is queued", "gone-new": "no such item; newer than the keep days"}.items():
+for n, why in {"just": "item ended minutes ago", "runs": "item is implementing", "unit": "in use", "shell": "in use", "queued": "item is queued", "gone-new": "no state of such an item", "gone-old": "no state of such an item"}.items():
     check(f"check temp folder kept: {n}", plan["verify-" + n][0] in ("keep", "wait") and plan["verify-" + n][1] == why)
 check("nothing else is looked at", not {"something-else", "verify-link", "w12-by-hand"} & set(plan))
 for nm, bad in (("systemd does not answer", "units"), ("processes cannot be read", "cwds")):
@@ -96,7 +96,7 @@ check("removed: the due checkouts and the moved worktree, nothing else", gone_t 
 check("removed: the due temp folders and those of the removed checkouts", gone_c == due_c | due_t)
 check("the clones know no removed checkout any more", all(n not in g(c, "worktree", "list") for n in due_t | {"bq-moved"} for c in clones.values()))
 check("the moved row's branch is kept", g(clones["other"], "rev-parse", "--verify", "-q", "refs/heads/queue/moved"))
-check("one summary line", sum(l == "worktree prune: removed 3 review checkout(s) and 2 check temp folder(s)" for l in logged) == 1)
+check("one summary line", sum(l == "worktree prune: removed 3 review checkout(s) and 1 check temp folder(s)" for l in logged) == 1)
 again = run(True); again = run(True)
 check("a failing removal is logged once and stays in the plan", again["stuck"] == ("failed", "fatal: planted") and sum("stuck: worktree remove failed" in l for l in logged) == 1)
 bq.SETTINGS["worktree_keep"] = ["*"]

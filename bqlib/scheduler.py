@@ -1221,11 +1221,12 @@ def prune_leftovers(items, remove, now, keep_s, budget_s=None):
     def late(): return remove and budget_s is not None and time.monotonic() - t0 > budget_s
     for n in checks:
         id = n[len("verify-"):]; path = f"{AGENT_ROOT}/tmp/{n}"; st = status(id)
-        try: age = now - os.path.getmtime(P("state", id, "status") if st else path)
+        # no state here: queued, or this is not the queue that made it (a scratch BQ_HOME sees the same agent root)
+        if not st: add(n, path, "keep", "item is queued" if id in known else "no state of such an item"); continue
+        if st not in TERMINAL: add(n, path, "keep", f"item is {st}"); continue
+        try: age = now - os.path.getmtime(P("state", id, "status"))
         except OSError: continue
-        if st and st not in TERMINAL: add(n, path, "keep", f"item is {st}"); continue
-        if not st and id in known: add(n, path, "keep", "item is queued"); continue
-        if age < (600 if st else keep_s): add(n, path, "wait", "item ended minutes ago" if st else "no such item; newer than the keep days"); continue
+        if age < 600: add(n, path, "wait", "item ended minutes ago"); continue
         if worktree_kept(id): add(n, path, "keep", "settings worktree_keep"); continue
         if f"bqv-{n}" in units or used(path): add(n, path, "keep", "in use"); continue
         if late(): add(n, path, "wait", "time limit of this pass"); continue
