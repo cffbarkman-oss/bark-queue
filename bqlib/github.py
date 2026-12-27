@@ -220,15 +220,21 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
     for pr in props: out += ["-p", pr]
     return out + ["--"] + list(cmd)
 TEST_CONCURRENCY_MAX = 8   # BLOOM scripts/test-concurrency.mjs clamps BARK_TEST_CONCURRENCY to 1..8
+VC_CPU_HELD = {}   # verify-<id> -> the CPUs reserved for that check when it was admitted
+def vc_cpu_want():
+    """CPUs one verify check asks for now: verified_cache.cpus (default 4), held to TEST_CONCURRENCY_MAX and the host's CPUs.
+    Never 0, so verify checks always have a capacity limit."""
+    vc = SETTINGS.get("verified_cache") if isinstance(SETTINGS.get("verified_cache"), dict) else {}
+    try: k = int(vc.get("cpus", 4))
+    except (TypeError, ValueError): k = 4
+    if k <= 0: k = 4
+    return max(1, min(k, TEST_CONCURRENCY_MAX, os.cpu_count() or 1))
 def unit_cpu_budget(id, prefix):
     """The CPU count one unit is pinned to and the test concurrency it gets: one number for both. Agent lanes: agent_cpus.
-    Verify units (bqv-verify-*): verified_cache.cpus, default 4. Both are held to TEST_CONCURRENCY_MAX, so the affinity and the
-    test workers agree. 0: no limit (other units, 0 or unset, or a budget of the whole host)."""
+    Verify units (bqv-verify-*): the budget reserved at admission, else vc_cpu_want(). Both are held to TEST_CONCURRENCY_MAX, so the
+    affinity and the test workers agree. 0: no limit (other units, agent_cpus 0 or unset, or an agent budget of the whole host)."""
     try:
-        if prefix == "bqv" and str(id).startswith("verify-"):
-            vc = SETTINGS.get("verified_cache") if isinstance(SETTINGS.get("verified_cache"), dict) else {}
-            try: k = int(vc.get("cpus", 4))
-            except (TypeError, ValueError): k = 4
+        if prefix == "bqv" and str(id).startswith("verify-"): return VC_CPU_HELD.get(str(id)) or vc_cpu_want()
         elif prefix == "bqa": k = int(SETTINGS.get("agent_cpus", 0) or 0)
         else: return 0
     except (TypeError, ValueError): return 0

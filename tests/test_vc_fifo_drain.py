@@ -30,7 +30,7 @@ def set_drain(on):
     elif os.path.exists(drain): os.remove(drain)
     with AG._vc["cond"]: AG._vc["cond"].notify_all()
 def reset():
-    AG._vc.update(line=[], spec=set(), running=0, threads={}, by_item={}, tries={})
+    AG._vc.update(line=[], spec=set(), running=0, threads={}, by_item={}, tries={}, shutdown=False); GH.VC_CPU_HELD.clear()
 def inp(ch, head=None):
     return {"repo": "BLOOM", "key": ch * 64, "head": head or ch * 40, "tree": "t", "base": "b", "node": 22, "trunk": "main", "command": "check", "version": "1"}
 
@@ -87,7 +87,14 @@ AG.SETTINGS["agent_cpus"] = 2; VC.pop("cpus"); AG._cpu_picks.clear()
 os.cpu_count = lambda: 16
 VC["max_running"] = 8
 check("verify slots fit the host CPUs", AG.vc_slots() == 4)
-VC["max_running"] = 1
+VC["cpus"] = 16
+check("a whole-host verify budget keeps a capacity limit", AG.vc_slots() == 2 and conc("verify-it-a", "/tmp/wt", "bqv") == "8")
+VC["cpus"] = 0
+check("a zero verify budget falls back to 4 CPUs", AG.vc_slots() == 4)
+VC.pop("cpus"); VC["max_running"] = 1
+AG.SETTINGS["agent_cpus"] = 12; AG._cpu_picks.clear()
+check("baseline units keep agent_cpus as set", len(AG.agent_cpus("baseline-rq").split(",")) == 12)
+AG.SETTINGS["agent_cpus"] = 2; AG._cpu_picks.clear()
 
 # implement note
 VC["repos"] = {"rq": {"install": "npm ci", "build": "npm run build", "check": "npm run check"}}
@@ -95,11 +102,22 @@ note = AG.vc_agent_note({"id": "it-a", "repo": "rq"}, WTA)
 check("implement note forbids the full check while the verified cache is on", "do not run the full" in note and "scripts/affected.mjs" in note and "--wait" not in note)
 VC["enabled"] = False
 check("no implement note while the verified cache is off", AG.vc_agent_note({"id": "it-a", "repo": "rq"}, WTA) == "")
+VC["enabled"] = True
+cl = {"runner": "claude", "model": "opus", "effort": "high"}
+def prompt_of(role, p, resuming=False): return bq.agent_cmd("it-a", role, cl, cl, WTA, p, "sid", resuming)[0][2]
+check("a resumed implementer gets the current cache note", "do not run the full" in prompt_of("implement", "x", True))
+check("a fix prompt built while the cache was off gets the note at invocation", prompt_of("fix", "fix body").count("Runner note (queue-51)") == 1)
+check("the note is not doubled", prompt_of("implement", "body\n\n" + note).count("Runner note (queue-51)") == 1)
+check("reviewers get no implement note", "Runner note (queue-51)" not in prompt_of("review", "rev"))
+VC["enabled"] = False
+check("a stale note is dropped when the cache is off at invocation", prompt_of("fix", "fix body\n\n" + note) == "fix body")
+check("a resumed implementer hears the cache is off", "verified cache is off" in prompt_of("implement", "x", True))
 VC["enabled"] = True; VC.pop("repos")
 
 cli_src = open(os.path.join(ROOT, "bqlib", "cli.py"), encoding="utf-8").read()
 check("verified CLI does not tell the agent to run the full check itself", "run the full check yourself" not in cli_src)
 
+real_set_status = AG.vc_set_status
 status = {}
 def rec_status(repo, key, state, root=None, **info): status[key] = dict(info, state=state)
 AG.vc_set_status = rec_status
@@ -206,6 +224,50 @@ check("a status failure rolls back cleanly", r == "off" and AG._vc["line"] == []
 y = inp("7")
 check("the next check still runs", AG.vc_start("iy", y, speculative=True) == "started" and until(lambda: y["key"] in started))
 finish()
+
+# drain arriving inside _vc_turn
+reset(); started.clear()
+real_turn = AG._vc_turn
+def racy_turn(key):
+    r = real_turn(key); open(drain, "w").write("{}"); return r
+AG._vc_turn = racy_turn
+z = inp("8")
+AG.vc_start("iz", z)
+until(lambda: os.path.exists(drain)); time.sleep(0.2)
+AG._vc_turn = real_turn
+check("drain arriving during admission starts nothing", started == [] and AG._vc["running"] == 0 and z["key"] in AG._vc["line"])
+AG.vc_shutdown(True); set_drain(False); time.sleep(0.2)
+check("the shutdown latch holds queued checks after the sentinel is gone", started == [] and AG.vc_start("iz2", inp("9")) == "off")
+AG.vc_shutdown(False)
+check("the check runs once the latch is off", until(lambda: z["key"] in started))
+finish()
+
+# reserved CPU budget survives a settings reload
+reset(); started.clear()
+VC["max_running"] = 8
+ks = [inp(ch) for ch in "0123"]
+for i, k_ in enumerate(ks): AG.vc_start("it-a" if i == 0 else f"cpu{i}", k_)
+until(lambda: len(started) == 4)
+VC["cpus"] = 8
+check("admitted checks keep their reserved CPUs after a reload",
+      conc("verify-it-a", "/tmp/wt", "bqv") == "4" and len(AG.vc_cpus("verify-it-a").split(",")) == 4 and sum(GH.VC_CPU_HELD.values()) == 16)
+extra = inp("a", "e" * 40)
+AG.vc_start("cpu9", extra); time.sleep(0.2)
+check("no check is admitted past the reserved CPUs", extra["key"] not in started)
+finish(); VC.pop("cpus"); VC["max_running"] = 1
+check("reservations are released", GH.VC_CPU_HELD == {})
+
+# rollback status write fails on disk
+reset(); started.clear()
+real_w = AG._tb_write
+def full_disk(d, name, text):
+    if "start-failed" in text: raise OSError(28, "No space left on device")
+    return real_w(d, name, text)
+AG.vc_set_status = real_set_status; AG._tb_write = full_disk; AG.threading.Thread = Boom
+w_ = inp("b", "f" * 40)
+try: r = AG.vc_start("iw", w_)
+finally: AG.threading.Thread = real_thread; AG._tb_write = real_w; AG.vc_set_status = rec_status
+check("a failed rollback write leaves no phantom queued record", r == "off" and AG.vc_status("BLOOM", w_["key"], VROOT) is None)
 os.cpu_count = real_count
 print("FAILED" if fails else "all probes passed")
 sys.exit(1 if fails else 0)
