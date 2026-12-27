@@ -146,5 +146,18 @@ check("a cancelled shard is not", v(run_full(extra=[job("shards (22, unit-3)", "
 for name in ("shards (20, pool)", "shards", "shards (22, pool) x", "build (22)"):
     check("a red job named " + name + " is not", v(run_full(extra=[job(name, "failure", shard_steps("pool"))]))[0] == "not")
 
+# Contradictory tier/job inventories are rejected
+check("heavy inventory with failing gates (24) is rejected",
+      v(run_heavy(gates=("failure", "failure")), log(nodes=(22, 24)))[0] == "not")
+check("heavy inventory with CI result step declaring tier=full is rejected",
+      v([job("CI result", "failure", [S("Set up job"), S("Run evaluateResult tier=full unit=skipped system=skipped", "failure"), S("Complete job")])
+         if j["name"] == "CI result" else j for j in run_heavy()], log(nodes=(22,)))[0] == "not")
+check("full inventory with CI result replaced by duplicate matrix.check is rejected",
+      v([job("matrix.check", "skipped", []) if j["name"] == "CI result" else j for j in run_full()])[0] == "not")
+check("incomplete heavy shard inventory (missing audit shard) is rejected",
+      v([j for j in run_heavy() if j["name"] != "shards (22, audit)"], log(nodes=(22,)))[0] == "not")
+check("legacy non-sharded run with skipped matrix.check alongside light is rejected",
+      v([job("changes"), job("light", "skipped", []), job("matrix.check", "skipped", []), job("gates (22)", "failure", GATES), job("CI result", "failure")], log(nodes=(22,)))[0] == "not")
+
 if fails: print("FAIL:", *fails, sep="\n  "); sys.exit(1)
 print("all probes pass")

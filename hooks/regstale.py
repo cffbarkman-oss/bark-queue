@@ -64,8 +64,10 @@ STALE_SHARD_GATES = {
     "unit-4": frozenset({"unit tests"}),
 }
 OK_CONCLUSIONS = ("success", "skipped", "neutral")
-SKIP_OK_JOBS = frozenset({"light", "matrix.check"})   # light (legacy ci-07) and matrix.check (ci-30) skip at job level
-HEAVY_SHARD_SKIP_OK_JOBS = frozenset({"unit", "system"})   # unparameterized matrix jobs skipped on ci-30 heavy PR runs
+LEGACY_SKIP_OK_JOBS = frozenset({"light"})             # legacy ci-07 non-sharded runs skip light
+SHARDED_FULL_SKIP_OK_JOBS = frozenset({"matrix.check"})  # ci-30 full sharded runs skip matrix.check only
+HEAVY_SHARD_SKIP_OK_JOBS = frozenset({"matrix.check", "unit", "system"})  # ci-30 heavy PR runs skip these three
+EXPECTED_HEAVY_SHARDS = frozenset({"unit-1", "unit-2", "unit-3", "unit-4", "selftest", "audit", "cli", "pool"})
 
 _TS = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z(?: |$)")   # gh --log-failed: a timestamp, one space
 FINAL_LINE_RE = re.compile(r"^failed: (\S.*?)\s*$")                       # check-all's last stderr line, nothing before it
@@ -124,20 +126,41 @@ GH_TIMEOUT_S = 60       # each read-only gh call of the PR lookup
 TOO_LARGE_RE = re.compile(r"HTTP 406|too_large|maximum number of files|diff exceeded", re.I)   # as bqlib/github.py reads it
 
 
-def _is_heavy_sharded_run(jobs):
-    """True only for BLOOM ci-30 heavy PR runs: sharded (Node 22 only, no perf shard) and no parameterized unit/system jobs."""
+def _allowed_skips(jobs):
+    """Tier-expected skipped job names for this run's inventory, or (None, why) when the inventory is contradictory."""
     names = [str(j.get("name", "")) for j in jobs]
-    has_shards = any(SHARD_JOB_RE.match(n) for n in names)
-    has_perf_or_24 = any(SHARD_JOB_RE.match(n) and (SHARD_JOB_RE.match(n).group(1) == "24" or SHARD_JOB_RE.match(n).group(2) == "perf")
-                         for n in names)
+    if len(names) != len(set(names)):
+        return None, "duplicate job names in run inventory"
+    shard_pairs = [(m.group(1), m.group(2)) for n in names for m in (SHARD_JOB_RE.match(n),) if m]
+    if not shard_pairs:
+        return LEGACY_SKIP_OK_JOBS, ""
+    if "CI result" not in names:
+        return None, "sharded run is missing CI result job"
+    nodes = {node for node, _ in shard_pairs}
+    shards_22 = {shard for node, shard in shard_pairs if node == "22"}
     has_param_unit_sys = any(n in ("unit (22)", "unit (24)", "system (22)", "system (24)") for n in names)
-    return has_shards and not has_perf_or_24 and not has_param_unit_sys
+    if nodes == {"22"} and not has_param_unit_sys:
+        # ci-30 heavy PR run: must have the complete 8-shard Node 22 inventory and no failing gates (24).
+        if shards_22 != EXPECTED_HEAVY_SHARDS:
+            return None, "incomplete or unexpected heavy shard inventory"
+        if any(j.get("name") == "gates (24)" and j.get("conclusion") == "failure" for j in jobs):
+            return None, "heavy sharded run has failing gates (24) without Node 24 shards"
+        # Reject if CI result itself declares tier=full (contradictory tier evidence).
+        for j in jobs:
+            if j.get("name") == "CI result" and isinstance(j.get("steps"), list):
+                for st in j["steps"]:
+                    if isinstance(st, dict) and "tier=full" in str(st.get("name", "")):
+                        return None, "heavy sharded run contradicts CI result tier=full"
+        return HEAVY_SHARD_SKIP_OK_JOBS, ""
+    return SHARDED_FULL_SKIP_OK_JOBS, ""
 
 
 def failed_jobs_reason(jobs):
     """'' when every job passed except failed gates (22)/(24) (and CI result, which fails with them) and stale-capable shards,
-    and only tier-expected jobs skipped (light/matrix.check, plus unparameterized unit/system on heavy sharded PR runs); else why not."""
+    and only tier-expected jobs skipped (legacy light, ci-30 full matrix.check, or ci-30 heavy matrix.check/unit/system); else why not."""
     if not isinstance(jobs, list) or not jobs: return "no jobs readable"
+    skip_ok, inv_why = _allowed_skips(jobs)
+    if inv_why: return inv_why
     failed = [j.get("name", "?") for j in jobs if j.get("conclusion") == "failure"]
     if not failed: return "no failed job"
     def allowed_failed(n):
@@ -146,7 +169,6 @@ def failed_jobs_reason(jobs):
         return bool(m and m.group(2) in STALE_SHARD_GATES)
     other = [n for n in failed if not allowed_failed(n)]
     if other: return "other failed jobs: " + ", ".join(sorted(other))
-    skip_ok = SKIP_OK_JOBS | (HEAVY_SHARD_SKIP_OK_JOBS if _is_heavy_sharded_run(jobs) else frozenset())
     bad = [j.get("name", "?") for j in jobs if j.get("conclusion") not in ("success", "failure")
            and not (j.get("conclusion") == "skipped" and j.get("name") in skip_ok)]
     if bad: return "jobs neither passed nor failed: " + ", ".join(sorted(bad))
