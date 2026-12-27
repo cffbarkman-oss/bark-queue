@@ -437,13 +437,14 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
             # cw-quiet-lane-walk: CPU first. When it grew, last_prog becomes now below whatever the walk finds, so the walk is skipped
             cpu_now = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
             cpu_grew = cpu_now >= last_cpu + CPU_PROGRESS_NSEC
-            walked = False
             if io_now > last_io:
                 last_io = io_now; last_prog = max(last_prog, io_now)
             elif not cpu_grew and time.time() - last_io >= scan_after:
-                walked = True
                 wt_now = latest_worktree_mtime(wt)
                 if wt_now > last_prog: last_prog = wt_now
+                # Recheck CPU immediately after every walk (before transcript scan) so short-lived child CPU growth is not lost.
+                cpu_now = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
+                cpu_grew = cpu_now >= last_cpu + CPU_PROGRESS_NSEC
             if cpu_grew:
                 last_cpu = cpu_now; last_prog = time.time()
             if watch_tx:
@@ -451,13 +452,8 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
                 if tx_now > last_tx:
                     last_tx = tx_now; last_prog = max(last_prog, tx_now)
             if idle and time.time() - last_prog >= idle:
-                if walked:
-                    cpu_after = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
-                    if cpu_after >= last_cpu + CPU_PROGRESS_NSEC:
-                        last_cpu = cpu_after; last_prog = time.time()
-                if time.time() - last_prog >= idle:
-                    log(f"{id or '?'}: agent inactivity kill after {idle / 60:g} min with no stdout, stderr, worktree writes, transcript writes or CPU progress; rc 124")
-                    _stop_agent_run(p, id, sandboxed); return 124
+                log(f"{id or '?'}: agent inactivity kill after {idle / 60:g} min with no stdout, stderr, worktree writes, transcript writes or CPU progress; rc 124")
+                _stop_agent_run(p, id, sandboxed); return 124
         except Exception:
             # FakePopen.wait in tests returns immediately and never raises TimeoutExpired
             try: return p.wait(timeout=0)

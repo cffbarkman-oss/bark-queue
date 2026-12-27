@@ -137,6 +137,25 @@ sw_dead = SlowWalkWorld(quiet_20, walk_dt=1.0, walk_cpu_at_tick=-1)
 W[0] = sw_dead
 rc_dead = A.wait_agent_process(sw_dead, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=5.0, watch_transcripts=True)
 check(f"walk without CPU growth still triggers inactivity kill (got rc={rc_dead})", rc_dead == 124)
+
+# Regression for disappearing child CPU: child does CPU work during a pre-deadline walk (tick 18), then exits before tick 19.
+class TransientChildWorld(World):
+    def __init__(self, ticks, burst_tick):
+        super().__init__(ticks); self.burst_tick = burst_tick; self.burst_active = False
+    def wait(self, timeout=None):
+        if self.burst_active:
+            self.cpu -= A.CPU_PROGRESS_NSEC; self.burst_active = False
+        return super().wait(timeout)
+    def walk(self, wt):
+        self.walks += 1; self.quiet.append(self.n); self.now += 0.2
+        if self.n == self.burst_tick:
+            self.cpu += A.CPU_PROGRESS_NSEC; self.burst_active = True
+        return self.wt
+
+tc = TransientChildWorld([(0, 0, 0, 0)] * 21, burst_tick=18)
+W[0] = tc
+rc_tc = A.wait_agent_process(tc, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=5.0, watch_transcripts=True)
+check(f"transient child CPU growth during pre-deadline walk is credited before child exits (got rc={rc_tc})", rc_tc == 0)
 A.time = REAL_TIME
 
 if fails:
