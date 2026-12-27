@@ -20,6 +20,7 @@ home = tempfile.mkdtemp(prefix="bqfable-")
 for d in ("state", "prompts", "logs"): os.makedirs(os.path.join(home, d))
 shutil.copytree(os.path.join(ROOT, "templates"), os.path.join(home, "templates"))
 shutil.copy(os.path.join(ROOT, "models.json"), home)
+_tm = json.load(open(os.path.join(home, "models.json"))); _tm["fable"] = {"runner": "claude", "model": "fable", "effort": "high"}; open(os.path.join(home, "models.json"), "w").write(json.dumps(_tm))
 SETTINGS_FILE = os.path.join(home, "settings.json")
 BASE_SETTINGS = {"claude_slots": 5, "pace": {"enabled": True, "min_slots": 3, "max_slots": 10}, "fable_only": ["rev-fable-*"],
                  "host_guard": {"enabled": False}}

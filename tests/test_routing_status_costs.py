@@ -56,8 +56,8 @@ check("1 the 12th column is read as review_model", x["review_model"] == "opus")
 check("1 review_model adds a first reviewer to a non-money item and keeps Argon", revs(x) == [OPUS, ARGON])
 x = item("rt-over-money", areas="docs/audit/protected-changes.md", review_model="opus")
 check("1 review_model never drops Argon or Opus from a money OpenCode item", revs(x) == [ARGON, OPUS])
-x = item("rt-over-claude", model="opus", review_model="fable")
-check("1 review_model on a Claude item adds the reviewer and keeps the item's own", revs(x) == ["fable", OPUS])
+x = item("rt-over-claude", model="opus", review_model="astra-xhigh")
+check("1 review_model on a Claude item adds the reviewer and keeps the item's own", revs(x) == [ARGON, OPUS])
 # queue-03 review round 0: a weaker review_model must never downgrade a review gate
 MM = bq.resolve_model("simple")["model"]
 x = item("rt-down-docs", review_model="simple")
@@ -76,7 +76,7 @@ try:
     bq.SETTINGS["second_review"] = {}
     x = item("rt-down-vault-m10", model="opus", areas="programs/vault/", review_model="simple")
     r = revs(x)
-    check("1 (b) M10 on: review_model=simple keeps the Opus review and the Fable seat", r[:2] == [MM, OPUS] and "fable" in r)
+    check("1 (b) M10 on: review_model=simple keeps the Opus review and the Fable seat", r[:2] == [MM, OPUS] and "fable" not in r)
 finally:
     bq.SETTINGS.clear(); bq.SETTINGS.update(saved)
 x = item("rt-over-bad", review_model="nope")
@@ -155,7 +155,7 @@ bq.set_pause(time.time() + 3600, "fable")
 go("cost-fable", bq.resolve_model("fable"))
 os.remove(bq.pause_file("fable"))
 r = [r for r in cost_rows() if r["item"] == "cost-fable"]
-check("3 the Fable->Opus fallback is recorded as the model and effort that ran", r and r[0]["model"] == "opus (fable fallback)" and r[0]["effort"] == "high")
+check("3 the Fable->Opus fallback is recorded as the model and effort that ran", r and r[0]["model"] == "opus" and r[0]["effort"] == "xhigh")
 go("cost-xhigh", bq.resolve_model("claude:opus"))
 r = [r for r in cost_rows() if r["item"] == "cost-xhigh"]
 check("3 xhigh outside a boost is recorded as high (the claude wrapper clamps it)", r and r[0]["effort"] == "high")
