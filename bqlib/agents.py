@@ -404,16 +404,18 @@ def _uptime_ticks():
         with open("/proc/uptime", "rb") as f: return int(float(f.read().split()[0]) * max(1, _CLK_TCK))
     except Exception: return None
 def _group_cpu(p):
-    """{(pid, start time): CPU nanoseconds} of the agent's process group; None when none of it can be read."""
+    """({(pid, start time): CPU nanoseconds}, complete) of the agent's process group. complete is False when /proc could
+    not be listed or a process's stat could not be read for a reason other than its exit."""
     pgid = getattr(p, "pid", None)
-    if not pgid: return None
-    try: names = os.listdir("/proc")
-    except Exception: names = []
+    if not pgid: return {}, False
+    try: names, complete = os.listdir("/proc"), True
+    except Exception: names, complete = [], False
     out = {}
     for name in names:
         if not name.isdigit(): continue
         try: grp, start, cpu = _proc_stat(name)
-        except Exception: continue
+        except (FileNotFoundError, ProcessLookupError): continue
+        except Exception: complete = False; continue
         if grp == str(pgid): out[(int(name), start)] = cpu
     if not out:
         try:
@@ -421,46 +423,38 @@ def _group_cpu(p):
             out[(int(pgid), start)] = cpu
         except Exception:
             pass
-    return out or None
+    return out, complete
 class _MonotonicAgentCpu:
     """cw-quiet-lane-walk: CPU growth of one agent run, which never goes back when a child process exits.
-    systemd's CPUUsageNSec is cumulative. The /proc fallback sums only the processes alive now, so each process (pid and
-    start time) adds only its own growth since it was last seen, and a departed process keeps what it added. A process
-    first seen later adds its CPU only when it started after the previous /proc scan began; an older one was only missed.
-    Both sources keep their own readings across a switch. A source's growth since its previous reading is credited less
-    what the other source credited in between, so the same CPU is never counted twice."""
+    Once systemd's cumulative CPUUsageNSec has been read, it is the only source: the launcher's process group is not the
+    sandbox service, so a failed systemd reading adds nothing and the next one counts all growth since the last.
+    Until then the /proc fallback is used. Each process (pid and start time) adds only its own growth since it was last
+    seen, and a departed process keeps what it added. A process first seen later adds its CPU only when it started no
+    earlier than the last complete scan began, so it cannot have been alive and missed by that scan."""
     def __init__(self, p, id=None, sandboxed=False):
         self.p, self.id, self.sandboxed = p, id, sandboxed
-        self.total = 0
-        self.sd, self.sd_at = None, 0
-        self.seen, self.scan, self.proc_at = {}, None, 0
-    def _credit(self, growth, at):
-        self.total += max(0, growth - (self.total - at))
+        self.total, self.sd, self.seen, self.scan = 0, None, {}, None
     def __call__(self):
         sd = _systemd_cpu_nsec(self.id, self.sandboxed)
         if sd is not None:
-            if self.sd is not None:
-                self._credit(max(0, sd - self.sd), self.sd_at)
-                self.sd = max(self.sd, sd)
-            else: self.sd = sd
-            self.sd_at = self.total
+            if self.sd is not None and sd > self.sd: self.total += sd - self.sd
+            self.sd = sd if self.sd is None else max(self.sd, sd)
             return self.total
+        if self.sd is not None: return self.total
         began = _uptime_ticks()
-        now = _group_cpu(self.p)
+        now, complete = _group_cpu(self.p)
         if not now: return self.total
         if not self.seen:
             self.seen = dict(now)
         else:
-            growth = 0
             for key, cpu in now.items():
                 prev = self.seen.get(key)
                 if prev is None:
-                    if self.scan is not None and key[1] > self.scan: growth += cpu
+                    if self.scan is not None and key[1] >= self.scan: self.total += cpu
                     self.seen[key] = cpu
                 elif cpu > prev:
-                    growth += cpu - prev; self.seen[key] = cpu
-            self._credit(growth, self.proc_at)
-        self.scan, self.proc_at = began, self.total
+                    self.total += cpu - prev; self.seen[key] = cpu
+        if complete and began is not None: self.scan = began
         return self.total
 def _agent_poll_s(poll_s=None):
     if poll_s is not None:
@@ -527,6 +521,21 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
                 tx_now = claude_transcript_mtime(sids=tx_sids or None)
                 if tx_now > last_tx:
                     last_tx = tx_now; last_prog = max(last_prog, tx_now)
+            if idle and time.time() - last_prog >= idle:
+                # Sampling can be slow (a systemd query may take 5 s): look again before stopping the agent.
+                io_now = max(_file_mtime(json_out), _file_mtime(err_file))
+                if io_now > last_io: last_io = io_now; last_prog = max(last_prog, io_now)
+                if time.time() - last_prog >= idle:
+                    cpu_now = cpu_meter()
+                    if cpu_now >= last_cpu + CPU_PROGRESS_NSEC: last_cpu = cpu_now; last_prog = time.time()
+                    else:
+                        wt_now = latest_worktree_mtime(wt)
+                        if wt_now > last_prog: last_prog = wt_now
+                        io_now = max(_file_mtime(json_out), _file_mtime(err_file))
+                        if io_now > last_io: last_io = io_now; last_prog = max(last_prog, io_now)
+                        if watch_tx:
+                            tx_now = claude_transcript_mtime(sids=tx_sids or None)
+                            if tx_now > last_tx: last_tx = tx_now; last_prog = max(last_prog, tx_now)
             if idle and time.time() - last_prog >= idle:
                 log(f"{id or '?'}: agent inactivity kill after {idle / 60:g} min with no stdout, stderr, worktree writes, transcript writes or CPU progress; rc 124")
                 _stop_agent_run(p, id, sandboxed); return 124

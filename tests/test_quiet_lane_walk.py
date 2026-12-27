@@ -92,7 +92,7 @@ def same(scripts, idle, label):
     for ticks in scripts:
         a, wa = run("old", ticks, idle); b, wb = run("new", ticks, idle)
         bad += a != b; more += not set(wb.quiet) <= set(wa.quiet); kills += a[0] == 124
-        old_walks += wa.walks; new_walks += wb.walks
+        old_walks += wa.walks; new_walks += wb.walks - (b[0] == 124 and wb.quiet[-2:] == [wb.n, wb.n])
     check(f"{label}: {bad} scripts decide otherwise", bad == 0)
     check(f"{label}: {more} scripts walk where the old loop did not", more == 0)
     check(f"{label}: both outcomes occur, walks fall ({old_walks} -> {new_walks})", kills > 0 and new_walks < old_walks)
@@ -179,7 +179,7 @@ A.time = type("Clock", (), {"time": staticmethod(lambda: W[0].now)})
 A._systemd_cpu_nsec = lambda id=None, sandboxed=False: None
 REAL_UPTIME = A._uptime_ticks
 A._uptime_ticks = lambda: 150 + W[0].n * 100
-A._group_cpu = lambda p: dict(W[0].group) or None
+A._group_cpu = lambda p: (dict(W[0].group), True)
 A.SETTINGS["agent_timeout_min"] = 60.0
 for sb in (False, True):
     g = W[0] = GroupWorld([(0, 0, 0, 0)] * 100, 100 * MS)
@@ -201,7 +201,7 @@ class FlakyWorld(World):
         return super().wait(timeout)
     def walk(self, wt): self.now += 0.2; return super().walk(wt)
 A._systemd_cpu_nsec = lambda id=None, sandboxed=False: None if W[0].n == 78 else W[0].sd
-A._group_cpu = lambda p: {(1, 100): 10 * MS}
+A._group_cpu = lambda p: ({(1, 100): 10 * MS}, True)
 f = W[0] = FlakyWorld([(0, 0, 0, 0)] * 90, 100 * MS)
 rc_f = A.wait_agent_process(f, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=20.0)
 check(f"B3 systemd growth across one failed reading is credited (rc={rc_f})", rc_f == 0 and f.n == 90)
@@ -209,39 +209,52 @@ f = W[0] = FlakyWorld([(0, 0, 0, 0)] * 90, 0)
 rc_f = A.wait_agent_process(f, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=20.0)
 check(f"B3 one failed systemd reading without growth still kills (rc={rc_f})", rc_f == 124)
 
+# B10: progress made while a slow CPU query crosses the deadline is seen before the agent is stopped.
+class SlowQueryWorld(World):
+    def __init__(self, ticks, kind):
+        super().__init__(ticks); self.kind = kind; self.done = False
+for kind, want in (("io", 0), ("wt", 0), ("tx", 0), (None, 124)):
+    sq = W[0] = SlowQueryWorld([(0, 0, 0, 0)] * 21, kind)
+    def slow(id=None, sandboxed=False, sq=sq):
+        if sq.n == 20 and not sq.done:
+            sq.done = True; sq.now += 5.0
+            if sq.kind: setattr(sq, sq.kind, sq.now - 1.0)
+        return 0
+    A._systemd_cpu_nsec = slow
+    rc_sq = A.wait_agent_process(sq, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=5.0, watch_transcripts=True)
+    check(f"B10 {kind} progress during a slow CPU query (rc={rc_sq})", rc_sq == want)
+
 # The meter itself: only CPU that was used is credited.
-S = {"sd": None, "g": None, "up": 0}
+S = {"sd": None, "g": None, "up": 0, "ok": True}
 A._systemd_cpu_nsec = lambda id=None, sandboxed=False: S["sd"]
-A._group_cpu = lambda p: None if S["g"] is None else dict(S["g"])
+A._group_cpu = lambda p: ({}, False) if S["g"] is None else (dict(S["g"]), S["ok"])
 A._uptime_ticks = lambda: S["up"]
 def meter(samples):
     m, out = A._MonotonicAgentCpu(World([]), id="x", sandboxed=True), []
-    for i, (sd, grp) in enumerate(samples):
-        S["sd"], S["g"], S["up"] = sd, grp, 1000 + 100 * i; out.append(m())
+    for i, smp in enumerate(samples):
+        S["sd"], S["g"], S["ok"], S["up"] = smp[0], smp[1], (smp[2] if len(smp) > 2 else True), 1000 + 100 * i; out.append(m())
     return out
 L = (1, 100)
 check("meter: the first sample is a baseline", meter([(None, {L: 500})]) == [0])
 check("meter: growth per process", meter([(None, {L: 500}), (None, {L: 600, (2, 1050): 50}), (None, {L: 700})]) == [0, 150, 250])
+check("meter: B6 a child started in the same tick as the scan is credited", meter([(None, {L: 0}), (None, {L: 0, (2, 1000): 100})]) == [0, 100])
+check("meter: B7 a partial scan keeps the evidence that a child is new",
+      meter([(None, {L: 0}), (None, {L: 0}, False), (None, {L: 0, (2, 1050): 100})]) == [0, 0, 100])
 check("meter: a reused pid is a new process", meter([(None, {L: 0, (2, 150): 900}), (None, {L: 0, (2, 1050): 20})]) == [0, 20])
 check("meter: a process that is briefly unreadable is not credited twice",
-      meter([(None, {L: 0, (2, 150): 900}), (None, {L: 0}), (None, {L: 0, (2, 150): 900})]) == [0, 0, 0])
-check("meter: a process missed by the first scan adds only its growth",
-      meter([(None, {L: 0}), (None, {L: 0, (2, 150): 900}), (None, {L: 0, (2, 150): 910})]) == [0, 0, 10])
+      meter([(None, {L: 0, (2, 150): 900}), (None, {L: 0}, False), (None, {L: 0, (2, 150): 900})]) == [0, 0, 0])
+check("meter: a process missed by a partial first scan adds only its growth",
+      meter([(None, {L: 0}, False), (None, {L: 0, (2, 150): 900}), (None, {L: 0, (2, 150): 910})]) == [0, 0, 10])
 check("meter: a failed scan changes nothing", meter([(None, None), (None, {L: 500}), (None, None), (None, {L: 500})]) == [0, 0, 0, 0])
 check("meter: a lower reading of one process is not credited later", meter([(None, {L: 500}), (None, {L: 0}), (None, {L: 500})]) == [0, 0, 0])
 check("meter: systemd growth", meter([(1000, None), (1100, None), (1100, None)]) == [0, 100, 100])
 check("meter: a lower systemd reading is not credited later", meter([(1000, None), (0, None), (1000, None)]) == [0, 0, 0])
-check("meter: systemd growth across a /proc interval is credited once",
-      meter([(1000, None), (None, {L: 800}), (None, {L: 810}), (1100, None), (1110, None)]) == [0, 0, 10, 100, 110])
-check("meter: /proc growth across a systemd interval is credited once",
-      meter([(None, {L: 0}), (5000, None), (5060, None), (None, {L: 100}), (None, {L: 100})]) == [0, 0, 60, 100, 100])
-check("meter: switching sources without growth credits nothing",
-      meter([(1000, None), (None, {L: 800}), (1000, None), (None, {L: 800}), (1000, None)]) == [0, 0, 0, 0, 0])
-check("meter: B4 a child missed on returning to /proc is not credited again",
-      meter([(None, {L: 0, (2, 150): 0}), (None, {L: 100, (2, 150): 100}), (5000, None), (None, {L: 100}),
-             (None, {L: 100, (2, 150): 100})]) == [0, 200, 200, 200, 200])
-check("meter: B4 a child missed on the first /proc scan is not credited",
-      meter([(5000, None), (None, {L: 0}), (None, {L: 0, (2, 150): 100})]) == [0, 0, 0])
+check("meter: systemd growth across a failed reading is credited",
+      meter([(1000, None), (None, {L: 800}), (None, {L: 810}), (1100, None), (1110, None)]) == [0, 0, 0, 100, 110])
+check("meter: B8 launcher CPU is not counted once systemd answers",
+      meter([(None, {L: 10}), (1000, None), (None, {L: 110}), (1100, None)]) == [0, 0, 0, 100])
+check("meter: B9 a child seen again after systemd answers is not counted",
+      meter([(None, {L: 0, (2, 150): 0}), (5000, None), (5100, None), (None, {L: 0}, False), (None, {L: 0, (2, 150): 100})]) == [0, 0, 100, 100, 100])
 A._uptime_ticks = REAL_UPTIME
 A._systemd_cpu_nsec, A._group_cpu = REAL_SYSTEMD, REAL_GROUP
 A.time = REAL_TIME
@@ -257,9 +270,9 @@ try:
     real_listdir = A.os.listdir
     def no_list(path): raise PermissionError(path)
     A.os.listdir = no_list
-    try: only = A._group_cpu(live)
+    try: only, whole = A._group_cpu(live)
     finally: A.os.listdir = real_listdir
-    check("B5 the leader is still read when /proc cannot be listed", bool(only) and set(only) <= set(m.seen) and [k[0] for k in only] == [live.pid])
+    check("B5 the leader is still read when /proc cannot be listed", bool(only) and not whole and set(only) <= set(m.seen) and [k[0] for k in only] == [live.pid])
 finally:
     live.kill(); live.wait()
 
