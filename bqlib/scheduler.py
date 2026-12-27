@@ -140,9 +140,12 @@ def pace_promo(c, now):
     """The promo-end plan for this thread's Claude pool while it applies (plan_from <= now < ends), else None."""
     p = c.get("promo_end")
     if not p or not (p["plan_from"] <= now < p["ends"]): return None
+    return p if pace_promo_pool(p) else None
+def pace_promo_pool(p):
+    """True when this thread's Claude pool is the one the promo-end plan names."""
     cur = current_pool()
-    if p["pool"] == "pool1": return p if not cur.get("config_dir") else None   # the first pool
-    return p if cur.get("name") == p["pool"] else None
+    if p["pool"] == "pool1": return not cur.get("config_dir")   # the first pool
+    return cur.get("name") == p["pool"]
 def pace_plan_hours(p, now, hours_left):
     """hours_left weighted for the end of a promotion: each hour after it ends costs factor times an hour before it."""
     if not p: return hours_left
@@ -192,7 +195,7 @@ def pace_step(u, now=None, dry=False, agents=None):
         plan_h = pace_plan_hours(promo, now, hours_left)
         need = max(100 - u["week"], 0) / plan_h
         pe = c.get("promo_end")
-        if pe and now >= pe["ends"]:   # samples from the discounted period would understate the normal burn
+        if pe and now >= pe["ends"] and pace_promo_pool(pe):   # samples from the discounted period would understate the normal burn
             samples = [x for x in samples if x[0] >= pe["ends"]]
         # burn since the last lane change only (a cut is judged on the new lane count), over at least 60 minutes
         last = float(st.get("last_change") or 0)

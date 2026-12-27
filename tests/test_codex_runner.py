@@ -118,10 +118,10 @@ class Base(unittest.TestCase):
 class ModelsAndFlags(Base):
     def test_astra_entries_are_exact(self):
         m = json.load(open(os.path.join(ROOT, "models.json")))
-        self.assertEqual(m["astra"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "high", "review": "opus"})
+        self.assertEqual(m["astra"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "high", "review": "opus-xhigh"})
         self.assertEqual(m["money-astra"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "review": "opus-xhigh"})
         self.assertEqual(m["money-astra-c6"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "review": "opus-xhigh"})
-        self.assertEqual(m["astra-review"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "high", "review": "opus"})
+        self.assertEqual(m["astra-review"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "high", "review": "opus-xhigh"})
     def test_fable_stays_high_and_no_raised_keys(self):
         m = json.load(open(os.path.join(ROOT, "models.json")))
         self.assertNotIn("fable", m)
@@ -153,7 +153,7 @@ class ModelsAndFlags(Base):
         self.assertEqual(bq.provider_of(bq.resolve_model("opus")), "claude")
         self.assertEqual(bq.provider_of(bq.resolve_model("volume")), "opencode")
         c = bq.resolve_model("codex:gpt-6.3-astra")
-        self.assertEqual((c["runner"], c["effort"], c["review"]), ("codex", "high", "opus"))
+        self.assertEqual((c["runner"], c["effort"], c["review"]), ("codex", "high", "opus-xhigh"))
         self.assertTrue(bq.pause_file("codex").endswith(os.path.join("state", "pause-codex")))
     def test_add_validation_accepts_codex_rows(self):
         write_queue([])
@@ -408,15 +408,17 @@ class ScalingPlan(Base):   # Master Scaling Plan (Charlie, 22 Dec 2026)
         self.assertEqual(bq.run_effort("sp-c3", bq.resolve_model("opus-xhigh")), ("xhigh", "route opus-xhigh"))
         self.assertEqual(bq.run_effort("sp-c2", bq.resolve_model("sonnet")), (None, ""))
         self.assertEqual(bq.run_effort("sp-c1", bq.resolve_model("sonnet-medium")), (None, ""))
-        self.assertEqual(bq.effective_effort(dict(bq.resolve_model("sonnet-medium"))), "medium")
+        self.assertEqual(bq.effective_effort(dict(bq.resolve_model("sonnet-medium"))), "high")
+        for k in ("sonnet", "sonnet-medium", "sonnet-xhigh", "claude:sonnet"):
+            self.assertEqual(bq.resolve_model(k)["model"], "opus")   # zero Sonnet (Charlie 23 Dec 2026)
         om = bq.resolve_model("opus-medium")
-        self.assertEqual((om["runner"], om["model"], om["effort"], om["review"]), ("claude", "opus", "medium", "astra-review"))
+        self.assertEqual((om["runner"], om["model"], om["effort"], om["review"]), ("claude", "opus", "high", "opus-xhigh"))
         self.assertEqual(bq.run_effort("sp-c1", om), (None, ""))
-        self.assertEqual(bq.effective_effort(dict(om)), "medium")
+        self.assertEqual(bq.effective_effort(dict(om)), "high")
         write_queue([row("sp-c1-om", "opus-medium")])
         it_om = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-c1-om")
         rev_om = bq.reviewers_for(it_om, om)[0]
-        self.assertEqual((rev_om["key"], rev_om["model"], rev_om["effort"]), ("astra-review", "gpt-6.3-astra", "high"))
+        self.assertEqual((rev_om["key"], rev_om["model"], rev_om["effort"]), ("opus-xhigh", "opus", "xhigh"))
         self.assertEqual(bq.run_effort("sp-c3", bq.resolve_model("claude:some-model")), (None, ""))   # an ad-hoc row is no route
     def test_opencode_flash_variant(self):
         self.assertEqual(bq.OC_MAX_VARIANT.get("deepseek-v4.1-flash"), "max")
@@ -425,7 +427,7 @@ class ScalingPlan(Base):   # Master Scaling Plan (Charlie, 22 Dec 2026)
     def test_review_overflow(self):
         write_queue([row("sp-ov", "sonnet")])
         it = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-ov")
-        first = lambda: bq.reviewers_for(it, bq.resolve_model("sonnet"))[0]
+        first = lambda: bq.reviewers_for(it, dict(bq.resolve_model("opus"), review="astra-review"))[0]
         self.assertEqual(first()["key"], "astra-review")
         self.assertEqual(bq.DEFAULT_CODEX_OVERFLOW.get("to"), "opus-xhigh")
         self.assertEqual(bq.DEFAULT_SETTINGS.get("codex_review_overflow", {}).get("to"), "opus-xhigh")
@@ -611,7 +613,7 @@ class Routing(Base):
     def test_astra_on_money_gets_opus_xhigh_even_with_r2(self):
         settings(review_same_model=True)
         r = bq.reviewers_for(item("ax-a"), bq.resolve_model("astra"))
-        self.assertEqual([(x["model"], x.get("effort")) for x in r], [("opus", "high"), ("opus", "xhigh")])
+        self.assertEqual([(x["model"], x.get("effort")) for x in r], [("opus", "xhigh")])
         r = bq.reviewers_for(item("m5-a"), bq.resolve_model("opus"))
         self.assertFalse(any(x["model"] == "fable" for x in r))   # R2 still governs Claude rows
     def test_c6_gets_opus_then_astra(self):

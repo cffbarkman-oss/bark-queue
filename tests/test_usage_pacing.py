@@ -477,10 +477,11 @@ try:
     bq.SETTINGS["pace"] = dict(_orig_pace, lead_hours=2.0)
     _st_lead = bq.pace_step({"week": 20, "session": 10, "reset": _now_dec27 + 10 * 3600, "fable": None, "fable_reset": None}, now=_now_dec27, dry=True)
     check("9 pace_step subtracts lead_hours from hours_left", "8.0 h to reset, need 10.00%/h" in _st_lead.get("why", ""))
-    for _bad in ("2h", None, [], float("nan"), -3):
+    for _bad in ("2h", None, [], float("nan"), -3, 10 ** 400):
         bq.SETTINGS["pace"] = dict(_orig_pace, lead_hours=_bad)
         check(f"9 unreadable lead_hours {_bad!r} counts as 0", bq.pace_cfg()["lead_hours"] == 0.0)
-    bq.SETTINGS["pace"] = dict(_orig_pace, lead_hours=2.0)
+    _promo = json.load(open(os.path.join(ROOT, "settings.json")))["pace"]["promo_end"]
+    bq.SETTINGS["pace"] = dict(_orig_pace, lead_hours=2.0, promo_end=_promo)
     _z = ZoneInfo("Europe/Stockholm")
     def _at(*a): return datetime.datetime(*a, tzinfo=_z).timestamp()
     def _u(reset): return {"week": 0, "session": 0, "reset": reset, "fable": None, "fable_reset": None}
@@ -496,7 +497,14 @@ try:
     _now = _at(2027, 1, 4, 1, 0)
     _w = bq.pace_step(_u(_reset), now=_now, dry=True)["why"]
     check("9 after the promo ends pacing is plain again", "76.0 h to reset, need 1.32%/h" in _w and "promo" not in _w)
+    _p2 = {"name": "pool2", "config_dir": "/x/pool2"}
+    _end = _at(2027, 1, 4, 1, 0)
+    with bq.pool_scope(_p2):
+        bq.pace_save({"samples": [[_end - 2 * 3600, 0, 0, 3]], "reset": _reset, "lanes": 6})
+    _w = bq.pace_apply({"week": 6, "session": 0, "reset": _reset, "fable": None, "fable_reset": None}, now=_end + 60, dry=True, pool=_p2)["why"]
     bq.SETTINGS["pace"] = dict(_orig_pace, lead_hours=2.0, promo_end=None)
+    _w0 = bq.pace_apply({"week": 6, "session": 0, "reset": _reset, "fable": None, "fable_reset": None}, now=_end + 60, dry=True, pool=_p2)["why"]
+    check("9 pool1's promo end keeps pool2's burn samples", _w == _w0)
     check("9 promo_end null switches the plan off", bq.pace_cfg()["promo_end"] is None)
 finally:
     bq.SETTINGS["pace"] = _orig_pace

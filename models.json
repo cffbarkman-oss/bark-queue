@@ -14,38 +14,38 @@
   "opus-medium": {
     "runner": "claude",
     "model": "opus",
-    "effort": "medium",
-    "review": "astra-review"
+    "effort": "high",
+    "review": "opus-xhigh"
   },
   "sonnet": {
     "runner": "claude",
-    "model": "sonnet",
+    "model": "opus",
     "effort": "high",
-    "review": "astra-review"
+    "review": "opus-xhigh"
   },
   "sonnet-medium": {
     "runner": "claude",
-    "model": "sonnet",
-    "effort": "medium",
-    "review": "astra-review"
+    "model": "opus",
+    "effort": "high",
+    "review": "opus-xhigh"
   },
   "sonnet-xhigh": {
     "runner": "claude",
-    "model": "sonnet",
+    "model": "opus",
     "effort": "xhigh",
-    "review": "opus"
+    "review": "opus-xhigh"
   },
   "astra": {
     "runner": "codex",
     "model": "gpt-6.3-astra",
     "effort": "high",
-    "review": "opus"
+    "review": "opus-xhigh"
   },
   "astra-review": {
     "runner": "codex",
     "model": "gpt-6.3-astra",
     "effort": "high",
-    "review": "opus"
+    "review": "opus-xhigh"
   },
   "money-astra": {
     "runner": "codex",

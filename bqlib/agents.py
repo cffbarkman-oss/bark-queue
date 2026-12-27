@@ -2028,11 +2028,13 @@ def _run_item(it):
             rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
             sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
             rev_runners = reviewers_for(it, runner)
+            if any(r.get("dual") for r in rev_runners): sdel(id, "dual-reviewed-sha")
             done_ri = []; vnote = None; prior = None; unrun = None
             for ri in review_order(rev_runners):   # queue-03 F2: reviewers whose pool is not paused go first; a paused one waits last
                 rev_runner = rev_runners[ri]; done_ri.append(ri)
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
                 saved = saved_review(id, rnd, rsha, ri, rev_runner["key"])
+                if saved and rev_runner.get("dual") and saved.get("effort") != "xhigh": saved = None
                 if saved:   # queue-02: this reviewer already reviewed this head in this round before the restart: not paid twice
                     v = tuple(saved["verdict"]); text = str(saved.get("text", ""))
                     log(f"{id}: review round {rnd} reviewer {ri+1} ({rev_runner['key']}) kept from before the restart: {saved.get('file')}")
@@ -2058,6 +2060,9 @@ def _run_item(it):
                     rtags.append(tag0 + ("" if attempt == 0 else "b"))
                     ok, text = run_agent(id, "review", rev_runner, wt, prompt, rtags[-1], resume_note)
                     v = parse_review(text) if ok else None
+                    if v and rev_runner.get("dual") and effective_effort(LAST_EFF.get(id) or {}) != "xhigh":
+                        log(f"{id}: required {rev_runner['key']} review did not run at xhigh; verdict discarded")
+                        v = None; text = (text or "") + "\n\n(discarded: the required review did not run at xhigh)"
                     if v: break
                 seat = bool(v and fable_seat_counts(LAST_EFF.get(id) or {}))
                 if seat: seat_ok = True   # bq7-005: this review filled the M10 Fable seat
@@ -2070,7 +2075,8 @@ def _run_item(it):
                        "Same-model or cross-model AI review is not an independent or human audit.\n\n")
                 with open(rf, "x") as f: f.write(hdr + (text if v else (text or "(no review output)") + "\n\nREVIEW OUTPUT UNPARSABLE"))
                 entry = {"key": rev_runner["key"], "model": rev_runner["model"], "verdict": list(v) if v else None, "text": text,
-                         "file": relhome(rf), "tags": rtags, "seat": seat, "posted": False, "at": now_s()}
+                         "file": relhome(rf), "tags": rtags, "seat": seat, "posted": False, "at": now_s(),
+                         "effort": effective_effort(LAST_EFF.get(id) or {})}
                 if v: save_verdict(id, rnd, rsha, ri, entry)   # recorded before posting, so a restart neither re-runs nor re-writes it
                 # queue-08: a review whose file or transcript had a secret-shaped hit is never posted to GitHub
                 posted = post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in rtags for x in (".json", ".err")])
@@ -2086,6 +2092,8 @@ def _run_item(it):
                           f"sandbox, where codex cannot run (other reviews: blocking={b} high={h} owner-decision={o}); PR left draft until "
                           "T3 runs that Astra 6.3 xhigh review on this head")
                 return
+            if any(r.get("dual") for r in rev_runners) and re.fullmatch(r"[0-9a-f]{40}", rsha):
+                sset(id, "dual-reviewed-sha", rsha)   # both mandatory seats reviewed this head at xhigh
             verdict = tuple(sum(v[k] for v in verdicts) for k in range(3))  # combined: every reviewer must be clean
             blocking, high, owner_dec = verdict
             if runner.get("key") == "money-astra":

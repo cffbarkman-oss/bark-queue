@@ -544,6 +544,7 @@ bq.run_agent = _spy
 try: bq._run_item(_ditem)
 finally: bq.run_agent = _ra; bq.SETTINGS.pop("second_review")
 check("second_review item is reviewed by Opus xhigh then Astra xhigh", _seen_r[:2] == [("opus", "xhigh"), ("gpt-6.3-astra", "xhigh")] and bq.status(_did) == "done")
+check("the dual review is bound to its head", bool(bq.sget(_did, "dual-reviewed-sha")) and bq.sget(_did, "dual-reviewed-sha") == bq.sget(_did, "reviewed-sha"))
 bq.parse_tsv = _pt; bq.pr_changed_files = _pcf_real
 
 # --- step 7, bq7-006: a key deleted from settings.json leaves the running settings on reload ---
