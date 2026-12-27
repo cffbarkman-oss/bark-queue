@@ -6,7 +6,7 @@ import os, sys, time, threading, datetime, glob
 from bqlib.common import DRY, DRAINFILE, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, STATE, STOPFILE, TERMINAL, TERMINAL_OK, now_s
 from bqlib.settings import (REPOS, SETTINGS, claude_pools, cloud_cfg, log, multi_pool, pace_boost_until, pace_cfg, pace_state, pool_scope, pools_fault, relhome,
     reload_settings)
-from bqlib.state import acquire_runner_lock, pause_until, release_runner_lock, sget, sset, status
+from bqlib.state import acquire_runner_lock, pause_until, release_runner_lock, sget, sset, state_reads_are_cached, state_reads_cached, status
 from bqlib.tsv import kind_of, parse_tsv, sync_md
 from bqlib.github import sh as _sh
 from bqlib.github import (CI_FULL_JOBS, CI_TIER_FULL_JOBS, _gh_budget, ci_job_really_ran, ci_run_two_tier, gh_budget_reset, gh_note, main_red, main_red_runs, main_red_tick,
@@ -184,13 +184,15 @@ def open_pr_map():
 def ready_items(items, prmap=None, prs_by_repo=None):
     if prmap is None and prs_by_repo is None: prmap = open_pr_map()
     out = []
+    # cw-poll-state-cache: a listing pass reads cached state, so it records no PR as final for later passes.
+    final = set(_final_prs) if state_reads_are_cached() else _final_prs
     for it in items:
         id = it["id"]; url = sget(id, "pr")
-        if url and status(id) == "done" and kind_of(it) != "research" and url not in _final_prs:
+        if url and status(id) == "done" and kind_of(it) != "research" and url not in final:
             slug = "/".join(url.split("/")[3:5]) if url.startswith("https://github.com/") else ""
             listed = pr_listed_open(url)
             if listed is False:
-                _final_prs.add(url); continue   # P0.5: not in the bulk open list: settled, no gh pr view
+                final.add(url); continue   # P0.5: not in the bulk open list: settled, no gh pr view
             if prmap is not None and prmap.get(slug) is True:
                 info = prmap.get(url) or {"state": "NOT_OPEN"}
             elif listed is True and prs_by_repo is not None:
@@ -204,7 +206,7 @@ def ready_items(items, prmap=None, prs_by_repo=None):
                     info = pr_info(url)
             else:
                 info = pr_info(url)
-            if info is not None and info.get("state") in ("MERGED", "CLOSED"): _final_prs.add(url)   # audit 2026-12-08: 30 gh calls per loop
+            if info is not None and info.get("state") in ("MERGED", "CLOSED"): final.add(url)   # audit 2026-12-08: 30 gh calls per loop
             if info is not None and info.get("state") == "OPEN":
                 labels = {l["name"] for l in info.get("labels", [])}
                 seen = sget(id, "ready-sha")
@@ -305,6 +307,7 @@ def status_note(id, st):
     if w: parts.append("WAITING: " + w)
     if n: parts.append(n)
     return "; ".join(parts)
+@state_reads_cached()
 def render_status(items, reason, workers, brake, fan_lines=None, plan_line=None, prs_by_repo=None):
     """fan_lines (queue-26): (the "- Blockers:" header line, the "Waiting for Charlie / T3" fan-in alert section lines).
     plan_line (queue-29): the hourly plan-check counts line.
@@ -476,11 +479,12 @@ def _loop_once(workers, running):
         # queue-26: count what each blocker holds; a free lane goes first to the item that clears the biggest blocker
         fan, alerts, first, fctx, mfirst = {}, [], {}, None, {}
         try:
-            fctx = fan_ctx(items, prs_by_repo)
-            fan = fan_in(items, running, prs_by_repo, fctx)
-            alerts = fan_in_track(fan, items, running, prs_by_repo, complete=all(v is not None for v in prs_by_repo.values()), ctx=fctx)
-            first = {it["id"]: blocker_first(it, fan, fctx) for it in pending}
-            mfirst = {it["id"]: merge_first(it, fan, fctx) for it in pending}   # queue-29: review/fix work on a PR that holds >= 2 items
+            with state_reads_cached():   # cw-poll-state-cache: orders and shows items; item_reason below reads the files again
+                fctx = fan_ctx(items, prs_by_repo)
+                fan = fan_in(items, running, prs_by_repo, fctx)
+                alerts = fan_in_track(fan, items, running, prs_by_repo, complete=all(v is not None for v in prs_by_repo.values()), ctx=fctx)
+                first = {it["id"]: blocker_first(it, fan, fctx) for it in pending}
+                mfirst = {it["id"]: merge_first(it, fan, fctx) for it in pending}   # queue-29: review/fix work on a PR that holds >= 2 items
         except Exception as e: log(f"fan-in count failed (scheduling in file order): {type(e).__name__}: {str(e)[:150]}")
         # queue-29 merge-first fast lane: the review/fix work (continuations, rev-fable-*, an item's own PR) of a PR that holds
         # merge_first_min or more queued items sorts before any new implementation, so the first free lane of the loop (one start
@@ -591,7 +595,8 @@ def resync_labels(items, prs_by_repo=None):
     owner_of = label_owners(items); done = []
     for it in items:
         i = it["id"]; u = sget(i, "pr")
-        if u and owner_of.get(u) == i and u not in _final_prs and status(i) in TERMINAL_OK and kind_of(it) != "research":
+        # A fresh open list that names the PR overrides an earlier final record.
+        if u and owner_of.get(u) == i and (u not in _final_prs or pr_listed_open(u) is True) and status(i) in TERMINAL_OK and kind_of(it) != "research":
             listed = pr_listed_open(u)
             if listed is False:
                 # Not on the bulk open list: closed or merged. No gh pr view and no label sync. Merge state for dependents

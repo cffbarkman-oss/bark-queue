@@ -488,7 +488,7 @@ def gate_reason():
             return f"waiting for {pat} to finish"
         if DRY and os.environ.get("BQ_GATE_BLOCK") == "1": return f"waiting for {pat} to finish (dry)"
     return None
-def queue_pr_urls(items): return {sget(i["id"], "pr") for i in items if sget(i["id"], "pr")}
+def queue_pr_urls(items): return {u for u in (sget(i["id"], "pr") for i in items) if u}
 
 # ---------- P0: STOP metadata, drain-restart sentinel, push alerts ----------
 ALERTS_JSONL = P("state", "alerts.jsonl")
