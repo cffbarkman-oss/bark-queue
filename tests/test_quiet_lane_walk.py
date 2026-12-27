@@ -45,6 +45,9 @@ A.time = type("Clock", (), {"time": staticmethod(lambda: W[0].now)})
 A._file_mtime = lambda path: W[0].io
 A.latest_worktree_mtime = lambda wt: W[0].walk(wt)
 A.agent_cpu_nsec = lambda p, id=None, sandboxed=False: W[0].cpu
+REAL_SYSTEMD, REAL_GROUP = A._systemd_cpu_nsec, A._group_cpu
+A._systemd_cpu_nsec = lambda id=None, sandboxed=False: W[0].cpu
+A._group_cpu = lambda p: (_ for _ in ()).throw(AssertionError("no /proc scan in the scripted runs"))
 A.claude_transcript_mtime = lambda sids=None: W[0].tx
 A.item_claude_sids = lambda id, sid: ["s"]
 A._stop_agent_run = lambda p, id, sandboxed: None
@@ -157,6 +160,72 @@ W[0] = tc
 rc_tc = A.wait_agent_process(tc, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=5.0, watch_transcripts=True)
 check(f"transient child CPU growth during pre-deadline walk is credited before child exits (got rc={rc_tc})", rc_tc == 0)
 A.time = REAL_TIME
+
+
+# Regression for B2: a CPU-heavy child exits, then the parent keeps using 100 ms per poll for longer than the limit.
+MS = 1_000_000
+class GroupWorld(World):
+    def __init__(self, ticks, step):
+        super().__init__(ticks); self.step = step; self.group = {(1, 100): 0}
+    def wait(self, timeout=None):
+        n = self.n + 1
+        if n == 4: self.group[(2, 200)] = 10_000 * MS
+        if n == 5: self.group.pop((2, 200), None)
+        if n >= 5: self.group[(1, 100)] += self.step
+        self.cpu = sum(self.group.values())
+        return super().wait(timeout)
+    def walk(self, wt): self.now += 0.2; return super().walk(wt)
+A.time = type("Clock", (), {"time": staticmethod(lambda: W[0].now)})
+A._systemd_cpu_nsec = lambda id=None, sandboxed=False: None
+A._group_cpu = lambda p: dict(W[0].group) or None
+A.SETTINGS["agent_timeout_min"] = 60.0
+for sb in (False, True):
+    g = W[0] = GroupWorld([(0, 0, 0, 0)] * 100, 100 * MS)
+    rc_g = A.wait_agent_process(g, "o.json", "wt", id="x", sandboxed=sb, poll_s=15.0, inactivity_min=20.0)
+    check(f"B2 a departed child's CPU does not hide later growth (sandboxed={sb}, rc={rc_g})", rc_g == 0 and g.n == 100)
+    g = W[0] = GroupWorld([(0, 0, 0, 0)] * 100, 0)
+    rc_g = A.wait_agent_process(g, "o.json", "wt", id="x", sandboxed=sb, poll_s=15.0, inactivity_min=20.0)
+    check(f"B2 a departed child and then no CPU is still killed (sandboxed={sb}, rc={rc_g})", rc_g == 124 and 80 <= g.n <= 84)
+    g = W[0] = GroupWorld([(0, 0, 0, 0)] * 100, 0.1 * MS)
+    rc_g = A.wait_agent_process(g, "o.json", "wt", id="x", sandboxed=sb, poll_s=15.0, inactivity_min=20.0)
+    check(f"B2 CPU noise below the step after a departed child is still killed (sandboxed={sb}, rc={rc_g})", rc_g == 124)
+
+# The meter itself: only CPU that was used is credited.
+S = {"sd": None, "g": None}
+A._systemd_cpu_nsec = lambda id=None, sandboxed=False: S["sd"]
+A._group_cpu = lambda p: None if S["g"] is None else dict(S["g"])
+def meter(samples):
+    m, out = A._MonotonicAgentCpu(World([]), id="x", sandboxed=True), []
+    for sd, grp in samples:
+        S["sd"], S["g"] = sd, grp; out.append(m())
+    return out
+L = (1, 100)
+check("meter: the first sample is a baseline", meter([(None, {L: 500})]) == [0])
+check("meter: growth per process", meter([(None, {L: 500}), (None, {L: 600, (2, 150): 50}), (None, {L: 700})]) == [0, 150, 250])
+check("meter: a reused pid is a new process", meter([(None, {L: 0, (2, 150): 900}), (None, {L: 0, (2, 300): 20})]) == [0, 20])
+check("meter: a process that is briefly unreadable is not credited twice",
+      meter([(None, {L: 0, (2, 150): 900}), (None, {L: 0}), (None, {L: 0, (2, 150): 900})]) == [0, 0, 0])
+check("meter: a failed scan changes nothing", meter([(None, None), (None, {L: 500}), (None, None), (None, {L: 500})]) == [0, 0, 0, 0])
+check("meter: a lower reading of one process is not credited later", meter([(None, {L: 500}), (None, {L: 0}), (None, {L: 500})]) == [0, 0, 0])
+check("meter: a process older than the agent adds only its growth",
+      meter([(None, {L: 0}), (None, {L: 0, (3, 50): 900}), (None, {L: 0, (3, 50): 910})]) == [0, 0, 10])
+check("meter: systemd growth", meter([(1000, None), (1100, None), (1100, None)]) == [0, 100, 100])
+check("meter: a lower systemd reading is not credited later", meter([(1000, None), (0, None), (1000, None)]) == [0, 0, 0])
+check("meter: switching sources credits nothing",
+      meter([(1000, None), (None, {L: 800}), (None, {L: 810}), (5000, None), (5010, None), (None, {L: 9000}), (None, {L: 9000})]) == [0, 0, 10, 10, 20, 20, 20])
+A._systemd_cpu_nsec, A._group_cpu = REAL_SYSTEMD, REAL_GROUP
+A.time = REAL_TIME
+
+# The real /proc scan sees a live process group and its growth.
+live = subprocess.Popen(["python3", "-c", "import time\nt=time.process_time()\nwhile time.process_time()-t<0.4: pass\ntime.sleep(5)"], start_new_session=True)
+try:
+    m = A._MonotonicAgentCpu(live); m()
+    for _ in range(100):
+        if m() >= A.CPU_PROGRESS_NSEC: break
+        A.time.sleep(0.05)
+    check("meter: a live process group's CPU growth is seen", m.total >= A.CPU_PROGRESS_NSEC and any(k[0] == live.pid for k in m.seen))
+finally:
+    live.kill(); live.wait()
 
 if fails:
     print("FAIL"); [print(" -", f) for f in fails]; raise SystemExit(1)

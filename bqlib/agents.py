@@ -361,8 +361,8 @@ def _pid_cpu_nsec(pid):
         return int(ticks * 1_000_000_000 / max(1, _CLK_TCK))
     except Exception:
         return 0
-def agent_cpu_nsec(p, id=None, sandboxed=False):
-    """CPU time of the agent run in nanoseconds: systemd CPUUsageNSec for a sandbox unit, else the process group."""
+def _systemd_cpu_nsec(id=None, sandboxed=False):
+    """systemd CPUUsageNSec of the agent's sandbox unit, or None when it is not sandboxed or cannot be read."""
     if sandboxed and id:
         try:
             r = subprocess.run(["sudo", "-n", "systemctl", "show", f"bqa-{id}.service", "-p", "CPUUsageNSec", "--value"],
@@ -371,6 +371,11 @@ def agent_cpu_nsec(p, id=None, sandboxed=False):
             if r.returncode == 0 and v.isdigit(): return int(v)
         except Exception:
             pass
+    return None
+def agent_cpu_nsec(p, id=None, sandboxed=False):
+    """CPU time of the agent run in nanoseconds: systemd CPUUsageNSec for a sandbox unit, else the process group."""
+    sd = _systemd_cpu_nsec(id, sandboxed)
+    if sd is not None: return sd
     pgid = getattr(p, "pid", None)
     if not pgid: return 0
     total = 0
@@ -387,6 +392,64 @@ def agent_cpu_nsec(p, id=None, sandboxed=False):
     except Exception:
         return _pid_cpu_nsec(pgid)
     return total or _pid_cpu_nsec(pgid)
+def _proc_stat(pid):
+    """(process group, start time, CPU nanoseconds) of one process, all from one read of /proc/<pid>/stat."""
+    with open(f"/proc/{int(pid)}/stat", "rb") as f:
+        fields = f.read().decode("utf-8", "replace").rsplit(")", 1)[-1].split()
+    ticks = int(fields[11]) + int(fields[12])   # utime + stime
+    return fields[2], int(fields[19]), int(ticks * 1_000_000_000 / max(1, _CLK_TCK))
+def _group_cpu(p):
+    """{(pid, start time): CPU nanoseconds} of the agent's process group; None when the scan is incomplete."""
+    pgid = getattr(p, "pid", None)
+    if not pgid: return None
+    try: names = os.listdir("/proc")
+    except Exception: return None
+    out = {}
+    for name in names:
+        if not name.isdigit(): continue
+        try: grp, start, cpu = _proc_stat(name)
+        except Exception: continue
+        if grp == str(pgid): out[(int(name), start)] = cpu
+    if not out:
+        try:
+            _, start, cpu = _proc_stat(pgid)
+            out[(int(pgid), start)] = cpu
+        except Exception:
+            pass
+    return out or None
+class _MonotonicAgentCpu:
+    """cw-quiet-lane-walk: CPU growth of one agent run, which never goes back when a child process exits.
+    systemd's CPUUsageNSec is cumulative. The /proc fallback sums only the processes alive now, so each process (pid and
+    start time) adds only its own growth since it was last seen, and a departed process keeps what it added. A process
+    first seen later adds its CPU only when it started no earlier than the agent's leader. The first sample of either
+    source, and every switch between the two sources, only sets a baseline, so no CPU is credited that was not used."""
+    def __init__(self, p, id=None, sandboxed=False):
+        self.p, self.id, self.sandboxed = p, id, sandboxed
+        self.total, self.source, self.sd, self.seen, self.born = 0, None, 0, {}, None
+    def __call__(self):
+        sd = _systemd_cpu_nsec(self.id, self.sandboxed)
+        if sd is not None:
+            if self.source == "systemd":
+                if sd > self.sd: self.total += sd - self.sd; self.sd = sd
+            else:
+                self.source, self.sd, self.seen = "systemd", sd, {}
+            return self.total
+        now = _group_cpu(self.p)
+        if not now: return self.total
+        if self.source != "proc":
+            self.source, self.seen = "proc", dict(now)
+            pgid = getattr(self.p, "pid", None)
+            starts = [start for pid, start in now if pid == pgid]
+            self.born = starts[0] if starts else min(start for _, start in now)
+            return self.total
+        for key, cpu in now.items():
+            prev = self.seen.get(key)
+            if prev is None:
+                if key[1] >= self.born: self.total += cpu
+                self.seen[key] = cpu
+            elif cpu > prev:
+                self.total += cpu - prev; self.seen[key] = cpu
+        return self.total
 def _agent_poll_s(poll_s=None):
     if poll_s is not None:
         try: return max(0.05, float(poll_s))
@@ -420,7 +483,8 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
     started = time.time()
     last_io = max(_file_mtime(json_out), _file_mtime(err_file), started)
     last_prog = last_io
-    last_cpu = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
+    cpu_meter = _MonotonicAgentCpu(p, id=id, sandboxed=sandboxed)
+    last_cpu = cpu_meter()
     tx_sids = item_claude_sids(id, sid) if (watch_transcripts or sid) else []
     watch_tx = bool(watch_transcripts or sid or tx_sids)
     last_tx = claude_transcript_mtime(sids=tx_sids or None) if watch_tx else 0.0
@@ -435,7 +499,7 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
         except subprocess.TimeoutExpired:
             io_now = max(_file_mtime(json_out), _file_mtime(err_file))
             # cw-quiet-lane-walk: CPU first. When it grew, last_prog becomes now below whatever the walk finds, so the walk is skipped
-            cpu_now = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
+            cpu_now = cpu_meter()
             cpu_grew = cpu_now >= last_cpu + CPU_PROGRESS_NSEC
             if io_now > last_io:
                 last_io = io_now; last_prog = max(last_prog, io_now)
@@ -443,7 +507,7 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
                 wt_now = latest_worktree_mtime(wt)
                 if wt_now > last_prog: last_prog = wt_now
                 # Recheck CPU immediately after every walk (before transcript scan) so short-lived child CPU growth is not lost.
-                cpu_now = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
+                cpu_now = cpu_meter()
                 cpu_grew = cpu_now >= last_cpu + CPU_PROGRESS_NSEC
             if cpu_grew:
                 last_cpu = cpu_now; last_prog = time.time()

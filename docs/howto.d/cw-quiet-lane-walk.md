@@ -14,4 +14,8 @@ The guard of the local later gates (bqlib/models.py) reads no CPU time and is un
 
 Rollback: revert the PR. There is no setting.
 
-Before issuing an inactivity kill after a worktree walk, CPU is rechecked once so an agent that resumed CPU work during traversal is credited rather than killed on a stale sample.
+CPU is rechecked right after every worktree walk, so an agent that resumed CPU work during the walk is credited.
+
+CPU growth is counted per process. When systemd's CPUUsageNSec is not available, the /proc reading covers only the
+processes alive now, so a child that exits would lower the sum and hide later growth. Each process (pid and start time)
+now adds only its own growth. The first reading of a source, and a switch between systemd and /proc, only sets a baseline.
