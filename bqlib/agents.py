@@ -361,8 +361,8 @@ def _pid_cpu_nsec(pid):
         return int(ticks * 1_000_000_000 / max(1, _CLK_TCK))
     except Exception:
         return 0
-def agent_cpu_nsec(p, id=None, sandboxed=False):
-    """CPU time of the agent run in nanoseconds: systemd CPUUsageNSec for a sandbox unit, else the process group."""
+def _systemd_cpu_nsec(id=None, sandboxed=False):
+    """systemd CPUUsageNSec of the agent's sandbox unit, or None when it is not sandboxed or cannot be read."""
     if sandboxed and id:
         try:
             r = subprocess.run(["sudo", "-n", "systemctl", "show", f"bqa-{id}.service", "-p", "CPUUsageNSec", "--value"],
@@ -371,6 +371,11 @@ def agent_cpu_nsec(p, id=None, sandboxed=False):
             if r.returncode == 0 and v.isdigit(): return int(v)
         except Exception:
             pass
+    return None
+def agent_cpu_nsec(p, id=None, sandboxed=False):
+    """CPU time of the agent run in nanoseconds: systemd CPUUsageNSec for a sandbox unit, else the process group."""
+    sd = _systemd_cpu_nsec(id, sandboxed)
+    if sd is not None: return sd
     pgid = getattr(p, "pid", None)
     if not pgid: return 0
     total = 0
@@ -387,6 +392,48 @@ def agent_cpu_nsec(p, id=None, sandboxed=False):
     except Exception:
         return _pid_cpu_nsec(pgid)
     return total or _pid_cpu_nsec(pgid)
+def _proc_stat(pid):
+    """(process group, start time, CPU nanoseconds) of one process, all from one read of /proc/<pid>/stat.
+    The CPU time includes the children it has reaped."""
+    with open(f"/proc/{int(pid)}/stat", "rb") as f:
+        fields = f.read().decode("utf-8", "replace").rsplit(")", 1)[-1].split()
+    ticks = sum(int(x) for x in fields[11:15])   # utime + stime + cutime + cstime
+    return fields[2], int(fields[19]), int(ticks * 1_000_000_000 / max(1, _CLK_TCK))
+def _group_cpu(p):
+    """{(pid, start time): CPU nanoseconds} of the agent's process group, or None when that cannot be read in full."""
+    pgid = getattr(p, "pid", None)
+    if not pgid: return None
+    try: names = os.listdir("/proc")
+    except Exception: return None
+    out = {}
+    for name in names:
+        if not name.isdigit(): continue
+        try: grp, start, cpu = _proc_stat(name)
+        except (FileNotFoundError, ProcessLookupError): continue
+        except Exception: return None
+        if grp == str(pgid): out[(int(name), start)] = cpu
+    return out or None
+class _CpuProgress:
+    """cw-quiet-lane-walk: whether an agent run used CPU since it was last seen working.
+    One source for the whole run: systemd for a sandboxed run, else the /proc process group. A reading that cannot be
+    compared with the one before counts as progress, so a doubt never stops a working agent."""
+    def __init__(self, p, id=None, sandboxed=False):
+        self.p, self.id = p, id
+        self.systemd = bool(sandboxed and id)
+        self.base = self._read()
+    def _read(self):
+        if self.systemd:
+            v = _systemd_cpu_nsec(self.id, True)
+            return None if v is None or v >= 2 ** 63 else {None: v}
+        return _group_cpu(self.p)
+    def __call__(self):
+        """True when CPU grew by CPU_PROGRESS_NSEC since the last progress, or when that cannot be told."""
+        now, base = self._read(), self.base
+        if now is None or base is None or now.keys() != base.keys() or any(now[k] < base[k] for k in now):
+            self.base = now; return True
+        if sum(now[k] - base[k] for k in now) >= CPU_PROGRESS_NSEC:
+            self.base = now; return True
+        return False
 def _agent_poll_s(poll_s=None):
     if poll_s is not None:
         try: return max(0.05, float(poll_s))
@@ -408,6 +455,11 @@ def _stop_agent_run(p, id, sandboxed):
     except Exception: pass
     try: p.wait(timeout=60)
     except Exception: pass
+def _exited(p):
+    """The exit status of a process that has already ended, else None."""
+    poll = getattr(p, "poll", None)
+    try: return poll() if callable(poll) else None
+    except Exception: return None
 def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, inactivity_min=None, sid=None, watch_transcripts=False):
     """Wait for an agent with a wall-clock ceiling (agent_timeout_min) and an inactivity guard (agent_inactivity_min).
     Progress is stdout/stderr, worktree writes, Claude transcript writes, or CPU growth. rc 124 on either timeout.
@@ -420,35 +472,54 @@ def wait_agent_process(p, json_out, wt, id=None, sandboxed=False, poll_s=None, i
     started = time.time()
     last_io = max(_file_mtime(json_out), _file_mtime(err_file), started)
     last_prog = last_io
-    last_cpu = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
+    cpu_moved = _CpuProgress(p, id=id, sandboxed=sandboxed)
     tx_sids = item_claude_sids(id, sid) if (watch_transcripts or sid) else []
     watch_tx = bool(watch_transcripts or sid or tx_sids)
     last_tx = claude_transcript_mtime(sids=tx_sids or None) if watch_tx else 0.0
     scan_after = min(60.0, idle / 2) if idle else 60.0
+    def see_io():
+        nonlocal last_io, last_prog
+        io_now = max(_file_mtime(json_out), _file_mtime(err_file))
+        if io_now > last_io:
+            last_io = io_now; last_prog = max(last_prog, io_now); return True
+        return False
+    def see_cpu():
+        nonlocal last_prog
+        if cpu_moved(): last_prog = time.time(); return True
+        return False
+    def see_wt():
+        nonlocal last_prog
+        wt_now = latest_worktree_mtime(wt)
+        if wt_now > last_prog: last_prog = wt_now
+    def see_tx():
+        nonlocal last_tx, last_prog
+        if watch_tx:
+            tx_now = claude_transcript_mtime(sids=tx_sids or None)
+            if tx_now > last_tx: last_tx = tx_now; last_prog = max(last_prog, tx_now)
     while True:
         left = wall - (time.time() - started)
         if left <= 0:
+            rc = _exited(p)
+            if rc is not None: return rc
             log(f"{id or '?'}: agent wall-clock timeout after {SETTINGS.get('agent_timeout_min', 300)} min; stopping")
             _stop_agent_run(p, id, sandboxed); return 124
         try:
             return p.wait(timeout=min(poll, max(0.05, left)))
         except subprocess.TimeoutExpired:
-            io_now = max(_file_mtime(json_out), _file_mtime(err_file))
-            if io_now > last_io:
-                last_io = io_now; last_prog = max(last_prog, io_now)
-            elif time.time() - last_io >= scan_after:
-                wt_now = latest_worktree_mtime(wt)
-                if wt_now > last_prog: last_prog = wt_now
-            cpu_now = agent_cpu_nsec(p, id=id, sandboxed=sandboxed)
-            if cpu_now >= last_cpu + CPU_PROGRESS_NSEC:
-                last_cpu = cpu_now; last_prog = time.time()
-            if watch_tx:
-                tx_now = claude_transcript_mtime(sids=tx_sids or None)
-                if tx_now > last_tx:
-                    last_tx = tx_now; last_prog = max(last_prog, tx_now)
+            # cw-quiet-lane-walk: CPU first. When it moved, the walk could only be overwritten, so it is skipped.
+            moved = see_cpu()
+            if not see_io() and not moved and time.time() - last_io >= scan_after:
+                see_wt()
+                see_cpu()
+            see_tx()
             if idle and time.time() - last_prog >= idle:
-                log(f"{id or '?'}: agent inactivity kill after {idle / 60:g} min with no stdout, stderr, worktree writes, transcript writes or CPU progress; rc 124")
-                _stop_agent_run(p, id, sandboxed); return 124
+                # Sampling can be slow: read every signal again, CPU after the slow reads and output last.
+                see_wt(); see_tx(); see_cpu(); see_io()
+                rc = _exited(p)
+                if rc is not None: return rc
+                if time.time() - last_prog >= idle:
+                    log(f"{id or '?'}: agent inactivity kill after {idle / 60:g} min with no stdout, stderr, worktree writes, transcript writes or CPU progress; rc 124")
+                    _stop_agent_run(p, id, sandboxed); return 124
         except Exception:
             # FakePopen.wait in tests returns immediately and never raises TimeoutExpired
             try: return p.wait(timeout=0)
