@@ -93,7 +93,40 @@ def log(more=(), final="failed: index, unit tests", nodes=(22, 24), head=HEAD, p
     out = ["shards (22, pool)\tUNKNOWN STEP\t2026-12-25T18:00:00.0000000Z failed: index"]
     return "\n".join(out + ["gates (%d)\tRun npm run check\t2026-12-25T18:00:00.0000000Z %s" % (n, l) for n in nodes for l in text])
 
-v = lambda jobs, text=None, pr_paths=None: rs.verdict(jobs, log() if text is None else text, pr_paths=pr_paths)
+def ci_result_log(jobs):
+    """BLOOM evaluateResult() lines for the CI result step declared on these jobs."""
+    job = next((j for j in jobs if j.get("name") == "CI result"), None)
+    if not job or not isinstance(job.get("steps"), list):
+        return ""
+    step = next((st for st in job["steps"] if str(st.get("name", "")).startswith("Run node scripts/ci-tier.mjs --result ")), None)
+    if step is None:
+        return ""
+    declared = dict(tok.split("=", 1) for tok in str(step["name"]).split() if "=" in tok)
+    tier = declared.get("tier") or "(none)"
+    keys = ("changes", "light", "build", "unit", "system", "shards", "gates")
+    out = ["tier: " + tier] + [k + ": " + (declared.get(k) or "(none)") for k in keys] + ["CI result: FAIL"]
+    err = []
+    for k in keys:
+        if declared.get(k) in ("failure", "cancelled"):
+            err.append("CI result: " + k + " " + declared[k])
+    for k in keys:
+        if declared.get(k) != "success" and declared.get(k) not in (None, "") and tier in ("full", "heavy", "light"):
+            # required-job messages are emitted only for jobs the tier requires and that are not success
+            pass
+    required = {"full": ("changes", "build", "system", "shards", "gates", "unit"),
+                "heavy": ("changes", "build", "shards", "gates")}.get(declared.get("tier"), ())
+    for k in required:
+        if declared.get(k) != "success":
+            err.append("CI result: " + k + " is required for the " + tier + " tier but is " + (declared.get(k) or "missing"))
+    lines = out + err + ["##[error]Process completed with exit code 1."]
+    return "\n".join("CI result	Evaluate	2026-12-25T18:00:00.0000000Z " + l for l in lines)
+
+def v(jobs, text=None, pr_paths=None):
+    base = log() if text is None else text
+    extra = ci_result_log(jobs)
+    if extra and "CI result	" not in base:
+        base = base + "\n" + extra
+    return rs.verdict(jobs, base, pr_paths=pr_paths)
 
 # Observed inventories: 29-job full & 17-job heavy
 check("29-job full inventory has 29 jobs", len(run_full()) == 29)
@@ -192,6 +225,58 @@ for tier, mk in (("full", run_full), ("heavy", run_heavy)):
     check(tier + " run whose CI result passed is rejected", v(with_ci(mk(), ci_steps(tier), "success"), lg)[0] == "not")
 check("heavy run declaring unit=success in CI result is rejected", v(with_ci(run_heavy(), ci_steps("heavy", unit="success")), log(nodes=(22,)))[0] == "not")
 check("full run with no red shards and shards=success in CI result is stale-only", v(run_full(red=()))[0] == "stale-only")
+
+
+def ci_lines_for(jobs, lines):
+    nodes = tuple(n for n in (22, 24) if any(j.get("name") == "gates (%d)" % n and j.get("conclusion") == "failure" for j in jobs)) or (22,)
+    base = log(nodes=nodes)
+    return base + "\n" + "\n".join("CI result\tEvaluate\t2026-12-25T18:00:00.0000000Z " + l for l in lines)
+
+def stale_colon(tier, shards="failure", **over):
+    vals = {"tier": tier, "changes": "success", "light": "skipped", "build": "success",
+            "unit": "success" if tier == "full" else "skipped", "system": "success" if tier == "full" else "skipped",
+            "shards": shards, "gates": "failure"}
+    vals.update(over)
+    lines = ["tier: " + vals["tier"]] + [k + ": " + vals[k] for k in ("changes", "light", "build", "unit", "system", "shards", "gates")]
+    lines.append("CI result: FAIL")
+    return lines
+
+for tier, mk in (("full", run_full), ("heavy", run_heavy)):
+    lg = None if tier == "full" else log(nodes=(22,))
+    bad = stale_colon(tier, system="skipped")
+    bad += ["CI result: shards failure", "CI result: gates failure", "CI result: system is required for the full tier but is skipped",
+            "CI result: shards is required for the full tier but is failure", "CI result: gates is required for the full tier but is failure"]
+    check(tier + " run whose evaluator log reports system: skipped against a full declaration is rejected",
+          v(mk(), ci_lines_for(mk(), bad))[0] == "not")
+    bad = stale_colon(tier, build="failure")
+    bad += ["CI result: build failure", "CI result: shards failure", "CI result: gates failure"]
+    check(tier + " run whose evaluator log reports build: failure is rejected",
+          v(mk(), ci_lines_for(mk(), bad))[0] == "not")
+    bad = stale_colon(tier)
+    bad[0] = "tier: (none)"
+    check(tier + " run whose evaluator log reports tier: (none) is rejected",
+          v(mk(), ci_lines_for(mk(), bad))[0] == "not")
+    check(tier + " run whose evaluator log is an evaluator fault is rejected",
+          v(mk(), ci_lines_for(mk(), ["CI result: evaluator fault"]))[0] == "not")
+    check(tier + " run whose evaluator could not be loaded is rejected",
+          v(mk(), ci_lines_for(mk(), ["Error: Cannot find module 'scripts/ci-tier.mjs'"]))[0] == "not")
+    raw = log() if tier == "full" else log(nodes=(22,))
+    check(tier + " run with no CI result log is rejected", rs.verdict(mk(), raw, pr_paths=[] if tier == "heavy" else None)[0] == "not")
+    post = ci_steps(tier)
+    post[4] = S("Post Run actions/setup-node@v4", "failure")
+    check(tier + " run with a failed Post setup-node beside the evaluator is rejected", v(with_ci(mk(), post), lg)[0] == "not")
+    post = ci_steps(tier)
+    post[5] = S("Post Run actions/checkout@v4", "failure")
+    check(tier + " run with a failed Post checkout beside the evaluator is rejected", v(with_ci(mk(), post), lg)[0] == "not")
+
+check("full run whose matrix.check succeeded is rejected",
+      v([job("matrix.check", "success", []) if j["name"] == "matrix.check" else j for j in run_full()])[0] == "not")
+check("heavy run whose matrix.check succeeded is rejected",
+      v([job("matrix.check", "success", []) if j["name"] == "matrix.check" else j for j in run_heavy()], log(nodes=(22,)), pr_paths=[])[0] == "not")
+check("heavy run whose unit succeeded is rejected",
+      v([job("unit", "success") if j["name"] == "unit" else j for j in run_heavy()], log(nodes=(22,)), pr_paths=[])[0] == "not")
+check("heavy run whose system succeeded is rejected",
+      v([job("system", "success") if j["name"] == "system" else j for j in run_heavy()], log(nodes=(22,)), pr_paths=[])[0] == "not")
 
 if fails: print("FAIL:", *fails, sep="\n  "); sys.exit(1)
 print("all probes pass")

@@ -181,10 +181,68 @@ CI_RESULT_STEP_RE = re.compile(
     r"unit=([a-z]*) system=([a-z]*) shards=([a-z]*) gates=([a-z]*)$")
 
 
-def _ci_result_reason(jobs, tier):
-    """'' when the failed CI result job failed only in its evaluate step, and that step's declared results match the
-    observed inventory for this tier: changes/build success, light skipped, gates failure, shards failed exactly when a
-    shard job failed, and unit/system success (full) or skipped (heavy). Else why not."""
+def _ci_result_log_reason(jobs, tier, declared, log_text):
+    """'' when the failed CI result log is exactly BLOOM evaluateResult() output for the declared results, and that
+    output is only the stale gates/shards failure. Diagnostics are `key: value` (stdout) and `CI result: ...` (stderr).
+    A missing log, a contradictory diagnostic, an evaluator fault, or a module-load failure is rejected."""
+    lines = []
+    for raw in (log_text or "").splitlines():
+        if not raw.startswith("CI result	"):
+            continue
+        text = raw.split("	", 2)[2] if raw.count("	") >= 2 else raw
+        text = _TS.sub("", text, count=1).lstrip("﻿").rstrip()
+        if PROCESS_DONE_RE.match(text):
+            continue
+        if text.startswith("##[error]"):
+            text = text[len("##[error]"):].lstrip()
+        if text:
+            lines.append(text)
+    if not lines:
+        return "CI result log is missing, so the evaluator output cannot be checked"
+    shard_failed = declared.get("shards") == "failure"
+    want_out = [
+        "tier: " + tier,
+        "changes: success",
+        "light: skipped",
+        "build: success",
+        "unit: " + ("success" if tier == "full" else "skipped"),
+        "system: " + ("success" if tier == "full" else "skipped"),
+        "shards: " + ("failure" if shard_failed else "success"),
+        "gates: failure",
+        "CI result: FAIL",
+    ]
+    if shard_failed:
+        want_err = ["CI result: shards failure", "CI result: gates failure",
+                    "CI result: shards is required for the " + tier + " tier but is failure",
+                    "CI result: gates is required for the " + tier + " tier but is failure"]
+    else:
+        want_err = ["CI result: gates failure",
+                    "CI result: gates is required for the " + tier + " tier but is failure"]
+    body = []
+    for line in lines:
+        if line.startswith("##[group]") or line == "##[endgroup]":
+            continue
+        if PROCESS_DONE_RE.match(line):
+            continue
+        body.append(line)
+    if body[:len(want_out)] != want_out or body[len(want_out):] != want_err:
+        return "CI result log does not match the stale-only evaluator output: " + " | ".join(body)[:240]
+    printed = {}
+    for line in want_out:
+        if ": " in line and not line.startswith("CI result:"):
+            k, val = line.split(": ", 1)
+            printed[k] = val
+    mismatch = [k for k in ("tier", "changes", "light", "build", "unit", "system", "shards", "gates")
+                if printed.get(k) != (declared.get(k) or "(none)")]
+    if mismatch:
+        return "CI result log contradicts the evaluate step declaration: " + ", ".join(mismatch)
+    return ""
+
+
+def _ci_result_reason(jobs, tier, log_text=""):
+    """'' when the failed CI result job failed only in its completed evaluate step, every other step including Post
+    steps completed without failure, that step's declared results match the observed inventory for this tier, and the
+    evaluator log is exactly the stale-only evaluateResult() output. Else why not."""
     job = next((j for j in jobs if j.get("name") == "CI result"), None)
     if job is None: return "sharded run is missing CI result job"
     if job.get("conclusion") != "failure": return "CI result did not fail although a gates job failed"
@@ -192,10 +250,15 @@ def _ci_result_reason(jobs, tier):
     if not isinstance(steps, list) or not steps or not all(isinstance(s, dict) for s in steps): return "CI result steps not readable"
     evals = [s for s in steps if CI_RESULT_STEP_RE.match(str(s.get("name", "")))]
     if len(evals) != 1: return "CI result has no single evaluate step"
-    if evals[0].get("conclusion") != "failure": return "CI result evaluate step did not fail"
+    if evals[0].get("status") != "completed" or evals[0].get("conclusion") != "failure":
+        return "CI result evaluate step did not complete as a failure"
+    failed = [str(s.get("name", "?")) for s in steps if s.get("conclusion") == "failure"]
+    if len(failed) != 1 or failed[0] != str(evals[0].get("name", "")):
+        return "CI result failed steps are " + (", ".join(failed) or "none") + ", not only its evaluate step"
     bad = [str(s.get("name", "?")) + " " + str(s.get("conclusion")) for s in steps
            if s is not evals[0] and (s.get("status") != "completed" or
-                                     (s.get("conclusion") != "success" and not str(s.get("name", "")).startswith("Post ")))]
+                                     (s.get("conclusion") != "success" and not (
+                                         str(s.get("name", "")).startswith("Post ") and s.get("conclusion") == "skipped")))]
     if bad: return "CI result failed outside its evaluate step: " + ", ".join(bad)[:200]
     m = CI_RESULT_STEP_RE.match(str(evals[0].get("name", "")))
     got = dict(zip(("tier", "changes", "light", "build", "unit", "system", "shards", "gates"), m.groups()))
@@ -204,7 +267,8 @@ def _ci_result_reason(jobs, tier):
             "shards": "failure" if shard_failed else "success",
             "unit": "success" if tier == "full" else "skipped", "system": "success" if tier == "full" else "skipped"}
     diff = [k + "=" + (got[k] or "(none)") + " (expected " + want[k] + ")" for k in want if got[k] != want[k]]
-    return "CI result declares " + ", ".join(diff) if diff else ""
+    if diff: return "CI result declares " + ", ".join(diff)
+    return _ci_result_log_reason(jobs, tier, got, log_text)
 
 
 def failed_jobs_reason(jobs, log_text=''):
@@ -227,7 +291,12 @@ def failed_jobs_reason(jobs, log_text=''):
     if not any(n.startswith("gates (") for n in failed): return "no failed gates job"
     names = frozenset(str(j.get("name", "")) for j in jobs)
     if names == EXPECTED_FULL_JOBS or names == EXPECTED_HEAVY_JOBS:
-        why = _ci_result_reason(jobs, "full" if names == EXPECTED_FULL_JOBS else "heavy")
+        why = _ci_result_reason(jobs, "full" if names == EXPECTED_FULL_JOBS else "heavy", log_text)
+        if why: return why
+        must_skip = SHARDED_FULL_SKIP_OK_JOBS if names == EXPECTED_FULL_JOBS else HEAVY_SHARD_SKIP_OK_JOBS
+        not_skipped = [j.get("name", "?") for j in jobs if j.get("name") in must_skip and j.get("conclusion") != "skipped"]
+        if not_skipped: return "tier-expected skips did not skip: " + ", ".join(sorted(not_skipped))
+        why = ""
         if why: return why
     unjudged = [n for n in failed if SHARD_JOB_RE.match(n) and "gates (" + SHARD_JOB_RE.match(n).group(1) + ")" not in failed]
     if unjudged: return "failed shards whose gates job passed: " + ", ".join(sorted(unjudged))
