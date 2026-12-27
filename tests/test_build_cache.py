@@ -290,15 +290,12 @@ check("(8) the same commit with a build takes the earlier seed", plan(wt, mount=
 os.rename(SEEDS, SEEDS + ".x"); w = whyof(wt); check(f"(8) no seed folder is told apart {w}", "seeds/vr is missing" in w and "no seed of vr was published" in w); os.rename(SEEDS + ".x", SEEDS)
 os.chmod(SEEDS, 0); w = whyof(wt); check(f"(8) an unreadable seed folder is told apart {w}", os.getuid() == 0 or "cannot be read" in w); os.chmod(SEEDS, 0o755)
 wt = worktree("why-new", rm=["packages/a/src/x.ts"]); w = whyof(wt, build="npm run build"); check(f"(8) the newest seed's reason comes first {w}", 0 <= w.find(M2[:12]) < w.find(M1[:12]))
-LOG.clear(); prep("p-off2"); check("(8) agent_build off: no seed, no build, and the log names the caller", "tar -xf" not in UNITS[0][2][-1] and "run build" not in UNITS[0][2][-1] and any(x.endswith("[agent setup p-off2]") for x in LOG))
-setting(agent_build=True); n = npm_calls(); wt = prep("p-anc")
-check(f"(8) agent_build: the earlier seed, then a build, so dist/ is HEAD's {UNITS[0][2][-1][:80]}", len(UNITS) == 1 and npm_calls() == n + 1 and open(os.path.join(wt, DIST)).read() == "four\n" and g(wt, "status", "--porcelain") == "")
-open(os.path.join(T, "build-fails"), "w").close(); wt = prep("p-bad")
-check("(8) agent_build: a failed build leaves no output of the earlier commit, and node_modules stays", len(UNITS) == 1 and not os.path.exists(os.path.join(wt, DIST)) and not os.path.exists(os.path.join(wt, "packages/a/dist/.tsbuildinfo")) and os.path.isfile(os.path.join(wt, "node_modules/lib/i.js")))
-M5 = main_commit({"packages/a/src/x.ts": "five\n"}, "five"); ok, lines = refresh(); check(f"(8) a failed seed build shows the compiler's error {lines}", not ok and any("error TS2304" in x for x in lines))
-os.remove(os.path.join(T, "build-fails")); real = BC.BcPlan.install; BC.BcPlan.install = lambda self, cmd: "exit 3" if self.golden else cmd; wt = prep("p-inst"); BC.BcPlan.install = real
-check("(8) agent_build: a failed install takes the seed out before the cold setup", len(UNITS) == 2 and UNITS[1][3] == {} and not os.path.exists(os.path.join(wt, DIST)) and os.path.isfile(os.path.join(wt, "node_modules/lib/i.js")))
-ok, _ = refresh(); wt = prep("p-exact"); check("(8) agent_build: HEAD's own seed needs no build", ok and "run build" not in UNITS[0][2][-1] and open(os.path.join(wt, DIST)).read() == "five\n")
+LOG.clear(); prep("p-off2"); check("(8) agent setup: no seed of an earlier commit and no build, and the log names the caller", "tar -xf" not in UNITS[0][2][-1] and "run build" not in UNITS[0][2][-1] and any(x.endswith("[agent setup p-off2]") for x in LOG))
+setting(agent_build=True); wt = prep("p-anc")
+check("(8) the removed agent_build setting does nothing: an earlier commit seed is not unpacked into the agent setup", "tar -xf" not in UNITS[0][2][-1] and "run build" not in UNITS[0][2][-1] and not os.path.exists(os.path.join(wt, DIST)) and os.path.isfile(os.path.join(wt, "node_modules/lib/i.js")))
+check("(8) agent_build is no longer a setting", "agent_build" not in BC.bc_cfg())
+open(os.path.join(T, "build-fails"), "w").close(); M5 = main_commit({"packages/a/src/x.ts": "five\n"}, "five"); ok, lines = refresh(); check(f"(8) a failed seed build shows the compiler's error {lines}", not ok and any("error TS2304" in x for x in lines))
+os.remove(os.path.join(T, "build-fails")); ok, _ = refresh(); wt = prep("p-exact"); check("(8) agent setup: HEAD own seed is still unpacked, with no build", ok and "tar -xf" in UNITS[0][2][-1] and "run build" not in UNITS[0][2][-1] and open(os.path.join(wt, DIST)).read() == "five\n")
 ok, lines = refresh(None); check(f"(8) a refresh without a build command says that no seed is made {lines}", any("no build command for vr" in x for x in lines)); setting()
 
 # (7) prune

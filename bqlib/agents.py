@@ -1041,9 +1041,8 @@ def prepare_wt(it, base, resume):
     if repo.get("setup") and in_agent_root(wt):   # B1: no hard links into bark's files; install as bark-agent in the sandbox (queue-20: no token)
         if not os.path.isdir(os.path.join(wt, "node_modules")):
             def setup(plan):
-                return subprocess.run(sandbox_cmd(id, wt, ["bash", "-c", plan.setup(BC_INSTALL, build) + " && mkdir -p dist"], "bqs", **plan.kw()), cwd="/", capture_output=True, text=True, timeout=1800)
-            build = (vc_cfg()["repos"].get(it["repo"]) or {}).get("build") if bc_cfg()["agent_build"] else None
-            plan = bc_plan(it["repo"], wt, vc_node_major() if bc_cfg()["enabled"] else None, BC_INSTALL, build, mount=False, who=f"agent setup {id}")
+                return subprocess.run(sandbox_cmd(id, wt, ["bash", "-c", plan.setup(BC_INSTALL) + " && mkdir -p dist"], "bqs", **plan.kw()), cwd="/", capture_output=True, text=True, timeout=1800)
+            plan = bc_plan(it["repo"], wt, vc_node_major() if bc_cfg()["enabled"] else None, BC_INSTALL, mount=False, who=f"agent setup {id}")
             try: r = setup(plan)
             finally: plan.close()
             if r.returncode != 0 and plan.warm:
@@ -3241,8 +3240,14 @@ def vc_review_note(it, wt, trunk, rsha):
     f = vc_find(again, wt, c) if again and again["head"] == rsha else None
     if not f or f["state"] != "done":
         s = (f or {}).get("status") or {}
-        log(f"{id}: runner check (queue-51) at {rsha[:8]}: no published result ({why or s.get('why') or s.get('state') or 'none'}); reviewers run the full check themselves")
-        return ""
+        reason = why or s.get("why") or s.get("state") or (f["state"] if f else "none")
+        # one-full-check: a failed, stale, timed-out or missing runner check is reported to the reviewers as blocking; they do not
+        # rerun the full suite, and the review cannot pass silently without the runner's result
+        log(f"{id}: runner check (queue-51) at {rsha[:8]}: no published result ({reason}); reviewers are told to report it as blocking")
+        return ("Runner note (queue-51): the runner's one full check of this commit did not publish a usable result "
+                f"({reason}). Do not run the full `npm run check` or the whole `npm test` suite yourself to replace it. "
+                "Treat the missing runner check as blocking: say so in your review and do not give a clean verdict for this head. "
+                "Targeted tests are still yours to run.")
     d = vc_dir(it["repo"], f["key"], c["root"])
     log(f"{id}: runner check (queue-51) at {rsha[:8]}: reviewers read {d}, pinned to base {f['base'][:8]}")
     return vc_note(dict(again, base=f["base"], key=f["key"], ran=f.get("ran")), d)

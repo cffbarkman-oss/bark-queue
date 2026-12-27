@@ -36,7 +36,7 @@ def bc_cfg():
         try: return max(1, int(c.get(k, d)))
         except Exception: return d
     return {"enabled": c.get("enabled") is True, "root": str(c.get("root") or BC_ROOT), "seed": c.get("seed", True) is True,
-            "keep": num("keep", 3), "seed_keep": num("seed_keep", 24), "agent_build": c.get("agent_build") is True, "timeout_s": num("timeout_s", 1800),
+            "keep": num("keep", 3), "seed_keep": num("seed_keep", 24), "timeout_s": num("timeout_s", 1800),
             "repos": [r for r in (c.get("repos") if isinstance(c.get("repos"), list) else ["BLOOM"]) if isinstance(r, str)]}
 def git_raw(wt, *a):
     """git output as bytes, without replace refs: what a hash is made of (sh decodes, and turns \\r\\n into \\n)."""
@@ -157,7 +157,7 @@ class BcPlan:
     read-only at <wt>/node_modules in the unit (bqv); otherwise it is copied into the worktree, where the item's agent needs to write
     (bqs). close() lets go of the entries."""
     def __init__(self, enabled=False, mount=True):
-        self.enabled, self.mount, self.golden, self.seed, self.npm, self.why, self.fds, self.seed_exact = enabled, mount, None, None, None, [], [], False
+        self.enabled, self.mount, self.golden, self.seed, self.npm, self.why, self.fds = enabled, mount, None, None, None, [], []
     @property
     def warm(self): return bool(self.golden or self.seed or self.npm)
     def close(self):
@@ -178,17 +178,12 @@ class BcPlan:
             return (f"{{ [ -e \"$HOME/.npm\" ] || {{ mkdir \"$HOME/.npm\" && cp -a -- {self.npm}/npm-cache/_cacache \"$HOME/.npm/\"; }} || rm -rf \"$HOME/.npm\"; }}; {cmd}")
         return cmd
     def build(self, cmd): return f"tar -xf {self.seed}/seed.tar --no-same-owner --no-same-permissions && {cmd}" if self.seed else cmd
-    def setup(self, cmd, build=None):
+    def setup(self, cmd):
         """bqs: the seed first (only into a worktree without any ignored file, and taken out again when it does not unpack), then the
-        install. A seed of an earlier trunk commit is followed by `build`, so dist/ is HEAD's before the agent starts; when the install
-        or that build fails, all build output is taken out again: the agent never sees the older commit's dist/."""
+        install. Only a seed of exactly this commit is used here (bc_plan with build None): the agent setup never builds, so it never
+        starts from an earlier commit's dist/."""
         if not self.seed: return self.install(cmd)
         t = f"{self.seed}/seed.tar"
-        if not self.seed_exact:
-            if not build: return BcPlan.install(self, cmd)   # never an older dist/ without a build after it
-            return (f"seeded=; if out=$(git ls-files -o -i --exclude-standard) && [ -z \"$out\" ]; then seeded=1; tar -xf {t} --no-same-owner --no-same-permissions || "
-                    f"{{ {BC_UNSEED}; seeded=; }}; fi; ( {self.install(cmd)} ) || {{ rc=$?; [ -z \"$seeded\" ] || {{ {BC_UNSEED}; }}; exit $rc; }}; "
-                    f"[ -z \"$seeded\" ] || ( {build} ) || {{ {BC_UNSEED}; echo 'the build on the seed failed; its output was removed'; }}")
         return (f"if out=$(git ls-files -o -i --exclude-standard) && [ -z \"$out\" ]; then tar -xf {t} --no-same-owner --no-same-permissions || "
                 f"tar -tf {t} --quoting-style=literal | tr '\\n' '\\0' | xargs -0 rm -f --; fi; {self.install(cmd)}")
     def record(self):
@@ -196,7 +191,6 @@ class BcPlan:
                 "seed": os.path.basename(os.path.dirname(self.seed)) if self.seed else None, "npm_cache": os.path.basename(self.npm) if self.npm else None,
                 "cold_because": self.why}
 BC_OUTPUT = r"git ls-files -z -o -i --exclude-standard | grep -zE '(^|/)dist/|\.tsbuildinfo$' | grep -zvE '(^|/)node_modules/'"   # ignored build output, never node_modules
-BC_UNSEED = BC_OUTPUT + " | xargs -0 -r rm -f --"
 def _bc_take(plan, d, **want):
     """Hold the entry, then check it, so it cannot be removed in between."""
     fd = bc_hold(d)
@@ -217,6 +211,25 @@ def bc_seed_fits(wt, head, sha):
         p = os.fsdecode(p)
         if st not in (b"A", b"M"): return f"{p[:120]} was deleted or changed type"
         if BC_SEED_STOP_RE.fullmatch(p.rsplit("/", 1)[-1]): return f"{p[:120]} changed"
+    return ""
+def bc_seed_tracked_hit(wt, tar_path):
+    """Why unpacking the ancestor seed `tar_path` would overwrite a path tracked in the checkout `wt`, or "". A member collides when it
+    is a tracked file, lies below a tracked file, or is a folder on the way to a tracked file. Fails closed when either list cannot be read."""
+    try: r = git_raw(wt, "ls-files", "-z")
+    except (OSError, subprocess.SubprocessError): return "the tracked files cannot be listed"
+    if r.returncode != 0: return "the tracked files cannot be listed"
+    tracked = {os.fsdecode(x) for x in r.stdout.split(b"\0") if x}
+    try:
+        with tarfile.open(tar_path) as t: members = [m.name for m in t.getmembers()]
+    except (OSError, tarfile.TarError) as e: return f"seed.tar cannot be listed ({type(e).__name__})"
+    for name in members:
+        p = name[2:] if name.startswith("./") else name
+        p = p.rstrip("/")
+        if not p or p == ".": continue
+        if p.startswith("/") or ".." in p.split("/"): return f"seed.tar names {p[:120]}, which is not a relative path"
+        parts = p.split("/")
+        if any("/".join(parts[:i]) in tracked for i in range(1, len(parts) + 1)): return f"seed.tar would overwrite the tracked path {p[:120]}"
+        if any(x.startswith(p + "/") for x in tracked): return f"seed.tar would replace the folder of tracked files {p[:120]}"
     return ""
 def bc_file_sha256(p):
     h = hashlib.sha256()
@@ -274,7 +287,10 @@ def _bc_seed_pick(plan, root, repo, wt, head, node, lock_sha256, build):
             if why: whys.append(f"{sha[:12]} {why}"); continue
             m = _bc_take(plan, d, repo=repo, sha=sha, node=node, lock_sha256=lock_sha256, **({"build": build} if build is not None else {}))
             if not _bc_closed(os.lstat(f"{d}/seed.tar"), stat.S_ISREG) or bc_file_sha256(f"{d}/seed.tar") != m.get("tar_sha256"): raise BcRefused("seed.tar is not the published one")
-            plan.seed_exact = sha == head; return d
+            if sha != head:
+                hit = bc_seed_tracked_hit(wt, f"{d}/seed.tar")
+                if hit: whys.append(f"{sha[:12]} {hit}"); continue
+            return d
         except (BcRefused, OSError) as e: whys.append(str(e))
     plan.why.append(f"seed: {', '.join(whys[:2])}" + (f", and {len(whys) - 2} more" if len(whys) > 2 else "")); return None
 def bc_mountpoint(p):

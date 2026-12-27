@@ -188,7 +188,8 @@ def pace_step(u, now=None, dry=False, agents=None):
         st["samples"] = samples[-16:]; st["reset"] = u["reset"]
         seeded = pace_seed_boost(st, now) if first else False   # first pool only (queue-60): a new T3 boost seeds the lanes; burn is judged from now
         lead_h = c.get("lead_hours") or 0.0
-        hours_left = max((u["reset"] - now) / 3600 - lead_h, 0.25)
+        actual_h = max((u["reset"] - now) / 3600, 0.25)   # the real time to the reset: the last-day rule reads this, not the planning interval
+        hours_left = max(actual_h - lead_h, 0.25)
         bu = boost_until() if first else 0   # owner 10 Dec t179u/t189u: during T3's boost the target is the boost end, not the weekly reset
         if bu: hours_left = max(min(hours_left, (bu - now) / 3600), 0.25)
         promo = pace_promo(c, now)
@@ -241,7 +242,7 @@ def pace_step(u, now=None, dry=False, agents=None):
         st["lanes"] = new
         pb = float(st.get("boost_until") or 0) if float(st.get("boost_until") or 0) > now else 0
         # last day, allowance left, lanes already at the top, burn still below the needed rate: xhigh for every Claude run
-        if too_slow and hours_left <= 24 and not pb and not bu and new >= c["max_slots"] and u["week"] < 95:
+        if too_slow and actual_h <= 24 and not pb and not bu and new >= c["max_slots"] and u["week"] < 95:
             st["boost_until"] = u["reset"] - 300; changed = True; why += "; last-day xhigh boost on"
         elif pb and rate is not None and rate - err > need * 1.3:
             st.pop("boost_until", None); changed = True; why += "; last-day boost off (burning too fast)"
