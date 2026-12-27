@@ -2925,7 +2925,19 @@ def vc_sweep_stale(root=None):
         for n in os.listdir(sdir_):
             k = n[:-5] if n.endswith(".json") else ""
             if not VC_KEY_RE.fullmatch(k): continue
-            if (vc_status(repo, k, root) or {}).get("state") in ("queued", "running"):
+            st = vc_status(repo, k, root) or {}
+            if st.get("state") in ("queued", "running"):
+                if vc_ready(repo, k, root):
+                    # Published before the status flipped: keep the result discoverable after restart.
+                    info = {}
+                    try:
+                        meta = json.load(open(os.path.join(vc_dir(repo, k, root), "inputs.json"), encoding="utf-8"))
+                        if isinstance(meta, dict):
+                            info = {x: meta[x] for x in ("head", "tree", "base", "node", "item", "history_key") if x in meta}
+                    except (OSError, ValueError):
+                        info = {x: st[x] for x in ("head", "tree", "base", "node", "item") if x in st}
+                    vc_set_status(repo, k, "published", root, path=vc_dir(repo, k, root), **info)
+                    continue
                 try: os.unlink(os.path.join(sdir_, n)); mine.append(k)
                 except OSError: pass
         if mine: log(f"verified cache {repo}: removed {len(mine)} queued/running status file(s) left by the previous runner (queue-51)")
@@ -3137,22 +3149,32 @@ def _vc_turn(key):
 
 def _vc_work(id, inp, cancel, prev):
     if prev is not None: prev.join()   # the item's superseded run stops first: one bqv-verify-<id> unit at a time
-    c = vc_cfg(); repo, key = inp["repo"], inp["key"]; res = "superseded"
+    c = vc_cfg(); repo, key = inp["repo"], inp["key"]; res = "superseded"; owned = False
     with _vc["cond"]:
         if key not in _vc["line"]: _vc["line"].append(key)
         while not cancel.is_set():
             limit = vc_cfg()["max_running"]   # re-read: a settings change applies to checks already queued
+            # A speculative check already queued must not take a slot after drain-restart is requested.
+            if key in _vc["spec"] and drain_requested():
+                _vc["cond"].wait(2); continue
             if _vc["running"] < limit and _vc_turn(key): break
             _vc["cond"].wait(2)
         if key in _vc["line"]: _vc["line"].remove(key)
         _vc["spec"].discard(key)
-        if not cancel.is_set(): _vc["running"] += 1
+        owned = False
+        if not cancel.is_set():
+            _vc["running"] += 1
+            owned = True
         _vc["cond"].notify_all()
-    if not cancel.is_set():
-        try: res = vc_compute(id, inp, cancel)
-        except Exception as e:
-            res = "error"; log(f"{id}: runner check (queue-51) at {inp['head'][:8]} failed: {type(e).__name__}: {scrub(str(e)[:200])}")
-        finally:
+    try:
+        if owned and not cancel.is_set():
+            try: res = vc_compute(id, inp, cancel)
+            except Exception as e:
+                res = "error"; log(f"{id}: runner check (queue-51) at {inp['head'][:8]} failed: {type(e).__name__}: {scrub(str(e)[:200])}")
+        elif owned:
+            res = "superseded"
+    finally:
+        if owned:
             with _vc["cond"]: _vc["running"] -= 1; _vc["cond"].notify_all()
     if res == "withheld":
         with _vc["lock"]: _vc["tries"][inp["head"]] = c["max_attempts"]   # never retried, like the baseline
@@ -3200,7 +3222,17 @@ def vc_start(id, inp, wt=None, speculative=False):
             else: _vc["spec"].discard(key)
             if key not in _vc["line"]: _vc["line"].append(key)
         vc_set_status(inp["repo"], key, "queued", c["root"], item=id, head=inp["head"], tree=inp["tree"], base=inp["base"], node=inp["node"])
-        th.start()
+        try:
+            th.start()
+        except Exception as e:
+            _vc["threads"].pop(key, None)
+            if _vc["by_item"].get(id, (None,))[0] == key: _vc["by_item"].pop(id, None)
+            with _vc["cond"]:
+                if key in _vc["line"]: _vc["line"].remove(key)
+                _vc["spec"].discard(key)
+                _vc["cond"].notify_all()
+            log(f"{id}: runner check (queue-51) at {head[:8]}: thread start failed: {type(e).__name__}: {scrub(str(e)[:160])}")
+            return "off"
     return "started"
 def vc_cancel(id):
     """Stop the item's queued or running check (its unit stops within seconds; nothing is published). True when one was running."""
