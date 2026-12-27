@@ -12,6 +12,8 @@ It is used in four places only: `write_areas_file`, `sync_md`, `render_status` a
 - Every scope starts empty and ends with its function. So a file T3 or `bqueue` writes by hand (`cleared`, `owner-approved`,
   `status`, `reviewed-sha`) shows up in the next pass, as before. STOP and the pause files never went through this cache.
 - Other threads never see the cache. The thread's own writes drop the entry.
+- A file that cannot be read is not cached, so the next read tries again. Only a missing file is cached as missing.
+- `render_status` records no PR as closed for later passes, and the label resync checks again any PR that a fresh open list names.
 
 Do not open a scope around code that starts, labels, rebinds or merges. `tests/test_poll_state_cache.py` group 5 checks the loop.
 

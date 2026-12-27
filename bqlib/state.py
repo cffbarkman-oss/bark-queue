@@ -19,19 +19,28 @@ def state_reads_cached():
     outer = getattr(_reads, "cache", None); _reads.cache = {}
     try: yield
     finally: _reads.cache = None if outer is None else {}
+def state_reads_are_cached():
+    """True while the calling thread is inside state_reads_cached()."""
+    return getattr(_reads, "cache", None) is not None
 def _read_forget(id, key):
     cache = getattr(_reads, "cache", None)
     if cache: cache.pop((id, key), None)
 def _state_read(id, key):
     try:
         with open(os.path.join(P("state", id), key)) as f: return f.read().strip()
-    except Exception: return None
+    except (FileNotFoundError, NotADirectoryError): return None
+    except Exception:
+        _reads.failed = True   # an unreadable file is not a missing one: never kept in the cache
+        return None
 def sget(id, key, default=None):
     cache = getattr(_reads, "cache", None)
     if cache is None: v = _state_read(id, key)
     else:
-        if (id, key) not in cache: cache[(id, key)] = _state_read(id, key)
-        v = cache[(id, key)]
+        if (id, key) in cache: v = cache[(id, key)]
+        else:
+            _reads.failed = False
+            v = _state_read(id, key)
+            if not _reads.failed: cache[(id, key)] = v
     return default if v is None else v
 def sset(id, key, val):
     if key == "note": val = scrub(val)   # queue-08: notes go to STATUS.md, QUEUE.md and the PR's attention comment

@@ -5,7 +5,9 @@ Run: python3 -I tests/test_poll_state_cache.py (scratch BQ_HOME, fake gh, no net
  2  a scope: one read per key, own sset/sdel seen, defaults per call, nested and failed scopes
  3  other threads: never served from, nor written into, this thread's cache
  4  areas file, QUEUE.md and STATUS.md: the same bytes as with every read fresh, with far fewer reads; the next call sees new state
- 5  the real loop: no scope is open where a row starts, is labelled, rebound or merged; the loop leaves none behind"""
+ 5  the real loop: no scope is open where a row starts, is labelled, rebound or merged; the loop leaves none behind
+ 6  render_status records no PR as final, and a fresh open list overrides an earlier final record
+ 7  an unreadable state file is not cached"""
 import os, json, time, shutil, tempfile, threading, builtins, importlib.util
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqreads-")
@@ -128,6 +130,37 @@ for n in ("item_reason", "setstatus", "run_item", "resync_labels", "am_rebind_ti
     check(f"5 {n} runs outside any scope", seen.get(n) and not any(seen[n]))
 check("5 the ordering pass runs inside one", seen.get("fan_in") == [True])
 check("5 no scope is left after the pass", not in_scope())
+
+# ---- (6) a listing pass cannot suppress the label resync ----
+write_queue([row("z1")]); items = bq.parse_tsv(bq.QUEUE_TSV)
+bq.sset("z1", "pr", U(99)); bq.sset("z1", "claimed", "queue-runner"); bq.sset("z1", "status", "done"); bq.sset("z1", "note", "ok")
+S._final_prs.clear()
+_bs = S.blocker_summary
+def racing(its):
+    r = _bs(its)
+    outside("z1", "status", "done-blocked"); outside("z1", "note", "needs Charlie's decision on 1 item(s)")
+    return r
+S.blocker_summary = racing
+try: S.render_status(items, None, {}, (0, 25, 0, 25), None, None, prs_by_repo={"r": []})
+finally: S.blocker_summary = _bs
+check("6 render_status records no final PR", U(99) not in S._final_prs)
+json.dump({"prs": {"r": [{"url": U(99), "number": 99, "state": "OPEN"}]}}, open(FX, "w"))
+synced = []
+_sml = S.sync_merge_label; S.sync_merge_label = lambda i: synced.append(i)
+try:
+    check("6 the next resync syncs it", S.resync_labels(items, {"r": []}) == ["z1"] and synced == ["z1"])
+    S._final_prs.add(U(99))
+    check("6 a fresh open list overrides an earlier final record", S.resync_labels(items, {"r": []}) == ["z1"])
+    json.dump({"prs": {"r": []}}, open(FX, "w")); S._final_prs.add(U(99))
+    check("6 a closed PR stays final", S.resync_labels(items, {"r": []}) == [] and U(99) in S._final_prs)
+finally: S.sync_merge_label = _sml
+
+# ---- (7) an unreadable file is not cached ----
+os.makedirs(os.path.join(home, "state", "z1", "bad"))
+with bq.state_reads_cached():
+    check("7 an unreadable file reads as missing", bq.sget("z1", "bad") is None)
+    os.rmdir(os.path.join(home, "state", "z1", "bad")); outside("z1", "bad", "v")
+    check("7 the next read tries again", bq.sget("z1", "bad") == "v")
 
 shutil.rmtree(home, ignore_errors=True)
 if fails:
