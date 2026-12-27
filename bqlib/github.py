@@ -552,11 +552,11 @@ def repo_of_pr_url(url):
     if not m: return None
     slug = m.group(1).casefold()
     return next((n for n, r in REPOS.items() if isinstance(r, dict) and str(r.get("slug") or "").casefold() == slug), None)
-def fetch_open_pr_list(repo):
+def fetch_open_pr_list(repo, fresh=False):
     """The bulk `gh pr list --state open` of repo, cached gh_poll_seconds. None = unknown. Does not fetch files."""
     fx = fixture()
     if fx is not None: return fx.get("prs", {}).get(repo, [])
-    c = _prcache.get(repo)
+    c = None if fresh else _prcache.get(repo)
     if c and time.time() - c[0] < SETTINGS["gh_poll_seconds"]: return c[1]
     raw = _prcache.get(("raw", repo))
     # Reuse the bulk list only inside the same poll (prefetch then open_prs). A later poll re-lists, as before P0.5.
@@ -602,10 +602,10 @@ def pr_listed_open(url):
     if urls is None: return None
     return url in urls or str(url).rstrip("/") in urls
 def listed_pr(url):
-    """cw-label-resync-bulk: the PR's row in a fresh bulk open list (number, url, headRefOid, labels, isDraft, ...), at most gh_poll_seconds
-    old; None when that list is unknown or too old, or does not name the PR. Never calls gh."""
+    """cw-label-resync-bulk: the PR's row in this poll's bulk open list (number, url, headRefOid, labels, isDraft, ...), at most
+    gh_poll_seconds old; None when that list is unknown, too old or from an earlier poll, or does not name the PR. Never calls gh."""
     raw = _prcache.get(("raw", repo_of_pr_url(url)))
-    if not raw or time.time() - raw[0] >= SETTINGS["gh_poll_seconds"]: return None
+    if not raw or raw[2] != _gh_poll_id[0] or time.time() - raw[0] >= SETTINGS["gh_poll_seconds"]: return None
     return next((p for p in raw[1] if isinstance(p, dict) and p.get("url") == url), None)
 def open_prs(repo):
     """[{number,url,files}] for open PRs of repo. Cached SETTINGS['gh_poll_seconds']. None = unknown (gh failed, timed out,

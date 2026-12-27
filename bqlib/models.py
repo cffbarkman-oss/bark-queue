@@ -7,7 +7,7 @@ from bqlib.settings import (FABLE_AHEAD, FABLE_LEAVE, FABLE_RESERVE, MODELS, REP
     claude_pools, high_capped, pace_boost_until, pace_cfg, pace_state, pool_note, scrub)
 from bqlib.state import LOCK, MONTHS, history_stamp, parse_reset, pause_until, sdel, sdir, secret_gate, secret_sweep, sget, sset, status
 from bqlib.tsv import GATE11_SUBJECT_RE, areas_of, deps_of, overlap_areas, find_prompt, gate11_repos, glob_area_message, glob_areas, kind_of, parse_tsv, queue_row, sync_md
-from bqlib.github import (ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, _ci_head_runs, _ci_pick_run, _ci_ts, ci_full_names, ci_run_full_pass,
+from bqlib.github import (_gh_poll_id, ci_head_label_trigger, CI_FULL_PATHS, CI_TIER_RESULT, _ci_head_runs, _ci_pick_run, _ci_ts, ci_full_names, ci_run_full_pass,
     ci_withdraw_before_push, full_ci_in_progress, CI_LABEL_MODES, GATE_FAILED_RE, MAIN_RED_NOTE, MERGE_LABELS, NODE24, OWNER_NOTE_RE, _prn, _verify,
     cancel_superseded, ci_full_gate, ci_full_tag, ci_full_words, ci_mode, ci_ordinary_run_state, ci_read_layout, ci_policy_repo, ci_request_block_note, ci_request_ok,
     ci_request_time, ci_runner_requested, git, in_agent_root, is_dirty, item_row, kill_group, later_gates_cmd, later_gates_failures,
@@ -1262,14 +1262,15 @@ def label_owners(items):
         key = label_key(it["id"]) + (n,)
         if url not in best or key > best[url][0]: best[url] = (key, it["id"])
     return {u: v[1] for u, v in best.items()}
-def label_want(id, st, note, want=None):
+def label_want(id, st, note, want=None, secret_hit=None):
     """The label the item's own state asks for, before the PR is read (moved out of sync_merge_label unchanged, cw-label-resync-bulk)."""
     if not want and st in ("done", "done-blocked"):
         # owner-approved lifts any blocked status (CI on the head is still read below, queue-23). cleared (T3's note) never lifts an item
         # that waits on Charlie's decision (rev-bq-01 bq1-001).
         if owner_ok(id) or (sget(id, "cleared") and not OWNER_NOTE_RE.search(note)): want = "ready-to-merge"
     want = want or merge_signal_for(st, note)
-    if os.path.lexists(P("state", id, "secret-hit")) and want in ("ready-to-merge", "needs-owner-decision"):
+    if secret_hit is None: secret_hit = os.path.lexists(P("state", id, "secret-hit"))
+    if secret_hit and want in ("ready-to-merge", "needs-owner-decision"):
         # queue-08: while a possible secret is recorded for the item, its PR is never offered for merge and never sent to Charlie as
         # a question; an owner approval or T3's `cleared` note does not lift it. T3 looks first: `bqueue secret-clear <id>`.
         want = "needs-attention"
@@ -1283,8 +1284,10 @@ def label_settled(id, url, pr):
     if not isinstance(pr, dict) or pr.get("url") != url or pr.get("isDraft") is not True: return None
     head, labels = pr.get("headRefOid"), pr.get("labels")
     if not isinstance(head, str) or not SHA_RE.fullmatch(head) or not isinstance(labels, list): return None
-    have = {l.get("name") if isinstance(l, dict) else None for l in labels}
-    if None in have or "on-hold" in have or sget(id, "on-hold"): return None
+    names = [l.get("name") if isinstance(l, dict) else None for l in labels]
+    if not all(isinstance(n, str) for n in names): return None
+    have = set(names)
+    if "on-hold" in have or sget(id, "on-hold"): return None
     st = status(id); note = sget(id, "note") or ""
     if not st or note == MAIN_RED_NOTE: return None
     want = label_want(id, st, note)
@@ -1295,6 +1298,19 @@ def label_settled(id, url, pr):
         if rs and rs != head and sget(id, "attention-reason") == f"{'reviewed' if rv else 'pushed'}-{head}": want = "needs-attention"
     if want not in ("needs-attention", "needs-owner-decision") or not sget(id, "attention-commented"): return None
     return want if have & set(MERGE_LABELS) == {want} else None
+_LABEL_KEYS = ("pr", "status", "note", "owner-approved", "cleared", "on-hold", "reviewed-sha", "ready-sha", "pushed-sha",
+               "attention-reason", "attention-commented", "secret-hit", "needs-fable-review", "fable-reviewed-sha",
+               "ci-policy-note", "ci-full-sha", "ci-full-at")
+_label_seen = {}   # url -> (id, label, head, state, poll): the last full sync left this PR a held draft
+def _label_state(id): return tuple(sget(id, k) for k in _LABEL_KEYS) + (os.path.lexists(P("state", id, "secret-hit")),)
+def label_unchanged(id, url, pr):
+    """label_settled, but only when the last full sync of this PR in an earlier poll left it held with that label at that head,
+    and none of the item's approval, binding or label state changed since. Any later full sync replaces or drops that record."""
+    seen = _label_seen.get(url)
+    if not seen or seen[0] != id or seen[4] >= _gh_poll_id[0]: return None
+    got = label_settled(id, url, pr)
+    if got is None or got != seen[1] or pr.get("headRefOid") != seen[2] or _label_state(id) != seen[3]: return None
+    return got
 _NOT_OWNER_LOGGED = set()
 def sync_merge_label(id, want=None):
     """Make the PR's merge-signal label (and draft state) match the item status. Never raises on gh errors; logs them.
@@ -1304,6 +1320,8 @@ def sync_merge_label(id, want=None):
     if DRY: return None
     url = sget(id, "pr")
     if not url: return None
+    _label_seen.pop(url, None)
+    before = _label_state(id); poll = _gh_poll_id[0]
     rows = parse_tsv(QUEUE_TSV)
     owner_row = label_owners(rows).get(url)
     if owner_row and owner_row != id and label_key(owner_row) > label_key(id):
@@ -1313,10 +1331,12 @@ def sync_merge_label(id, want=None):
     if any(x["id"] == id and kind_of(x) == "research" for x in rows): return None  # research items never label a PR (bq1-015)
     st = status(id) or "queued"
     note = sget(id, "note") or ""
-    want = label_want(id, st, note, want)
     secret_hit = os.path.lexists(P("state", id, "secret-hit"))
+    want = label_want(id, st, note, want, secret_hit)
     info = pr_info(url)
     if info is None: log(f"{id}: merge-label: cannot read {url}"); return None
+    secret_hit = secret_hit or os.path.lexists(P("state", id, "secret-hit"))
+    if secret_hit and want in ("ready-to-merge", "needs-owner-decision"): want = "needs-attention"
     if info.get("state") != "OPEN":
         if info.get("state") == "MERGED" and st == "done-blocked" and not secret_hit:   # audit 9 Dec: 11 merged items still showed as stuck
             setstatus(id, "done", f"PR merged by Charlie (was done-blocked: {note[:120]})")
@@ -1439,6 +1459,9 @@ def sync_merge_label(id, want=None):
     # fix round 2: a manual-mode record is no trunk-mode request. fix1: at an unknown mode (main's ci.yml unreadable) a runner
     # request is treated like a trunk-mode one here: never back to draft and out again at that head (a second full run)
     trunk_asked = pmode in ("trunk", "unknown") and ci_runner_requested(id, head)
+    def _secret_now():
+        return os.path.lexists(P("state", id, "secret-hit"))
+    if want in ("ready-to-merge", "needs-owner-decision") and (secret_hit or _secret_now()): want = "needs-attention"
     if want == "ready-to-merge" and trunk and not trunk_asked:
         # queue-30 (t240 trunk mode): this label step is the full-CI request. Out of draft only (t252 H1): leaving draft starts the
         # one full run; "ready-to-merge added to a draft" would start a second in the same group and cancel the first (t239).
@@ -1468,13 +1491,18 @@ def sync_merge_label(id, want=None):
         r = sh(["gh", "pr", "ready", url], timeout=60)
         if r.returncode != 0: log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}")
         else: info["isDraft"] = False; log(f"{id}: PR marked ready for review {url}")
+    if want in ("ready-to-merge", "needs-owner-decision") and _secret_now():
+        want = "needs-attention"   # recorded while the PR was taken out of draft: the draft step below puts it back
+        trunk_asked = sb_wait = False; pmode = ""
     if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # non-owner items: bound only when the green label is really given
     cmd = ["gh", "pr", "edit", url]
     if want not in have: cmd += ["--add-label", want]
     for other in MERGE_LABELS:
         if other != want and other in have: cmd += ["--remove-label", other]
+    ok = True
     if len(cmd) > 4:
         r = sh(cmd, timeout=60)
+        ok = r.returncode == 0
         if r.returncode != 0: log(f"{id}: merge-label edit failed on {url}: {r.stderr.strip()[:200]}")
         else: log(f"{id}: merge label -> {want} on {url}")
     # queue-18 (rev-bq-04 bq4-010): a PR out of draft under any other label goes back to draft too (made ready by hand, or a label
@@ -1485,6 +1513,8 @@ def sync_merge_label(id, want=None):
         # queue-30: not at a head whose full run was requested in trunk mode: going back out of draft would request a second one.
         # queue-39: nor while the trial merge with a moved main has no answer yet: a green PR waits under in-progress, out of draft
         r = sh(["gh", "pr", "ready", url, "--undo"], timeout=60)   # rev-bq-03 bq3-003: no longer ready -> back to draft
+        ok = ok and r.returncode == 0
+        if r.returncode == 0: info["isDraft"] = True
         if r.returncode == 0: log(f"{id}: PR returned to draft ({want}) {url}" + ("" if "ready-to-merge" in have else " (it was out of draft without ready-to-merge, bq4-010)"))
     if want in ("needs-attention", "needs-owner-decision") and not sget(id, "attention-commented"):
         note = sget(id, "note") or st
@@ -1497,6 +1527,11 @@ def sync_merge_label(id, want=None):
         r = sh(["gh", "pr", "comment", url, "--body-file", cf], timeout=60)
         if r.returncode == 0: sset(id, "attention-commented", now_s())
         else: log(f"{id}: {want} comment failed on {url}: {r.stderr.strip()[:200]}")
+    if ok and want in ("needs-attention", "needs-owner-decision") and info.get("isDraft") is True and head:
+        after = _label_state(id)
+        # Keep the record only if the approval and binding state is what this sync started from.
+        if all(before[_LABEL_KEYS.index(k)] == after[_LABEL_KEYS.index(k)] for k in ("pr", "status", "owner-approved", "cleared", "on-hold", "reviewed-sha", "ready-sha", "pushed-sha", "secret-hit")):
+            _label_seen[url] = (id, want, head, after, poll)
     return want
 def full_ci_item(id, it, head):
     """t247: money_item() (fails closed on unknown files), or the areas or the PR's changed files match settings.fable_paths or a

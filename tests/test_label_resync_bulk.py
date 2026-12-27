@@ -5,7 +5,9 @@ Run: python3 -I tests/test_label_resync_bulk.py (scratch BQ_HOME, fake gh, no ne
     makes no gh write and changes no state file; it never answers ready-to-merge, in-progress or on-hold
  2  the resync: a settled PR costs no gh pr view; a PR that needs any change is read afresh before the write
  3  fail closed: a missing or odd field, an old or unknown list, a moved head: the full sync runs
- 4  the bulk list asks for isDraft; listed_pr makes no gh call"""
+ 4  the bulk list asks for isDraft; listed_pr makes no gh call
+ 5  a PR synced in this poll, or whose approval or binding changed, gets the full check
+ 6  a secret recorded during a sync holds the PR"""
 import os, json, time, random, shutil, tempfile, importlib.util
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqresync-")
@@ -93,6 +95,16 @@ check(f"1 only held labels, both of them, often enough to mean something ({answe
 CI[0] = []
 
 # ---- (2) the resync ----
+def prime():
+    """A full sync of every row in an earlier poll, as the first resync after a start does; the PRs are then put back."""
+    bq._label_seen.clear()
+    keep = json.loads(json.dumps(PRS)); states = {i["id"]: snap(i["id"]) for i in ITEMS}
+    for i in ITEMS: bq.sync_merge_label(i["id"])
+    PRS.clear(); PRS.update(keep)
+    for id, st in states.items():
+        shutil.rmtree(bq.P("state", id)); os.makedirs(bq.P("state", id))
+        for k, v in st.items(): open(bq.P("state", id, k), "w").write(v)
+    bq._gh_poll_id[0] += 1
 held = dict(status="done-blocked", note="2 blocking findings left", attention_commented="x")
 def scene():
     ITEMS[:] = [row(i) for i in ("held", "ask", "moved", "clean", "green", "stale-label", "undrafted")]
@@ -104,7 +116,7 @@ def scene():
     put("green", pr=U(5), status="done", note="clean", reviewed_sha=H, ready_sha=H); PRS[U(5)] = {"head": H, "labels": ["ready-to-merge"], "draft": False}
     put("stale-label", pr=U(6), **held); PRS[U(6)] = {"head": H, "labels": ["in-progress"], "draft": True}
     put("undrafted", pr=U(7), **held); PRS[U(7)] = {"head": H, "labels": ["needs-attention"], "draft": False}
-    bq._prcache.clear(); bq._final_prs.clear(); bq.fetch_open_pr_list("r"); clear()
+    prime(); bq._prcache.clear(); bq._final_prs.clear(); bq.fetch_open_pr_list("r"); clear()
 ALL = list(("held", "ask", "moved", "clean", "green", "stale-label", "undrafted"))
 scene(); ids = bq.resync_labels(ITEMS)
 check("2 every ended row is handled", ids == ALL)
@@ -114,15 +126,15 @@ check("2 labels and draft states come out right", [(p["labels"], p["draft"]) for
        (["needs-attention"], True), (["needs-attention"], True)])
 check("2 every write follows a fresh read of the same PR", ORDER and all(("view", u) in ORDER[:k] for k, (w, u) in enumerate(ORDER) if w == "write"))
 after = json.dumps(PRS)
-_settled = bq.label_settled; bq.label_settled = lambda *a: None
-scene(); bq.resync_labels(ITEMS); bq.label_settled = _settled
+_settled = bq.label_unchanged; bq.label_unchanged = lambda *a: None
+scene(); bq.resync_labels(ITEMS); bq.label_unchanged = _settled
 check("2 the same end state as with every PR read", json.dumps(PRS) == after and len(VIEWS) == 7)
 
 # ---- (3) fail closed ----
 def one(change=None, age=0, **keys):
     """The settled 'held' PR with one thing changed in its listed row; returns the PRs read by the resync."""
     ITEMS[:] = [row("held")]; PRS.clear(); put("held", **dict(dict(held, pr=U(1)), **keys)); PRS[U(1)] = {"head": H, "labels": ["needs-attention"], "draft": True}
-    p = listed(U(1)); change = change or {}
+    prime(); p = listed(U(1)); change = change or {}
     for k, v in change.items():
         if v == "DROP": p.pop(k)
         else: p[k] = v
@@ -133,7 +145,9 @@ for k in ("headRefOid", "labels", "isDraft"): check(f"3 {k} missing: read", one(
 for k, v in (("headRefOid", ""), ("headRefOid", None), ("headRefOid", H[:12]), ("labels", None), ("labels", [{}]), ("labels", ["needs-attention", 3]), ("isDraft", None),
              ("isDraft", "true"), ("isDraft", False), ("labels", []), ("labels", [{"name": "ready-to-merge"}]), ("labels", [{"name": "needs-attention"}, {"name": "ready-to-merge"}])):
     check(f"3 {k} = {v!r}: read", one({k: v}) == [U(1)])
-check("3 a list older than gh_poll_seconds: read", one(age=bq.SETTINGS["gh_poll_seconds"] + 1) == [U(1)])
+check("3 a list older than gh_poll_seconds is not used", (one(), bq._prcache.__setitem__(("raw", "r"), (time.time() - bq.SETTINGS["gh_poll_seconds"] - 1, [listed(U(1))], bq._gh_poll_id[0])), bq.listed_pr(U(1)))[2] is None)
+check("3 a list of an earlier poll is not used", (one(), bq._gh_poll_id.__setitem__(0, bq._gh_poll_id[0] + 1), bq.listed_pr(U(1)))[2] is None)
+check("3 a malformed label name: read", one({"labels": [{"name": []}]}) == [U(1)])
 check("3 the comment is not posted yet: read, then posted", one(attention_commented=None) == [U(1)] and any(c[2] == "comment" for c in WRITES))
 check("3 T3 cleared it: read", one(cleared="T3") == [U(1)])
 check("3 an owner approval: read", one(owner_approved="owner 2026-12-08 yes") == [U(1)])
@@ -147,6 +161,36 @@ check("3 listed_pr: unknown repo, unlisted PR, no list", bq.listed_pr("https://g
 scene(); bq._prcache.clear(); clear(); bq.fetch_open_pr_list("r")
 check("4 one list call, with isDraft", len(LISTS) == 1 and "isDraft" in LISTS[0][-1].split(","))
 clear(); check("4 listed_pr reads that list, no gh call", bq.listed_pr(U(4))["isDraft"] is True and not LISTS and not VIEWS)
+
+# ---- (5) a stale snapshot or changed state gets the full check ----
+check("5 settled before", one(**bound) == [])
+bq.sset("held", "owner-approved", "owner 2026-12-08 yes")
+check("5 an approval readies it", bq.sync_merge_label("held") == "ready-to-merge" and PRS[U(1)]["draft"] is False)
+bq.sdel("held", "owner-approved"); bq.sdel("held", "ready-sha"); clear()
+bq.resync_labels(ITEMS)
+check("5 a withdrawn approval is corrected in the same poll", VIEWS == [U(1)] and PRS[U(1)]["labels"] == ["needs-attention"] and PRS[U(1)]["draft"] is True)
+clear(); bq.resync_labels(ITEMS)
+check("5 a full sync in this poll is not trusted by this poll's list", VIEWS == [U(1)])
+bq._gh_poll_id[0] += 1; clear(); bq.resync_labels(ITEMS)
+check("5 the next poll lists once and skips it", VIEWS == [] and len(LISTS) == 1)
+bq.sset("held", "reviewed-sha", "c3" * 20); clear(); bq.resync_labels(ITEMS)
+check("5 another mismatching reviewed-sha is read", VIEWS == [U(1)])
+bq._label_seen.clear(); clear(); bq.resync_labels(ITEMS)
+check("5 without an earlier full sync it is read", VIEWS == [U(1)])
+
+# ---- (6) a secret recorded during the sync ----
+import bqlib.models as M
+ITEMS[:] = [row("s")]
+def secret_case(at):
+    put("s", pr=U(8), status="done", note="clean", reviewed_sha=H); PRS.clear(); PRS[U(8)] = {"head": H, "labels": ["in-progress"], "draft": True}
+    mark = lambda: bq.sset("s", "secret-hit", "t	logs/x	k")
+    if at == "view": M.pr_info = lambda u: (mark(), view(u))[1]
+    elif at == "ci": M.ci_unexpected_failures = lambda *a, **k: (mark(), [])[1]
+    else: M.sh = lambda cmd, *a, **k: (mark() if cmd[:3] == ["gh", "pr", "ready"] and "--undo" not in cmd else None, fake_sh(cmd))[1]
+    try: got = bq.sync_merge_label("s")
+    finally: M.pr_info = view; M.ci_unexpected_failures = lambda *a, **k: CI[0]; M.sh = fake_sh
+    return got == "needs-attention" and PRS[U(8)]["labels"] == ["needs-attention"] and PRS[U(8)]["draft"] is True and not bq.sget("s", "ready-sha")
+for at in ("view", "ci", "ready"): check(f"6 a secret recorded at {at} holds the PR", secret_case(at))
 
 shutil.rmtree(home, ignore_errors=True)
 if fails:
