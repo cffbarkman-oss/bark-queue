@@ -21,15 +21,15 @@ from bqlib.claude_cloud import cloud_eligible, cloud_item, mark_cloud, mark_loca
 
 _USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
 def usage_reset(text, now=None):
-    """Epoch of 'resets Dec 15, 7am (...)' in a /usage line (the hooks/pace.py parser), None when absent."""
-    m = re.search(r"resets (\w{3}) (\d{1,2}), (\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?", text)
+    """Epoch of 'resets Dec 15, 7am (...)' or 'resets Jan 3, 2027, 6pm (...)' in a /usage line, None when absent."""
+    m = re.search(r"resets (\w{3}) (\d{1,2})(?:,\s*(\d{4}))?,\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?", text)
     if not m or m.group(1) not in _USAGE_MONTHS: return None
-    try: z = ZoneInfo(m.group(6)) if m.group(6) else datetime.datetime.now().astimezone().tzinfo
+    try: z = ZoneInfo(m.group(7)) if m.group(7) else datetime.datetime.now().astimezone().tzinfo
     except Exception: z = datetime.datetime.now().astimezone().tzinfo
     n = datetime.datetime.fromtimestamp(now or time.time(), z)
-    h = int(m.group(3)) % 12 + (12 if m.group(5) == "pm" else 0)
-    year = n.year + (1 if _USAGE_MONTHS[m.group(1)] < n.month - 6 else 0)
-    try: return datetime.datetime(year, _USAGE_MONTHS[m.group(1)], int(m.group(2)), h, int(m.group(4) or 0), tzinfo=z).timestamp()
+    h = int(m.group(4)) % 12 + (12 if m.group(6) == "pm" else 0)
+    year = int(m.group(3)) if m.group(3) else (n.year + (1 if _USAGE_MONTHS[m.group(1)] < n.month - 6 else 0))
+    try: return datetime.datetime(year, _USAGE_MONTHS[m.group(1)], int(m.group(2)), h, int(m.group(5) or 0), tzinfo=z).timestamp()
     except ValueError: return None
 def parse_usage(out, now=None):
     """{week, session, reset, fable, fable_reset} from `claude -p /usage` output, None when the weekly line is missing."""
@@ -136,6 +136,21 @@ def _fable_bookkeeping(st, u, now, dry):
 def pace_apply(u, now=None, dry=False, agents=None, pool=None):
     """pace_step for one Claude pool (queue-60; default: the first pool): its /usage reading `u`, its state entry, its lanes."""
     with pool_scope(pool or first_pool()): return pace_step(u, now, dry, agents)
+def pace_promo(c, now):
+    """The promo-end plan for this thread's Claude pool while it applies (plan_from <= now < ends), else None."""
+    p = c.get("promo_end")
+    if not p or not (p["plan_from"] <= now < p["ends"]): return None
+    return p if pace_promo_pool(p) else None
+def pace_promo_pool(p):
+    """True when this thread's Claude pool is the one the promo-end plan names."""
+    cur = current_pool()
+    if p["pool"] == "pool1": return not cur.get("config_dir")   # the first pool
+    return cur.get("name") == p["pool"]
+def pace_plan_hours(p, now, hours_left):
+    """hours_left weighted for the end of a promotion: each hour after it ends costs factor times an hour before it."""
+    if not p: return hours_left
+    before = max(0.0, min(hours_left, (p["ends"] - now) / 3600))
+    return before + p["factor"] * (hours_left - before)
 def pace_step(u, now=None, dry=False, agents=None):
     """One pacing step on a /usage reading `u` (parse_usage). Updates state/usage-pace.json and returns it, with `why` and `changed`
     (dry=True: decides and returns, writes and logs nothing; `bqueue pace --dry`).
@@ -172,10 +187,16 @@ def pace_step(u, now=None, dry=False, agents=None):
         samples.append([now, u["week"], u.get("session"), None if agents is None else round(float(agents), 2)])
         st["samples"] = samples[-16:]; st["reset"] = u["reset"]
         seeded = pace_seed_boost(st, now) if first else False   # first pool only (queue-60): a new T3 boost seeds the lanes; burn is judged from now
-        hours_left = max((u["reset"] - now) / 3600, 0.25)
+        lead_h = c.get("lead_hours") or 0.0
+        hours_left = max((u["reset"] - now) / 3600 - lead_h, 0.25)
         bu = boost_until() if first else 0   # owner 10 Dec t179u/t189u: during T3's boost the target is the boost end, not the weekly reset
         if bu: hours_left = max(min(hours_left, (bu - now) / 3600), 0.25)
-        need = max(100 - u["week"], 0) / hours_left
+        promo = pace_promo(c, now)
+        plan_h = pace_plan_hours(promo, now, hours_left)
+        need = max(100 - u["week"], 0) / plan_h
+        pe = c.get("promo_end")
+        if pe and now >= pe["ends"] and pace_promo_pool(pe):   # samples from the discounted period would understate the normal burn
+            samples = [x for x in samples if x[0] >= pe["ends"]]
         # burn since the last lane change only (a cut is judged on the new lane count), over at least 60 minutes
         last = float(st.get("last_change") or 0)
         old = [x for x in samples if x[0] >= last and now - x[0] >= 3600]
@@ -197,7 +218,8 @@ def pace_step(u, now=None, dry=False, agents=None):
         why = f"week {u['week']}%, 5h {u.get('session')}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + \
               (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)") + \
               (f" over {run_avg:.1f} Claude lanes held" if run_avg is not None else "") + (" (new week: samples cleared)" if new_week else "") + \
-              (f"; T3 boost claude_slots: lanes set to {slots}" if seeded else "")
+              (f"; T3 boost claude_slots: lanes set to {slots}" if seeded else "") + \
+              (f"; promo end planned at {promo['factor']:g}x ({plan_h:.1f} weighted h)" if promo and plan_h > hours_left else "")
         if too_fast or too_slow:
             # lanes = needed rate / burn per item holding a lane; without a count, per lane as before (lanes x needed / burn)
             per = max(run_avg, 1.0) if run_avg is not None else slots

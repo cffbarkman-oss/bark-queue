@@ -130,7 +130,7 @@ def agent_cmd(id, role, runner, eff, wt, p, sid, resuming, report=None):
     if runner["runner"] == "codex": return codex_cmd(id, role, eff, wt, p, report), None
     if runner["runner"] == "claude":
         allow, deny, dirs = claude_perms(role, id, wt, report)
-        cmd = [CLAUDE, "-p", RESUME_PROMPT if resuming else p, "--model", eff["model"], "--effort", eff.get("effort", "high"),
+        cmd = [CLAUDE, "-p", vc_resume_prompt(id, role, wt, RESUME_PROMPT) if resuming else p, "--model", eff["model"], "--effort", eff.get("effort", "high"),
                "--permission-mode", "acceptEdits", "--allowedTools"] + allow + ["--disallowedTools"] + deny
         for d in dirs: cmd += ["--add-dir", d]
         # stream-json emits NDJSON while the agent works; --output-format json stays silent until exit and
@@ -1041,8 +1041,9 @@ def prepare_wt(it, base, resume):
     if repo.get("setup") and in_agent_root(wt):   # B1: no hard links into bark's files; install as bark-agent in the sandbox (queue-20: no token)
         if not os.path.isdir(os.path.join(wt, "node_modules")):
             def setup(plan):
-                return subprocess.run(sandbox_cmd(id, wt, ["bash", "-c", plan.setup(BC_INSTALL) + " && mkdir -p dist"], "bqs", **plan.kw()), cwd="/", capture_output=True, text=True, timeout=1800)
-            plan = bc_plan(it["repo"], wt, vc_node_major() if bc_cfg()["enabled"] else None, BC_INSTALL, mount=False)
+                return subprocess.run(sandbox_cmd(id, wt, ["bash", "-c", plan.setup(BC_INSTALL, build) + " && mkdir -p dist"], "bqs", **plan.kw()), cwd="/", capture_output=True, text=True, timeout=1800)
+            build = (vc_cfg()["repos"].get(it["repo"]) or {}).get("build") if bc_cfg()["agent_build"] else None
+            plan = bc_plan(it["repo"], wt, vc_node_major() if bc_cfg()["enabled"] else None, BC_INSTALL, build, mount=False, who=f"agent setup {id}")
             try: r = setup(plan)
             finally: plan.close()
             if r.returncode != 0 and plan.warm:
@@ -2270,7 +2271,7 @@ def tb_compute(repo, sha, cold=False):
     log(f"trunk baseline {repo}: running the trunk checks once at {sha[:12]} (setup, check-protected, check-all --from audit-status; queue-10)")
     plan = BcPlan(); setup = c["setup"]
     if setup == TB_SETUP and not cold and bc_cfg()["enabled"]:
-        inst, build = TB_SETUP.split(" && "); plan = bc_plan(repo, wt, vc_node_major(), inst, build); setup = f"{plan.install(inst)} && {plan.build(build)}"
+        inst, build = TB_SETUP.split(" && "); plan = bc_plan(repo, wt, vc_node_major(), inst, build, who="trunk baseline"); setup = f"{plan.install(inst)} && {plan.build(build)}"
     try: return tb_checks(repo, sha, c, wt, plan, setup, started)
     except BcColdRerun as e: log(f"trunk baseline {repo} at {sha[:12]}: {e} with the build cache; again without it (PR-BQ-B)")
     finally: plan.close()
@@ -3050,7 +3051,7 @@ def vc_compute(id, inp, cancel=None, cold=False):
         log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: running `{inp['command']}` once for tree {inp['tree'][:8]} "
             f"(base {inp['base'][:8]}, node {inp['node']}, key {key[:12]})")
         codes = {}; outputs = {}; history = vc_own_history_key(inp, wt)
-        if not cold and bc_cfg()["enabled"]: plan = bc_plan(repo, wt, inp["node"], rc_["install"], rc_["build"])
+        if not cold and bc_cfg()["enabled"]: plan = bc_plan(repo, wt, inp["node"], rc_["install"], rc_["build"], who=f"runner check {id}")
         steps = [("node", "node --version"), ("install", plan.install(rc_["install"])), ("build", plan.build(rc_["build"])), ("check", rc_["check"])]
         if rc_["summary"]: steps.append(("summary", "cat -- " + shlex.quote(rc_["summary"])))
         for name, cmd in steps:
@@ -3246,17 +3247,30 @@ def vc_review_note(it, wt, trunk, rsha):
     log(f"{id}: runner check (queue-51) at {rsha[:8]}: reviewers read {d}, pinned to base {f['base'][:8]}")
     return vc_note(dict(again, base=f["base"], key=f["key"], ran=f.get("ran")), d)
 def vc_agent_note(it, wt):
-    """The runner line for the implement and fix prompts: how to read the runner's check for the final full check (task 3)."""
+    """The runner line for the implement and fix prompts: the runner owns the full check, the agent runs targeted tests only."""
     if not vc_applies(it, wt): return ""
     c = vc_cfg()
     q = f"python3 {HOME}/bqueue.py verified {it['id']} --wt {wt}"
     return (f"Runner note (queue-51): the runner runs this repo's full check (`{vc_command(c['repos'][it['repo']])}`) once per commit "
-            f"in its own sandbox, starting when your worktree is clean and HEAD has not moved for {c['settle_s']} s. For your final full "
-            f"check, commit everything first, then run `{q} --wait 540` (Bash timeout 600000; run it again while it prints `running`). "
-            "`done <folder>`: that folder's `check.txt`, `exit-code` and `gate-summary.json` are the full check of your HEAD; read them "
-            "instead of running the check again, fix what is red and commit (a new commit gets a new check). The line names the "
+            "in its own sandbox and hands that result to the reviewers. While this note is present, do not run the full `npm run check` "
+            "or the whole `npm test` suite yourself, and do not wait for the runner's check. This overrides every template line that asks "
+            "you for the full check. Instead run `node scripts/affected.mjs` and the tests it names, plus scoped package tests and "
+            "`npm run typecheck`. When affected.mjs answers ALL, run only the tests of the packages and scripts you changed. "
+            f"Before you finish, commit everything and run `{q}` once, without `--wait`. `done <folder>`: read that folder's `check.txt`, "
+            "`exit-code` and `gate-summary.json`, fix what is red and commit (a new commit gets a new check). The line names the "
             "origin/<trunk> tip that check was pinned to; to compare a gate you re-run with it, set `BARK_BASE_REF` and "
-            "`BARK_COMMIT_SCOPE_BASE` to that SHA. `none: ...`: run the full check yourself. Targeted tests stay yours to run at any time.")
+            "`BARK_COMMIT_SCOPE_BASE` to that SHA. "
+            "Any other answer (`queued`, `running`, `none: ...`): finish without the full check; the runner runs it before the review.")
+def vc_resume_prompt(id, role, wt, p):
+    """A resumed implement or fix call gets the current runner note again, so a session started under the old note (wait for the
+    runner's check, or run it yourself) follows the one-full-check rule. Any failure leaves the resume prompt as it was."""
+    if DRY or role not in ("implement", "fix", "pre-review-fix") or not isinstance(p, str): return p
+    try:
+        it = queue_row(id)
+        if not it or kind_of(it) == "research" or not in_agent_root(wt): return p
+        note = vc_agent_note(it, wt)
+    except Exception: return p
+    return p + "\n\nThese runner check instructions replace any earlier ones:\n" + note if note else p
 
 def adopt_own_pr(it, prs):
     """If an open PR's head is this item's own queue branch (queue/<id>-...), e.g. a manual session did the item,
