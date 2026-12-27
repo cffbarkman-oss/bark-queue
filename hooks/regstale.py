@@ -67,7 +67,18 @@ OK_CONCLUSIONS = ("success", "skipped", "neutral")
 LEGACY_SKIP_OK_JOBS = frozenset({"light"})             # legacy ci-07 non-sharded runs skip light
 SHARDED_FULL_SKIP_OK_JOBS = frozenset({"matrix.check"})  # ci-30 full sharded runs skip matrix.check only
 HEAVY_SHARD_SKIP_OK_JOBS = frozenset({"matrix.check", "unit", "system"})  # ci-30 heavy PR runs skip these three
-EXPECTED_HEAVY_SHARDS = frozenset({"unit-1", "unit-2", "unit-3", "unit-4", "selftest", "audit", "cli", "pool"})
+_HEAVY_SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4", "selftest", "audit", "cli", "pool")
+_FULL_SHARDS = _HEAVY_SHARDS + ("perf",)
+EXPECTED_FULL_JOBS = frozenset(
+    {"changes", "matrix.check", "build (22)", "build (24)", "unit (22)", "unit (24)",
+     "system (22)", "system (24)", "gates (22)", "gates (24)", "CI result"} |
+    {f"shards ({n}, {s})" for n in ("22", "24") for s in _FULL_SHARDS}
+)
+EXPECTED_HEAVY_JOBS = frozenset(
+    {"changes", "matrix.check", "build (22)", "build (24)", "unit", "system",
+     "gates (22)", "gates (24)", "CI result"} |
+    {f"shards (22, {s})" for s in _HEAVY_SHARDS}
+)
 
 _TS = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z(?: |$)")   # gh --log-failed: a timestamp, one space
 FINAL_LINE_RE = re.compile(r"^failed: (\S.*?)\s*$")                       # check-all's last stderr line, nothing before it
@@ -126,40 +137,50 @@ GH_TIMEOUT_S = 60       # each read-only gh call of the PR lookup
 TOO_LARGE_RE = re.compile(r"HTTP 406|too_large|maximum number of files|diff exceeded", re.I)   # as bqlib/github.py reads it
 
 
-def _allowed_skips(jobs):
-    """Tier-expected skipped job names for this run's inventory, or (None, why) when the inventory is contradictory."""
+def _ci_result_text(jobs, log_text=""):
+    """Collect CI result step names and any CI result failed-log lines for tier-consistency checks."""
+    parts = []
+    for j in jobs:
+        if j.get("name") == "CI result" and isinstance(j.get("steps"), list):
+            for st in j["steps"]:
+                if isinstance(st, dict): parts.append(str(st.get("name", "")))
+    if log_text:
+        for line in log_text.splitlines():
+            if line.startswith("CI result	"): parts.append(line)
+    return "\n".join(parts)
+
+
+def _allowed_skips(jobs, log_text=""):
+    """Positive inventory allowlist: returns (skip_ok_jobs, '') for legacy, exact 29-job ci-30 full, or exact 17-job
+    ci-30 heavy runs with consistent CI result tier evidence; else (None, why)."""
     names = [str(j.get("name", "")) for j in jobs]
     if len(names) != len(set(names)):
         return None, "duplicate job names in run inventory"
-    shard_pairs = [(m.group(1), m.group(2)) for n in names for m in (SHARD_JOB_RE.match(n),) if m]
-    if not shard_pairs:
+    name_set = frozenset(names)
+    has_shards = any(SHARD_JOB_RE.match(n) for n in names)
+    if not has_shards:
         return LEGACY_SKIP_OK_JOBS, ""
-    if "CI result" not in names:
-        return None, "sharded run is missing CI result job"
-    nodes = {node for node, _ in shard_pairs}
-    shards_22 = {shard for node, shard in shard_pairs if node == "22"}
-    has_param_unit_sys = any(n in ("unit (22)", "unit (24)", "system (22)", "system (24)") for n in names)
-    if nodes == {"22"} and not has_param_unit_sys:
-        # ci-30 heavy PR run: must have the complete 8-shard Node 22 inventory and no failing gates (24).
-        if shards_22 != EXPECTED_HEAVY_SHARDS:
-            return None, "incomplete or unexpected heavy shard inventory"
+    ci_txt = _ci_result_text(jobs, log_text)
+    if name_set == EXPECTED_FULL_JOBS:
+        for bad_tok in ("tier=light", "tier=heavy", "unit=skipped", "system=skipped"):
+            if bad_tok in ci_txt:
+                return None, "full sharded run contradicts CI result (" + bad_tok + ")"
+        return SHARDED_FULL_SKIP_OK_JOBS, ""
+    if name_set == EXPECTED_HEAVY_JOBS:
         if any(j.get("name") == "gates (24)" and j.get("conclusion") == "failure" for j in jobs):
             return None, "heavy sharded run has failing gates (24) without Node 24 shards"
-        # Reject if CI result itself declares tier=full (contradictory tier evidence).
-        for j in jobs:
-            if j.get("name") == "CI result" and isinstance(j.get("steps"), list):
-                for st in j["steps"]:
-                    if isinstance(st, dict) and "tier=full" in str(st.get("name", "")):
-                        return None, "heavy sharded run contradicts CI result tier=full"
+        for bad_tok in ("tier=full", "tier=light"):
+            if bad_tok in ci_txt:
+                return None, "heavy sharded run contradicts CI result (" + bad_tok + ")"
         return HEAVY_SHARD_SKIP_OK_JOBS, ""
-    return SHARDED_FULL_SKIP_OK_JOBS, ""
+    return None, "unexpected sharded job inventory"
 
 
-def failed_jobs_reason(jobs):
+def failed_jobs_reason(jobs, log_text=''):
     """'' when every job passed except failed gates (22)/(24) (and CI result, which fails with them) and stale-capable shards,
     and only tier-expected jobs skipped (legacy light, ci-30 full matrix.check, or ci-30 heavy matrix.check/unit/system); else why not."""
     if not isinstance(jobs, list) or not jobs: return "no jobs readable"
-    skip_ok, inv_why = _allowed_skips(jobs)
+    skip_ok, inv_why = _allowed_skips(jobs, log_text)
     if inv_why: return inv_why
     failed = [j.get("name", "?") for j in jobs if j.get("conclusion") == "failure"]
     if not failed: return "no failed job"
@@ -455,7 +476,7 @@ def verdict(jobs, log_text, pr_paths=None):
     queue-56b: a run in BLOOM's PR mode also needs the PR's own diff to touch none of the five aggregates. pr_paths is what
     that diff changes; it must hold every aggregate the diff touches, and other paths do not matter. None makes verdict() read
     it with pr_own_aggregates (read-only gh), which raises PrDiffUnknown when gh cannot answer now."""
-    why = failed_jobs_reason(jobs)
+    why = failed_jobs_reason(jobs, log_text)
     if why: return "not", why
     for job in jobs:
         if job.get("conclusion") == "failure" and SHARD_JOB_RE.match(str(job.get("name", ""))):

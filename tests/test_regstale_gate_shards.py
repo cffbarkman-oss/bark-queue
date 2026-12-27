@@ -159,5 +159,17 @@ check("incomplete heavy shard inventory (missing audit shard) is rejected",
 check("legacy non-sharded run with skipped matrix.check alongside light is rejected",
       v([job("changes"), job("light", "skipped", []), job("matrix.check", "skipped", []), job("gates (22)", "failure", GATES), job("CI result", "failure")], log(nodes=(22,)))[0] == "not")
 
+check("heavy inventory declaring tier=light is rejected",
+      v([job("CI result", "failure", [S("Set up job"), S("Run evaluateResult tier=light", "failure"), S("Complete job")])
+         if j["name"] == "CI result" else j for j in run_heavy()], log(nodes=(22,)))[0] == "not")
+check("full inventory missing all Node 24 shards is rejected",
+      v([j for j in run_full() if not j["name"].startswith("shards (24, ")], log(nodes=(22, 24)))[0] == "not")
+check("full inventory missing system jobs is rejected",
+      v([j for j in run_full() if not j["name"].startswith("system (")])[0] == "not")
+check("full inventory missing any single shard (e.g. perf on 24) is rejected",
+      v([j for j in run_full() if j["name"] != "shards (24, perf)"])[0] == "not")
+check("full inventory with CI result log reporting system=skipped is rejected",
+      v(run_full(), log() + "\nCI result\tEvaluate\t2026-12-25T18:00:00Z tier=full system=skipped")[0] == "not")
+
 if fails: print("FAIL:", *fails, sep="\n  "); sys.exit(1)
 print("all probes pass")
