@@ -1301,13 +1301,24 @@ def label_settled(id, url, pr):
 _LABEL_KEYS = ("pr", "status", "note", "owner-approved", "cleared", "on-hold", "reviewed-sha", "ready-sha", "pushed-sha",
                "attention-reason", "attention-commented", "secret-hit", "needs-fable-review", "fable-reviewed-sha",
                "ci-policy-note", "ci-full-sha", "ci-full-at")
-_label_seen = {}   # url -> (id, label, head, state, poll): the last full sync left this PR a held draft
+_label_seen = {}   # url -> (id, label, head, state, poll, token): the last full sync left this PR a held draft
+def _label_token(id, new=False):
+    """The token of the item's latest full label sync, kept on disk so that a sync by another process (bqueue labels) is seen."""
+    path = P("state", "label-sync", id + ".tok")
+    try:
+        if new:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tok = os.urandom(8).hex()
+            with open(path, "w") as f: f.write(tok)
+            return tok
+        with open(path) as f: return f.read() or None
+    except OSError: return None
 def _label_state(id): return tuple(sget(id, k) for k in _LABEL_KEYS) + (os.path.lexists(P("state", id, "secret-hit")),)
 def label_unchanged(id, url, pr):
     """label_settled, but only when the last full sync of this PR in an earlier poll left it held with that label at that head,
     and none of the item's approval, binding or label state changed since. Any later full sync replaces or drops that record."""
     seen = _label_seen.get(url)
-    if not seen or seen[0] != id or seen[4] >= _gh_poll_id[0]: return None
+    if not seen or seen[0] != id or seen[4] >= _gh_poll_id[0] or not seen[5] or _label_token(id) != seen[5]: return None
     got = label_settled(id, url, pr)
     if got is None or got != seen[1] or pr.get("headRefOid") != seen[2] or _label_state(id) != seen[3]: return None
     return got
@@ -1321,6 +1332,7 @@ def sync_merge_label(id, want=None):
     url = sget(id, "pr")
     if not url: return None
     _label_seen.pop(url, None)
+    token = _label_token(id, new=True)
     before = _label_state(id); poll = _gh_poll_id[0]
     rows = parse_tsv(QUEUE_TSV)
     owner_row = label_owners(rows).get(url)
@@ -1491,7 +1503,7 @@ def sync_merge_label(id, want=None):
         r = sh(["gh", "pr", "ready", url], timeout=60)
         if r.returncode != 0: log(f"{id}: gh pr ready failed on {url}: {r.stderr.strip()[:200]}")
         else: info["isDraft"] = False; log(f"{id}: PR marked ready for review {url}")
-    if want in ("ready-to-merge", "needs-owner-decision") and _secret_now():
+    if want != "needs-attention" and not secret_hit and _secret_now():
         want = "needs-attention"   # recorded while the PR was taken out of draft: the draft step below puts it back
         trunk_asked = sb_wait = False; pmode = ""
     if want == "ready-to-merge" and head and not seen: sset(id, "ready-sha", head)   # non-owner items: bound only when the green label is really given
@@ -1505,6 +1517,15 @@ def sync_merge_label(id, want=None):
         ok = r.returncode == 0
         if r.returncode != 0: log(f"{id}: merge-label edit failed on {url}: {r.stderr.strip()[:200]}")
         else: log(f"{id}: merge label -> {want} on {url}")
+    if want != "needs-attention" and not secret_hit and _secret_now():
+        # A secret recorded during the readiness writes: take the readiness back at once.
+        drop = [l for l in MERGE_LABELS if l != "needs-attention" and (l == want or l in have)]
+        r = sh(["gh", "pr", "edit", url, "--add-label", "needs-attention"] + [x for l in drop for x in ("--remove-label", l)], timeout=60)
+        ok = ok and r.returncode == 0
+        if r.returncode != 0: log(f"{id}: merge-label edit failed on {url}: {r.stderr.strip()[:200]}")
+        else: log(f"{id}: merge label -> needs-attention on {url} (a possible secret was recorded)")
+        if want == "ready-to-merge" and head and not seen: sdel(id, "ready-sha")
+        want = "needs-attention"; trunk_asked = sb_wait = False; pmode = ""
     # queue-18 (rev-bq-04 bq4-010): a PR out of draft under any other label goes back to draft too (made ready by hand, or a label
     # edit that failed after `gh pr ready`). Not where leaving draft starts a full CI run (trunk mode, or a mode not known yet):
     # there a PR out of draft by hand keeps its one full run (the trunk step above counts it), as before queue-18.
@@ -1531,7 +1552,7 @@ def sync_merge_label(id, want=None):
         after = _label_state(id)
         # Keep the record only if the approval and binding state is what this sync started from.
         if all(before[_LABEL_KEYS.index(k)] == after[_LABEL_KEYS.index(k)] for k in ("pr", "status", "owner-approved", "cleared", "on-hold", "reviewed-sha", "ready-sha", "pushed-sha", "secret-hit")):
-            _label_seen[url] = (id, want, head, after, poll)
+            if token and _label_token(id) == token: _label_seen[url] = (id, want, head, after, poll, token)
     return want
 def full_ci_item(id, it, head):
     """t247: money_item() (fails closed on unknown files), or the areas or the PR's changed files match settings.fable_paths or a

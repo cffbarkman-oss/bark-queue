@@ -561,7 +561,7 @@ def fetch_open_pr_list(repo, fresh=False):
     raw = _prcache.get(("raw", repo))
     # Reuse the bulk list only inside the same poll (prefetch then open_prs). A later poll re-lists, as before P0.5.
     # Stored in _prcache so tests that clear _prcache also drop the raw list.
-    if raw and raw[2] == _gh_poll_id[0] and time.time() - raw[0] < SETTINGS["gh_poll_seconds"]: return raw[1]
+    if not fresh and raw and raw[2] == _gh_poll_id[0] and time.time() - raw[0] < SETTINGS["gh_poll_seconds"]: return raw[1]
     slug = REPOS[repo]["slug"]
     r = gh_sched(["gh", "pr", "list", "-R", slug, "--state", "open", "--limit", "200", "--json", "number,url,headRefOid,baseRefName,headRefName,labels,isDraft"])
     if r is None or r.returncode != 0:

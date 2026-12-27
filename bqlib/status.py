@@ -596,7 +596,7 @@ def resync_labels(items, prs_by_repo=None):
     open list) is left alone without a gh pr view; every other PR gets the full sync with a fresh read."""
     owner_of = label_owners(items); done = []
     for repo in sorted({repo_of_pr_url(u) for u in list(_label_seen)} - {None}):
-        try: fetch_open_pr_list(repo, fresh=True)   # cw-label-resync-bulk: one list of this poll instead of a view per held PR
+        try: fetch_open_pr_list(repo, fresh=True)   # cw-label-resync-bulk: one new list now instead of a view per held PR
         except Exception as e: log(f"label resync list of {repo} failed: {str(e)[:150]}")
     for it in items:
         i = it["id"]; u = sget(i, "pr")

@@ -138,8 +138,11 @@ def one(change=None, age=0, **keys):
     for k, v in change.items():
         if v == "DROP": p.pop(k)
         else: p[k] = v
-    bq._final_prs.clear(); bq._prcache.clear(); bq._prcache[("raw", "r")] = (time.time() - age, [p], bq._gh_poll_id[0]); clear()
-    bq.resync_labels(ITEMS); return list(VIEWS)
+    bq._final_prs.clear(); bq._prcache.clear(); clear()
+    real = bq.gh_sched; bq.gh_sched = lambda cmd, *a, **k: RR(0, json.dumps([p]))
+    try: bq.resync_labels(ITEMS)
+    finally: bq.gh_sched = real
+    return list(VIEWS)
 check("3 the unchanged row is settled", one() == [])
 for k in ("headRefOid", "labels", "isDraft"): check(f"3 {k} missing: read", one({k: "DROP"}) == [U(1)])
 for k, v in (("headRefOid", ""), ("headRefOid", None), ("headRefOid", H[:12]), ("labels", None), ("labels", [{}]), ("labels", ["needs-attention", 3]), ("isDraft", None),
@@ -178,19 +181,41 @@ check("5 another mismatching reviewed-sha is read", VIEWS == [U(1)])
 bq._label_seen.clear(); clear(); bq.resync_labels(ITEMS)
 check("5 without an earlier full sync it is read", VIEWS == [U(1)])
 
+# Another process (bqueue labels) readies the PR after this poll's prefetch, and the approval is withdrawn again.
+for during in (False, True):
+    check("5 settled before the other process", one(**bound) == [])
+    mine = dict(bq._label_seen)
+    def other_process():
+        bq.sset("held", "owner-approved", "owner 2026-12-08 yes")
+        bq._label_seen.clear()
+        assert bq.sync_merge_label("held") == "ready-to-merge"
+        bq.sdel("held", "owner-approved"); bq.sdel("held", "ready-sha")
+        bq._label_seen.clear(); bq._label_seen.update(mine); clear()
+    if not during: other_process(); bq.resync_labels(ITEMS)
+    else:
+        real = bq.gh_sched
+        def racing(cmd, *a, **k):
+            r = real(cmd); bq.gh_sched = real; other_process(); return r
+        bq.gh_sched = racing
+        try: bq.resync_labels(ITEMS)
+        finally: bq.gh_sched = real
+    check(f"5 another process's readiness is corrected (during the list: {during})", VIEWS == [U(1)] and PRS[U(1)]["labels"] == ["needs-attention"] and PRS[U(1)]["draft"] is True)
+
 # ---- (6) a secret recorded during the sync ----
 import bqlib.models as M
-ITEMS[:] = [row("s")]
+ITEMS[:] = [row("s")]; _sset = M.sset
 def secret_case(at):
     put("s", pr=U(8), status="done", note="clean", reviewed_sha=H); PRS.clear(); PRS[U(8)] = {"head": H, "labels": ["in-progress"], "draft": True}
     mark = lambda: bq.sset("s", "secret-hit", "t	logs/x	k")
     if at == "view": M.pr_info = lambda u: (mark(), view(u))[1]
     elif at == "ci": M.ci_unexpected_failures = lambda *a, **k: (mark(), [])[1]
+    elif at == "edit": M.sh = lambda cmd, *a, **k: (mark() if cmd[:3] == ["gh", "pr", "edit"] else None, fake_sh(cmd))[1]
+    elif at == "sha": M.sset = lambda i, k, v: (mark() if k == "ready-sha" else None, _sset(i, k, v))[1]
     else: M.sh = lambda cmd, *a, **k: (mark() if cmd[:3] == ["gh", "pr", "ready"] and "--undo" not in cmd else None, fake_sh(cmd))[1]
     try: got = bq.sync_merge_label("s")
-    finally: M.pr_info = view; M.ci_unexpected_failures = lambda *a, **k: CI[0]; M.sh = fake_sh
+    finally: M.pr_info = view; M.ci_unexpected_failures = lambda *a, **k: CI[0]; M.sh = fake_sh; M.sset = _sset
     return got == "needs-attention" and PRS[U(8)]["labels"] == ["needs-attention"] and PRS[U(8)]["draft"] is True and not bq.sget("s", "ready-sha")
-for at in ("view", "ci", "ready"): check(f"6 a secret recorded at {at} holds the PR", secret_case(at))
+for at in ("view", "ci", "ready", "edit", "sha"): check(f"6 a secret recorded at {at} holds the PR", secret_case(at))
 
 shutil.rmtree(home, ignore_errors=True)
 if fails:
