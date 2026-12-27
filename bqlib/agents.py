@@ -2,7 +2,7 @@
 
 Moved out of bqueue.py unchanged (queue-33); the module map and the layering rule are in docs/bqueue-modules.md."""
 import zlib, os, json, re, time, subprocess, threading, fnmatch, shutil, datetime, uuid, glob, stat, shlex, tempfile, hashlib
-from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, TERMINAL, _IS_RUNNER, now_s
+from bqlib.common import COLS, DRY, ETHERSCAN_ENV, HOME, LOGS, P, PROMPTS, QUEUE_TSV, REVIEWS, TERMINAL, _IS_RUNNER, drain_requested, now_s
 from bqlib.settings import (REPOS, SECRET_NOTE, SETTINGS, boost_effort, capped_effort, claude_pools, current_pool, first_pool, log, multi_pool,
     plain_under_home, pool_note, pool_rescope, pool_scope, relhome, scrub, ss_redact)
 from bqlib.state import (LOCK, fix_rounds_used, item_pool, parse_reset, path_inside, pause_until, report_dir, report_path, report_written, sdel, sdir, secret_sweep,
@@ -3000,13 +3000,38 @@ def vc_worktree(id):
     """In the unit's own private tmp (bark-agent, 700; bound as /tmp only into bqv-verify-<id>), like the baseline's: no agent
     sandbox can change the tree under the run."""
     return f"{agent_tmpdir('verify-' + id)}/wt"
+
+def vc_cpus(uid):
+    """CPU list for one verify unit. BLOOM's test runner defaults to BARK_TEST_CONCURRENCY=4 (scripts/test-concurrency.mjs),
+    so a check pinned to agent_cpus=2 serialises those workers. verified_cache.cpus (default 4) is the verify budget.
+    Placement uses the same least-used window as agent lanes. 0 means no limit."""
+    c = SETTINGS.get('verified_cache')
+    c = c if isinstance(c, dict) else {}
+    try: k = int(c.get('cpus', 4))
+    except Exception: k = 4
+    n = os.cpu_count() or 1
+    if k <= 0 or k >= n: return None
+    start = zlib.crc32(uid.encode()) % n
+    with _cpu_lock:
+        now = time.time(); running = unit_cpu_windows()
+        for x in [x for x, (_, t) in _cpu_picks.items() if now - t > CPU_KEEP_S and x not in (running or {})]: del _cpu_picks[x]
+        w = _cpu_picks.get(uid, (None, 0))[0]
+        if w is None or len(w) != k:
+            if running is not None:
+                used = {x: set(p) for x, (p, t) in _cpu_picks.items() if now - t < 60}
+                used.update(running); used.pop(uid, None)
+                start = least_used_window(start, k, n, used.values())
+            w = [(start + i) % n for i in range(k)]
+        if running is not None: _cpu_picks[uid] = (w, now)
+    return ','.join(map(str, w))
+
 def vc_run_step(id, wt, cmd, timeout, cancel=None, **kw):
     """One command in the verify worktree as bark-agent in the sandbox (unit bqv-verify-<id>). (rc, stdout, stderr); rc 124 on a
     timeout. A set `cancel` (a newer head of the item) stops the unit within seconds; rc is then whatever the stop left. kw: the build
     cache's binds (BcPlan.kw), nothing without it."""
     uid = f"verify-{id}"; tdir = agent_tmpdir(uid)
     full = sandbox_cmd(uid, "/tmp" + wt[len(tdir):] if wt.startswith(tdir + "/") else wt, ["bash", "-c", cmd], "bqv", **kw)
-    cpus = agent_cpus(uid)
+    cpus = vc_cpus(uid)
     if cpus: full = full[:full.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + full[full.index("--"):]
     p = subprocess.Popen(full, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     box = {}
@@ -3099,13 +3124,30 @@ def vc_compute(id, inp, cancel=None, cold=False):
     except BcColdRerun as e: log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: {e} with the build cache; again without it (PR-BQ-B)")
     finally: plan.close(); clear()
     return vc_compute(id, inp, cancel, cold=True)
-_vc = {"lock": threading.Lock(), "cond": threading.Condition(), "threads": {}, "by_item": {}, "tries": {}, "running": 0}
+_vc = {"lock": threading.Lock(), "cond": threading.Condition(), "threads": {}, "by_item": {}, "tries": {}, "running": 0, "line": [], "spec": set()}
+
+def _vc_turn(key):
+    """True when key may take a free slot. A check a lane is waiting on goes before speculative checks started during an
+    agent run; within each class, the earliest queued check goes first."""
+    line = _vc["line"]
+    if key not in line: return False
+    ready = [k for k in line if k not in _vc["spec"]]
+    pick = ready[0] if ready else line[0]
+    return pick == key
+
 def _vc_work(id, inp, cancel, prev):
     if prev is not None: prev.join()   # the item's superseded run stops first: one bqv-verify-<id> unit at a time
     c = vc_cfg(); repo, key = inp["repo"], inp["key"]; res = "superseded"
     with _vc["cond"]:
-        while _vc["running"] >= c["max_running"] and not cancel.is_set(): _vc["cond"].wait(15)
+        if key not in _vc["line"]: _vc["line"].append(key)
+        while not cancel.is_set():
+            limit = vc_cfg()["max_running"]   # re-read: a settings change applies to checks already queued
+            if _vc["running"] < limit and _vc_turn(key): break
+            _vc["cond"].wait(2)
+        if key in _vc["line"]: _vc["line"].remove(key)
+        _vc["spec"].discard(key)
         if not cancel.is_set(): _vc["running"] += 1
+        _vc["cond"].notify_all()
     if not cancel.is_set():
         try: res = vc_compute(id, inp, cancel)
         except Exception as e:
@@ -3124,7 +3166,7 @@ def _vc_work(id, inp, cancel, prev):
         vc_set_status(repo, key, "published", c["root"], item=id, path=vc_dir(repo, key, c["root"]), **info, **({"history_key": history} if history else {}))
     try: vc_prune(repo, c["root"])
     except Exception as e: log(f"verified cache {repo}: prune failed: {str(e)[:120]}")
-def vc_start(id, inp, wt=None):
+def vc_start(id, inp, wt=None, speculative=False):
     """Start the item's runner check for `inp` unless the head already has one. "done": its result exists (with wt: also a result
     for this commit pinned to an earlier origin/<trunk> tip that vc_find still accepts); "running": a check of this head is running
     (also one at an earlier tip: a moved tip never cancels or repeats a head's check, review fix round 2). A run of the item for
@@ -3137,9 +3179,15 @@ def vc_start(id, inp, wt=None):
     with _vc["lock"]:
         if vc_ready(inp["repo"], key, c["root"]) or (f and f["state"] == "done"): return "done"
         th = _vc["threads"].get(key)
-        if th and th.is_alive(): return "running"
+        if th and th.is_alive():
+            if not speculative:
+                with _vc["cond"]: _vc["spec"].discard(key)
+            return "running"
         old = _vc["by_item"].get(id); prev = None
-        if old and old[1].is_alive() and old[3] == head: return "running"   # the same head at another base: it finishes first
+        if old and old[1].is_alive() and old[3] == head:
+            if not speculative:
+                with _vc["cond"]: _vc["spec"].discard(old[0])
+            return "running"   # the same head at another base: it finishes first
         if _vc["tries"].get(head, 0) >= c["max_attempts"]: return "gave-up"
         _vc["tries"][head] = _vc["tries"].get(head, 0) + 1
         if old and old[1].is_alive():
@@ -3147,6 +3195,10 @@ def vc_start(id, inp, wt=None):
         cancel = threading.Event()
         th = threading.Thread(target=_vc_work, args=(id, inp, cancel, prev), daemon=True, name=f"verify-{id}")
         _vc["threads"][key] = th; _vc["by_item"][id] = (key, th, cancel, head)
+        with _vc["cond"]:
+            if speculative: _vc["spec"].add(key)
+            else: _vc["spec"].discard(key)
+            if key not in _vc["line"]: _vc["line"].append(key)
         vc_set_status(inp["repo"], key, "queued", c["root"], item=id, head=inp["head"], tree=inp["tree"], base=inp["base"], node=inp["node"])
         th.start()
     return "started"
@@ -3156,11 +3208,21 @@ def vc_cancel(id):
     if old and old[1].is_alive(): old[2].set(); return True
     return False
 def vc_wait(id, head, timeout):
-    """Wait for the item's check of `head` (whatever base it was pinned to). True when none is left running."""
+    """Wait for the item's check of `head` (whatever base it was pinned to). True when none is left running.
+    During drain-restart the wait ends early and the check keeps running, so its published result is not discarded."""
     cur = _vc["by_item"].get(id)
     th = cur[1] if cur and cur[3] == head else None
-    if th: th.join(timeout)
-    return not (th and th.is_alive())
+    if not th: return True
+    if cur:
+        with _vc["cond"]: _vc["spec"].discard(cur[0])   # a lane is waiting on this check: it is not speculative
+        with _vc["cond"]: _vc["cond"].notify_all()
+    end = time.time() + timeout
+    while th.is_alive():
+        if drain_requested(): return False
+        left = end - time.time()
+        if left <= 0: break
+        th.join(min(2.0, left))
+    return not th.is_alive()
 def vc_applies(it, wt):
     """The runner check is for agent worktrees (the sandbox runs it as bark-agent) of a configured repo, while the cache is on."""
     c = vc_cfg()
@@ -3201,7 +3263,8 @@ class vc_watch:
                 if not inp or inp["head"] == skip: seen = None; continue
                 if inp["head"] != seen: seen, since = inp["head"], time.time(); continue   # settle on the head, not the key
                 if inp["head"] in handled or time.time() - since < vc_cfg()["settle_s"]: continue
-                handled.add(inp["head"]); res = vc_start(self.it["id"], inp, self.wt)
+                if drain_requested(): continue   # drain-restart: do not queue speculative checks
+                handled.add(inp["head"]); res = vc_start(self.it["id"], inp, self.wt, speculative=True)
                 log(f"{self.it['id']}: runner check (queue-51) during the agent run at {inp['head'][:8]}: {res} (key {inp['key'][:12]})")
             except Exception as e: log(f"{self.it['id']}: runner check watch: {type(e).__name__}: {str(e)[:150]}")
 def vc_note(inp, d):
@@ -3256,7 +3319,7 @@ def vc_agent_note(it, wt):
             "`done <folder>`: that folder's `check.txt`, `exit-code` and `gate-summary.json` are the full check of your HEAD; read them "
             "instead of running the check again, fix what is red and commit (a new commit gets a new check). The line names the "
             "origin/<trunk> tip that check was pinned to; to compare a gate you re-run with it, set `BARK_BASE_REF` and "
-            "`BARK_COMMIT_SCOPE_BASE` to that SHA. `none: ...`: run the full check yourself. Targeted tests stay yours to run at any time.")
+            "`BARK_COMMIT_SCOPE_BASE` to that SHA. `none: ...`: do not start the full check yourself while this note is present; the runner runs it once, and the reviewers read that result. While the runner's verified cache is on, do not run the full `npm run check` yourself: run only `node scripts/affected.mjs` and the tests it names, plus scoped package tests and `npm run typecheck`. This overrides the template line that calls the full check mandatory for you. Targeted tests stay yours to run at any time.")
 
 def adopt_own_pr(it, prs):
     """If an open PR's head is this item's own queue branch (queue/<id>-...), e.g. a manual session did the item,

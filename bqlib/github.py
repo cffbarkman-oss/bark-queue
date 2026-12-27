@@ -199,6 +199,18 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
              "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120),
              *(BOX_CPU_PROPS if prefix in BOX_PREFIXES else AGENT_CPU_PROPS)] + (box_extra if box else list)(
                  (no_box_priority if prefix in BOX_PREFIXES else list)(cfg.get("extra_properties", [])))
+    # BARK_TEST_CONCURRENCY: scripts/with-tmpdir.mjs rewrites --test-concurrency to this value (default 4).
+    # Agent units match agent_cpus; verify units match verified_cache.cpus (default 4).
+    try:
+        if prefix == "bqv":
+            vc = SETTINGS.get("verified_cache") if isinstance(SETTINGS.get("verified_cache"), dict) else {}
+            conc = int(vc.get("cpus", 4) or 4)
+        else:
+            conc = int(SETTINGS.get("agent_cpus", 0) or 0)
+        if conc > 0:
+            props.append("Environment=BARK_TEST_CONCURRENCY=" + str(max(1, min(8, conc))))
+    except Exception:
+        pass
     if claude_dir is not None: props += ["Environment=CLAUDE_CONFIG_DIR=" + claude_dir, "UnsetEnvironment=" + " ".join(CLAUDE_TOKEN_VARS)]
     if codex_home is not None:
         # queue-65: the ChatGPT login in codex_home is the only one codex may use; an API key would bill OpenAI API spend instead

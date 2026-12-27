@@ -328,8 +328,8 @@ class FakePopen:
     def communicate(self, timeout=None):
         if seen.get("block"): rel.wait(20)
         self.returncode = 0 if not seen.get("block") else -15; return "out\n", ""
-saved = (AG.sandbox_cmd, AG.agent_cpus, AG.subprocess.Popen, AG.stop_unit, AG.vc_run_step)
-AG.sandbox_cmd, AG.agent_cpus, AG.subprocess.Popen = fake_sandbox, (lambda id: "3,4"), FakePopen
+saved = (AG.sandbox_cmd, AG.vc_cpus, AG.subprocess.Popen, AG.stop_unit, AG.vc_run_step)
+AG.sandbox_cmd, AG.vc_cpus, AG.subprocess.Popen = fake_sandbox, (lambda id: "3,4"), FakePopen
 AG.stop_unit = lambda u: (stopped.append(u), rel.set())
 try:
     tdir = bq.agent_tmpdir("verify-vc-a"); step = REAL_STEP
@@ -343,7 +343,7 @@ try:
     r = step("vc-a", tdir + "/wt", "true", 1)
     check("run step: a timeout stops the unit and returns 124", r[0] == 124 and stopped == ["bqv-verify-vc-a"] and time.time() - t0 < 10)
 finally:
-    AG.sandbox_cmd, AG.agent_cpus, AG.subprocess.Popen, AG.stop_unit, AG.vc_run_step = saved
+    AG.sandbox_cmd, AG.vc_cpus, AG.subprocess.Popen, AG.stop_unit, AG.vc_run_step = saved
 
 # _run_item wiring (source): the watch around implement and fix, a kick after each, the review note once per round
 src = open(os.path.join(ROOT, "bqlib", "agents.py"), encoding="utf-8").read()
