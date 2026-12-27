@@ -18,4 +18,5 @@ CPU is rechecked right after every worktree walk, so an agent that resumed CPU w
 
 CPU growth is counted per process. When systemd's CPUUsageNSec is not available, the /proc reading covers only the
 processes alive now, so a child that exits would lower the sum and hide later growth. Each process (pid and start time)
-now adds only its own growth. The first reading of a source, and a switch between systemd and /proc, only sets a baseline.
+now adds only its own growth, and a process first seen later adds its CPU only if it started after the previous scan.
+Both sources keep their readings across a switch. Growth measured by one is credited less what the other credited meanwhile.

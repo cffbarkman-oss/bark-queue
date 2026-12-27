@@ -398,12 +398,17 @@ def _proc_stat(pid):
         fields = f.read().decode("utf-8", "replace").rsplit(")", 1)[-1].split()
     ticks = int(fields[11]) + int(fields[12])   # utime + stime
     return fields[2], int(fields[19]), int(ticks * 1_000_000_000 / max(1, _CLK_TCK))
+def _uptime_ticks():
+    """Clock ticks since boot, the unit of a process's start time; None when it cannot be read."""
+    try:
+        with open("/proc/uptime", "rb") as f: return int(float(f.read().split()[0]) * max(1, _CLK_TCK))
+    except Exception: return None
 def _group_cpu(p):
-    """{(pid, start time): CPU nanoseconds} of the agent's process group; None when the scan is incomplete."""
+    """{(pid, start time): CPU nanoseconds} of the agent's process group; None when none of it can be read."""
     pgid = getattr(p, "pid", None)
     if not pgid: return None
     try: names = os.listdir("/proc")
-    except Exception: return None
+    except Exception: names = []
     out = {}
     for name in names:
         if not name.isdigit(): continue
@@ -421,34 +426,41 @@ class _MonotonicAgentCpu:
     """cw-quiet-lane-walk: CPU growth of one agent run, which never goes back when a child process exits.
     systemd's CPUUsageNSec is cumulative. The /proc fallback sums only the processes alive now, so each process (pid and
     start time) adds only its own growth since it was last seen, and a departed process keeps what it added. A process
-    first seen later adds its CPU only when it started no earlier than the agent's leader. The first sample of either
-    source, and every switch between the two sources, only sets a baseline, so no CPU is credited that was not used."""
+    first seen later adds its CPU only when it started after the previous /proc scan began; an older one was only missed.
+    Both sources keep their own readings across a switch. A source's growth since its previous reading is credited less
+    what the other source credited in between, so the same CPU is never counted twice."""
     def __init__(self, p, id=None, sandboxed=False):
         self.p, self.id, self.sandboxed = p, id, sandboxed
-        self.total, self.source, self.sd, self.seen, self.born = 0, None, 0, {}, None
+        self.total = 0
+        self.sd, self.sd_at = None, 0
+        self.seen, self.scan, self.proc_at = {}, None, 0
+    def _credit(self, growth, at):
+        self.total += max(0, growth - (self.total - at))
     def __call__(self):
         sd = _systemd_cpu_nsec(self.id, self.sandboxed)
         if sd is not None:
-            if self.source == "systemd":
-                if sd > self.sd: self.total += sd - self.sd; self.sd = sd
-            else:
-                self.source, self.sd, self.seen = "systemd", sd, {}
+            if self.sd is not None:
+                self._credit(max(0, sd - self.sd), self.sd_at)
+                self.sd = max(self.sd, sd)
+            else: self.sd = sd
+            self.sd_at = self.total
             return self.total
+        began = _uptime_ticks()
         now = _group_cpu(self.p)
         if not now: return self.total
-        if self.source != "proc":
-            self.source, self.seen = "proc", dict(now)
-            pgid = getattr(self.p, "pid", None)
-            starts = [start for pid, start in now if pid == pgid]
-            self.born = starts[0] if starts else min(start for _, start in now)
-            return self.total
-        for key, cpu in now.items():
-            prev = self.seen.get(key)
-            if prev is None:
-                if key[1] >= self.born: self.total += cpu
-                self.seen[key] = cpu
-            elif cpu > prev:
-                self.total += cpu - prev; self.seen[key] = cpu
+        if not self.seen:
+            self.seen = dict(now)
+        else:
+            growth = 0
+            for key, cpu in now.items():
+                prev = self.seen.get(key)
+                if prev is None:
+                    if self.scan is not None and key[1] > self.scan: growth += cpu
+                    self.seen[key] = cpu
+                elif cpu > prev:
+                    growth += cpu - prev; self.seen[key] = cpu
+            self._credit(growth, self.proc_at)
+        self.scan, self.proc_at = began, self.total
         return self.total
 def _agent_poll_s(poll_s=None):
     if poll_s is not None:

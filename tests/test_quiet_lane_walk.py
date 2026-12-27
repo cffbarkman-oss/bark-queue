@@ -169,14 +169,16 @@ class GroupWorld(World):
         super().__init__(ticks); self.step = step; self.group = {(1, 100): 0}
     def wait(self, timeout=None):
         n = self.n + 1
-        if n == 4: self.group[(2, 200)] = 10_000 * MS
-        if n == 5: self.group.pop((2, 200), None)
+        if n == 4: self.group[(2, 500)] = 10_000 * MS
+        if n == 5: self.group.pop((2, 500), None)
         if n >= 5: self.group[(1, 100)] += self.step
         self.cpu = sum(self.group.values())
         return super().wait(timeout)
     def walk(self, wt): self.now += 0.2; return super().walk(wt)
 A.time = type("Clock", (), {"time": staticmethod(lambda: W[0].now)})
 A._systemd_cpu_nsec = lambda id=None, sandboxed=False: None
+REAL_UPTIME = A._uptime_ticks
+A._uptime_ticks = lambda: 150 + W[0].n * 100
 A._group_cpu = lambda p: dict(W[0].group) or None
 A.SETTINGS["agent_timeout_min"] = 60.0
 for sb in (False, True):
@@ -190,29 +192,57 @@ for sb in (False, True):
     rc_g = A.wait_agent_process(g, "o.json", "wt", id="x", sandboxed=sb, poll_s=15.0, inactivity_min=20.0)
     check(f"B2 CPU noise below the step after a departed child is still killed (sandboxed={sb}, rc={rc_g})", rc_g == 124)
 
+# B3: systemd fails once just before the deadline, and the agent then uses CPU.
+class FlakyWorld(World):
+    def __init__(self, ticks, burst):
+        super().__init__(ticks); self.burst = burst; self.sd = 1000 * MS
+    def wait(self, timeout=None):
+        if self.n + 1 == 79: self.sd += self.burst
+        return super().wait(timeout)
+    def walk(self, wt): self.now += 0.2; return super().walk(wt)
+A._systemd_cpu_nsec = lambda id=None, sandboxed=False: None if W[0].n == 78 else W[0].sd
+A._group_cpu = lambda p: {(1, 100): 10 * MS}
+f = W[0] = FlakyWorld([(0, 0, 0, 0)] * 90, 100 * MS)
+rc_f = A.wait_agent_process(f, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=20.0)
+check(f"B3 systemd growth across one failed reading is credited (rc={rc_f})", rc_f == 0 and f.n == 90)
+f = W[0] = FlakyWorld([(0, 0, 0, 0)] * 90, 0)
+rc_f = A.wait_agent_process(f, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=20.0)
+check(f"B3 one failed systemd reading without growth still kills (rc={rc_f})", rc_f == 124)
+
 # The meter itself: only CPU that was used is credited.
-S = {"sd": None, "g": None}
+S = {"sd": None, "g": None, "up": 0}
 A._systemd_cpu_nsec = lambda id=None, sandboxed=False: S["sd"]
 A._group_cpu = lambda p: None if S["g"] is None else dict(S["g"])
+A._uptime_ticks = lambda: S["up"]
 def meter(samples):
     m, out = A._MonotonicAgentCpu(World([]), id="x", sandboxed=True), []
-    for sd, grp in samples:
-        S["sd"], S["g"] = sd, grp; out.append(m())
+    for i, (sd, grp) in enumerate(samples):
+        S["sd"], S["g"], S["up"] = sd, grp, 1000 + 100 * i; out.append(m())
     return out
 L = (1, 100)
 check("meter: the first sample is a baseline", meter([(None, {L: 500})]) == [0])
-check("meter: growth per process", meter([(None, {L: 500}), (None, {L: 600, (2, 150): 50}), (None, {L: 700})]) == [0, 150, 250])
-check("meter: a reused pid is a new process", meter([(None, {L: 0, (2, 150): 900}), (None, {L: 0, (2, 300): 20})]) == [0, 20])
+check("meter: growth per process", meter([(None, {L: 500}), (None, {L: 600, (2, 1050): 50}), (None, {L: 700})]) == [0, 150, 250])
+check("meter: a reused pid is a new process", meter([(None, {L: 0, (2, 150): 900}), (None, {L: 0, (2, 1050): 20})]) == [0, 20])
 check("meter: a process that is briefly unreadable is not credited twice",
       meter([(None, {L: 0, (2, 150): 900}), (None, {L: 0}), (None, {L: 0, (2, 150): 900})]) == [0, 0, 0])
+check("meter: a process missed by the first scan adds only its growth",
+      meter([(None, {L: 0}), (None, {L: 0, (2, 150): 900}), (None, {L: 0, (2, 150): 910})]) == [0, 0, 10])
 check("meter: a failed scan changes nothing", meter([(None, None), (None, {L: 500}), (None, None), (None, {L: 500})]) == [0, 0, 0, 0])
 check("meter: a lower reading of one process is not credited later", meter([(None, {L: 500}), (None, {L: 0}), (None, {L: 500})]) == [0, 0, 0])
-check("meter: a process older than the agent adds only its growth",
-      meter([(None, {L: 0}), (None, {L: 0, (3, 50): 900}), (None, {L: 0, (3, 50): 910})]) == [0, 0, 10])
 check("meter: systemd growth", meter([(1000, None), (1100, None), (1100, None)]) == [0, 100, 100])
 check("meter: a lower systemd reading is not credited later", meter([(1000, None), (0, None), (1000, None)]) == [0, 0, 0])
-check("meter: switching sources credits nothing",
-      meter([(1000, None), (None, {L: 800}), (None, {L: 810}), (5000, None), (5010, None), (None, {L: 9000}), (None, {L: 9000})]) == [0, 0, 10, 10, 20, 20, 20])
+check("meter: systemd growth across a /proc interval is credited once",
+      meter([(1000, None), (None, {L: 800}), (None, {L: 810}), (1100, None), (1110, None)]) == [0, 0, 10, 100, 110])
+check("meter: /proc growth across a systemd interval is credited once",
+      meter([(None, {L: 0}), (5000, None), (5060, None), (None, {L: 100}), (None, {L: 100})]) == [0, 0, 60, 100, 100])
+check("meter: switching sources without growth credits nothing",
+      meter([(1000, None), (None, {L: 800}), (1000, None), (None, {L: 800}), (1000, None)]) == [0, 0, 0, 0, 0])
+check("meter: B4 a child missed on returning to /proc is not credited again",
+      meter([(None, {L: 0, (2, 150): 0}), (None, {L: 100, (2, 150): 100}), (5000, None), (None, {L: 100}),
+             (None, {L: 100, (2, 150): 100})]) == [0, 200, 200, 200, 200])
+check("meter: B4 a child missed on the first /proc scan is not credited",
+      meter([(5000, None), (None, {L: 0}), (None, {L: 0, (2, 150): 100})]) == [0, 0, 0])
+A._uptime_ticks = REAL_UPTIME
 A._systemd_cpu_nsec, A._group_cpu = REAL_SYSTEMD, REAL_GROUP
 A.time = REAL_TIME
 
@@ -224,6 +254,12 @@ try:
         if m() >= A.CPU_PROGRESS_NSEC: break
         A.time.sleep(0.05)
     check("meter: a live process group's CPU growth is seen", m.total >= A.CPU_PROGRESS_NSEC and any(k[0] == live.pid for k in m.seen))
+    real_listdir = A.os.listdir
+    def no_list(path): raise PermissionError(path)
+    A.os.listdir = no_list
+    try: only = A._group_cpu(live)
+    finally: A.os.listdir = real_listdir
+    check("B5 the leader is still read when /proc cannot be listed", bool(only) and set(only) <= set(m.seen) and [k[0] for k in only] == [live.pid])
 finally:
     live.kill(); live.wait()
 
