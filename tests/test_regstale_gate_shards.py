@@ -27,6 +27,8 @@ def shard_steps(shard, c="failure", first_up="success"):
             S("Post Run actions/checkout@v4"), S("Complete job")]
 GATES = [S("Set up job"), S("Run actions/checkout@v4"), S("Run actions/download-artifact@v4"), S("Run npm run check", "failure"),
          S(UP), S("Post Run actions/checkout@v4"), S("Complete job")]
+def gates_ok(c="success"):
+    return [S(s["name"], c if s["name"].startswith("Run ") else "success") for s in GATES]
 def job(n, c="success", steps=None):
     return {"name": n, "status": "completed", "conclusion": c, "steps": steps if steps is not None else [S("Set up job"), S("Run"), S("Complete job")],
             "url": "https://github.com/o/BLOOM/actions/runs/555/job/1"}
@@ -51,7 +53,7 @@ def run_full(red=("pool", "unit-1"), steps=shard_steps, gates=("failure", "failu
     for node, c in zip((22, 24), gates):
         jobs += [job("shards (%d, %s)" % (node, s), "failure" if s in red else "success", steps(s) if s in red else shard_steps(s, "success"))
                  for s in FULL_SHARDS]
-        jobs.append(job("gates (%d)" % node, c, GATES if c == "failure" else None))
+        jobs.append(job("gates (%d)" % node, c, GATES if c == "failure" else gates_ok()))
     return jobs + list(extra)
 
 def run_heavy(red=("pool", "unit-1"), steps=shard_steps, gates=("failure", "success"), extra=()):
@@ -63,7 +65,7 @@ def run_heavy(red=("pool", "unit-1"), steps=shard_steps, gates=("failure", "succ
     jobs += [job("shards (22, %s)" % s, "failure" if s in red else "success", steps(s) if s in red else shard_steps(s, "success"))
              for s in HEAVY_SHARDS]
     for node, c in zip((22, 24), gates):
-        jobs.append(job("gates (%d)" % node, c, GATES if c == "failure" else None))
+        jobs.append(job("gates (%d)" % node, c, GATES if c == "failure" else gates_ok("skipped" if node == 24 else "success")))
     return jobs + list(extra)
 
 HEAD = "package index failed (main mode):"
@@ -83,8 +85,9 @@ PR_LEGACY = (
     " and update docs/registers.d/packages-cli.json instead (node scripts/index.mjs writes it)"
 )
 
+MERGE = "Run node scripts/gate-shards.mjs merge dist/gate-shards"
 def log(more=(), final="failed: index, unit tests", nodes=(22, 24), head=HEAD, problem=PROBLEM, include_selftest=False):
-    text = ["##[group]Run node scripts/gate-shards.mjs merge dist/gate-shards", "##[endgroup]", "ok   lockfile integrity (3ms)",
+    text = runner_echo(MERGE) + ["ok   lockfile integrity (3ms)",
             "FAIL index (900ms)", head, problem]
     if include_selftest:
         text += ["FAIL selftest (500ms)", "  ok   check", "  FAIL the real tree does not pass: index=1", "selftest failed: 1 check(s)"]
@@ -201,7 +204,7 @@ check("red selftest shard without selftest failure in gates log is rejected",
 check("red unit-1 shard without unit tests failure in gates log is rejected",
       v(run_full(red=("pool", "unit-1")), "\n".join(
           "gates (%d)\tRun npm run check\t2026-12-25T18:00:00.0000000Z %s" % (n, l)
-          for n in (22, 24) for l in ["##[group]Run node scripts/gate-shards.mjs merge dist/gate-shards", "##[endgroup]",
+          for n in (22, 24) for l in runner_echo(MERGE) + [
                                       "FAIL index (900ms)", HEAD, PROBLEM, "failed: index", DONE]))[0] == "not")
 check("shard with mandatory first upload skipped is rejected",
       v(run_full(steps=lambda s: shard_steps(s, first_up="skipped")))[0] == "not")
@@ -394,7 +397,7 @@ for tier, mk, nodes in (("full", run_full, (22, 24)), ("heavy", run_heavy, (22,)
 
 # A run without shard jobs stays on the legacy rules.
 legacy = [job("changes"), job("light", "skipped", []), job("gates (22)", "failure", GATES), job("CI result", "failure")]
-def llog(**kw): return log(nodes=(22,), **kw).replace("##[group]Run node scripts/gate-shards.mjs merge dist/gate-shards", "##[group]Run npm run check")
+def llog(**kw): return log(nodes=(22,), **kw).replace(MERGE[4:], "npm run check")
 check("legacy run is stale-only", v(legacy, llog())[0] == "stale-only")
 check("legacy run with a duplicate successful job name is unchanged", v(legacy + [job("changes")], llog())[0] == "stale-only")
 check("legacy run with the nightly PR-mode diagnostic is not",
@@ -428,6 +431,55 @@ for tier, mk, nodes in (("full", run_full, (22, 24)), ("heavy", run_heavy, (22,)
     check(tier + " selftest naming a passing gate is rejected", v(jobs, full.replace("index=1", "index=1 counts=1"), pr_paths=[])[0] == "not")
     check(tier + " failed log of a successful job is rejected",
           v(jobs, full + "\nshards (22, audit)\t" + UP + "\t2026-12-25T18:00:00.0000000Z " + DONE, pr_paths=[])[0] == "not")
+
+for diag in ("CI result: no result given for shards", 'CI result: shards has the unknown result ""', "shards: (none)",
+             "^[[31mCI result: shards failure^[[0m"):
+    check("'" + diag + "' without shard jobs is rejected",
+          v(legacy, llog() + "\nCI result\tUNKNOWN STEP\t2026-12-25T18:00:00.0000000Z " + diag)[0] == "not")
+fault = "\nCI result\tUNKNOWN STEP\t2026-12-25T18:00:00.0000000Z CI result: evaluator fault"
+for colour in ("^[", "\x1b"):
+    coloured = llog().replace("^[[36;1mnpm run check^[[0m", colour + "[36;1m" + MERGE[4:] + colour + "[0m")
+    check("coloured merge command echo without shard jobs is rejected " + repr(colour), v(legacy, coloured + fault)[0] == "not")
+check("a gate-shards step without shard jobs is rejected",
+      v(legacy + [job("build (22)", steps=[S("Run node scripts/gate-shards.mjs run pool")])], llog())[0] == "not")
+
+def edit_step(jobs, jn, step, **kv):
+    return [dict(j, steps=[dict(s, **kv) if s["name"] == step else s for s in j["steps"]]) if j["name"] == jn else j for j in jobs]
+for tier, mk, nodes in (("full", run_full, (22, 24)), ("heavy", run_heavy, (22,))):
+    jobs = mk(); base = log(nodes=nodes)
+    full = base + "\n" + shard_logs(jobs, base)
+    vv = lambda text, js=jobs: v(js, text, pr_paths=[])[0]
+    for jn in ("gates (22)", "shards (22, pool)"):
+        rows = full.split("\n")
+        fin = next(r for r in rows if r.startswith(jn + "\t") and "Z failed: " in r)
+        rest = [r for r in rows if r is not fin]
+        first = next(i for i, r in enumerate(rest) if r.startswith(jn + "\t"))
+        end = next(i for i, r in enumerate(rest) if r.startswith(jn + "\t") and r.endswith("##[endgroup]"))
+        for at in range(first, end + 1):
+            check(tier + " summary at header line %d of %s is rejected" % (at - first, jn),
+                  vv("\n".join(rest[:at] + [fin] + rest[at:])) == "not")
+        pre = fin.rsplit("Z ", 1)[0] + "Z "
+        for extra in ("FAIL privacy data map (5ms)", "  changed storage evidence: x", "failed: index"):
+            check(tier + " '" + extra + "' inside the header of " + jn + " is rejected",
+                  vv("\n".join(rows[:end] + [pre + extra] + rows[end:])) == "not")
+        other = [r.replace("36;1mnode", "36;1mnode other.mjs #") if i == first + 1 else r for i, r in enumerate(rows)]
+        check(tier + " another echoed command in " + jn + " is rejected", vv("\n".join(other)) == "not")
+        check(tier + " a second group in " + jn + " is rejected",
+              vv("\n".join(rows[:end + 1] + [pre + "##[group]x"] + rows[end + 1:])) == "not")
+    for c in ("failure", "cancelled", "timed_out", "neutral", None):
+        check(tier + " successful audit shard with a %s upload is rejected" % c, vv(full, edit_step(jobs, "shards (22, audit)", UP, conclusion=c)) == "not")
+        check(tier + " successful build with a %s step is rejected" % c, vv(full, edit_step(jobs, "build (22)", "Run", conclusion=c)) == "not")
+        for jn in ("shards (22, pool)", "gates (22)"):
+            check(tier + " %s with a %s cleanup is rejected" % (jn, c),
+                  vv(full, edit_step(jobs, jn, "Post Run actions/checkout@v4", conclusion=c)) == "not")
+    check(tier + " skipped cleanup is stale-only", vv(full, edit_step(jobs, "gates (22)", "Post Run actions/checkout@v4", conclusion="skipped")) == "stale-only")
+    check(tier + " unfinished gates step is rejected", vv(full, edit_step(jobs, "gates (22)", "Run npm run check", status="in_progress")) == "not")
+    check(tier + " unfinished shard step is rejected",
+          vv(full, edit_step(jobs, "shards (22, pool)", "Run node scripts/gate-shards.mjs run pool", status="in_progress")) == "not")
+    check(tier + " successful shard that skipped its gates is rejected",
+          vv(full, edit_step(jobs, "shards (22, audit)", "Run node scripts/gate-shards.mjs run audit", conclusion="skipped")) == "not")
+    check(tier + " successful job without steps is rejected",
+          vv(full, [dict(j, steps=[]) if j["name"] == "changes" else j for j in jobs]) == "not")
 
 if fails: print("FAIL:", *fails, sep="\n  "); sys.exit(1)
 print("all probes pass")

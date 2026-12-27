@@ -150,9 +150,23 @@ def _ci_result_text(jobs, log_text=""):
     return "\n".join(parts)
 
 
-SHARDED_EVAL_RE = re.compile(r"ci-tier\.mjs --result[^\n]* shards=|^CI result\t[^\n]* shards: |"
-                             r"^CI result\t[^\n]*CI result: shards[ :]", re.M)
-SHARD_LOG_RE = re.compile(r"^shards \(|\tRun node scripts/gate-shards\.mjs |##\[group\]Run node scripts/gate-shards\.mjs ", re.M)
+# Any mention of shards in the evaluator's command or output ("shards=...", "shards: ...", "CI result: no result given for
+# shards", ...), and any trace of BLOOM's gate-shards runner in a job, step or log line, read without colour codes.
+SHARDED_EVAL_RE = re.compile(r"\bshards\b")
+SHARD_LOG_RE = re.compile(r"^shards(?: \(|\t)|scripts/gate-shards\.mjs|dist/gate-shard|gate shard (?:runner|\S+ \(Node )|unknown gate shard|BARK_TEST_SHARD", re.M)
+
+
+def _shard_evidence(jobs, log_text=""):
+    """True when a run without shard jobs still shows that it was a sharded run."""
+    if SHARDED_EVAL_RE.search(_ANSI_RE.sub("", _ci_result_text(jobs, log_text))): return True
+    if SHARD_LOG_RE.search(_ANSI_RE.sub("", log_text or "")): return True
+    for j in jobs:
+        n = str(j.get("name", ""))
+        if n == "shards" or n.startswith("shards (") or n == "matrix.check": return True
+        steps = j.get("steps")
+        if isinstance(steps, list) and any(isinstance(st, dict) and SHARD_LOG_RE.search(str(st.get("name", ""))) for st in steps):
+            return True
+    return False
 
 
 def _allowed_skips(jobs, log_text=""):
@@ -162,7 +176,7 @@ def _allowed_skips(jobs, log_text=""):
     name_set = frozenset(names)
     has_shards = any(SHARD_JOB_RE.match(n) for n in names)
     if not has_shards:
-        if SHARDED_EVAL_RE.search(_ci_result_text(jobs, log_text)) or SHARD_LOG_RE.search(log_text or ""):
+        if _shard_evidence(jobs, log_text):
             return None, "the run shows gate shards, but it has no shard jobs"
         return LEGACY_SKIP_OK_JOBS, ""
     if len(names) != len(set(names)):
@@ -291,6 +305,45 @@ def _ci_result_reason(jobs, tier, log_text=""):
     return _ci_result_log_reason(jobs, tier, got, log_text, str(evals[0].get("name", "")))
 
 
+def _sharded_steps_reason(jobs, tier):
+    """'' when the step results of a sharded run agree with their jobs: every job and step completed, a successful or
+    skipped job has only successful or skipped steps, a failed job has one completed failed step and otherwise only
+    successful or skipped ones, and each shard and gates job that ran has its own gate step. Else why not."""
+    for job in jobs:
+        name = str(job.get("name", "?"))
+        if job.get("status") != "completed": return name + " did not complete"
+        steps = job.get("steps")
+        if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps): return name + ": no steps readable"
+        failed = job.get("conclusion") == "failure"
+        if not steps and job.get("conclusion") != "skipped": return name + ": no steps readable"
+        for s in steps:
+            c = s.get("conclusion")
+            if s.get("status") != "completed" or not (c in ("success", "skipped") or (failed and c == "failure")):
+                return name + ": step " + str(s.get("name", "?"))[:80] + " is " + str(c) + " in a " + str(job.get("conclusion")) + " job"
+        m = SHARD_JOB_RE.match(name)
+        if m:
+            gate = "Run node scripts/gate-shards.mjs run " + m.group(2)
+        elif name in ("gates (22)", "gates (24)"):
+            gate = CHECK_STEP
+        else:
+            continue
+        names = [str(s.get("name", "?")) for s in steps]
+        if names.count(gate) != 1: return name + ": not exactly one '" + gate + "' step"
+        at = names.index(gate)
+        if tier == "heavy" and name == "gates (24)":
+            if steps[at].get("conclusion") != "skipped": return name + ": ran its gate step on a heavy run"
+            continue
+        if failed: continue          # shard_steps_reason and steps_reason judge a failed job's steps
+        if steps[at].get("conclusion") != "success": return name + ": its gate step did not succeed"
+        uploads = [i for i in range(at + 1, len(steps)) if names[i].startswith("Run actions/upload-artifact@")]
+        if not uploads or steps[uploads[0]].get("conclusion") != "success": return name + ": its result upload did not succeed"
+        spare = set(uploads[1:]) if m else set()
+        for i, s in enumerate(steps):
+            if s.get("conclusion") == "skipped" and i not in spare and not names[i].startswith("Post "):
+                return name + ": step " + names[i][:80] + " was skipped"
+    return ""
+
+
 def failed_jobs_reason(jobs, log_text=''):
     """'' when every job passed except failed gates (22)/(24) (and CI result, which fails with them) and stale-capable shards,
     and only tier-expected jobs skipped (legacy light, ci-30 full matrix.check, or ci-30 heavy matrix.check/unit/system); else why not."""
@@ -316,6 +369,8 @@ def failed_jobs_reason(jobs, log_text=''):
         must_skip = SHARDED_FULL_SKIP_OK_JOBS if names == EXPECTED_FULL_JOBS else HEAVY_SHARD_SKIP_OK_JOBS
         not_skipped = [j.get("name", "?") for j in jobs if j.get("name") in must_skip and j.get("conclusion") != "skipped"]
         if not_skipped: return "tier-expected skips did not skip: " + ", ".join(sorted(not_skipped))
+        why = _sharded_steps_reason(jobs, "full" if names == EXPECTED_FULL_JOBS else "heavy")
+        if why: return why
     unjudged = [n for n in failed if SHARD_JOB_RE.match(n) and "gates (" + SHARD_JOB_RE.match(n).group(1) + ")" not in failed]
     if unjudged: return "failed shards whose gates job passed: " + ", ".join(sorted(unjudged))
     return ""
@@ -596,8 +651,9 @@ MERGE_ECHO = "Run node scripts/gate-shards.mjs merge dist/gate-shards"   # what 
 
 
 def _summary_last(log_text):
-    """The failed log of a sharded run with each job's one check-all 'failed:' line moved to just before its completion.
-    check-all writes that line to stderr and the gate output to stdout, so the two may interleave."""
+    """(log, '') for a sharded run: each failed gates and shard log is checked as it is against the runner's header of
+    its command, and then its one check-all 'failed:' line is moved to just before its completion. check-all writes that
+    line to stderr and the gate output to stdout, so the two may interleave inside the command's output. Else ('', why)."""
     out, groups = [], {}
     for raw in (log_text or "").splitlines():
         job = raw.split("\t", 1)[0]
@@ -606,13 +662,17 @@ def _summary_last(log_text):
     lines = []
     for job in out:
         g = groups[job]
-        if job.startswith("gates (") or SHARD_JOB_RE.match(job):
-            text = lambda r: _TS.sub("", r.split("\t", 2)[2], count=1).lstrip("\ufeff").rstrip() if r.count("\t") >= 2 else ""
-            fin = [i for i, r in enumerate(g) if FINAL_LINE_RE.match(text(r))]
-            if len(fin) == 1 and fin[0] < len(g) - 2 and PROCESS_DONE_RE.match(text(g[-1])):
+        m = SHARD_JOB_RE.match(job)
+        if job.startswith("gates (") or m:
+            if m: body, why = _step_log("\n".join(g), job, "Run node scripts/gate-shards.mjs run " + m.group(2))
+            else: body, why = _step_log("\n".join(g), job, CHECK_STEP, MERGE_ECHO)
+            if why: return "", job + ": " + why
+            start = body.index("##[endgroup]") + 1
+            fin = [i for i in range(start, len(body) - 1) if FINAL_LINE_RE.match(body[i])]
+            if len(fin) == 1:
                 g = g[:fin[0]] + g[fin[0] + 1:-1] + [g[fin[0]], g[-1]]
         lines += g
-    return "\n".join(lines)
+    return "\n".join(lines), ""
 
 
 def _step_log(log_text, job, step, echo=None):
@@ -629,6 +689,16 @@ def _step_log(log_text, job, step, echo=None):
     if lines[0] != "##[group]" + echo: return [], "log does not open with the runner's echo of '" + echo + "'"
     if lines[-1] != CI_RESULT_DONE or sum(1 for l in lines if PROCESS_DONE_RE.match(l)) != 1:
         return [], "log does not end with one exit code 1"
+    if len(lines) < 4 or _ANSI_RE.sub("", lines[1]) != echo[len("Run "):]:
+        return [], "runner echo does not repeat '" + echo[len("Run "):] + "'"
+    if not lines[2].startswith("shell: "): return [], "runner echo has no shell line"
+    i = 3
+    if lines[i] == "env:":
+        i += 1
+        while i < len(lines) and _ENV_LINE_RE.match(lines[i]):
+            i += 1
+    if i >= len(lines) or lines[i] != "##[endgroup]": return [], "runner echo does not end where expected"
+    if any(l.startswith("##[") for l in lines[i + 1:-1]): return [], "unexpected runner line in the command's output"
     return lines, ""
 
 
@@ -687,7 +757,9 @@ def verdict(jobs, log_text, pr_paths=None):
     why = failed_jobs_reason(jobs, log_text)
     if why: return "not", why
     sharded = frozenset(str(j.get("name", "")) for j in jobs) in (EXPECTED_FULL_JOBS, EXPECTED_HEAVY_JOBS)
-    if sharded: log_text = _summary_last(log_text)
+    if sharded:
+        log_text, why = _summary_last(log_text)
+        if why: return "not", why
     for job in jobs:
         if job.get("conclusion") == "failure" and SHARD_JOB_RE.match(str(job.get("name", ""))):
             why = shard_steps_reason(job)
