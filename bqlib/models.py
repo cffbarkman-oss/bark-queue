@@ -38,7 +38,38 @@ def haiku_retired(spec):
     new) to Opus 5.5 high, and `bqueue add` refuses new Haiku rows. Rows already running keep the model they started with
     only for the phase in progress; the next phase resolves to Opus."""
     return bool(SETTINGS.get("haiku_retired")) and "haiku" in str(spec).lower()
+def fable_refused(spec):
+    """Charlie 27 Dec 2026 (zero Fable): no route may run a Fable model. A models.json key whose entry names Fable, or an ad-hoc
+    claude:fable / claude:claude-fable-* spec, is refused. The legacy key "fable" stays usable only while it maps to another model."""
+    spec = str(spec or "")
+    ent = MODELS.get(spec) if spec in MODELS else None
+    if isinstance(ent, dict): return "fable" in str(ent.get("model", "")).lower()
+    m = re.match(r"^(claude|opencode|codex):(.+)$", spec)
+    return bool(m and "fable" in m.group(2).lower())
 def resolve_model(spec):
+    """The route for spec. Fable is refused on the entry that is returned, so a reload in between cannot let it through.
+    Sonnet is retired (Charlie 23 Dec 2026): a Sonnet route runs on Opus."""
+    r = _resolve_model(spec)
+    if not r: return r
+    m = str(r.get("model", "")).lower()
+    if "fable" in m and not fable_dormant(): return None
+    if r.get("runner") == "claude" and "sonnet" in m:
+        key = "opus-xhigh" if str(r.get("effort", "")).lower() in ("xhigh", "max") else "opus"
+        o = MODELS.get(key)
+        if not isinstance(o, dict) or o.get("runner") != "claude" or o.get("model") != "opus":
+            o = dict(DUAL_OPUS, effort="xhigh" if key == "opus-xhigh" else "high")
+        return dict(o, key=key, retired_from=spec)
+    return r
+def fable_dormant():
+    """Tests of the retired Fable machinery switch the refusal off by replacing fable_refused."""
+    return fable_refused is not _FABLE_REFUSED
+_FABLE_REFUSED = fable_refused
+def _resolve_model(spec):
+    if fable_refused(spec): return None
+    if spec == "fable" and spec not in MODELS:   # legacy C6 rows keep running, on Opus xhigh
+        o = MODELS.get("opus-xhigh")
+        if not isinstance(o, dict) or o.get("runner") != "claude" or o.get("model") != "opus": o = DUAL_OPUS
+        return dict(o, key="opus-xhigh", effort="xhigh", retired_from="fable")
     if haiku_retired(spec) or haiku_retired((MODELS.get(spec) or {}).get("model", "")):
         if spec not in _HAIKU_WARNED:
             _HAIKU_WARNED.add(spec)
@@ -48,7 +79,7 @@ def resolve_model(spec):
     if spec in MODELS: return dict(MODELS[spec], key=spec)
     m = re.match(r"^(claude|opencode|codex):(.+)$", spec)
     if m:
-        r = {"runner": m.group(1), "model": m.group(2), "review": "opus"}
+        r = {"runner": m.group(1), "model": m.group(2), "review": "opus-xhigh" if "opus-xhigh" in MODELS else "opus"}
         if m.group(1) == "claude": r["effort"] = "xhigh"
         if m.group(1) == "codex": r["effort"] = "high"   # queue-65: a codex run is never above high (settings.capped_effort)
         return dict(r, key=spec)
@@ -177,7 +208,7 @@ def money_path_class(it):
     row (rev-fable-*) is 0: it is the extra Fable review of a money PR, not Astra work."""
     if kind_of(it) == "research" or p4_rereview(it.get("id", "")) or not p4_money_areas(it.get("areas")): return 0
     m = str((resolve_model(it.get("model", "")) or {}).get("model", ""))
-    if "fable" in m: return 6
+    if "fable" in m or it.get("model") in ("fable", "money-astra-c6"): return 6   # the legacy C6 key keeps its class after the remap
     return 5 if m == "opus" else 0
 def route_key(it):
     """The model key a row starts on: money-astra for a Class 5 row that settings astra_money_path names, else its own.
@@ -209,7 +240,7 @@ def item_runner(it):
     return resolve_model(route_record(it) or route_key(it))
 def record_route(it, runner):
     """Called when the item starts (run_item): record a route away from the row's model, or drop a stale record."""
-    if runner and runner.get("key") != it.get("model"):
+    if runner and runner.get("key") != it.get("model") and runner.get("retired_from") != it.get("model"):
         if route_record(it) != runner["key"]:
             sset(it["id"], ROUTE_KEY, f"{runner['key']} {it['model']}")
             log(f"{it['id']}: Class 5 Money Path row routed {it['model']} -> {runner['key']} (settings astra_money_path; Gate B, queue-65)")
@@ -540,6 +571,8 @@ def run_effort(id, eff):
     Gates, docs and runner items stay high. settings pace.critical_xhigh = false turns off the CRITICAL part only."""
     if not eff or eff.get("runner") != "claude" or "haiku" in str(eff.get("model")): return None, ""
     if high_capped(eff.get("model"), eff.get("runner")): return None, ""
+    if eff.get("dual"): return "xhigh", "dual review"   # the mandatory Opus seat is always xhigh
+    if eff.get("need_xhigh"): return "xhigh", "review"   # every Opus review runs at xhigh
     key = eff.get("key")   # Master Scaling Plan (Charlie, 22 Dec 2026): a models.json route that itself says xhigh (C3 sonnet-xhigh,
     if key in MODELS and str((MODELS.get(key) or {}).get("effort") or "").lower() == "xhigh":   # the C4/C6 opus-xhigh reviewer)
         return "xhigh", f"route {key}"   # runs at xhigh; an ad-hoc claude:<model> row is not a route and gets nothing here
@@ -578,8 +611,8 @@ def fable_standin():
     Fable review. settings.opus_for_fable_while_out = true turns it on; it ends by itself when the Fable pause ends."""
     return bool(SETTINGS.get("opus_for_fable_while_out")) and time.time() < pause_until("fable")
 def m10_seat_on():
-    """The M10 Fable seat applies (owner 9 Dec M10), unless the owner turned it off (R2 review_same_model)."""
-    return not review_same_model()
+    """Charlie 27 Dec 2026 (zero Fable): the M10 Fable seat is retired for good, whatever review_same_model says."""
+    return False
 def reviewers_for(it, runner):
     """Fresh reviewers, in order. Claude items: the same Claude model. OpenCode items: Gemini Argon (go-review); if the item
     touches money/wallet/on-chain/auth paths, an extra Opus 5.5 high review as well (owner 2026-12-08 19:10: Argon PLUS Opus).
@@ -601,15 +634,9 @@ def reviewers_for(it, runner):
         if runner.get("pool") == "haiku" and money_areas(it) and not any(r.get("model") == "opus" for r in revs):
             revs.append(resolve_model("opus"))   # Haiku items on money/wallet/on-chain/auth/runner paths: extra Opus review (same rule as OpenCode, 8 Dec 19:10)
     # CRITICAL items get a second, different-model reviewer (owner 6 Dec #17 B, 8 Dec G10/N5/R6): settings.second_review = {id glob: model key}
-    for pat, key in SETTINGS.get("second_review", {}).items():
-        if fnmatch.fnmatch(it["id"], pat):
-            if review_same_model():
-                revs.append(dict(revs[0]))   # owner 9 Dec 22:28: the second review is a fresh session of the implementing model
-                break
-            x = resolve_model(key)
-            if x and x.get("model") == revs[0].get("model"): x = resolve_model("fable" if "opus" in str(x.get("model")) else "opus")
-            if x: revs.append(x)
-            break
+    # Charlie 27 Dec 2026 (zero Fable): every second_review item, every C6 item and every legacy C6 (fable-keyed) money row gets
+    # Opus 5.6 xhigh and then Astra 6.3 xhigh, whatever review_same_model says. review_same_model still keeps the M10 seat off.
+    if dual_item(it, runner): return dual_reviewers(it, over)
     # queue-65 (astra_cross_review): an Opus row's own reviewer becomes Astra, after second_review read it (its copy of the
     # implementing model stays an Opus session). Only while the codex lane can run it now; otherwise the Opus default stays.
     cross = astra_cross_reviewer(it, runner)
@@ -619,19 +646,35 @@ def reviewers_for(it, runner):
     if over and not any(r.get("model") == over.get("model") for r in revs): revs.insert(0, over)
     # queue-65 (Gate B: mandatory Fable 5.2 high review): an Astra item on money paths gets the Fable seat (or the P4 hold) even
     # while the owner's R2 switch (review_same_model) has the M10 seat off for every other runner.
-    if ((m10_seat_on() or runner.get("runner") == "codex") and not any("fable" in str(r.get("model")) for r in revs)
-            and (money_item(it["id"], it["areas"]) or runner.get("key") == "money-astra-c6")):   # C6 route: the Fable seat always (22 Dec 2026)
-        if time.time() < pause_until("fable") and not fable_standin():   # Fable is out and no stand-in counts: hold for a rev-fable row instead
-            if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
-        else:
-            fx = resolve_model("fable")
-            if fx: revs.append(fx)   # owner 9 Dec M10: a money/wallet/on-chain/authority PR gets one Fable review; R2 turns it off (rf7-004)
+    # Charlie 27 Dec 2026 18:26 CET (zero Fable): C5 gets Opus 5.6 xhigh; C6 gets Opus 5.6 xhigh + Astra 6.3 xhigh.
+    if runner.get("runner") == "codex" and money_item(it["id"], it["areas"]):
+        ox = resolve_model("opus-xhigh")
+        if ox and not any(r.get("model") == ox.get("model") and r.get("effort") == ox.get("effort") for r in revs):
+            revs.append(ox)
     # Master Scaling A3: 5-PR Opus 5.6 xhigh shadow review on C5 (money-astra) alongside mandatory Fable high
     if runner.get("key") == MONEY_ASTRA and c5_opus_shadow_active(it):
         ox = resolve_model(c5_opus_shadow_cfg()["model"])
         if ox and not any(r.get("model") == ox.get("model") and r.get("effort") == ox.get("effort") for r in revs):
             revs.append(ox)
     return [codex_review_overflow(it, r) for r in revs]
+DUAL_OPUS = {"runner": "claude", "model": "opus", "effort": "xhigh", "review": "opus-xhigh", "key": "opus-xhigh"}
+DUAL_ASTRA = {"runner": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "review": "opus-xhigh", "key": "astra-xhigh"}
+def dual_item(it, runner=None):
+    """True for an item that needs the mandatory Opus xhigh + Astra xhigh pair."""
+    if not it: return False
+    if any(fnmatch.fnmatch(it["id"], pat) for pat in (SETTINGS.get("second_review") or {})): return True
+    return it.get("model") in ("fable", "money-astra-c6") or (runner or {}).get("key") == "money-astra-c6"
+def dual_reviewers(it, over=None):
+    """The mandatory pair: Opus 5.6 xhigh, then Astra 6.3 xhigh. A missing or altered route falls back to the fixed entries, so the
+    pair is never shortened. Neither seat goes through codex_review_overflow. A review_model override on another model is added in
+    front as before. Outside the bark-agent sandbox the Astra seat stays in the list; the review loop then holds the item."""
+    out = []
+    for fixed in (DUAL_OPUS, DUAL_ASTRA):
+        r = resolve_model(fixed["key"])
+        if not r or r.get("runner") != fixed["runner"] or r.get("model") != fixed["model"]: r = dict(fixed)
+        out.append(dict(r, effort="xhigh", dual=True))
+    if over and not any(r.get("model") == over.get("model") for r in out): out.insert(0, codex_review_overflow(it, over))
+    return out
 DEFAULT_C5_OPUS_SHADOW = {"enabled": False, "target": 5, "model": "opus-xhigh", "tracker": "/home/bark/bark-context/c5-opus-shadow-tracker.tsv"}
 C5_SHADOW_HEADER = "slot\titem_id\tpr_url\tcompleted_at\tfable_verdict\topus_xhigh_verdict\tagreement\tnotes\n"
 def c5_opus_shadow_cfg():
@@ -659,6 +702,7 @@ def c5_opus_shadow_active(it):
     (or this item is already part of the cohort), add Opus 5.6 xhigh as a shadow reviewer alongside Fable high."""
     c = c5_opus_shadow_cfg()
     if not c["enabled"] or c["target"] <= 0: return False
+    if not m10_seat_on(): return False   # zero Fable: Opus xhigh is C5's own review now, so there is no shadow pair left
     rows = c5_opus_shadow_entries(c["tracker"])
     item_id = (it or {}).get("id", "")
     if any(r[1] == item_id for r in rows): return True
@@ -778,6 +822,7 @@ def review_order(rev_runners):
     Indexes stay the reviewer numbers (review files, saved verdicts and the PR comments keep them); the paused reviewer still
     runs, after the pause (wait_pause shows why in the status)."""
     # a Fable reviewer runs on Opus during a Fable pause (owner 8 Dec 11:51), so only the pool pause (claude / opencode) counts
+    if any(r.get("dual") for r in rev_runners): return list(range(len(rev_runners)))   # Opus first, then Astra, also across a pause
     return sorted(range(len(rev_runners)), key=lambda i: 1 if time.time() < pause_until(provider_of(rev_runners[i])) else 0)
 def ci_unexpected_failures(id, url, head, labels=None):
     """Failed CI gates on the PR head other than the trunk's known red ones (settings known_trunk_red_gates) and the gates the
@@ -1340,7 +1385,17 @@ def sync_merge_label(id, want=None):
                                  f"Then T3 writes the new head into state/{id}/pushed-sha (HOWTO.md, Review binding).")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    if want == "ready-to-merge" and sget(id, "needs-fable-review") and not owner and not fable_rereview_done(id, url):
+    need_dual = dual_item(row) or bool(sget(id, "dual-required")) or (row is None and dual_item({"id": id}))
+    if want == "ready-to-merge" and not owner and need_dual and (not head or sget(id, "dual-reviewed-sha") != head):
+        # The mandatory pair is bound to one head. T3's cleared note does not lift this; a dated owner approval does.
+        want = "needs-attention"
+        if sget(id, "attention-reason") != f"dual-{head}":
+            sset(id, "attention-reason", f"dual-{head}")
+            sset(id, "note", f"dual review missing at head {head[:8]}: this item needs Opus 5.6 xhigh and Astra 6.3 xhigh on this head. "
+                             f"After both, T3 writes the head into state/{id}/dual-reviewed-sha.")
+    if want == "ready-to-merge" and not owner and sget(id, "needs-fable-review") and not m10_seat_on() and sget(id, "dual-reviewed-sha") != head:
+        want = "needs-attention"   # an obsolete P4 hold: its review ran during the Fable fallback
+    if want == "ready-to-merge" and m10_seat_on() and sget(id, "needs-fable-review") and not owner and not fable_rereview_done(id, url):
         want = "in-progress"   # owner 9 Dec P4 / rev-bq-03 bq3-005: queue rev-fable-<id> (fable_only, adopts this PR) after the Fable reset
         if not str(note).startswith("P4:"): sset(id, "note", "P4: review clean on opus during the Fable fallback; waits for the extra Fable review after the reset (queue rev-fable-" + id[:38] + ")")
     if want == "ready-to-merge" and head and not owner and m10_seat_on() and money_item(id, head=head) and not fable_seat_reviewed(id, url, head):
@@ -1409,6 +1464,15 @@ def sync_merge_label(id, want=None):
         want, snote, stag = stale_base_gate(id, row, head)
         stale_base_note(id, want, snote, stag)
         sb_wait = want == "in-progress"   # only a wait: the PR keeps its draft state below (leaving draft again would start a CI run, t240)
+    def head_moved():
+        """The PR head read again right around a promotion; an unreadable head counts as moved."""
+        again = pr_info(url)
+        now_head = (again or {}).get("headRefOid") or ""
+        if again is not None and again.get("state") == "OPEN" and now_head == head: return False
+        log(f"{id}: merge-label: {url} head is {now_head[:8] or 'unknown'}, not {head[:8]}; no green label for it")
+        return True
+    if want == "ready-to-merge" and head and head_moved():
+        want = "in-progress"   # the next sync judges the new head
     pmode = ci_mode(row["repo"]) if policy and head else ""
     trunk = pmode == "trunk"
     # fix round 2: a manual-mode record is no trunk-mode request. fix1: at an unknown mode (main's ci.yml unreadable) a runner
@@ -1452,6 +1516,12 @@ def sync_merge_label(id, want=None):
         r = sh(cmd, timeout=60)
         if r.returncode != 0: log(f"{id}: merge-label edit failed on {url}: {r.stderr.strip()[:200]}")
         else: log(f"{id}: merge label -> {want} on {url}")
+        if want == "ready-to-merge" and head and head_moved():
+            # A push landed while the label was being set: take the green label back.
+            want = "in-progress"
+            r = sh(["gh", "pr", "edit", url, "--add-label", want, "--remove-label", "ready-to-merge"], timeout=60)
+            if r.returncode != 0: log(f"{id}: merge-label withdrawal failed on {url}: {r.stderr.strip()[:200]}")
+            have = set(have) | {"ready-to-merge"}
     # queue-18 (rev-bq-04 bq4-010): a PR out of draft under any other label goes back to draft too (made ready by hand, or a label
     # edit that failed after `gh pr ready`). Not where leaving draft starts a full CI run (trunk mode, or a mode not known yet):
     # there a PR out of draft by hand keeps its one full run (the trunk step above counts it), as before queue-18.
@@ -2054,7 +2124,8 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
         if id in existing_ids or id in seen: errs.append(f"{loc}: duplicate id")
         seen.add(id)
         if it["repo"] not in REPOS: errs.append(f"{loc}: unknown repo {it['repo']} (known: {', '.join(REPOS)})")
-        if not resolve_model(it["model"]): errs.append(f"{loc}: unknown model {it['model']} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m> / codex:<m>)")
+        if fable_refused(it["model"]): errs.append(f"{loc}: Fable is retired (owner 27 Dec 2026); use opus-xhigh or money-astra-c6")
+        elif not resolve_model(it["model"]): errs.append(f"{loc}: unknown model {it['model']} (known: {', '.join(MODELS)} or claude:<m> / opencode:<m> / codex:<m>)")
         if haiku_retired(it["model"]) or haiku_retired((MODELS.get(it["model"]) or {}).get("model", "")): errs.append(f"{loc}: Haiku is retired (owner 9 Dec 22:28); use opus")
         rm = str(it.get("review_model") or "-").strip()   # queue-03: optional 12th column
         if rm not in ("", "-"):
@@ -2097,7 +2168,7 @@ def validate_rows(rows, existing_ids, src_dir, strict=True):
 #                      the text the review read.
 # Any unreadable answer fails its check (fail closed). Only `--apply`, with every check passing, moves the binding. The old values
 # go to state/<id>/history/<stamp>.rebind, together with who, when, R, H, M and the checks.
-REBIND_KEYS = ("reviewed-sha", "ready-sha", "fable-reviewed-sha")
+REBIND_KEYS = ("reviewed-sha", "ready-sha", "fable-reviewed-sha", "dual-reviewed-sha")
 REBIND_MAX_MERGES = 50
 REBIND_DIFF = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", "--no-renames",
                "--src-prefix=a/", "--dst-prefix=b/")

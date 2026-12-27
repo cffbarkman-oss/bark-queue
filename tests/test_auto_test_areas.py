@@ -124,7 +124,9 @@ def fake_run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
     hook = HOOK.pop((id, tag), None)
     if hook: hook()
     if CRASH.get(id) == tag: del CRASH[id]; raise Restart(tag)
-    if role == "review": return True, REV.get(id, {}).get(tag) or review(id)
+    if role == "review":
+        bq.LAST_EFF[id] = dict(runner, effort="xhigh", effort_grant="xhigh")   # as the real runner records a granted xhigh review
+        return True, REV.get(id, {}).get(tag) or review(id)
     r = _real_run_agent(id, role, runner, wt, prompt, tag, resume_note, report)
     if os.path.isdir(os.path.join(wt, ".git")): subprocess.run(["git", "-C", wt, "commit", "-q", "--allow-empty", "-m", tag], check=True, capture_output=True)
     return r

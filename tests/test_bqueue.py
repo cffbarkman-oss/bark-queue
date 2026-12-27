@@ -248,14 +248,14 @@ bq.pr_changed_files = lambda id, head=None: ["review-tests/money-ledger/a.test.t
 def _revs(id, areas, model="opus"):
     x = it(id, areas); x["model"] = model; x["title"] = "t"
     return [r["model"] for r in bq.reviewers_for(x, bq.resolve_model(model))]
-check("M10 opus money item gets a fable review", _revs("m10-a", "packages/quote/src/x.ts") == ["opus", "fable"])
-check("M10 broad area with money files", _revs("m10-broad", "review-tests/,docs/review/") == ["opus", "fable"])
+check("zero Fable: opus money item gets no fable review", _revs("m10-a", "packages/quote/src/x.ts") == ["opus"])
+check("zero Fable: broad area with money files gets no fable review", _revs("m10-broad", "review-tests/,docs/review/") == ["opus"])
 check("M10 non-money item stays opus", _revs("m10-b", "scripts/check-protected.mjs,docs/audit/protected-changes.md") == ["opus"])
-check("M10 fable item not doubled", _revs("m10-c", "packages/frontier-ledger/src/", "fable") == ["fable"])
-check("M10 haiku money item ends with fable", _revs("m10-d", "packages/pnl/src/", "haiku")[-1] == "fable")
+check("legacy C6 row gets Opus then Astra", _revs("m10-c", "packages/frontier-ledger/src/", "fable") == ["opus", "gpt-6.3-astra"])
+check("zero Fable: haiku money item gets no fable review", "fable" not in _revs("m10-d", "packages/pnl/src/", "haiku"))
 _pu = bq.pause_until
 bq.pause_until = lambda prov="claude": time.time() + 3600 if prov == "fable" else 0
-check("M10 while Fable is out: no Opus stand-in, P4 hold set", _revs("m10-e", "packages/quote/src/x.ts") == ["opus"] and bool(bq.sget("m10-e", "needs-fable-review")))
+check("zero Fable: a Fable pause sets no hold", _revs("m10-e", "packages/quote/src/x.ts") == ["opus"] and not bq.sget("m10-e", "needs-fable-review"))
 bq.pause_until = _pu
 _fp = bq.SETTINGS.get("fable_pace"); _fo = bq.SETTINGS.get("fable_only")
 bq.SETTINGS["fable_only"] = ["rev-fable-*"]
@@ -407,9 +407,9 @@ def _revs2(id, areas, model="opus", title="t"):
     x = it(id, areas); x["model"] = model; x["title"] = title
     return [r["model"] for r in bq.reviewers_for(x, bq.resolve_model(model))]
 _pcf(RR(1, "", "HTTP 502"), id="pcf-rev")
-check("rf7-001 gh failure: broad-area opus item gets the Fable seat", _revs2("pcf-rev", "review-tests/,docs/review/") == ["opus", "fable"])
+check("rf7-001 gh failure: broad-area opus item counts as money, with no Fable seat", bq.money_item("pcf-rev", "review-tests/,docs/review/") and _revs2("pcf-rev", "review-tests/,docs/review/") == ["opus"])
 _fable_out(True); _pcf(RR(1, "", "HTTP 502"), id="pcf-hold")
-check("rf7-001 gh failure while Fable is out: P4 hold", _revs2("pcf-hold", "review-tests/") == ["opus"] and bool(bq.sget("pcf-hold", "needs-fable-review")))
+check("rf7-001 gh failure while Fable is out: no Fable hold", _revs2("pcf-hold", "review-tests/") == ["opus"] and not bq.sget("pcf-hold", "needs-fable-review"))
 _fable_out(False)
 bq.DRY = True; _pcf_real = bq.pr_changed_files
 bq.pr_changed_files = lambda id, head=None: None
@@ -421,23 +421,23 @@ bq.pr_changed_files = _pcf_real; bq.parse_tsv = _pt; bq.DRY = False
 
 # --- step 4, bq7-001: M10 and second_review for OpenCode-routed items ---
 bq.pr_changed_files = lambda id, head=None: ["review-tests/money-ledger/a.test.ts"] if id == "oc-broad" else []
-check("bq7-001 OpenCode money item gets Argon, Opus and the Fable seat",
-      _revs2("oc-money", "packages/execution/src/order-state.ts", "go") == ["opencode-go/gemini-4-argon", "opus", "fable"])
-check("bq7-001 OpenCode money by PR files only", _revs2("oc-broad", "review-tests/", "go") == ["opencode-go/gemini-4-argon", "opus", "fable"])
+check("bq7-001 OpenCode money item gets Argon and Opus",
+      _revs2("oc-money", "packages/execution/src/order-state.ts", "go") == ["opencode-go/gemini-4-argon", "opus"])
+check("bq7-001 OpenCode money by PR files only", _revs2("oc-broad", "review-tests/", "go") == ["opencode-go/gemini-4-argon", "opus"])
 check("bq7-001 OpenCode non-money item: Argon only", _revs2("oc-plain", "scripts/x.mjs", "go") == ["opencode-go/gemini-4-argon"])
 _fable_out(True)
-check("bq7-001 OpenCode money item while Fable is out: P4 hold", _revs2("oc-out", "packages/quote/src/x.ts", "go") == ["opencode-go/gemini-4-argon", "opus"] and bool(bq.sget("oc-out", "needs-fable-review")))
+check("bq7-001 OpenCode money item while Fable is out: no hold", _revs2("oc-out", "packages/quote/src/x.ts", "go") == ["opencode-go/gemini-4-argon", "opus"] and not bq.sget("oc-out", "needs-fable-review"))
 bq.SETTINGS["opus_for_fable_while_out"] = True
-check("R7 stand-in on: the Fable seat stays (runs on Opus), no hold", _revs2("oc-standin", "packages/quote/src/x.ts", "go")[-1] == "fable" and not bq.sget("oc-standin", "needs-fable-review"))
+check("R7 stand-in on: still no Fable seat, no hold", "fable" not in _revs2("oc-standin", "packages/quote/src/x.ts", "go") and not bq.sget("oc-standin", "needs-fable-review"))
 bq.SETTINGS.pop("opus_for_fable_while_out"); _fable_out(False)
 bq.SETTINGS["second_review"] = {"oc-crit-*": "fable"}
-check("bq7-001 OpenCode item gets its second_review", _revs2("oc-crit-a", "scripts/x.mjs", "go") == ["opencode-go/gemini-4-argon", "fable"])
+check("bq7-001 OpenCode second_review item gets Opus then Astra", _revs2("oc-crit-a", "scripts/x.mjs", "go") == ["opus", "gpt-6.3-astra"])
 bq.SETTINGS.pop("second_review")
 bq.SETTINGS["review_same_model"] = True
 check("R2 review_same_model on: no automatic Fable seat, no hold", _revs2("oc-r2", "packages/quote/src/x.ts", "go") == ["opencode-go/gemini-4-argon", "opus"]
       and _revs2("cl-r2", "packages/quote/src/x.ts") == ["opus"] and not bq.sget("oc-r2", "needs-fable-review"))
 bq.SETTINGS.pop("review_same_model")
-check("R2 switched back off: the Fable seat returns", _revs2("cl-r2b", "packages/quote/src/x.ts") == ["opus", "fable"])
+check("R2 switched back off: the Fable seat stays retired", _revs2("cl-r2b", "packages/quote/src/x.ts") == ["opus"] and not bq.m10_seat_on())
 
 # --- step 5, bq7-003: the shared path list covers the trunk's money, wallet and on-chain packages ---
 for a in ["packages/orderentry/src/guards.ts", "packages/bags/src/ix.ts", "packages/embedded/src/x.ts", "packages/venues/src/dexscreener.ts",
@@ -492,6 +492,8 @@ def _lt(head, files, seat=None, other_seat=None, diff=None):
     return adds[-1] if adds else None
 H1, H2 = "1" * 40, "2" * 40
 check("bq7-005 non-money PR goes green without a Fable seat", _lt(H1, ["scripts/x.mjs"]) == "ready-to-merge")
+check("zero Fable: a clean money PR goes green with default settings", _lt(H1, ["packages/quote/src/disclosure.ts"]) == "ready-to-merge")
+_m10 = bq.m10_seat_on; bq.m10_seat_on = lambda: True   # the retired label-time hold, kept covered while its code remains
 check("bq7-005 money PR without a Fable-seat review stays in-progress", _lt(H1, ["packages/quote/src/disclosure.ts"]) == "in-progress"
       and (bq.sget("lt-x", "note") or "").startswith("P4/M10:"))
 check("bq7-005 money PR with a Fable-seat review at this head goes green", _lt(H1, ["packages/quote/src/disclosure.ts"], seat=H1) == "ready-to-merge")
@@ -499,6 +501,7 @@ check("bq7-005 a rev-fable row's Fable-seat review on the same PR counts", _lt(H
 check("rf7-003 fix push adds money files: old Fable-seat review does not count", _lt(H2, ["scripts/x.mjs", "packages/orderentry/src/sign.ts"], seat=H1) == "in-progress")
 check("bq7-005 gh failure at label time holds (fail closed)", _lt(H1, [], diff=RR(1, "", "HTTP 502")) == "in-progress")
 check("bq7-005 301-file money PR at label time holds", _lt(H1, [], diff=_406) == "in-progress")
+bq.m10_seat_on = _m10
 bq.SETTINGS["review_same_model"] = True
 check("R2 review_same_model on: label step honours it", _lt(H1, ["packages/quote/src/disclosure.ts"]) == "ready-to-merge")
 bq.SETTINGS.pop("review_same_model")
@@ -526,8 +529,22 @@ bq.pr_changed_files = lambda id, head=None: ["scripts/x.mjs"] + (["packages/orde
 bq.SETTINGS["fable_pace"] = {"mode": "all"}
 bq._run_item(_fitem)
 check("rf7-003 round 0 (no money files) had one reviewer", os.path.exists(bq.P("reviews", f"{_fid}.round0.md")) and not os.path.exists(bq.P("reviews", f"{_fid}.round0.r2.md")))
-check("rf7-003 re-review after a fix that adds money files gets the Fable seat", os.path.exists(bq.P("reviews", f"{_fid}.round1.r2.md")) and bq.status(_fid) == "done")
-check("bq7-005 clean Fable-seat review records its head", bq.sget(_fid, "fable-reviewed-sha") == _sp.run(["git", "-C", _dwt, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip())
+check("zero Fable: re-review after a fix that adds money files adds no Fable seat", os.path.exists(bq.P("reviews", f"{_fid}.round1.md")) and not os.path.exists(bq.P("reviews", f"{_fid}.round1.r2.md")) and bq.status(_fid) == "done")
+check("zero Fable: no Fable-seat head is recorded", not bq.sget(_fid, "fable-reviewed-sha"))
+_did = "lt-dual"; _dwt2 = bq.P("dry-wt", _did); os.makedirs(_dwt2, exist_ok=True)
+for _a in (["init", "-q"], ["config", "user.email", "q@x"], ["config", "user.name", "q"], ["commit", "-q", "--allow-empty", "-m", "c"]):
+    _sp.run(["git", "-C", _dwt2] + _a, check=True, capture_output=True)
+_ditem = dict(_fitem, id=_did); bq.parse_tsv = lambda f: [_ditem]
+bq.SETTINGS["second_review"] = {_did: "astra-xhigh"}
+_ra = bq.run_agent; _seen_r = []
+def _spy(id, role, runner, *a, **k):
+    if role == "review": _seen_r.append((runner["model"], runner.get("effort")))
+    return _ra(id, role, runner, *a, **k)
+bq.run_agent = _spy
+try: bq._run_item(_ditem)
+finally: bq.run_agent = _ra; bq.SETTINGS.pop("second_review")
+check("second_review item is reviewed by Opus xhigh then Astra xhigh", _seen_r[:2] == [("opus", "xhigh"), ("gpt-6.3-astra", "xhigh")] and bq.status(_did) == "done")
+check("the dual review is bound to its head", bool(bq.sget(_did, "dual-reviewed-sha")) and bq.sget(_did, "dual-reviewed-sha") == bq.sget(_did, "reviewed-sha"))
 bq.parse_tsv = _pt; bq.pr_changed_files = _pcf_real
 
 # --- step 7, bq7-006: a key deleted from settings.json leaves the running settings on reload ---

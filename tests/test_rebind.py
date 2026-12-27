@@ -145,7 +145,7 @@ check("1 a row with fable-reviewed-sha at another commit is untouched", bq.sget(
 hs = [f for f in history("a") if f.endswith(".rebind")]
 check("1 one archive in state/a/history", len(hs) == 1 and "rebinds.log" in history("a"))
 rec = json.load(open(os.path.join(home, "state", "a", "history", hs[0]))) if hs else {}
-check("1 the archive keeps the old values", rec.get("old") == {"reviewed-sha": R, "ready-sha": R, "fable-reviewed-sha": R})
+check("1 the archive keeps the old values", rec.get("old") == {"reviewed-sha": R, "ready-sha": R, "fable-reviewed-sha": R, "dual-reviewed-sha": ""})
 check("1 the archive names who ran it, when, R, H, main and the checks",
       rec.get("by") == "T3 executor" and rec.get("at") and rec.get("from") == R and rec.get("to") == H and rec.get("main") == m1
       and [c[0] for c in rec.get("checks", [])] == ["ancestry", "merges-only", "no-hand-edits", "pr-diff-unchanged"])
