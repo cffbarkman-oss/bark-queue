@@ -1,5 +1,3 @@
-import datetime
-from zoneinfo import ZoneInfo
 """queue-21-usage-pacing (owner 9 Dec late Q5 A, 9 Dec evening "Allowance", 8 Dec 10:30, 8 Dec 11:51 / 9 Dec 12:30, M11).
 Run: python3 -I tests/test_usage_pacing.py
 
@@ -197,7 +195,7 @@ settings(); os.remove(bq.pace_file())
 check("5 CRITICAL money areas -> xhigh on opus", bq.run_effort("money-x", OPUS) == ("xhigh", "CRITICAL money areas"))
 check("5 CRITICAL money areas -> xhigh on the Opus stand-in for Fable", bq.run_effort("money-x", dict(OPUS, fallback="fable")) == ("xhigh", "CRITICAL money areas"))
 check("5 raw Fable model stays high-capped", bq.run_effort("fable-docs", {"runner": "claude", "model": "fable", "effort": "high"}) == (None, ""))
-check("5 remapped fable route runs Opus xhigh (zero Fable, 27 Dec)", bq.run_effort("fable-docs", FABLE) == ("xhigh", "route fable"))
+check("5 remapped fable route runs Opus xhigh (zero Fable, 27 Dec)", bq.run_effort("fable-docs", FABLE) == ("xhigh", "route opus-xhigh"))
 check("5 Fable row on the Opus stand-in (Fable limit, 8 Dec 11:51) -> high", bq.run_effort("fable-docs", dict(OPUS, fallback="fable")) == (None, ""))
 check("5 Fable row paced to Opus (M11) -> high", bq.run_effort("fable-docs", dict(OPUS, fallback="fable-pace")) == (None, ""))
 check("5 docs item stays high", bq.run_effort("plain-docs", OPUS) == (None, ""))
@@ -465,6 +463,8 @@ finally:
 
 
 # ---- (9) T3 27 Dec 2026: usage_reset explicit year & pace_step lead_hours ----
+import datetime
+from zoneinfo import ZoneInfo
 _line_2027 = "Current week (all models): 0% used · resets Jan 3, 2027, 6pm (Europe/Stockholm)"
 _now_dec27 = datetime.datetime(2026, 12, 27, 18, 10, tzinfo=ZoneInfo("Europe/Stockholm")).timestamp()
 _ep_2027 = bq.usage_reset(_line_2027, now=_now_dec27)
@@ -477,6 +477,27 @@ try:
     bq.SETTINGS["pace"] = dict(_orig_pace, lead_hours=2.0)
     _st_lead = bq.pace_step({"week": 20, "session": 10, "reset": _now_dec27 + 10 * 3600, "fable": None, "fable_reset": None}, now=_now_dec27, dry=True)
     check("9 pace_step subtracts lead_hours from hours_left", "8.0 h to reset, need 10.00%/h" in _st_lead.get("why", ""))
+    for _bad in ("2h", None, [], float("nan"), -3):
+        bq.SETTINGS["pace"] = dict(_orig_pace, lead_hours=_bad)
+        check(f"9 unreadable lead_hours {_bad!r} counts as 0", bq.pace_cfg()["lead_hours"] == 0.0)
+    bq.SETTINGS["pace"] = dict(_orig_pace, lead_hours=2.0)
+    _z = ZoneInfo("Europe/Stockholm")
+    def _at(*a): return datetime.datetime(*a, tzinfo=_z).timestamp()
+    def _u(reset): return {"week": 0, "session": 0, "reset": reset, "fable": None, "fable_reset": None}
+    _now = _at(2026, 12, 30, 7, 0)
+    _w = bq.pace_step(_u(_at(2026, 12, 31, 7, 0)), now=_now, dry=True)["why"]
+    check("9 before pool1's next week the discount is not counted twice", "22.0 h to reset, need 4.55%/h" in _w and "promo" not in _w)
+    _now = _at(2026, 12, 31, 7, 0); _reset = _at(2027, 1, 7, 7, 0)
+    _w = bq.pace_step(_u(_reset), now=_now, dry=True)["why"]
+    # 90 h discounted + 76 h at 2x = 242 weighted hours
+    check("9 pool1's next week plans the hours after 4 Jan 01:00 at 2x", "need 0.41%/h" in _w and "promo end planned at 2x (242.0 weighted h)" in _w)
+    _w = bq.pace_apply(_u(_reset), now=_now, dry=True, pool={"name": "pool2", "config_dir": "/x/pool2"})["why"]
+    check("9 the promo plan is pool1's only", "promo" not in _w)
+    _now = _at(2027, 1, 4, 1, 0)
+    _w = bq.pace_step(_u(_reset), now=_now, dry=True)["why"]
+    check("9 after the promo ends pacing is plain again", "76.0 h to reset, need 1.32%/h" in _w and "promo" not in _w)
+    bq.SETTINGS["pace"] = dict(_orig_pace, lead_hours=2.0, promo_end=None)
+    check("9 promo_end null switches the plan off", bq.pace_cfg()["promo_end"] is None)
 finally:
     bq.SETTINGS["pace"] = _orig_pace
 

@@ -70,13 +70,13 @@ saved = dict(bq.SETTINGS)
 try:
     bq.SETTINGS.update(review_same_model=True, second_review={"rt-down-vault*": "fable"})
     x = item("rt-down-vault", model="opus", areas="programs/vault/", review_model="simple")
-    check("1 (a) review_same_model + second_review: the copy is the implementing model's reviewer, not the override",
-          revs(x) == [MM, OPUS, OPUS])
+    check("1 (a) review_same_model + second_review: Opus then Astra follow the override",
+          revs(x) == [MM, OPUS, "gpt-6.3-astra"])
     bq.SETTINGS.pop("review_same_model")
     bq.SETTINGS["second_review"] = {}
     x = item("rt-down-vault-m10", model="opus", areas="programs/vault/", review_model="simple")
     r = revs(x)
-    check("1 (b) M10 on: review_model=simple keeps the Opus review and the Fable seat", r[:2] == [MM, OPUS] and "fable" not in r)
+    check("1 (b) zero Fable: review_model=simple keeps the Opus review and adds no Fable seat", r[:2] == [MM, OPUS] and "fable" not in r)
 finally:
     bq.SETTINGS.clear(); bq.SETTINGS.update(saved)
 x = item("rt-over-bad", review_model="nope")
@@ -155,7 +155,7 @@ bq.set_pause(time.time() + 3600, "fable")
 go("cost-fable", bq.resolve_model("fable"))
 os.remove(bq.pause_file("fable"))
 r = [r for r in cost_rows() if r["item"] == "cost-fable"]
-check("3 the Fable->Opus fallback is recorded as the model and effort that ran", r and r[0]["model"] == "opus" and r[0]["effort"] == "xhigh")
+check("3 a legacy fable row is recorded as Opus xhigh", r and r[0]["model"] == "opus" and r[0]["effort"] == "xhigh")
 go("cost-xhigh", bq.resolve_model("claude:opus"))
 r = [r for r in cost_rows() if r["item"] == "cost-xhigh"]
 check("3 xhigh outside a boost is recorded as high (the claude wrapper clamps it)", r and r[0]["effort"] == "high")

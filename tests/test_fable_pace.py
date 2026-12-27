@@ -33,6 +33,9 @@ os.environ.update(BQ_HOME=home, BQ_DRY="1", BQ_QUEUE_MD=os.path.join(home, "QUEU
 for k in ("BQ_DRY_LEAK", "BQ_POLL"): os.environ.pop(k, None)
 spec = importlib.util.spec_from_file_location("bq", os.path.join(ROOT, "bqueue.py"))
 bq = importlib.util.module_from_spec(spec); spec.loader.exec_module(bq)
+# Zero Fable (27 Dec 2026): production refuses this route. These probes keep the dormant per-pool Fable machinery covered.
+assert bq.resolve_model("fable") is None
+bq.fable_refused = lambda spec: False
 bq.reload_settings()
 fails = []
 def check(name, cond):

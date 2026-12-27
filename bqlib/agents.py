@@ -932,6 +932,9 @@ def bark_run_reason(it, now=None):
     ok, why = sandbox_plan(it, now)
     return None if ok else (f"waits for the sandbox: {why}; its agents would run as bark, and agent_user.require_sandbox is on "
                             "(queue-28, Q8: no agent session as bark)")
+def dual_review_blocked(rev, wt):
+    """True for the required Astra seat of a dual review when the worktree is outside the bark-agent sandbox (codex runs only there)."""
+    return bool(rev.get("dual") and rev.get("runner") == "codex" and not DRY and not in_agent_root(wt))
 def codex_run_reason(it, now=None):
     """queue-65: the reason a codex item waits instead of starting: codex runs only in the bark-agent sandbox (its login is in the
     agent home; run_cmd refuses anywhere else), whatever agent_user.require_sandbox says. None when it can run there, for any
@@ -2025,7 +2028,7 @@ def _run_item(it):
             rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
             sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
             rev_runners = reviewers_for(it, runner)
-            done_ri = []; vnote = None; prior = None
+            done_ri = []; vnote = None; prior = None; unrun = None
             for ri in review_order(rev_runners):   # queue-03 F2: reviewers whose pool is not paused go first; a paused one waits last
                 rev_runner = rev_runners[ri]; done_ri.append(ri)
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
@@ -2040,6 +2043,11 @@ def _run_item(it):
                             posted = post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in saved.get("tags", []) for x in (".json", ".err")])
                             save_verdict(id, rnd, rsha, ri, dict(saved, posted=True if posted else "withheld"))
                     texts.append(f"## Reviewer {ri+1}: {saved.get('model') or rev_runner['model']}\n\n{text}"); verdicts.append(v); reviewed.append((ri, v, text))
+                    continue
+                if dual_review_blocked(rev_runner, wt):
+                    # The required Astra review cannot run here. Keep the requirement: the item is held below, never passed on Opus alone.
+                    done_ri.pop(); unrun = rev_runner["key"]
+                    log(f"{id}: required {unrun} review of {str(rsha)[:8]} cannot run: worktree {wt} is outside the bark-agent sandbox")
                     continue
                 v = None; text = ""; rtags = []
                 if vnote is None: vnote = vc_review_note(it, wt, base, rsha)   # queue-51: once per round, for every reviewer of this head
@@ -2072,6 +2080,12 @@ def _run_item(it):
             text = "\n\n".join(texts) if len(texts) > 1 else (texts[0].split("\n\n", 1)[1] if texts else ""); last_review = text
             if any(v is None for v in verdicts):
                 setstatus(id, "done-blocked", "review output unparsable; PR left draft for a human"); return
+            if unrun:
+                b, h, o = (sum(v[k] for v in verdicts) for k in range(3))
+                setstatus(id, "done-blocked", f"required {unrun} review missing at head {str(rsha)[:8]}: the worktree is outside the bark-agent "
+                          f"sandbox, where codex cannot run (other reviews: blocking={b} high={h} owner-decision={o}); PR left draft until "
+                          "T3 runs that Astra 6.3 xhigh review on this head")
+                return
             verdict = tuple(sum(v[k] for v in verdicts) for k in range(3))  # combined: every reviewer must be clean
             blocking, high, owner_dec = verdict
             if runner.get("key") == "money-astra":

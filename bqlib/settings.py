@@ -498,7 +498,25 @@ def pace_cfg():
     lo = max(1, num(c.get("min_slots"), 3), num(SETTINGS.get("pace_min_slots"), 0))
     hi = max(lo, num(c.get("max_slots"), 10))
     return {"enabled": c.get("enabled") is True, "min_slots": lo, "max_slots": hi, "minutes": max(5, num(c.get("minutes"), 30)),
-            "critical_xhigh": c.get("critical_xhigh", True) is not False, "lead_hours": max(0.0, float(c.get("lead_hours") or 0))}
+            "critical_xhigh": c.get("critical_xhigh", True) is not False, "lead_hours": pace_hours(c.get("lead_hours")),
+            "promo_end": pace_promo_end(c.get("promo_end", PACE_PROMO_END))}
+# Claude's holiday promotion: usage counts half until 4 Jan 2027 01:00 CET. The observed burn already holds that discount, so
+# nothing is scaled now. From pool1's next week (31 Dec 2026 07:00 CET) the hours after the end are planned at the normal rate.
+PACE_PROMO_END = {"pool": "pool1", "plan_from": "2026-12-31T07:00:00+01:00", "ends": "2027-01-04T01:00:00+01:00", "factor": 2.0}
+def pace_hours(v):
+    """A finite, non-negative number of hours (at most 48); anything unreadable is 0."""
+    try: h = float(v or 0)
+    except (TypeError, ValueError): return 0.0
+    return min(max(h, 0.0), 48.0) if h == h and h not in (float("inf"), float("-inf")) else 0.0
+def pace_promo_end(v):
+    """{pool, plan_from, ends, factor} with epoch times, or None when off or unreadable."""
+    if not isinstance(v, dict): return None
+    try:
+        a = datetime.datetime.fromisoformat(str(v["plan_from"])); b = datetime.datetime.fromisoformat(str(v["ends"]))
+        f = float(v.get("factor", 2.0))
+        if a.tzinfo is None or b.tzinfo is None or not (1.0 <= f <= 4.0) or b <= a: return None
+        return {"pool": str(v.get("pool") or "pool1"), "plan_from": a.timestamp(), "ends": b.timestamp(), "factor": f}
+    except (KeyError, TypeError, ValueError): return None
 def pace_file(): return P("state", "usage-pace.json")
 def pace_doc():
     try:

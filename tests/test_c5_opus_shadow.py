@@ -32,22 +32,9 @@ try:
     check("enabled 0/5: money-astra gets Opus xhigh (deduped, zero Fable)",
           len(revs_on) == 1 and revs_on[0]["model"] == "opus" and revs_on[0].get("effort") == "xhigh")
 
-    # Record 5 distinct PRs; idempotent for same item
-    for idx in range(1, 6):
-        row_it = dict(it, id=f"c5-item-{idx}")
-        ok1 = bq.c5_opus_shadow_record(row_it, f"https://github.com/cffbarkman-oss/BLOOM/pull/{700+idx}",
-                                       [(0, (0, 0, 0), "ok"), (1, (0, 0, 0), "ok")], [{"model": "fable", "effort": "high"}, revs_on[0]])
-        ok_dup = bq.c5_opus_shadow_record(row_it, f"https://github.com/cffbarkman-oss/BLOOM/pull/{700+idx}",
-                                          [(0, (0, 0, 0), "ok"), (1, (0, 0, 0), "ok")], [{"model": "fable", "effort": "high"}, revs_on[0]])
-        check(f"record slot {idx}/5 once (idempotent)", ok1 is True and ok_dup is False)
-
-    entries = bq.c5_opus_shadow_entries(tracker)
-    check("tracker has exactly 5 entries", len(entries) == 5 and entries[0][0] == "1/5" and entries[4][0] == "5/5")
-
-    # 6th new C5 item no longer gets shadow reviewer once 5/5 reached
-    it6 = dict(it, id="c5-item-6")
-    revs_done = bq.reviewers_for(it6, runner)
-    check("5/5 reached: 6th C5 item keeps Opus xhigh (zero Fable)", len(revs_done) == 1 and revs_done[0]["model"] == "opus" and revs_done[0].get("effort") == "xhigh")
+    check("zero Fable: the shadow cohort is retired", bq.c5_opus_shadow_active(it) is False)
+    ok = bq.c5_opus_shadow_record(it, "https://github.com/cffbarkman-oss/BLOOM/pull/701", [(0, (0, 0, 0), "ok")], revs_on)
+    check("zero Fable: the real reviewer list writes no tracker row", ok is False and bq.c5_opus_shadow_entries(tracker) == [])
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

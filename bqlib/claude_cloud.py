@@ -41,7 +41,8 @@ def mark_local(id):
 
 def item_class(it):
     """C1-C6 from the row's model key and P4 areas. Unknown keys are '' (fail closed for cloud)."""
-    key = str((item_runner(it) or {}).get("key") or it.get("model") or "")
+    r = item_runner(it) or {}
+    key = str(r.get("retired_from") if r.get("retired_from") == "fable" else (r.get("key") or it.get("model") or ""))
     cls = CLASS_BY_KEY.get(key, "")
     if money_path_class(it) == 6: return "C6"
     if money_path_class(it) == 5: return "C5"
@@ -89,7 +90,7 @@ def cloud_eligible(it, runner=None, pool_name=None):
     runner = runner or item_runner(it)
     if not runner or runner.get("runner") != "claude": return False
     model = str(runner.get("model") or "").lower()
-    if "fable" in model or "haiku" in model: return False
+    if "fable" in model or "haiku" in model or runner.get("retired_from") == "fable": return False
     pool_name = pool_name or (item_pool(it.get("id", "")).get("name") if it.get("id") else None) or "pool1"
     if pool_name not in cfg["pools"]: return False
     kind = kind_of(it)

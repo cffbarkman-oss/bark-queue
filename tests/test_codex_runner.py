@@ -124,7 +124,9 @@ class ModelsAndFlags(Base):
         self.assertEqual(m["astra-review"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "high", "review": "opus"})
     def test_fable_stays_high_and_no_raised_keys(self):
         m = json.load(open(os.path.join(ROOT, "models.json")))
-        self.assertEqual(m["fable"]["model"], "opus"); self.assertEqual(m["fable"]["effort"], "xhigh")
+        self.assertNotIn("fable", m)
+        self.assertEqual((bq.resolve_model("fable")["model"], bq.resolve_model("fable")["effort"]), ("opus", "xhigh"))
+        for spec in ("claude:fable", "claude:claude-fable-5-2", "claude:Fable"): self.assertIsNone(bq.resolve_model(spec), spec)
         for k in ("fable-xhigh", "fable-max", "astra-heavy", "astra-max", "astra-ultra"): self.assertNotIn(k, m)
         self.assertEqual(m["astra-xhigh"]["effort"], "xhigh")
         fable = {k: v for k, v in m.items() if "fable" in str(v.get("model"))}
@@ -542,7 +544,8 @@ class Routing(Base):
         self.assertEqual(bq.money_path_class(item("m5-a")), 5)
         self.assertEqual(bq.item_runner(item("m5-a"))["key"], "money-astra")
         self.assertEqual(bq.item_provider(item("m5-a")), "codex")
-        self.assertEqual(bq.item_runner(item("m6-a"))["model"], "gpt-6.3-astra")   # Class 6 stays on Fable until Gate B passes
+        self.assertEqual(bq.money_path_class(item("m6-a")), 6)
+        self.assertEqual(bq.item_runner(item("m6-a"))["key"], "opus-xhigh")   # a legacy Class 6 row is never routed to money-astra
         self.assertEqual(bq.item_runner(item("ops-a"))["key"], "opus")
         self.assertEqual(bq.item_runner(item("res-a"))["key"], "opus")
         settings(astra_money_path=["other-*"], agent_user=SANDBOX)
@@ -555,8 +558,9 @@ class Routing(Base):
             it = item("rev-fable-m5-a")
             self.assertEqual(bq.money_path_class(it), 0, same)
             self.assertEqual((bq.item_runner(it)["key"], bq.item_provider(it)), ("opus", "claude"), same)
-    def test_gate_b_hold_clears_only_on_a_real_fable_rereview(self):
+    def test_c5_review_never_holds_for_fable(self):
         # Charlie 27 Dec 2026 (zero Fable): C5 money-astra gets Opus 5.6 xhigh directly; never holds on needs-fable-review.
+        bq.set_pause(time.time() + 600, "fable")
         revs = bq.reviewers_for(item("ma-a"), bq.resolve_model("money-astra"))
         self.assertEqual([(r["model"], r.get("effort")) for r in revs], [("opus", "xhigh")])
         self.assertFalse(bq.sget("ma-a", "needs-fable-review"))
@@ -585,7 +589,7 @@ class Routing(Base):
         self.assertEqual(bq.item_runner(item("m5-a"))["key"], "money-astra")
         write_queue([row("m5-a", "fable", MONEY)])   # T3 moves the row: its model wins
         it = item("m5-a")
-        self.assertEqual(bq.item_runner(it)["key"], "fable")
+        self.assertEqual(bq.item_runner(it)["key"], "opus-xhigh")
         bq.record_route(it, bq.item_runner(it))
         self.assertIsNone(bq.sget("m5-a", bq.ROUTE_KEY))
     def test_started_row_is_never_rerouted(self):
@@ -601,31 +605,47 @@ class Routing(Base):
         settings(astra_money_path=False)
         self.assertEqual(bq.item_runner(item("m5-a"))["key"], "money-astra")
         self.assertEqual(bq.item_provider(item("m5-a")), "codex")
-    def test_money_astra_is_reviewed_by_fable(self):
+    def test_money_astra_is_reviewed_by_opus_xhigh(self):
         r = bq.reviewers_for(item("ma-a"), bq.resolve_model("money-astra"))
         self.assertEqual(r[0]["model"], "opus"); self.assertEqual(r[0]["effort"], "xhigh")
-    def test_astra_on_money_gets_fable_even_with_r2(self):
+    def test_astra_on_money_gets_opus_xhigh_even_with_r2(self):
         settings(review_same_model=True)
         r = bq.reviewers_for(item("ax-a"), bq.resolve_model("astra"))
         self.assertEqual([(x["model"], x.get("effort")) for x in r], [("opus", "high"), ("opus", "xhigh")])
         r = bq.reviewers_for(item("m5-a"), bq.resolve_model("opus"))
         self.assertFalse(any(x["model"] == "fable" for x in r))   # R2 still governs Claude rows
-    def test_standin_never_fills_gate_b(self):
-        # Charlie 27 Dec 2026 (zero Fable): C5 money-astra gets Opus 5.6 xhigh directly; never holds on needs-fable-review.
-        revs = bq.reviewers_for(item("ma-a"), bq.resolve_model("money-astra"))
-        self.assertEqual([(r["model"], r.get("effort")) for r in revs], [("opus", "xhigh")])
-        self.assertFalse(bq.sget("ma-a", "needs-fable-review"))
-    def test_gate_b_rereview_waits_for_fable(self):
-        # Charlie 27 Dec 2026 (zero Fable): C5 money-astra gets Opus 5.6 xhigh directly; never holds on needs-fable-review.
-        revs = bq.reviewers_for(item("ma-a"), bq.resolve_model("money-astra"))
-        self.assertEqual([(r["model"], r.get("effort")) for r in revs], [("opus", "xhigh")])
-        self.assertFalse(bq.sget("ma-a", "needs-fable-review"))
+    def test_c6_gets_opus_then_astra(self):
+        write_queue([row("c6-a", "money-astra-c6", MONEY)])
+        for same in (False, True):
+            settings(review_same_model=same, codex_review_overflow={"enabled": True, "routes": ["astra-xhigh"], "to": "opus-xhigh"})
+            bq.set_pause(time.time() + 600, "codex")
+            it = item("c6-a"); revs = bq.reviewers_for(it, bq.item_runner(it))
+            self.assertEqual([(r["model"], r["effort"]) for r in revs], [("opus", "xhigh"), ("gpt-6.3-astra", "xhigh")])
+            bq.set_pause(time.time() + 600, "claude")
+            self.assertEqual(bq.review_order(revs), [0, 1])
+    def test_second_review_gets_opus_then_astra(self):
+        for same in (False, True):
+            settings(review_same_model=same, second_review={"ops-*": "fable"})
+            revs = bq.reviewers_for(item("ops-a"), bq.resolve_model("opus"))
+            self.assertEqual([r["key"] for r in revs], ["opus-xhigh", "astra-xhigh"])
+            bq.DRY = False
+            try: self.assertEqual([r["key"] for r in bq.reviewers_for(item("ops-a"), bq.resolve_model("opus"))], ["opus-xhigh", "astra-xhigh"])
+            finally: bq.DRY = True
+    def test_required_astra_review_outside_the_sandbox_is_held(self):
+        opus, astra = bq.dual_reviewers(item("ops-a"))
+        self.assertFalse(bq.dual_review_blocked(astra, "/elsewhere/wt"))   # dry runs start no agent
+        bq.DRY = False
+        try:
+            self.assertTrue(bq.dual_review_blocked(astra, "/elsewhere/wt"))
+            self.assertFalse(bq.dual_review_blocked(astra, bq.AGENT_ROOT + "/wt/bq-ops-a"))
+            self.assertFalse(bq.dual_review_blocked(opus, "/elsewhere/wt"))
+        finally: bq.DRY = True
     def test_cross_review(self):
         opus = bq.resolve_model("opus")
         self.assertEqual(bq.reviewers_for(item("ops-a"), opus)[0]["model"], "opus")
         settings(astra_cross_review=True)
         self.assertEqual(bq.reviewers_for(item("ops-a"), opus)[0]["model"], "gpt-6.3-astra")
-        self.assertEqual(bq.reviewers_for(item("m6-a"), bq.resolve_model("fable"))[0]["model"], "gpt-6.3-astra")   # remapped fable route gets Astra xhigh
+        self.assertEqual([r["key"] for r in bq.reviewers_for(item("m6-a"), bq.resolve_model("fable"))], ["opus-xhigh", "astra-xhigh"])
         bq.set_pause(time.time() + 600, "codex")
         self.assertEqual(bq.reviewers_for(item("ops-a"), opus)[0]["model"], "opus")   # codex paused: the Opus default reviews
         reset_state(); bq.DRY = False

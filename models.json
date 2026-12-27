@@ -1,10 +1,4 @@
 {
-  "fable": {
-    "runner": "claude",
-    "model": "opus",
-    "effort": "xhigh",
-    "review": "astra-xhigh"
-  },
   "opus": {
     "runner": "claude",
     "model": "opus",
