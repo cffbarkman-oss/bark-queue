@@ -5,15 +5,20 @@ BLOOM's ci-30 pull request runs the gates in parallel jobs named `shards (<node>
 gate is red itself, so that "Re-run failed jobs" runs it again.
 
 Without this change `regstale` answers `not` ("other failed jobs: shards ...") for every run with stale registers, because
-it knew only red `gates` jobs. That fails closed, but the runner then starts an agent fix instead of merging main, and
-main-watch writes MAIN-RED instead of REGISTERS-STALE.
+it knew only red `gates` jobs. That fails closed, but the runner then starts an agent fix instead of merging main.
 
 A failed shard job is now accepted when all of this holds:
 
-- its only failed step is its own gate step, `Run node scripts/gate-shards.mjs run <shard>`; every other step passed, except
-  artifact uploads that belong to another shard and are skipped;
-- the `gates` job of its Node version failed too. That job still decides, with the unchanged rules: nothing but aggregate
-  staleness in its output. A shard that crashed leaves no result, which fails its gates there and is not staleness.
+- its shard name is one of the known stale-capable shards (`pool`, `selftest`, `unit-1`..`unit-4`; `audit`, `cli`, `perf`,
+  and unknown shard names are always rejected);
+- its only failed step is its own gate step, `Run node scripts/gate-shards.mjs run <shard>`; the mandatory first artifact
+  upload after that step succeeded; and every other non-`Post ...` step passed (only subsequent conditional artifact uploads
+  for other shards may be skipped);
+- the `gates` job of its Node version failed too, on aggregate staleness alone (accepting both BLOOM's historical per-PR
+  fragment diagnostic and its current nightly-refresh PR-mode diagnostic), AND reported at least one failed stale gate owned
+  by that shard (`pool` -> `index`/`counts`/`map`, `selftest` -> `selftest`, `unit-1..4` -> `unit tests`);
+- tier-expected skipped jobs are accepted narrowly: `light` (legacy) or `matrix.check` (ci-30), plus unparameterized `unit`
+  and `system` only on heavy sharded PR runs (Node 22 shards, no `perf` shard, no parameterized `unit (22)`/`system (22)`).
 
 Runs without shards read as before. Merge and deploy this before BLOOM's ci-30 pull request. Undo: revert the commit.
 Test: `python3 -I tests/test_regstale_gate_shards.py`.

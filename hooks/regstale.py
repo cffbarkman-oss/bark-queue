@@ -52,9 +52,20 @@ AGGREGATES = ("README.md", "docs/package-index.md", "docs/architecture.md", "doc
 STALE_GATES = frozenset({"index", "counts", "map", "selftest", "unit tests"})
 SELFTEST_STALE_KEYS = frozenset({"index", "map", "counts"})
 ALLOWED_FAILED_JOB_RE = re.compile(r"^(gates \((22|24)\)|CI result)$")
-SHARD_JOB_RE = re.compile(r"^shards \((22|24), ([a-z][a-z0-9-]*)\)$")   # ci-30: one shard of the gates on its own machine
+# ci-30: known gate shards from BLOOM scripts/gate-shards.mjs. Only shards that own a gate in STALE_GATES can fail
+# solely from aggregate register staleness; audit, cli, perf, or any unknown shard name never can.
+SHARD_JOB_RE = re.compile(r"^shards \((22|24), ([a-z][a-z0-9-]*)\)$")
+STALE_SHARD_GATES = {
+    "pool": frozenset({"index", "counts", "map"}),
+    "selftest": frozenset({"selftest"}),
+    "unit-1": frozenset({"unit tests"}),
+    "unit-2": frozenset({"unit tests"}),
+    "unit-3": frozenset({"unit tests"}),
+    "unit-4": frozenset({"unit tests"}),
+}
 OK_CONCLUSIONS = ("success", "skipped", "neutral")
-SKIP_OK_JOBS = frozenset({"light"})   # the light tier job skips at job level on every push to main (ci-07)
+SKIP_OK_JOBS = frozenset({"light", "matrix.check"})   # light (legacy ci-07) and matrix.check (ci-30) skip at job level
+HEAVY_SHARD_SKIP_OK_JOBS = frozenset({"unit", "system"})   # unparameterized matrix jobs skipped on ci-30 heavy PR runs
 
 _TS = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z(?: |$)")   # gh --log-failed: a timestamp, one space
 FINAL_LINE_RE = re.compile(r"^failed: (\S.*?)\s*$")                       # check-all's last stderr line, nothing before it
@@ -91,29 +102,53 @@ PR_LABELS = {"README.md": ("package table is stale", "has stale counts"), "docs/
              "docs/research/bark-map.md": ("has stale counts",)}
 _AGG_RE = "|".join(re.escape(a) for a in AGGREGATES)
 _FRAGMENT_RE = r"docs/registers\.d/[A-Za-z0-9._-]+\.json"
-PR_PROBLEM_RE = re.compile(   # BLOOM scripts/counts.mjs pullRequestPartProblems, the whole line
-    r"^  - (" + _AGG_RE + r") (is stale|package table is stale|has stale counts): "
-    r"this pull request changes a generated part, but on pull requests the aggregate registers stay as on "
-    r"([0-9a-f]{40}) and are refreshed on main after the merge "
+# BLOOM scripts/counts.mjs pullRequestPartProblems: accept both the historical per-PR fragment wording
+# ("are refreshed on main after the merge ... and update docs/registers.d/...") and the current nightly wording
+# ("are refreshed nightly on main ... (no per-PR docs/registers.d/*.json commit is needed)").
+_PR_PREFIX = (r"^  - (" + _AGG_RE + r") (is stale|package table is stale|has stale counts): "
+              r"this pull request changes a generated part, but on pull requests the aggregate registers stay as on "
+              r"([0-9a-f]{40}) and are refreshed ")
+PR_PROBLEM_LEGACY_RE = re.compile(
+    _PR_PREFIX + r"on main after the merge "
     r"\(node scripts/registers-refresh\.mjs\)\. Restore (" + _AGG_RE + r")'s generated parts from ([0-9a-f]{40}) and update "
     r"(docs/registers\.d/<package directory>\.json|" + _FRAGMENT_RE + r"(?:, " + _FRAGMENT_RE + r")*) "
     r"instead \(node scripts/index\.mjs writes it\)$")
+PR_PROBLEM_NIGHTLY_RE = re.compile(
+    _PR_PREFIX + r"nightly on main "
+    r"\(node scripts/registers-refresh\.mjs\)\. Restore (" + _AGG_RE + r")'s generated parts from ([0-9a-f]{40}) "
+    r"\(no per-PR docs/registers\.d/\*\.json commit is needed\)$")
+PR_PROBLEM_RES = (PR_PROBLEM_NIGHTLY_RE, PR_PROBLEM_LEGACY_RE)
 RUN_JOB_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/(\d+)/job/\d+$")
 PR_BASE = "main"        # a PR-mode run counts only for an open PR on BLOOM's trunk (the runner merges main into such PRs only)
 GH_TIMEOUT_S = 60       # each read-only gh call of the PR lookup
 TOO_LARGE_RE = re.compile(r"HTTP 406|too_large|maximum number of files|diff exceeded", re.I)   # as bqlib/github.py reads it
 
 
+def _is_heavy_sharded_run(jobs):
+    """True only for BLOOM ci-30 heavy PR runs: sharded (Node 22 only, no perf shard) and no parameterized unit/system jobs."""
+    names = [str(j.get("name", "")) for j in jobs]
+    has_shards = any(SHARD_JOB_RE.match(n) for n in names)
+    has_perf_or_24 = any(SHARD_JOB_RE.match(n) and (SHARD_JOB_RE.match(n).group(1) == "24" or SHARD_JOB_RE.match(n).group(2) == "perf")
+                         for n in names)
+    has_param_unit_sys = any(n in ("unit (22)", "unit (24)", "system (22)", "system (24)") for n in names)
+    return has_shards and not has_perf_or_24 and not has_param_unit_sys
+
+
 def failed_jobs_reason(jobs):
-    """'' when every job passed except failed gates (22)/(24) (and CI result, which fails with them), and only the light job
-    skipped (a skipped job that needs gates would hide work that never ran); else why not."""
+    """'' when every job passed except failed gates (22)/(24) (and CI result, which fails with them) and stale-capable shards,
+    and only tier-expected jobs skipped (light/matrix.check, plus unparameterized unit/system on heavy sharded PR runs); else why not."""
     if not isinstance(jobs, list) or not jobs: return "no jobs readable"
     failed = [j.get("name", "?") for j in jobs if j.get("conclusion") == "failure"]
     if not failed: return "no failed job"
-    other = [n for n in failed if not ALLOWED_FAILED_JOB_RE.match(n) and not SHARD_JOB_RE.match(n)]
+    def allowed_failed(n):
+        if ALLOWED_FAILED_JOB_RE.match(n): return True
+        m = SHARD_JOB_RE.match(n)
+        return bool(m and m.group(2) in STALE_SHARD_GATES)
+    other = [n for n in failed if not allowed_failed(n)]
     if other: return "other failed jobs: " + ", ".join(sorted(other))
+    skip_ok = SKIP_OK_JOBS | (HEAVY_SHARD_SKIP_OK_JOBS if _is_heavy_sharded_run(jobs) else frozenset())
     bad = [j.get("name", "?") for j in jobs if j.get("conclusion") not in ("success", "failure")
-           and not (j.get("conclusion") == "skipped" and j.get("name") in SKIP_OK_JOBS)]
+           and not (j.get("conclusion") == "skipped" and j.get("name") in skip_ok)]
     if bad: return "jobs neither passed nor failed: " + ", ".join(sorted(bad))
     if not any(n.startswith("gates (") for n in failed): return "no failed gates job"
     unjudged = [n for n in failed if SHARD_JOB_RE.match(n) and "gates (" + SHARD_JOB_RE.match(n).group(1) + ")" not in failed]
@@ -122,18 +157,29 @@ def failed_jobs_reason(jobs):
 
 
 def shard_steps_reason(job):
-    """'' when the failed shard job's only failed step is its own gate step (exactly one step has that name) and every other
-    step that is not a 'Post ...' step completed with success, or is an artifact upload that this shard skips; else why not."""
+    """'' when the failed shard job's only failed step is its own gate step (exactly one step has that name), the mandatory
+    first artifact upload after that step succeeded, and every other non-'Post ...' step succeeded (or is a subsequent conditional
+    artifact upload that this shard skipped); else why not."""
     steps = job.get("steps") if isinstance(job, dict) else None
     if not isinstance(steps, list) or not steps or not all(isinstance(s, dict) for s in steps): return "no steps readable"
     name = lambda s: str(s.get("name", "?"))
-    gate = "Run node scripts/gate-shards.mjs run " + SHARD_JOB_RE.match(str(job.get("name", ""))).group(2)
+    m = SHARD_JOB_RE.match(str(job.get("name", "")))
+    if not m or m.group(2) not in STALE_SHARD_GATES: return "ineligible shard job"
+    gate = "Run node scripts/gate-shards.mjs run " + m.group(2)
     if [name(s) for s in steps].count(gate) != 1: return "not exactly one '" + gate + "' step"
     failed = [name(s) for s in steps if s.get("conclusion") == "failure"]
     if failed != [gate]: return "failed steps are " + (", ".join(failed) or "none") + ", not only its gate step"
-    done = lambda s: s.get("conclusion") == "success" or name(s).startswith("Post ") or (
-        s.get("conclusion") == "skipped" and name(s).startswith("Run actions/upload-artifact@"))
-    bad = [name(s) + " " + str(s.get("conclusion")) for s in steps if name(s) != gate and (s.get("status") != "completed" or not done(s))]
+    gate_idx = [name(s) for s in steps].index(gate)
+    upload_idxs = [i for i, s in enumerate(steps) if i > gate_idx and name(s).startswith("Run actions/upload-artifact@")]
+    if not upload_idxs: return "missing mandatory shard result upload step"
+    mandatory_upload_idx = upload_idxs[0]
+    if steps[mandatory_upload_idx].get("status") != "completed" or steps[mandatory_upload_idx].get("conclusion") != "success":
+        return "mandatory shard result upload did not succeed (" + str(steps[mandatory_upload_idx].get("conclusion")) + ")"
+    conditional_uploads = set(upload_idxs[1:])
+    done = lambda i, s: s.get("conclusion") == "success" or name(s).startswith("Post ") or (
+        i in conditional_uploads and s.get("conclusion") == "skipped")
+    bad = [name(s) + " " + str(s.get("conclusion")) for i, s in enumerate(steps)
+           if i != gate_idx and (s.get("status") != "completed" or not done(i, s))]
     return "other steps did not pass: " + ", ".join(bad)[:200] if bad else ""
 
 
@@ -215,9 +261,11 @@ def _problems(lines, header):
 def pr_line_base(line):
     """The base commit that a BLOOM PR-mode problem line names, or '' when the line is not exactly that form. That form names
     an aggregate with one of its BLOOM labels, the same path in "Restore <path>'s" and one 40-hex base twice."""
-    m = PR_PROBLEM_RE.match(line)
-    if not m or m.group(4) != m.group(1) or m.group(5) != m.group(3) or m.group(2) not in PR_LABELS[m.group(1)]: return ""
-    return m.group(3)
+    for pat in PR_PROBLEM_RES:
+        m = pat.match(line)
+        if m and m.group(4) == m.group(1) and m.group(5) == m.group(3) and m.group(2) in PR_LABELS[m.group(1)]:
+            return m.group(3)
+    return ""
 
 
 def _pr_problems(lines, header):
@@ -391,7 +439,7 @@ def verdict(jobs, log_text, pr_paths=None):
         if job.get("conclusion") == "failure" and SHARD_JOB_RE.match(str(job.get("name", ""))):
             why = shard_steps_reason(job)
             if why: return "not", job["name"] + ": " + why
-    allg, modes, bases = set(), set(), set()
+    allg, modes, bases, gates_by_node = set(), set(), set(), {}
     for job in sorted((j for j in jobs if j.get("conclusion") == "failure" and j.get("name", "").startswith("gates (")),
                       key=lambda j: j["name"]):
         name = job["name"]
@@ -400,6 +448,16 @@ def verdict(jobs, log_text, pr_paths=None):
         gates, why, m, b = job_reason(log_text, name)   # each failed gates job must itself show only staleness
         if why: return "not", name + ": " + why
         allg |= gates; modes |= m; bases |= b
+        node_m = ALLOWED_FAILED_JOB_RE.match(name)
+        if node_m and node_m.group(2): gates_by_node[node_m.group(2)] = gates
+    # Every failed shard must be explained by at least one failed stale gate owned by that shard on the same Node version.
+    for job in sorted((j for j in jobs if j.get("conclusion") == "failure" and SHARD_JOB_RE.match(str(j.get("name", "")))),
+                      key=lambda j: str(j.get("name", ""))):
+        sm = SHARD_JOB_RE.match(str(job["name"]))
+        node, shard = sm.group(1), sm.group(2)
+        expected = STALE_SHARD_GATES.get(shard, frozenset())
+        if not (gates_by_node.get(node, set()) & expected):
+            return "not", job["name"] + ": failed shard has no matching stale gate failure in gates (" + node + ")"
     # The PR-mode notes built here and in pr_own_aggregates keep every variable part to a single word, while the stale-only
     # note stays long. So no real value gives a note whose length has the seed-phrase shape.
     note = "failed gates: " + ", ".join(sorted(allg)) + " (aggregate staleness only"
