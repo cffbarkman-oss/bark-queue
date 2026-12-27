@@ -118,8 +118,26 @@ def ci_result_log(jobs):
     for k in required:
         if declared.get(k) != "success":
             err.append("CI result: " + k + " is required for the " + tier + " tier but is " + (declared.get(k) or "missing"))
-    lines = out + err + ["##[error]Process completed with exit code 1."]
-    return "\n".join("CI result	Evaluate	2026-12-25T18:00:00.0000000Z " + l for l in lines)
+    # As on BLOOM run 52151132233: the two streams interleave and "CI result: FAIL" comes last.
+    lines = err[:1] + out[:-1] + err[1:] + out[-1:]
+    return runner_log(str(step["name"]), lines)
+
+def step_of(jobs):
+    job = next(j for j in jobs if j.get("name") == "CI result")
+    return str(next(st for st in job["steps"] if str(st.get("name", "")).startswith("Run node scripts/ci-tier.mjs --result "))["name"])
+
+def runner_echo(name):
+    return ["##[group]" + name, "^[[36;1m" + name[len("Run "):] + "^[[0m", "shell: /usr/bin/bash -e {0}", "env:",
+            "  BARK_CI_TRUNK: 1", "  GIT_HTTP_LOW_SPEED_LIMIT: 1000", "##[endgroup]"]
+
+DONE = "##[error]Process completed with exit code 1."
+
+def raw_log(name, lines):
+    return "\n".join("CI result\t" + name + "\t" + ("\ufeff" if i == 0 else "") + "2026-12-25T18:00:00.0000000Z " + l
+                     for i, l in enumerate(lines))
+
+def runner_log(name, lines, done=(DONE,)):
+    return raw_log(name, runner_echo(name) + list(lines) + list(done))
 
 def v(jobs, text=None, pr_paths=None):
     base = log() if text is None else text
@@ -227,10 +245,9 @@ check("heavy run declaring unit=success in CI result is rejected", v(with_ci(run
 check("full run with no red shards and shards=success in CI result is stale-only", v(run_full(red=()))[0] == "stale-only")
 
 
-def ci_lines_for(jobs, lines):
+def ci_lines_for(jobs, lines, done=(DONE,)):
     nodes = tuple(n for n in (22, 24) if any(j.get("name") == "gates (%d)" % n and j.get("conclusion") == "failure" for j in jobs)) or (22,)
-    base = log(nodes=nodes)
-    return base + "\n" + "\n".join("CI result\tEvaluate\t2026-12-25T18:00:00.0000000Z " + l for l in lines)
+    return log(nodes=nodes) + "\n" + runner_log(step_of(jobs), lines, done)
 
 def stale_colon(tier, shards="failure", **over):
     vals = {"tier": tier, "changes": "success", "light": "skipped", "build": "success",
@@ -277,6 +294,55 @@ check("heavy run whose unit succeeded is rejected",
       v([job("unit", "success") if j["name"] == "unit" else j for j in run_heavy()], log(nodes=(22,)), pr_paths=[])[0] == "not")
 check("heavy run whose system succeeded is rejected",
       v([job("system", "success") if j["name"] == "system" else j for j in run_heavy()], log(nodes=(22,)), pr_paths=[])[0] == "not")
+
+
+def stale_err(tier):
+    return ["CI result: shards failure", "CI result: gates failure",
+            "CI result: shards is required for the " + tier + " tier but is failure",
+            "CI result: gates is required for the " + tier + " tier but is failure"]
+
+for tier, mk in (("full", run_full), ("heavy", run_heavy)):
+    jobs = mk(); name = step_of(jobs)
+    out, err = stale_colon(tier), stale_err(tier)
+    good = err[:1] + out[:-1] + err[1:] + out[-1:]
+    base = log() if tier == "full" else log(nodes=(22,))
+    vv = lambda text: v(jobs, text, pr_paths=[])[0]
+    check(tier + " interleaved evaluator output is stale-only", vv(ci_lines_for(jobs, good)) == "stale-only")
+    check(tier + " stdout before stderr is stale-only", vv(ci_lines_for(jobs, out + err)) == "stale-only")
+    check(tier + " stderr before stdout is stale-only", vv(ci_lines_for(jobs, err + out)) == "stale-only")
+    check(tier + " missing diagnostic is rejected", vv(ci_lines_for(jobs, good[1:])) == "not")
+    check(tier + " duplicate diagnostic is rejected", vv(ci_lines_for(jobs, good + err[:1])) == "not")
+    check(tier + " unexpected diagnostic is rejected", vv(ci_lines_for(jobs, good + ["CI result: evaluator fault"])) == "not")
+    check(tier + " reordered stdout is rejected", vv(ci_lines_for(jobs, out[1:2] + out[:1] + out[2:] + err)) == "not")
+    check(tier + " reordered stderr is rejected", vv(ci_lines_for(jobs, out + err[::-1])) == "not")
+    check(tier + " blank line in output is rejected", vv(ci_lines_for(jobs, good + [""])) == "not")
+    check(tier + " second group is rejected", vv(ci_lines_for(jobs, good + ["##[group]x", "##[endgroup]"])) == "not")
+    for code in (0, 2, 137, 139):
+        check(tier + " exit code %d is rejected" % code,
+              vv(ci_lines_for(jobs, good, ("##[error]Process completed with exit code %d." % code,))) == "not")
+    check(tier + " missing completion is rejected", vv(ci_lines_for(jobs, good, ())) == "not")
+    check(tier + " duplicate completion is rejected", vv(ci_lines_for(jobs, good, (DONE, DONE))) == "not")
+    check(tier + " conflicting completion is rejected",
+          vv(ci_lines_for(jobs, good, ("##[error]Process completed with exit code 2.", DONE))) == "not")
+    check(tier + " output after completion is rejected", vv(ci_lines_for(jobs, good, (DONE, "CI result: FAIL"))) == "not")
+    echo = runner_echo(name)
+    check(tier + " no runner echo is rejected", vv(base + "\n" + raw_log(name, good + [DONE])) == "not")
+    check(tier + " unclosed runner echo is rejected", vv(base + "\n" + raw_log(name, echo[:-1] + good + [DONE])) == "not")
+    check(tier + " other command in runner echo is rejected",
+          vv(base + "\n" + raw_log(name, [echo[0], "node other.mjs"] + echo[2:] + good + [DONE])) == "not")
+    check(tier + " other group name is rejected",
+          vv(base + "\n" + raw_log(name, ["##[group]Run node other.mjs"] + echo[1:] + good + [DONE])) == "not")
+    check(tier + " diagnostic hidden in runner echo is rejected",
+          vv(base + "\n" + raw_log(name, echo[:-1] + ["CI result: evaluator fault", echo[-1]] + good + [DONE])) == "not")
+    check(tier + " raw escape codes in runner echo are stale-only",
+          vv(base + "\n" + raw_log(name, [echo[0], echo[1].replace("^[", "\x1b")] + echo[2:] + good + [DONE])) == "stale-only")
+    check(tier + " no env block is stale-only",
+          vv(base + "\n" + raw_log(name, echo[:3] + ["##[endgroup]"] + good + [DONE])) == "stale-only")
+    check(tier + " diagnostics under another step are rejected",
+          vv(base + "\n" + raw_log("Run actions/setup-node@v4", echo + good) + "\n" + raw_log(name, [DONE])) == "not")
+    check(tier + " whole log under another step is rejected", vv(base + "\n" + runner_log("Run actions/setup-node@v4", good)) == "not")
+    check(tier + " unattributed log is rejected", vv(base + "\n" + runner_log("UNKNOWN STEP", good)) == "not")
+    check(tier + " malformed log line is rejected", vv(ci_lines_for(jobs, good) + "\nCI result\tbroken") == "not")
 
 if fails: print("FAIL:", *fails, sep="\n  "); sys.exit(1)
 print("all probes pass")

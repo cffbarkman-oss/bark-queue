@@ -19,6 +19,10 @@ A failed shard job is now accepted when all of this holds:
   by that shard (`pool` -> `index`/`counts`/`map`, `selftest` -> `selftest`, `unit-1..4` -> `unit tests`);
 - tier-expected skipped jobs are accepted narrowly: `light` (legacy) or `matrix.check` (ci-30), plus unparameterized `unit`
   and `system` only on heavy sharded PR runs (Node 22 shards, no `perf` shard, no parameterized `unit (22)`/`system (22)`).
+- the `CI result` job failed only in its evaluate step, and that step's log is exactly BLOOM's evaluator output for a
+  stale gates/shards failure: it opens with the runner's echo of the same command, its stdout and stderr lines are each
+  complete and in order (the two streams may interleave), and it ends with one exit-code-1 completion. A log that gh
+  attributes to another step, or to `UNKNOWN STEP`, is `not`.
 
 Runs without shards read as before. Merge and deploy this before BLOOM's ci-30 pull request. Undo: revert the commit.
 Test: `python3 -I tests/test_regstale_gate_shards.py`.

@@ -181,24 +181,46 @@ CI_RESULT_STEP_RE = re.compile(
     r"unit=([a-z]*) system=([a-z]*) shards=([a-z]*) gates=([a-z]*)$")
 
 
-def _ci_result_log_reason(jobs, tier, declared, log_text):
+_ANSI_RE = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")   # gh prints the runner's colour codes as the text ^[
+_ENV_LINE_RE = re.compile(r"^  [A-Za-z_][A-Za-z0-9_]*:( .*)?$")
+CI_RESULT_DONE = "##[error]Process completed with exit code 1."   # BLOOM ci-tier.mjs exits 1 on a failed result
+
+
+def _ci_result_log_reason(jobs, tier, declared, log_text, step_name):
     """'' when the failed CI result log is exactly BLOOM evaluateResult() output for the declared results, and that
-    output is only the stale gates/shards failure. Diagnostics are `key: value` (stdout) and `CI result: ...` (stderr).
-    A missing log, a contradictory diagnostic, an evaluator fault, or a module-load failure is rejected."""
+    output is only the stale gates/shards failure. Diagnostics are `key: value` (stdout) and `CI result: ...` (stderr);
+    the two streams interleave, so each is checked in its own order. Every line must belong to the failed evaluate
+    step, open with the runner's echo of that command and end with one exit-code-1 completion. A missing log, a
+    contradictory, missing or duplicate diagnostic, an evaluator fault, or a module-load failure is rejected."""
     lines = []
     for raw in (log_text or "").splitlines():
-        if not raw.startswith("CI result	"):
+        if not raw.startswith("CI result\t"):
             continue
-        text = raw.split("	", 2)[2] if raw.count("	") >= 2 else raw
-        text = _TS.sub("", text, count=1).lstrip("﻿").rstrip()
-        if PROCESS_DONE_RE.match(text):
-            continue
-        if text.startswith("##[error]"):
-            text = text[len("##[error]"):].lstrip()
-        if text:
-            lines.append(text)
+        parts = raw.split("\t", 2)
+        if len(parts) < 3:
+            return "CI result log line is not '<job>\\t<step>\\t<text>'"
+        if parts[1] != step_name:
+            return "CI result log line belongs to another step: " + parts[1][:80]
+        lines.append(_TS.sub("", parts[2], count=1).lstrip("\ufeff").rstrip())
     if not lines:
         return "CI result log is missing, so the evaluator output cannot be checked"
+    command = step_name[len("Run "):]
+    if lines[0] != "##[group]" + step_name:
+        return "CI result log does not open with the runner's echo of its evaluate step"
+    if len(lines) < 4 or _ANSI_RE.sub("", lines[1]) != command:
+        return "CI result runner echo does not repeat the evaluate command"
+    if not lines[2].startswith("shell: "):
+        return "CI result runner echo has no shell line"
+    i = 3
+    if lines[i] == "env:":
+        i += 1
+        while i < len(lines) and _ENV_LINE_RE.match(lines[i]):
+            i += 1
+    if i >= len(lines) or lines[i] != "##[endgroup]":
+        return "CI result runner echo does not end where expected"
+    if lines[-1] != CI_RESULT_DONE:
+        return "CI result log does not end with the evaluator's exit code 1"
+    body = lines[i + 1:-1]
     shard_failed = declared.get("shards") == "failure"
     want_out = [
         "tier: " + tier,
@@ -218,20 +240,11 @@ def _ci_result_log_reason(jobs, tier, declared, log_text):
     else:
         want_err = ["CI result: gates failure",
                     "CI result: gates is required for the " + tier + " tier but is failure"]
-    body = []
-    for line in lines:
-        if line.startswith("##[group]") or line == "##[endgroup]":
-            continue
-        if PROCESS_DONE_RE.match(line):
-            continue
-        body.append(line)
-    if body[:len(want_out)] != want_out or body[len(want_out):] != want_err:
+    got_err = [l for l in body if l.startswith("CI result: ") and l != "CI result: FAIL"]
+    got_out = [l for l in body if not (l.startswith("CI result: ") and l != "CI result: FAIL")]
+    if got_out != want_out or got_err != want_err:
         return "CI result log does not match the stale-only evaluator output: " + " | ".join(body)[:240]
-    printed = {}
-    for line in want_out:
-        if ": " in line and not line.startswith("CI result:"):
-            k, val = line.split(": ", 1)
-            printed[k] = val
+    printed = dict(l.split(": ", 1) for l in want_out[:-1])
     mismatch = [k for k in ("tier", "changes", "light", "build", "unit", "system", "shards", "gates")
                 if printed.get(k) != (declared.get(k) or "(none)")]
     if mismatch:
@@ -268,7 +281,7 @@ def _ci_result_reason(jobs, tier, log_text=""):
             "unit": "success" if tier == "full" else "skipped", "system": "success" if tier == "full" else "skipped"}
     diff = [k + "=" + (got[k] or "(none)") + " (expected " + want[k] + ")" for k in want if got[k] != want[k]]
     if diff: return "CI result declares " + ", ".join(diff)
-    return _ci_result_log_reason(jobs, tier, got, log_text)
+    return _ci_result_log_reason(jobs, tier, got, log_text, str(evals[0].get("name", "")))
 
 
 def failed_jobs_reason(jobs, log_text=''):
@@ -296,8 +309,6 @@ def failed_jobs_reason(jobs, log_text=''):
         must_skip = SHARDED_FULL_SKIP_OK_JOBS if names == EXPECTED_FULL_JOBS else HEAVY_SHARD_SKIP_OK_JOBS
         not_skipped = [j.get("name", "?") for j in jobs if j.get("name") in must_skip and j.get("conclusion") != "skipped"]
         if not_skipped: return "tier-expected skips did not skip: " + ", ".join(sorted(not_skipped))
-        why = ""
-        if why: return why
     unjudged = [n for n in failed if SHARD_JOB_RE.match(n) and "gates (" + SHARD_JOB_RE.match(n).group(1) + ")" not in failed]
     if unjudged: return "failed shards whose gates job passed: " + ", ".join(sorted(unjudged))
     return ""
