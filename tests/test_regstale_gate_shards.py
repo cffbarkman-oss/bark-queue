@@ -31,6 +31,14 @@ def job(n, c="success", steps=None):
     return {"name": n, "status": "completed", "conclusion": c, "steps": steps if steps is not None else [S("Set up job"), S("Run"), S("Complete job")],
             "url": "https://github.com/o/BLOOM/actions/runs/555/job/1"}
 
+def ci_steps(tier, shards="failure", **over):
+    vals = {"tier": tier, "changes": "success", "light": "skipped", "build": "success",
+            "unit": "success" if tier == "full" else "skipped", "system": "success" if tier == "full" else "skipped",
+            "shards": shards, "gates": "failure"}
+    vals.update(over)
+    cmd = "Run node scripts/ci-tier.mjs --result " + " ".join(k + "=" + v for k, v in vals.items())
+    return [S("Set up job"), S("Run actions/checkout@v4"), S("Run actions/setup-node@v4"), S(cmd, "failure"),
+            S("Post Run actions/setup-node@v4"), S("Post Run actions/checkout@v4"), S("Complete job")]
 FULL_SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4", "selftest", "audit", "cli", "pool", "perf")
 HEAVY_SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4", "selftest", "audit", "cli", "pool")
 
@@ -39,7 +47,7 @@ def run_full(red=("pool", "unit-1"), steps=shard_steps, gates=("failure", "failu
     jobs = [job("changes"), job("matrix.check", "skipped", []),
             job("build (22)"), job("build (24)"),
             job("unit (22)"), job("unit (24)"), job("system (22)"), job("system (24)"),
-            job("CI result", "failure")]
+            job("CI result", "failure", ci_steps("full", "failure" if red else "success"))]
     for node, c in zip((22, 24), gates):
         jobs += [job("shards (%d, %s)" % (node, s), "failure" if s in red else "success", steps(s) if s in red else shard_steps(s, "success"))
                  for s in FULL_SHARDS]
@@ -51,7 +59,7 @@ def run_heavy(red=("pool", "unit-1"), steps=shard_steps, gates=("failure", "succ
     jobs = [job("changes"), job("matrix.check", "skipped", []),
             job("build (22)"), job("build (24)"),
             job("unit", "skipped", []), job("system", "skipped", []),
-            job("CI result", "failure")]
+            job("CI result", "failure", ci_steps("heavy", "failure" if red else "success"))]
     jobs += [job("shards (22, %s)" % s, "failure" if s in red else "success", steps(s) if s in red else shard_steps(s, "success"))
              for s in HEAVY_SHARDS]
     for node, c in zip((22, 24), gates):
@@ -170,6 +178,20 @@ check("full inventory missing any single shard (e.g. perf on 24) is rejected",
       v([j for j in run_full() if j["name"] != "shards (24, perf)"])[0] == "not")
 check("full inventory with CI result log reporting system=skipped is rejected",
       v(run_full(), log() + "\nCI result\tEvaluate\t2026-12-25T18:00:00Z tier=full system=skipped")[0] == "not")
+
+def with_ci(jobs, steps, c="failure"):
+    return [job("CI result", c, steps) if j["name"] == "CI result" else j for j in jobs]
+for tier, mk in (("full", run_full), ("heavy", run_heavy)):
+    lg = log() if tier == "full" else log(nodes=(22,))
+    check(tier + " run declaring build=skipped in CI result is rejected", v(with_ci(mk(), ci_steps(tier, build="skipped")), lg)[0] == "not")
+    check(tier + " run declaring build=failure in CI result is rejected", v(with_ci(mk(), ci_steps(tier, build="failure")), lg)[0] == "not")
+    check(tier + " run with empty tier declaration is rejected", v(with_ci(mk(), [S(s["name"].replace("tier=" + tier, "tier="), s["conclusion"]) for s in ci_steps(tier)]), lg)[0] == "not")
+    setup_fail = ci_steps(tier); setup_fail[2] = S("Run actions/setup-node@v4", "failure"); setup_fail[3] = S(setup_fail[3]["name"], "skipped")
+    check(tier + " run whose CI result failed in setup-node is rejected", v(with_ci(mk(), setup_fail), lg)[0] == "not")
+    check(tier + " run declaring shards=success while a shard failed is rejected", v(with_ci(mk(), ci_steps(tier, shards="success")), lg)[0] == "not")
+    check(tier + " run whose CI result passed is rejected", v(with_ci(mk(), ci_steps(tier), "success"), lg)[0] == "not")
+check("heavy run declaring unit=success in CI result is rejected", v(with_ci(run_heavy(), ci_steps("heavy", unit="success")), log(nodes=(22,)))[0] == "not")
+check("full run with no red shards and shards=success in CI result is stale-only", v(run_full(red=()))[0] == "stale-only")
 
 if fails: print("FAIL:", *fails, sep="\n  "); sys.exit(1)
 print("all probes pass")

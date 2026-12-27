@@ -176,6 +176,37 @@ def _allowed_skips(jobs, log_text=""):
     return None, "unexpected sharded job inventory"
 
 
+CI_RESULT_STEP_RE = re.compile(
+    r"^Run node scripts/ci-tier\.mjs --result tier=([a-z]*) changes=([a-z]*) light=([a-z]*) build=([a-z]*) "
+    r"unit=([a-z]*) system=([a-z]*) shards=([a-z]*) gates=([a-z]*)$")
+
+
+def _ci_result_reason(jobs, tier):
+    """'' when the failed CI result job failed only in its evaluate step, and that step's declared results match the
+    observed inventory for this tier: changes/build success, light skipped, gates failure, shards failed exactly when a
+    shard job failed, and unit/system success (full) or skipped (heavy). Else why not."""
+    job = next((j for j in jobs if j.get("name") == "CI result"), None)
+    if job is None: return "sharded run is missing CI result job"
+    if job.get("conclusion") != "failure": return "CI result did not fail although a gates job failed"
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not steps or not all(isinstance(s, dict) for s in steps): return "CI result steps not readable"
+    evals = [s for s in steps if CI_RESULT_STEP_RE.match(str(s.get("name", "")))]
+    if len(evals) != 1: return "CI result has no single evaluate step"
+    if evals[0].get("conclusion") != "failure": return "CI result evaluate step did not fail"
+    bad = [str(s.get("name", "?")) + " " + str(s.get("conclusion")) for s in steps
+           if s is not evals[0] and (s.get("status") != "completed" or
+                                     (s.get("conclusion") != "success" and not str(s.get("name", "")).startswith("Post ")))]
+    if bad: return "CI result failed outside its evaluate step: " + ", ".join(bad)[:200]
+    m = CI_RESULT_STEP_RE.match(str(evals[0].get("name", "")))
+    got = dict(zip(("tier", "changes", "light", "build", "unit", "system", "shards", "gates"), m.groups()))
+    shard_failed = any(j.get("conclusion") == "failure" and SHARD_JOB_RE.match(str(j.get("name", ""))) for j in jobs)
+    want = {"tier": tier, "changes": "success", "light": "skipped", "build": "success", "gates": "failure",
+            "shards": "failure" if shard_failed else "success",
+            "unit": "success" if tier == "full" else "skipped", "system": "success" if tier == "full" else "skipped"}
+    diff = [k + "=" + (got[k] or "(none)") + " (expected " + want[k] + ")" for k in want if got[k] != want[k]]
+    return "CI result declares " + ", ".join(diff) if diff else ""
+
+
 def failed_jobs_reason(jobs, log_text=''):
     """'' when every job passed except failed gates (22)/(24) (and CI result, which fails with them) and stale-capable shards,
     and only tier-expected jobs skipped (legacy light, ci-30 full matrix.check, or ci-30 heavy matrix.check/unit/system); else why not."""
@@ -194,6 +225,10 @@ def failed_jobs_reason(jobs, log_text=''):
            and not (j.get("conclusion") == "skipped" and j.get("name") in skip_ok)]
     if bad: return "jobs neither passed nor failed: " + ", ".join(sorted(bad))
     if not any(n.startswith("gates (") for n in failed): return "no failed gates job"
+    names = frozenset(str(j.get("name", "")) for j in jobs)
+    if names == EXPECTED_FULL_JOBS or names == EXPECTED_HEAVY_JOBS:
+        why = _ci_result_reason(jobs, "full" if names == EXPECTED_FULL_JOBS else "heavy")
+        if why: return why
     unjudged = [n for n in failed if SHARD_JOB_RE.match(n) and "gates (" + SHARD_JOB_RE.match(n).group(1) + ")" not in failed]
     if unjudged: return "failed shards whose gates job passed: " + ", ".join(sorted(unjudged))
     return ""
