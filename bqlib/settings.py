@@ -498,7 +498,7 @@ def pace_cfg():
     lo = max(1, num(c.get("min_slots"), 3), num(SETTINGS.get("pace_min_slots"), 0))
     hi = max(lo, num(c.get("max_slots"), 10))
     return {"enabled": c.get("enabled") is True, "min_slots": lo, "max_slots": hi, "minutes": max(5, num(c.get("minutes"), 30)),
-            "critical_xhigh": c.get("critical_xhigh", True) is not False}
+            "critical_xhigh": c.get("critical_xhigh", True) is not False, "lead_hours": max(0.0, float(c.get("lead_hours") or 0))}
 def pace_file(): return P("state", "usage-pace.json")
 def pace_doc():
     try:

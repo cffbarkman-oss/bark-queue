@@ -21,15 +21,15 @@ from bqlib.claude_cloud import cloud_eligible, cloud_item, mark_cloud, mark_loca
 
 _USAGE_MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
 def usage_reset(text, now=None):
-    """Epoch of 'resets Dec 15, 7am (...)' in a /usage line (the hooks/pace.py parser), None when absent."""
-    m = re.search(r"resets (\w{3}) (\d{1,2}), (\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?", text)
+    """Epoch of 'resets Dec 15, 7am (...)' or 'resets Jan 3, 2027, 6pm (...)' in a /usage line, None when absent."""
+    m = re.search(r"resets (\w{3}) (\d{1,2})(?:,\s*(\d{4}))?,\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?", text)
     if not m or m.group(1) not in _USAGE_MONTHS: return None
-    try: z = ZoneInfo(m.group(6)) if m.group(6) else datetime.datetime.now().astimezone().tzinfo
+    try: z = ZoneInfo(m.group(7)) if m.group(7) else datetime.datetime.now().astimezone().tzinfo
     except Exception: z = datetime.datetime.now().astimezone().tzinfo
     n = datetime.datetime.fromtimestamp(now or time.time(), z)
-    h = int(m.group(3)) % 12 + (12 if m.group(5) == "pm" else 0)
-    year = n.year + (1 if _USAGE_MONTHS[m.group(1)] < n.month - 6 else 0)
-    try: return datetime.datetime(year, _USAGE_MONTHS[m.group(1)], int(m.group(2)), h, int(m.group(4) or 0), tzinfo=z).timestamp()
+    h = int(m.group(4)) % 12 + (12 if m.group(6) == "pm" else 0)
+    year = int(m.group(3)) if m.group(3) else (n.year + (1 if _USAGE_MONTHS[m.group(1)] < n.month - 6 else 0))
+    try: return datetime.datetime(year, _USAGE_MONTHS[m.group(1)], int(m.group(2)), h, int(m.group(5) or 0), tzinfo=z).timestamp()
     except ValueError: return None
 def parse_usage(out, now=None):
     """{week, session, reset, fable, fable_reset} from `claude -p /usage` output, None when the weekly line is missing."""
@@ -172,7 +172,8 @@ def pace_step(u, now=None, dry=False, agents=None):
         samples.append([now, u["week"], u.get("session"), None if agents is None else round(float(agents), 2)])
         st["samples"] = samples[-16:]; st["reset"] = u["reset"]
         seeded = pace_seed_boost(st, now) if first else False   # first pool only (queue-60): a new T3 boost seeds the lanes; burn is judged from now
-        hours_left = max((u["reset"] - now) / 3600, 0.25)
+        lead_h = max(0.0, float(c.get("lead_hours") or 0))
+        hours_left = max((u["reset"] - now) / 3600 - lead_h, 0.25)
         bu = boost_until() if first else 0   # owner 10 Dec t179u/t189u: during T3's boost the target is the boost end, not the weekly reset
         if bu: hours_left = max(min(hours_left, (bu - now) / 3600), 0.25)
         need = max(100 - u["week"], 0) / hours_left

@@ -1,3 +1,5 @@
+import datetime
+from zoneinfo import ZoneInfo
 """queue-21-usage-pacing (owner 9 Dec late Q5 A, 9 Dec evening "Allowance", 8 Dec 10:30, 8 Dec 11:51 / 9 Dec 12:30, M11).
 Run: python3 -I tests/test_usage_pacing.py
 
@@ -194,7 +196,8 @@ settings(); os.remove(bq.pace_file())
 # ---- (5) CRITICAL effort routing ----
 check("5 CRITICAL money areas -> xhigh on opus", bq.run_effort("money-x", OPUS) == ("xhigh", "CRITICAL money areas"))
 check("5 CRITICAL money areas -> xhigh on the Opus stand-in for Fable", bq.run_effort("money-x", dict(OPUS, fallback="fable")) == ("xhigh", "CRITICAL money areas"))
-check("5 Fable row stays high on Fable (owner 19 Dec 17:27 cap, queue-65)", bq.run_effort("fable-docs", FABLE) == (None, ""))
+check("5 raw Fable model stays high-capped", bq.run_effort("fable-docs", {"runner": "claude", "model": "fable", "effort": "high"}) == (None, ""))
+check("5 remapped fable route runs Opus xhigh (zero Fable, 27 Dec)", bq.run_effort("fable-docs", FABLE) == ("xhigh", "route fable"))
 check("5 Fable row on the Opus stand-in (Fable limit, 8 Dec 11:51) -> high", bq.run_effort("fable-docs", dict(OPUS, fallback="fable")) == (None, ""))
 check("5 Fable row paced to Opus (M11) -> high", bq.run_effort("fable-docs", dict(OPUS, fallback="fable-pace")) == (None, ""))
 check("5 docs item stays high", bq.run_effort("plain-docs", OPUS) == (None, ""))
@@ -459,6 +462,23 @@ try:
     check("8 a good reading paces as before (6 -> 4)", r["lanes"] == 4 and r["changed"] and "Claude lanes 6 -> 4" in pace_lines()[-1])
 finally:
     sched.subprocess = _sub; bq.DRY = True
+
+
+# ---- (9) T3 27 Dec 2026: usage_reset explicit year & pace_step lead_hours ----
+_line_2027 = "Current week (all models): 0% used · resets Jan 3, 2027, 6pm (Europe/Stockholm)"
+_now_dec27 = datetime.datetime(2026, 12, 27, 18, 10, tzinfo=ZoneInfo("Europe/Stockholm")).timestamp()
+_ep_2027 = bq.usage_reset(_line_2027, now=_now_dec27)
+_dt_2027 = datetime.datetime.fromtimestamp(_ep_2027, ZoneInfo("Europe/Stockholm")) if _ep_2027 else None
+check("9 usage_reset parses explicit year (Jan 3, 2027, 6pm)", _dt_2027 is not None and (_dt_2027.year, _dt_2027.month, _dt_2027.day, _dt_2027.hour, _dt_2027.minute) == (2027, 1, 3, 18, 0))
+_u_2027 = bq.parse_usage(_line_2027, now=_now_dec27)
+check("9 parse_usage returns reset for explicit-year weekly line", _u_2027 is not None and _u_2027.get("week") == 0 and _u_2027.get("reset") == _ep_2027)
+_orig_pace = dict(bq.SETTINGS.get("pace") or {})
+try:
+    bq.SETTINGS["pace"] = dict(_orig_pace, lead_hours=2.0)
+    _st_lead = bq.pace_step({"week": 20, "session": 10, "reset": _now_dec27 + 10 * 3600, "fable": None, "fable_reset": None}, now=_now_dec27, dry=True)
+    check("9 pace_step subtracts lead_hours from hours_left", "8.0 h to reset, need 10.00%/h" in _st_lead.get("why", ""))
+finally:
+    bq.SETTINGS["pace"] = _orig_pace
 
 shutil.rmtree(home, ignore_errors=True); shutil.rmtree(wdir, ignore_errors=True)
 if fails:

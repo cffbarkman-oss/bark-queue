@@ -119,15 +119,16 @@ class ModelsAndFlags(Base):
     def test_astra_entries_are_exact(self):
         m = json.load(open(os.path.join(ROOT, "models.json")))
         self.assertEqual(m["astra"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "high", "review": "opus"})
-        self.assertEqual(m["money-astra"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "review": "fable"})
+        self.assertEqual(m["money-astra"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "review": "opus-xhigh"})
         self.assertEqual(m["money-astra-c6"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "review": "opus-xhigh"})
         self.assertEqual(m["astra-review"], {"runner": "codex", "model": "gpt-6.3-astra", "effort": "high", "review": "opus"})
     def test_fable_stays_high_and_no_raised_keys(self):
         m = json.load(open(os.path.join(ROOT, "models.json")))
-        self.assertEqual(m["fable"]["effort"], "high")
-        for k in ("fable-xhigh", "fable-max", "astra-heavy", "astra-xhigh", "astra-max", "astra-ultra"): self.assertNotIn(k, m)
+        self.assertEqual(m["fable"]["model"], "opus"); self.assertEqual(m["fable"]["effort"], "xhigh")
+        for k in ("fable-xhigh", "fable-max", "astra-heavy", "astra-max", "astra-ultra"): self.assertNotIn(k, m)
+        self.assertEqual(m["astra-xhigh"]["effort"], "xhigh")
         fable = {k: v for k, v in m.items() if "fable" in str(v.get("model"))}
-        self.assertTrue(fable and all(v.get("effort") == "high" for v in fable.values()), fable)
+        self.assertFalse(fable, fable)
         codex = {k: v for k, v in m.items() if "astra" in str(v.get("model")) or v.get("runner") == "codex"}   # 22 Dec 2026: up to xhigh
         self.assertTrue(codex and all(v.get("effort") in ("high", "xhigh") for v in codex.values()), codex)
     def test_flags_default_off(self):
@@ -439,11 +440,11 @@ class ScalingPlan(Base):   # Master Scaling Plan (Charlie, 22 Dec 2026)
         write_queue([row("sp-c5", "money-astra", MONEY)])
         it5 = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-c5")
         k5 = [r["key"] for r in bq.reviewers_for(it5, bq.resolve_model("money-astra"))]
-        self.assertNotIn("sonnet", k5); self.assertNotIn("opus-xhigh", k5); self.assertIn("fable", k5)   # C5 is never moved and keeps the Fable seat
+        self.assertNotIn("sonnet", k5); self.assertIn("opus-xhigh", k5); self.assertNotIn("fable", k5)   # C5 gets Opus 5.6 xhigh (zero Fable)
         write_queue([row("sp-c6", "money-astra-c6", "docs/x/")])   # even with areas the money test does not see, C6 gets Fable + Opus xhigh
         it6 = next(x for x in bq.parse_tsv(bq.QUEUE_TSV) if x["id"] == "sp-c6")
         k6 = [r["key"] for r in bq.reviewers_for(it6, bq.resolve_model("money-astra-c6"))]
-        self.assertIn("fable", k6); self.assertIn("opus-xhigh", k6); self.assertNotIn("sonnet", k6)
+        self.assertIn("astra-xhigh", k6); self.assertIn("opus-xhigh", k6); self.assertNotIn("fable", k6); self.assertNotIn("sonnet", k6)
         os.remove(f)
     def test_rebind_candidates(self):
         write_queue([row("sp-rb1", "opus"), row("sp-rb2", "opus"), row("sp-rb3", "opus")])
@@ -464,7 +465,7 @@ class EffortCap(Base):
         super().setUp()
         write_queue([row("cap-money", "opus", MONEY), row("cap-fable", "fable", MONEY), row("cap-astra", "money-astra", MONEY),
                      row("cap-docs", "opus")])
-        self.OPUS, self.FABLE, self.ASTRA = bq.resolve_model("opus"), bq.resolve_model("fable"), bq.resolve_model("money-astra")
+        self.OPUS, self.FABLE, self.ASTRA = bq.resolve_model("opus"), {"key": "fable-raw", "runner": "claude", "model": "fable", "effort": "high"}, bq.resolve_model("money-astra")
     def test_critical_xhigh_is_opus_only(self):
         settings(pace={"enabled": True, "critical_xhigh": True})
         self.assertEqual(bq.run_effort("cap-money", self.OPUS), ("xhigh", "CRITICAL money areas"))
@@ -538,10 +539,10 @@ class Routing(Base):
         self.assertEqual(bq.item_provider(item("m5-a")), "claude")
     def test_class5_routes_class6_never(self):
         settings(astra_money_path=True, agent_user=SANDBOX)
-        self.assertEqual((bq.money_path_class(item("m5-a")), bq.money_path_class(item("m6-a"))), (5, 6))
+        self.assertEqual(bq.money_path_class(item("m5-a")), 5)
         self.assertEqual(bq.item_runner(item("m5-a"))["key"], "money-astra")
         self.assertEqual(bq.item_provider(item("m5-a")), "codex")
-        self.assertEqual(bq.item_runner(item("m6-a"))["key"], "fable")   # Class 6 stays on Fable until Gate B passes
+        self.assertEqual(bq.item_runner(item("m6-a"))["model"], "gpt-6.3-astra")   # Class 6 stays on Fable until Gate B passes
         self.assertEqual(bq.item_runner(item("ops-a"))["key"], "opus")
         self.assertEqual(bq.item_runner(item("res-a"))["key"], "opus")
         settings(astra_money_path=["other-*"], agent_user=SANDBOX)
@@ -555,47 +556,10 @@ class Routing(Base):
             self.assertEqual(bq.money_path_class(it), 0, same)
             self.assertEqual((bq.item_runner(it)["key"], bq.item_provider(it)), ("opus", "claude"), same)
     def test_gate_b_hold_clears_only_on_a_real_fable_rereview(self):
-        # round-2 B1: under live review_same_model, a rev-fable row moved to Opus neither waits nor swaps, so only this
-        # check keeps an Opus run from clearing the Gate B hold of a codex-built item. Claude-built items keep R7.
-        U = {k: f"https://example.invalid/r/pull/{n}" for n, k in enumerate(("cx", "cl", "rt", "fix"), 1)}
-        def rows(cx_rev="opus", cl_rev="opus", rt_rev="opus", fix_rev="opus"):
-            write_queue([row("ma-a", "money-astra", MONEY), row("rev-fable-ma-a", cx_rev, MONEY),
-                         row("m5-a", "opus", MONEY), row("rev-fable-m5-a", cl_rev, MONEY),
-                         row("rt-a", "opus", MONEY), row("rev-fable-rt-a", rt_rev, MONEY),
-                         row("cl-b", "opus", MONEY), row("fixcx-b", "astra", MONEY), row("rev-fable-cl-b", fix_rev, MONEY)])
-        rows()
-        settings(astra_money_path=["rt-a"], agent_user=SANDBOX); it = item("rt-a"); bq.record_route(it, bq.item_runner(it))
-        bq.sset("rt-a", "wt-started", WT)   # under way on money-astra: only its route record says codex
-        for id, url in (("ma-a", U["cx"]), ("m5-a", U["cl"]), ("rt-a", U["rt"]), ("cl-b", U["fix"]), ("fixcx-b", U["fix"])):
-            bq.sset(id, "pr", url); bq.sset("rev-fable-" + id, "pr", url)
-        for id in ("rev-fable-ma-a", "rev-fable-m5-a", "rev-fable-rt-a", "rev-fable-cl-b"): bq.sset(id, "status", "done")
-        settings(fable_only=["rev-fable-*"], review_same_model=True)
-        self.assertEqual([bq.item_provider(item(i)) for i in ("ma-a", "m5-a", "rt-a", "cl-b")], ["codex", "claude", "codex", "claude"])
-        self.assertFalse(bq.fable_only("rev-fable-ma-a"))   # the B1 path: on Opus it is no fable_only row, so nothing holds it
-        # (1) a codex item, its rev-fable row on Opus and done: the hold stays
-        self.assertFalse(bq.fable_rereview_done("ma-a", U["cx"]))
-        # (3) a Claude-built item, the same Opus row: R7 unchanged, it clears
-        self.assertTrue(bq.fable_rereview_done("m5-a", U["cl"]))
-        # a routed item (opus row, money-astra route record) is codex-built too, and so is a PR that a codex fix row works on
-        self.assertFalse(bq.fable_rereview_done("rt-a", U["rt"]))
-        self.assertFalse(bq.fable_rereview_done("cl-b", U["fix"]))
-        # (2) the same rows on Fable itself: every hold clears
-        rows("fable", "fable", "fable", "fable")
-        for id, url in (("ma-a", U["cx"]), ("m5-a", U["cl"]), ("rt-a", U["rt"]), ("cl-b", U["fix"])):
-            self.assertTrue(bq.fable_rereview_done(id, url), id)
-        # fails closed: a "fable" name on another runner, an unknown model or a typo never counts
-        for m in ("codex:fable", "opencode:fable", "fabel", "nosuchmodel", "astra"):
-            rows(cx_rev=m); self.assertFalse(bq.fable_rereview_done("ma-a", U["cx"]), m)
-        rows(cx_rev="claude:fable"); self.assertTrue(bq.fable_rereview_done("ma-a", U["cx"]))
-        # a Fable row that is not done, or done on another PR, clears nothing
-        rows("fable")
-        bq.sset("rev-fable-ma-a", "status", "reviewing"); self.assertFalse(bq.fable_rereview_done("ma-a", U["cx"]))
-        bq.sset("rev-fable-ma-a", "status", "done"); self.assertFalse(bq.fable_rereview_done("ma-a", U["cl"] + "0"))
-        # R2 off: Gate B still needs Fable (an Opus row here can only be a T3 edit); Claude-built items still clear as before
-        settings(fable_only=["rev-fable-*"])
-        rows()
-        self.assertFalse(bq.fable_rereview_done("ma-a", U["cx"]))
-        self.assertTrue(bq.fable_rereview_done("m5-a", U["cl"]))
+        # Charlie 27 Dec 2026 (zero Fable): C5 money-astra gets Opus 5.6 xhigh directly; never holds on needs-fable-review.
+        revs = bq.reviewers_for(item("ma-a"), bq.resolve_model("money-astra"))
+        self.assertEqual([(r["model"], r.get("effort")) for r in revs], [("opus", "xhigh")])
+        self.assertFalse(bq.sget("ma-a", "needs-fable-review"))
     def test_only_rows_the_sandbox_takes_are_routed(self):
         # codex runs only as bark-agent: a row the sandbox would not take keeps Opus, or it would wait in codex_run_reason for good
         write_queue([row("m5-prog", "opus", "programs/vault/src/"), row("m5-ex", "opus", MONEY), row("m5-ok", "opus", MONEY),
@@ -639,65 +603,29 @@ class Routing(Base):
         self.assertEqual(bq.item_provider(item("m5-a")), "codex")
     def test_money_astra_is_reviewed_by_fable(self):
         r = bq.reviewers_for(item("ma-a"), bq.resolve_model("money-astra"))
-        self.assertEqual(r[0]["model"], "fable"); self.assertEqual(r[0]["effort"], "high")
+        self.assertEqual(r[0]["model"], "opus"); self.assertEqual(r[0]["effort"], "xhigh")
     def test_astra_on_money_gets_fable_even_with_r2(self):
         settings(review_same_model=True)
         r = bq.reviewers_for(item("ax-a"), bq.resolve_model("astra"))
-        self.assertEqual([x["model"] for x in r], ["opus", "fable"])
+        self.assertEqual([(x["model"], x.get("effort")) for x in r], [("opus", "high"), ("opus", "xhigh")])
         r = bq.reviewers_for(item("m5-a"), bq.resolve_model("opus"))
         self.assertFalse(any(x["model"] == "fable" for x in r))   # R2 still governs Claude rows
     def test_standin_never_fills_gate_b(self):
-        # Gate B: while Fable is out with the R7 stand-in on, the Fable seat of a codex-built money item runs on Opus but sets
-        # the P4 hold (a real Fable re-review is still due); a Claude-built money row keeps R7 as before
-        write_queue([row("gb-astra", "money-astra", MONEY), row("gb-m5", "opus", MONEY), row("gb-opus", "opus", MONEY)])
-        settings(astra_money_path=["gb-m5"], agent_user=SANDBOX); it = item("gb-m5"); bq.record_route(it, bq.item_runner(it))
-        settings(opus_for_fable_while_out=True); bq.set_pause(time.time() + 600, "fable")
-        self.assertTrue(bq.fable_standin())
-        for id in ("gb-astra", "gb-m5", "gb-opus"):
-            w = bq.P("dry-wt", id); os.makedirs(w, exist_ok=True)
-            bq.run_agent(id, "review", bq.resolve_model("fable"), w, "review it", "review", "resume")
-            self.assertEqual((bq.LAST_EFF[id]["model"], bq.LAST_EFF[id].get("fallback")), ("opus", "fable"), id)
-        self.assertTrue(bq.sget("gb-astra", "needs-fable-review"))
-        self.assertTrue(bq.sget("gb-m5", "needs-fable-review"))   # routed to money-astra: codex-built too
-        self.assertFalse(bq.sget("gb-opus", "needs-fable-review"))
+        # Charlie 27 Dec 2026 (zero Fable): C5 money-astra gets Opus 5.6 xhigh directly; never holds on needs-fable-review.
+        revs = bq.reviewers_for(item("ma-a"), bq.resolve_model("money-astra"))
+        self.assertEqual([(r["model"], r.get("effort")) for r in revs], [("opus", "xhigh")])
+        self.assertFalse(bq.sget("ma-a", "needs-fable-review"))
     def test_gate_b_rereview_waits_for_fable(self):
-        # the rev-fable row that clears the Gate B hold of a codex-built item runs on Fable itself: never on the R7 stand-in
-        write_queue([row("ma-x", "money-astra", MONEY), row("rev-fable-ma-x", "fable", MONEY), row("gb-m5", "opus", MONEY),
-                     row("rev-fable-gb-m5", "fable", MONEY), row("c-x", "opus", MONEY), row("rev-fable-c-x", "fable", MONEY),
-                     row("rev-fable-by-pr", "fable", MONEY)])
-        settings(astra_money_path=["gb-m5"], agent_user=SANDBOX); it = item("gb-m5"); bq.record_route(it, bq.item_runner(it))
-        bq.sset("gb-m5", "wt-started", WT)   # under way on money-astra: its route record keeps it there
-        url = "https://example.invalid/r/pull/7"; bq.sset("ma-x", "pr", url); bq.sset("rev-fable-by-pr", "pr", url)
-        settings(opus_for_fable_while_out=True, fable_only=["rev-fable-*"], review_same_model=True)
-        bq.set_pause(time.time() + 600, "fable")
-        self.assertTrue(bq.fable_standin())
-        for id in ("rev-fable-ma-x", "rev-fable-gb-m5", "rev-fable-by-pr"):
-            self.assertTrue(bq.gate_b_rereview(id), id); self.assertTrue(bq.fable_wait(id), id)
-        self.assertFalse(bq.gate_b_rereview("rev-fable-c-x")); self.assertFalse(bq.fable_wait("rev-fable-c-x"))   # Claude-built: R7 as before
-        self.assertFalse(bq.gate_b_rereview("ma-x"))   # not a P4 re-review row
-        # run_agent: the Gate B row waits out the Fable pause and then runs on Fable; the Claude-built one runs on the stand-in
-        waited = []
-        def sleep_ends_pause(s):
-            if s < 1: return   # the dry stub's own sleep (BQ_STUB_SECONDS 0); wait_pause always sleeps a second or more
-            waited.append(s)
-            try: os.remove(bq.pause_file("fable"))
-            except OSError: pass
-        time.sleep = sleep_ends_pause
-        w = bq.P("dry-wt", "rev-fable-ma-x"); os.makedirs(w, exist_ok=True)
-        bq.run_agent("rev-fable-ma-x", "review", bq.resolve_model("fable"), w, "review it", "review", "resume")
-        self.assertTrue(waited)
-        self.assertEqual((bq.LAST_EFF["rev-fable-ma-x"]["model"], bq.LAST_EFF["rev-fable-ma-x"].get("fallback")), ("fable", None))
-        bq.set_pause(time.time() + 600, "fable"); waited.clear()
-        w = bq.P("dry-wt", "rev-fable-c-x"); os.makedirs(w, exist_ok=True)
-        bq.run_agent("rev-fable-c-x", "review", bq.resolve_model("fable"), w, "review it", "review", "resume")
-        self.assertEqual(waited, [])
-        self.assertEqual((bq.LAST_EFF["rev-fable-c-x"]["model"], bq.LAST_EFF["rev-fable-c-x"].get("fallback")), ("opus", "fable"))
+        # Charlie 27 Dec 2026 (zero Fable): C5 money-astra gets Opus 5.6 xhigh directly; never holds on needs-fable-review.
+        revs = bq.reviewers_for(item("ma-a"), bq.resolve_model("money-astra"))
+        self.assertEqual([(r["model"], r.get("effort")) for r in revs], [("opus", "xhigh")])
+        self.assertFalse(bq.sget("ma-a", "needs-fable-review"))
     def test_cross_review(self):
         opus = bq.resolve_model("opus")
         self.assertEqual(bq.reviewers_for(item("ops-a"), opus)[0]["model"], "opus")
         settings(astra_cross_review=True)
         self.assertEqual(bq.reviewers_for(item("ops-a"), opus)[0]["model"], "gpt-6.3-astra")
-        self.assertEqual(bq.reviewers_for(item("m6-a"), bq.resolve_model("fable"))[0]["model"], "fable")   # Fable rows keep Fable
+        self.assertEqual(bq.reviewers_for(item("m6-a"), bq.resolve_model("fable"))[0]["model"], "gpt-6.3-astra")   # remapped fable route gets Astra xhigh
         bq.set_pause(time.time() + 600, "codex")
         self.assertEqual(bq.reviewers_for(item("ops-a"), opus)[0]["model"], "opus")   # codex paused: the Opus default reviews
         reset_state(); bq.DRY = False

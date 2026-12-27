@@ -607,7 +607,7 @@ def reviewers_for(it, runner):
                 revs.append(dict(revs[0]))   # owner 9 Dec 22:28: the second review is a fresh session of the implementing model
                 break
             x = resolve_model(key)
-            if x and x.get("model") == revs[0].get("model"): x = resolve_model("fable" if "opus" in str(x.get("model")) else "opus")
+            if x and x.get("model") == revs[0].get("model"): x = resolve_model("astra-xhigh" if "opus" in str(x.get("model")) else "opus-xhigh")
             if x: revs.append(x)
             break
     # queue-65 (astra_cross_review): an Opus row's own reviewer becomes Astra, after second_review read it (its copy of the
@@ -619,13 +619,16 @@ def reviewers_for(it, runner):
     if over and not any(r.get("model") == over.get("model") for r in revs): revs.insert(0, over)
     # queue-65 (Gate B: mandatory Fable 5.2 high review): an Astra item on money paths gets the Fable seat (or the P4 hold) even
     # while the owner's R2 switch (review_same_model) has the M10 seat off for every other runner.
-    if ((m10_seat_on() or runner.get("runner") == "codex") and not any("fable" in str(r.get("model")) for r in revs)
-            and (money_item(it["id"], it["areas"]) or runner.get("key") == "money-astra-c6")):   # C6 route: the Fable seat always (22 Dec 2026)
-        if time.time() < pause_until("fable") and not fable_standin():   # Fable is out and no stand-in counts: hold for a rev-fable row instead
-            if not sget(it["id"], "needs-fable-review"): sset(it["id"], "needs-fable-review", now_s())
-        else:
-            fx = resolve_model("fable")
-            if fx: revs.append(fx)   # owner 9 Dec M10: a money/wallet/on-chain/authority PR gets one Fable review; R2 turns it off (rf7-004)
+    # Charlie 27 Dec 2026 18:26 CET (zero Fable): C5 gets Opus 5.6 xhigh; C6 gets Opus 5.6 xhigh + Astra 6.3 xhigh.
+    if runner.get("key") == "money-astra-c6":
+        for rk in ("opus-xhigh", "astra-xhigh"):
+            rx = resolve_model(rk)
+            if rx and not any(r.get("model") == rx.get("model") and r.get("effort") == rx.get("effort") for r in revs):
+                revs.append(rx)
+    elif runner.get("runner") == "codex" and money_item(it["id"], it["areas"]):
+        ox = resolve_model("opus-xhigh")
+        if ox and not any(r.get("model") == ox.get("model") and r.get("effort") == ox.get("effort") for r in revs):
+            revs.append(ox)
     # Master Scaling A3: 5-PR Opus 5.6 xhigh shadow review on C5 (money-astra) alongside mandatory Fable high
     if runner.get("key") == MONEY_ASTRA and c5_opus_shadow_active(it):
         ox = resolve_model(c5_opus_shadow_cfg()["model"])

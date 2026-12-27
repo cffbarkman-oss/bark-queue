@@ -1,9 +1,9 @@
 {
   "fable": {
     "runner": "claude",
-    "model": "fable",
-    "effort": "high",
-    "review": "fable"
+    "model": "opus",
+    "effort": "xhigh",
+    "review": "astra-xhigh"
   },
   "opus": {
     "runner": "claude",
@@ -57,7 +57,7 @@
     "runner": "codex",
     "model": "gpt-6.3-astra",
     "effort": "xhigh",
-    "review": "fable"
+    "review": "opus-xhigh"
   },
   "money-astra-c6": {
     "runner": "codex",
@@ -112,5 +112,11 @@
     "effort": "high",
     "review": "haiku",
     "pool": "haiku"
+  },
+  "astra-xhigh": {
+    "runner": "codex",
+    "model": "gpt-6.3-astra",
+    "effort": "xhigh",
+    "review": "opus-xhigh"
   }
 }
