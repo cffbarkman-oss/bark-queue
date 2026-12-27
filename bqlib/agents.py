@@ -1770,6 +1770,7 @@ def auto_test_note(paths):
             "In those files, add or extend tests only; never delete, skip or loosen an existing check.")
 def run_item(it):
     id = it["id"]; back = held = None
+    VC_ITEMS[id] = it
     try:
         with pool_scope(item_pool(id)): _run_item(it)   # queue-60: every agent call of the item runs on its Claude pool (state/<id>/pool)
     except PoolPaused as e: back = str(e)   # queue-60: the row goes back to the queue (end of finally)
@@ -1779,6 +1780,7 @@ def run_item(it):
         log(f"{id}: worker crashed: {e}")
         setstatus(id, "failed", f"worker error: {str(e)[:200]}")
     finally:
+        VC_ITEMS.pop(id, None)
         if status(id) in TERMINAL:   # progress markers only matter for an unfinished run
             vc_cancel(id)   # queue-51: nobody reads a check of an item that ended (a failed push after a fix); its unit stops
             shutil.rmtree(item_tmpdir(id), ignore_errors=True)
@@ -2057,7 +2059,13 @@ def _run_item(it):
                     texts.append(f"## Reviewer {ri+1}: {saved.get('model') or rev_runner['model']}\n\n{text}"); verdicts.append(v); reviewed.append((ri, v, text))
                     continue
                 v = None; text = ""; rtags = []
-                if vnote is None: vnote = vc_review_note(it, wt, base, rsha)   # queue-51: once per round, for every reviewer of this head
+                if vnote is None:
+                    try: vnote = vc_review_note(it, wt, base, rsha)   # queue-51: once per round, for every reviewer of this head
+                    except DrainRestart: raise
+                    except Exception:
+                        if vc_draining(): raise DrainRestart("draining for restart")
+                        raise
+                    if vc_draining(): raise DrainRestart("draining for restart")
                 if prior is None: prior = prior_round_note(it, rnd, rsha, wt, base)   # queue-58: once per round; "" in round 0
                 for attempt in range(2):  # one retry if the verdict line is missing
                     setstatus(id, ("reviewing" if rnd == 0 else f"re-review-{rnd}") + ("" if ri == 0 else f" ({rev_runner['key']})"))
@@ -3073,22 +3081,54 @@ def vc_run_step(id, wt, cmd, timeout, cancel=None, **kw):
         reader = threading.Thread(target=lambda: box.update(zip(("o", "e"), p.communicate())), daemon=True); reader.start()
     except BaseException:
         # The unit must be gone before the caller releases this check's CPU reservation.
-        while p.poll() is None:
-            try: stop_unit(f"bqv-{uid}")
-            except Exception: pass
-            try: p.wait(5)
-            except subprocess.TimeoutExpired:
-                try: kill_group(p.pid)
-                except Exception: pass
+        vc_stop_confirmed(f"bqv-{uid}", p)
         raise
     end = time.time() + timeout
     while reader.is_alive():
         reader.join(min(5, max(0.05, end - time.time())))
         if reader.is_alive() and (time.time() >= end or (cancel is not None and cancel.is_set())):
-            stop_unit(f"bqv-{uid}"); reader.join(60)
-            if time.time() >= end: return 124, box.get("o") or "", (box.get("e") or "") + f"\n(timed out after {timeout} s)\n"
+            timed_out = time.time() >= end
+            vc_stop_confirmed(f"bqv-{uid}", p, reader)
+            if timed_out: return 124, box.get("o") or "", (box.get("e") or "") + f"\n(timed out after {timeout} s)\n"
             break
     return p.returncode if p.returncode is not None else 1, box.get("o") or "", box.get("e") or ""
+def vc_unit_gone(unit):
+    """True only when systemd reports the unit inactive, failed or absent. An unreadable answer is not gone."""
+    try:
+        r = subprocess.run(["systemctl", "show", "-p", "ActiveState", "--value", unit if unit.endswith(".service") else unit + ".service"],
+                           cwd="/", capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except Exception: return False
+    return r.returncode == 0 and (r.stdout or "").strip() in ("inactive", "failed")
+def vc_stop_confirmed(unit, p, reader=None):
+    """Stop a verify unit and return only once its launcher has exited and systemd confirms the service itself is gone.
+    A stop sent before systemd-run registered the service does nothing, so the service is checked after the launcher exits.
+    While that is unconfirmed the caller waits here and keeps the check's CPU reservation."""
+    def alive():
+        return reader.is_alive() if reader is not None else p.poll() is None
+    def wait(s):
+        if reader is not None: reader.join(s)
+        else:
+            try: p.wait(s)
+            except subprocess.TimeoutExpired: pass
+    def stop():
+        try: stop_unit(unit)
+        except Exception: pass
+    stop(); wait(60 if reader is not None else 5)
+    if alive():
+        try: kill_group(p.pid)
+        except Exception: pass
+        wait(15)
+    n = 0
+    while alive() or not vc_unit_gone(unit):
+        n += 1
+        if n % 30 == 1:
+            try: log(f"{unit}: not confirmed stopped; its CPU reservation stays held")
+            except Exception: pass
+        stop()
+        if alive():
+            try: kill_group(p.pid)
+            except Exception: pass
+        time.sleep(2)
 def vc_output(inp, rc, out, err):
     return (f"# bark-queue verified tree (queue-51): {inp['repo']} tree {inp['tree']} (commit {inp['head']})\n# command: {inp['command']}\n"
             f"# base: BARK_BASE_REF={inp['base']} BARK_COMMIT_SCOPE_BASE={inp['base']} (origin/{inp['trunk']} when the key was computed)\n"
@@ -3193,8 +3233,10 @@ def _vc_turn(key):
 
 def _vc_work(id, inp, cancel, prev):
     if prev is not None: prev.join()   # the item's superseded run stops first: one bqv-verify-<id> unit at a time
-    c = vc_cfg(); repo, key = inp["repo"], inp["key"]; res = "superseded"; owned = False; uid = f"verify-{id}"
+    repo, key = inp["repo"], inp["key"]; res = "superseded"; owned = False; uid = f"verify-{id}"
+    c = {"root": VC_ROOT, "max_attempts": 2}
     try:
+        c = vc_cfg()
         with _vc["cond"]:
             if key not in _vc["line"]: _vc["line"].append(key)
             while not cancel.is_set():
@@ -3222,6 +3264,12 @@ def _vc_work(id, inp, cancel, prev):
                 res = "error"
                 try: log(f"{id}: runner check (queue-51) at {inp['head'][:8]} failed: {type(e).__name__}: {scrub(str(e)[:200])}")
                 except Exception: pass
+    except Exception as e:
+        # An admission failure ends this check like any other failure: terminal status below, and the attempt is refunded.
+        res = "admission-failed"
+        with _vc["lock"]: _vc["tries"][inp["head"]] = max(0, _vc["tries"].get(inp["head"], 1) - 1)
+        try: log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: admission failed: {type(e).__name__}: {scrub(str(e)[:200])}")
+        except Exception: pass
     finally:
         with _vc["cond"]:
             if owned: _vc["running"] -= 1; VC_CPU_HELD.pop(uid, None)
@@ -3244,7 +3292,9 @@ def _vc_work(id, inp, cancel, prev):
         except (OSError, ValueError, AttributeError): history = None
         vc_set_status(repo, key, "published", c["root"], item=id, path=vc_dir(repo, key, c["root"]), **info, **({"history_key": history} if history else {}))
     try: vc_prune(repo, c["root"])
-    except Exception as e: log(f"verified cache {repo}: prune failed: {str(e)[:120]}")
+    except Exception as e:
+        try: log(f"verified cache {repo}: prune failed: {str(e)[:120]}")
+        except Exception: pass
 def vc_start(id, inp, wt=None, speculative=False):
     """Start the item's runner check for `inp` unless the head already has one. "done": its result exists (with wt: also a result
     for this commit pinned to an earlier origin/<trunk> tip that vc_find still accepts); "running": a check of this head is running
@@ -3400,6 +3450,7 @@ def vc_review_note(it, wt, trunk, rsha):
     themselves). Review fix round 2: the result is the head's whatever origin/<trunk> tip it was pinned to (vc_find); a tip that
     moves before or during the wait neither restarts nor discards it, and the note names that base."""
     if not vc_applies(it, wt): return ""
+    if vc_draining(): return ""   # drain-restart: no cache work; the caller requeues the item (DrainRestart)
     id = it["id"]; c = vc_cfg()
     inp, why = vc_inputs(it["repo"], wt, trunk)
     if not inp or inp["head"] != rsha:
@@ -3409,6 +3460,7 @@ def vc_review_note(it, wt, trunk, rsha):
         sset(id, "phase", f"runner check (queue-51) of {rsha[:8]}: waiting for the one full check the reviewers will read")
         try: vc_wait(id, rsha, c["timeout_s"] + 900)
         finally: sdel(id, "phase")
+    if vc_draining(): return ""
     again, why = vc_inputs(it["repo"], wt, trunk)
     f = vc_find(again, wt, c) if again and again["head"] == rsha else None
     if not f or f["state"] != "done":
@@ -3434,14 +3486,27 @@ def vc_agent_note(it, wt):
             "Any other answer (`queued`, `running`, `none: ...`): finish without the full check; the runner runs it before the review.")
 
 VC_NOTE_RE = re.compile(r"\n*Runner note \(queue-51\): the runner runs this repo's full check[^\n]*")
+VC_ITEMS = {}   # id -> the row its worker runs, so a prompt refresh needs no queue read
 def vc_live_prompt(id, role, wt, p, resuming=False):
     """The prompt of an implement or fix call with the verified-cache instructions that hold at the moment the call starts."""
     if DRY or role not in ("implement", "fix", "pre-review-fix") or not isinstance(p, str): return p
     try:
-        it = queue_row(id)
+        it = VC_ITEMS.get(id)
+        if it is None:
+            it = next((x for x in parse_tsv(QUEUE_TSV) if x["id"] == id), None) or queue_row(id)
         if not it or kind_of(it) == "research" or not in_agent_root(wt): return p
         note = vc_agent_note(it, wt)
-    except Exception: return p
+    except Exception:
+        # Fail closed: while the cache may be on, the agent still does not run the full check itself.
+        try: on = vc_cfg()["enabled"]
+        except Exception: on = True
+        if not on: return p
+        keep = ("Runner note (queue-51): the runner runs this repo's full check once per commit and hands that result to the reviewers. "
+                "While this note is present, do not run the full `npm run check` or the whole `npm test` suite yourself, and do not wait "
+                "for the runner's check. This overrides every template line that asks you for the full check. Run only scoped tests of "
+                "what you changed and `npm run typecheck`.")
+        if resuming: return p + "\n\nThese runner check instructions replace any earlier ones:\n" + keep
+        return VC_NOTE_RE.sub("", p) + "\n\n" + keep
     if resuming:
         if note: return p + "\n\nThese runner check instructions replace any earlier ones:\n" + note
         if it.get("repo") in vc_cfg()["repos"] or it.get("repo") in VC_REPOS:

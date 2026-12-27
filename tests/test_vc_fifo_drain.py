@@ -311,6 +311,82 @@ hold.set(); finish(); AG.vc_compute = fake_compute; VC["max_running"] = 1
 # affinity and concurrency come from one list
 u = AG.with_cpu_budget(["x", "-p", "Environment=BARK_TEST_CONCURRENCY=8", "--", "true"], "0,1")
 check("concurrency follows the pinned CPUs", "Environment=BARK_TEST_CONCURRENCY=2" in u and "Environment=BARK_TEST_CONCURRENCY=8" not in u and "CPUAffinity=0 1" in u)
+# overflowing or missing CPU settings fall back
+VC["cpus"] = float("inf")
+check("an overflowing verify budget falls back to 4 CPUs", GH.vc_cpu_want() == 4)
+VC.pop("cpus")
+AG.SETTINGS.pop("verified_cache")
+check("a missing verified_cache setting falls back to 4 CPUs", GH.vc_cpu_want() == 4)
+AG.SETTINGS["verified_cache"] = VC
+
+# an admission exception ends the status and refunds the attempt
+reset(); started.clear()
+real_want = AG.vc_cpu_want
+def bad_want(): raise AttributeError("gone")
+AG.vc_cpu_want = bad_want
+ad = inp("c", "4" * 40)
+try:
+    AG.vc_start("iad", ad); AG._vc["threads"][ad["key"]].join(5)
+finally: AG.vc_cpu_want = real_want
+check("an admission failure leaves a terminal status", status[ad["key"]]["state"] == "not-published" and status[ad["key"]]["why"] == "admission-failed")
+check("an admission failure refunds the attempt and frees the line", AG._vc["tries"].get(ad["head"], 0) == 0 and AG._vc["line"] == [] and AG._vc["running"] == 0)
+
+# drain skips cache discovery
+set_drain(True)
+real_inputs = AG.vc_inputs
+def no_inputs(*a, **k): raise RuntimeError("cache discovery during drain")
+AG.vc_inputs = no_inputs
+try: dn = AG.vc_review_note({"id": "ib", "repo": "BLOOM"}, WTA, "main", b["head"])
+except Exception as ex: dn = type(ex).__name__
+finally: AG.vc_inputs = real_inputs; set_drain(False)
+check("drain does no cache discovery", dn == "")
+src_ = open(os.path.join(ROOT, "bqlib", "agents.py"), encoding="utf-8").read()
+check("the review loop requeues on drain after the cache note", 'if vc_draining(): raise DrainRestart("draining for restart")' in src_)
+
+# a failed prompt refresh keeps the full-check prohibition
+VC["repos"] = {"rq": {"install": "npm ci", "build": "npm run build", "check": "npm run check"}}
+real_parse = AG.parse_tsv
+def bad_parse(*a, **k): raise PermissionError("unreadable")
+AG.parse_tsv = bad_parse
+try:
+    lp = AG.vc_live_prompt("it-a", "fix", WTA, "fix body"); lr = AG.vc_live_prompt("it-a", "implement", WTA, "resume", True)
+    AG.VC_ITEMS["it-a"] = {"id": "it-a", "repo": "rq", "kind": "code"}
+    li = AG.vc_live_prompt("it-a", "fix", WTA, "fix body")
+finally: AG.parse_tsv = real_parse; AG.VC_ITEMS.pop("it-a", None); VC.pop("repos")
+check("an unreadable queue keeps the full-check prohibition", "do not run the full" in lp and "do not run the full" in lr)
+check("the worker's own row needs no queue read", "scripts/affected.mjs" in li)
+
+# a stop before the service is registered still waits for the service
+class Launcher:
+    pid = 4242; returncode = None
+    def __init__(self, *a, **k): self.done = False
+    def poll(self): return 0 if self.done else None
+    def wait(self, s=None):
+        if not self.done: raise subprocess.TimeoutExpired("x", s)
+        return 0
+    def communicate(self, timeout=None):
+        while not self.done: time.sleep(0.01)
+        self.returncode = 143; return "", ""
+svc = {"up": False, "stops": 0}
+def late_stop(u):
+    svc["stops"] += 1
+    if svc["stops"] > 1: svc["up"] = False
+def late_kill(pid):
+    svc["l"].done = True
+    if svc["stops"] <= 1: svc["up"] = True   # registered after the first stop
+def mk(*a, **k): svc["l"] = Launcher(); return svc["l"]
+sv = (AG.sandbox_cmd, AG.vc_cpus, AG.subprocess.Popen, AG.stop_unit, AG.kill_group, AG.vc_unit_gone, AG.time.sleep)
+AG.sandbox_cmd = lambda *a, **k: ["x", "--"]; AG.vc_cpus = lambda u: None; AG.subprocess.Popen = mk
+AG.stop_unit = late_stop; AG.kill_group = late_kill; AG.vc_unit_gone = lambda u: not svc["up"]
+AG.threading.Thread = Boom
+try:
+    try: AG.vc_run_step("it-a", WTA, "true", 5); rr = "returned"
+    except RuntimeError: rr = "raised"
+finally:
+    AG.threading.Thread = real_thread
+    AG.sandbox_cmd, AG.vc_cpus, AG.subprocess.Popen, AG.stop_unit, AG.kill_group, AG.vc_unit_gone, _s = sv
+check("a failed reader start returns only after the service is gone", rr == "raised" and not svc["up"] and svc["stops"] >= 2)
+
 os.cpu_count = real_count
 print("FAILED" if fails else "all probes passed")
 sys.exit(1 if fails else 0)

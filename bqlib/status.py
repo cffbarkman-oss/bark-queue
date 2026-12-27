@@ -529,7 +529,9 @@ def _loop_once(workers, running):
                     claims = {**running, **parked} if parked and it["id"] not in parked else running   # queue-60: see parked above
                     with pool_scope(pick[0] if pick else None): r = item_reason(it, items, claims, prs_by_repo)   # queue-60: on the pool it would run on
                     passed_gates = not r   # overlap, max 1 PR/package, areas: cloud overflow must not bypass these
-                if not r and full: r = f"ready: waiting for a free {pool} lane ({cap} in use)"   # audit 2026-12-08: stale reasons stayed in the status
+                if not r and full:   # audit 2026-12-08: stale reasons stayed in the status
+                    r = (f"ready: waiting for a free {pool} lane ({cap} in use)" if pool_used[pool] >= cap
+                         else f"ready: waiting for a free {pool} lane ({pool_used[pool]} of {cap} in use; one start per loop)")
                 if not r and pick and pick[2]: r = pick[2]   # queue-60: the Claude pools it can use are full, though the total is not
                 host_held = False
                 if not r:

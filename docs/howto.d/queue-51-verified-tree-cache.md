@@ -76,7 +76,7 @@ Now the runner runs it once per key and every agent reads that one result.
     the review.
   - The helper is read-only and looks up the head's check exactly as the runner does (`vc_find`), so a tip that moves while
     the check runs still reports `running`, then `done`. It works inside the sandbox, where `state/` is
-    hidden. It also waits through the short `settle_s` window before the watch has picked up a fresh commit.
+    hidden. Called that way it answers at once; only an explicit `--wait S` waits for the watch or a running check.
 - T3 can run the same command on the host: `bqueue verified <id>`.
 
 ## Settings
@@ -124,8 +124,8 @@ branch check itself, and each head was made by an implement or fix round whose p
 | after (one runner check per head; expected, not yet measured) | 166 | 1.00 | 1.27 |
 
 That is up to 183 fewer full checks (52%) for those items. Trunk moves no longer change this. The *after* row assumes every
-runner check publishes. A head whose check publishes nothing falls back to the old flow for that head: the implementer and both
-reviewers each run the check, on top of the runner's attempt. That happens on a failed install or build, a time-out, a node
+runner check publishes. A head whose check publishes nothing falls back for that head: the reviewers each run the check, on top
+of the runner's attempt (the implementer still does not). That happens on a failed install or build, a time-out, a node
 mismatch, a changed tree or withheld output. The *after* row is projected, not measured: the only measured "after" figure will
 be the Done-when log count on a live item after deploy. This counts only the floor: an implementer that ran the check more than once,
 or a reviewer that re-ran it after a failure, adds to *before* only. The trunk side is not counted (queue-10/queue-50 cover it).

@@ -224,9 +224,10 @@ VC_CPU_HELD = {}   # verify-<id> -> the CPUs reserved for that check when it was
 def vc_cpu_want():
     """CPUs one verify check asks for now: verified_cache.cpus (default 4), held to TEST_CONCURRENCY_MAX and the host's CPUs.
     Never 0, so verify checks always have a capacity limit."""
-    vc = SETTINGS.get("verified_cache") if isinstance(SETTINGS.get("verified_cache"), dict) else {}
+    vc = SETTINGS.get("verified_cache")   # read once: a settings reload may replace or drop it
+    vc = vc if isinstance(vc, dict) else {}
     try: k = int(vc.get("cpus", 4))
-    except (TypeError, ValueError): k = 4
+    except (TypeError, ValueError, OverflowError): k = 4
     if k <= 0: k = 4
     return max(1, min(k, TEST_CONCURRENCY_MAX, os.cpu_count() or 1))
 def unit_cpu_budget(id, prefix):
@@ -237,7 +238,7 @@ def unit_cpu_budget(id, prefix):
         if prefix == "bqv" and str(id).startswith("verify-"): return VC_CPU_HELD.get(str(id)) or vc_cpu_want()
         elif prefix == "bqa": k = int(SETTINGS.get("agent_cpus", 0) or 0)
         else: return 0
-    except (TypeError, ValueError): return 0
+    except (TypeError, ValueError, OverflowError): return 0
     n = os.cpu_count() or 1
     if k <= 0 or k >= n: return 0
     return min(k, TEST_CONCURRENCY_MAX)
