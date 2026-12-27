@@ -150,7 +150,9 @@ def _ci_result_text(jobs, log_text=""):
     return "\n".join(parts)
 
 
-SHARDED_EVAL_RE = re.compile(r"ci-tier\.mjs --result[^\n]* shards=|^CI result\t[^\n]* shards: ", re.M)
+SHARDED_EVAL_RE = re.compile(r"ci-tier\.mjs --result[^\n]* shards=|^CI result\t[^\n]* shards: |"
+                             r"^CI result\t[^\n]*CI result: shards[ :]", re.M)
+SHARD_LOG_RE = re.compile(r"^shards \(|\tRun node scripts/gate-shards\.mjs |##\[group\]Run node scripts/gate-shards\.mjs ", re.M)
 
 
 def _allowed_skips(jobs, log_text=""):
@@ -160,8 +162,8 @@ def _allowed_skips(jobs, log_text=""):
     name_set = frozenset(names)
     has_shards = any(SHARD_JOB_RE.match(n) for n in names)
     if not has_shards:
-        if SHARDED_EVAL_RE.search(_ci_result_text(jobs, log_text)):
-            return None, "CI result evaluates gate shards, but the run has no shard jobs"
+        if SHARDED_EVAL_RE.search(_ci_result_text(jobs, log_text)) or SHARD_LOG_RE.search(log_text or ""):
+            return None, "the run shows gate shards, but it has no shard jobs"
         return LEGACY_SKIP_OK_JOBS, ""
     if len(names) != len(set(names)):
         return None, "duplicate job names in run inventory"
@@ -593,6 +595,26 @@ def pr_own_aggregates(slug, rid):
 MERGE_ECHO = "Run node scripts/gate-shards.mjs merge dist/gate-shards"   # what the gates job's CHECK_STEP runs on ci-30
 
 
+def _summary_last(log_text):
+    """The failed log of a sharded run with each job's one check-all 'failed:' line moved to just before its completion.
+    check-all writes that line to stderr and the gate output to stdout, so the two may interleave."""
+    out, groups = [], {}
+    for raw in (log_text or "").splitlines():
+        job = raw.split("\t", 1)[0]
+        if job not in groups: groups[job] = []; out.append(job)
+        groups[job].append(raw)
+    lines = []
+    for job in out:
+        g = groups[job]
+        if job.startswith("gates (") or SHARD_JOB_RE.match(job):
+            text = lambda r: _TS.sub("", r.split("\t", 2)[2], count=1).lstrip("\ufeff").rstrip() if r.count("\t") >= 2 else ""
+            fin = [i for i, r in enumerate(g) if FINAL_LINE_RE.match(text(r))]
+            if len(fin) == 1 and fin[0] < len(g) - 2 and PROCESS_DONE_RE.match(text(g[-1])):
+                g = g[:fin[0]] + g[fin[0] + 1:-1] + [g[fin[0]], g[-1]]
+        lines += g
+    return "\n".join(lines)
+
+
 def _step_log(log_text, job, step, echo=None):
     """(lines, '') of one failed step's log, which must be attributed to that step, open with the runner's echo of it
     and end with one exit-code-1 completion. Else ([], why)."""
@@ -617,6 +639,9 @@ def _details(blocks, gate):
 def shard_logs_reason(jobs, log_text, gates_by_node):
     """'' when each failed shard's own check-all log shows exactly the stale gates it owns that its gates job reports,
     with the same details, and every stale gate a gates job reports comes from a failed shard. Else why not."""
+    failed = {str(j.get("name", "")) for j in jobs if j.get("conclusion") == "failure"}
+    stray = sorted({r.split("	", 1)[0] for r in (log_text or "").splitlines() if r} - failed)
+    if stray: return "failed log of a job that did not fail: " + ", ".join(stray)[:120]
     for node, gates in sorted(gates_by_node.items()):
         name = "gates (" + node + ")"
         lines, why = _step_log(log_text, name, CHECK_STEP, MERGE_ECHO)
@@ -643,6 +668,13 @@ def shard_logs_reason(jobs, log_text, gates_by_node):
             seen |= got
         missing = sorted(gates - seen)
         if missing: return name + ": no failed shard accounts for " + ", ".join(missing)
+        for l in _details(merged, "selftest"):
+            rt = REAL_TREE_RE.match(l)
+            if not rt: continue
+            for kv in rt.group(1).split():
+                k, val = kv.split("=")
+                if val == "0": continue
+                if val != "1" or k not in gates: return name + ": selftest " + kv + " is not a stale gate of this run"
     return ""
 
 
@@ -654,6 +686,8 @@ def verdict(jobs, log_text, pr_paths=None):
     it with pr_own_aggregates (read-only gh), which raises PrDiffUnknown when gh cannot answer now."""
     why = failed_jobs_reason(jobs, log_text)
     if why: return "not", why
+    sharded = frozenset(str(j.get("name", "")) for j in jobs) in (EXPECTED_FULL_JOBS, EXPECTED_HEAVY_JOBS)
+    if sharded: log_text = _summary_last(log_text)
     for job in jobs:
         if job.get("conclusion") == "failure" and SHARD_JOB_RE.match(str(job.get("name", ""))):
             why = shard_steps_reason(job)
@@ -677,7 +711,7 @@ def verdict(jobs, log_text, pr_paths=None):
         expected = STALE_SHARD_GATES.get(shard, frozenset())
         if not (gates_by_node.get(node, set()) & expected):
             return "not", job["name"] + ": failed shard has no matching stale gate failure in gates (" + node + ")"
-    if frozenset(str(j.get("name", "")) for j in jobs) in (EXPECTED_FULL_JOBS, EXPECTED_HEAVY_JOBS):
+    if sharded:
         why = shard_logs_reason(jobs, log_text, gates_by_node)
         if why: return "not", why
     elif any(PR_PROBLEM_NIGHTLY_RE.match(l) for l in job_lines(log_text)):

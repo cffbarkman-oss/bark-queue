@@ -25,8 +25,10 @@ A failed shard job is now accepted when all of this holds:
   attributes to another step, or to `UNKNOWN STEP`, is `not`.
 - each failed shard's own log shows exactly the stale gates it owns that its gates job reports, with the same details and
   one exit-code-1 completion, and every stale gate of a gates job comes from a failed shard.
+- every failed log belongs to a failed job, and selftest's real-tree line names only exit code 1 of stale gates of the same
+  Node version. check-all's `failed:` line goes to stderr, so it may arrive before the gate output.
 
-A run without shard jobs whose CI result evaluates shards is `not`. The nightly PR-mode diagnostic is read only on a
+A run without shard jobs whose CI result or log shows shards is `not`. The nightly PR-mode diagnostic is read only on a
 sharded run.
 
 Runs without shards read as before. Merge and deploy this before BLOOM's ci-30 pull request. Undo: revert the commit.

@@ -394,15 +394,40 @@ for tier, mk, nodes in (("full", run_full, (22, 24)), ("heavy", run_heavy, (22,)
 
 # A run without shard jobs stays on the legacy rules.
 legacy = [job("changes"), job("light", "skipped", []), job("gates (22)", "failure", GATES), job("CI result", "failure")]
-check("legacy run is stale-only", v(legacy, log(nodes=(22,)))[0] == "stale-only")
-check("legacy run with a duplicate successful job name is unchanged", v(legacy + [job("changes")], log(nodes=(22,)))[0] == "stale-only")
+def llog(**kw): return log(nodes=(22,), **kw).replace("##[group]Run node scripts/gate-shards.mjs merge dist/gate-shards", "##[group]Run npm run check")
+check("legacy run is stale-only", v(legacy, llog())[0] == "stale-only")
+check("legacy run with a duplicate successful job name is unchanged", v(legacy + [job("changes")], llog())[0] == "stale-only")
 check("legacy run with the nightly PR-mode diagnostic is not",
-      v(legacy, log(nodes=(22,), head=PR_HEAD, problem=PR_NIGHTLY), pr_paths=[])[0] == "not")
+      v(legacy, llog(head=PR_HEAD, problem=PR_NIGHTLY), pr_paths=[])[0] == "not")
 check("legacy run with the historical PR-mode diagnostic is unchanged",
-      v(legacy, log(nodes=(22,), head=PR_HEAD, problem=PR_LEGACY), pr_paths=[])[0] == "stale-only")
+      v(legacy, llog(head=PR_HEAD, problem=PR_LEGACY), pr_paths=[])[0] == "stale-only")
 stripped = [j for j in run_full() if not j["name"].startswith("shards (") and j["name"] != "matrix.check"]
 check("sharded evaluator without shard jobs is rejected", v(stripped)[0] == "not")
 check("sharded evaluator log without shard jobs is rejected", v(legacy, log(nodes=(22,)) + "\n" + ci_result_log(run_full()))[0] == "not")
+
+check("merge echo without shard jobs is rejected", v(legacy, log(nodes=(22,)))[0] == "not")
+check("shard log without shard jobs is rejected", v(legacy, llog() + "\n" + shard_log(22, "pool", ["failed: index"]))[0] == "not")
+for diag in ("CI result: shards failure", "CI result: shards is required for the full tier but is failure"):
+    check("'" + diag + "' without shard jobs is rejected",
+          v(legacy, llog() + "\nCI result\tUNKNOWN STEP\t2026-12-25T18:00:00.0000000Z " + diag)[0] == "not")
+
+for tier, mk, nodes in (("full", run_full, (22, 24)), ("heavy", run_heavy, (22,))):
+    base = log(nodes=nodes, final="failed: index, selftest, unit tests", include_selftest=True)
+    jobs = mk(red=("pool", "selftest", "unit-1"))
+    full = base + "\n" + shard_logs(jobs, base)
+    def early(text, job):
+        rows = text.split("\n")
+        fin = next(r for r in rows if r.startswith(job + "\t") and "Z failed: " in r)
+        rows.remove(fin)
+        at = next(i for i, r in enumerate(rows) if r.startswith(job + "\t") and r.endswith("##[endgroup]"))
+        rows.insert(at + 1, fin)
+        return "\n".join(rows)
+    for jn in ("shards (22, unit-1)", "shards (22, selftest)", "shards (22, pool)", "gates (22)"):
+        check(tier + " summary before the output of " + jn + " is stale-only", v(jobs, early(full, jn), pr_paths=[])[0] == "stale-only")
+    check(tier + " selftest exit code 2 is rejected", v(jobs, full.replace("index=1", "index=2"), pr_paths=[])[0] == "not")
+    check(tier + " selftest naming a passing gate is rejected", v(jobs, full.replace("index=1", "index=1 counts=1"), pr_paths=[])[0] == "not")
+    check(tier + " failed log of a successful job is rejected",
+          v(jobs, full + "\nshards (22, audit)\t" + UP + "\t2026-12-25T18:00:00.0000000Z " + DONE, pr_paths=[])[0] == "not")
 
 if fails: print("FAIL:", *fails, sep="\n  "); sys.exit(1)
 print("all probes pass")
