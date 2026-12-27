@@ -7,7 +7,8 @@ transcript write or not.
  1  every script of three ticks, for two inactivity limits: same return code, same tick, same clock
  2  long random scripts (fixed seed): the same
  3  the walk runs exactly when output is quiet and CPU did not grow; never more often than before
- 4  a run that only writes files is still kept, a run that does nothing is still killed, the wall-clock limit still holds"""
+ 4  a run that only writes files is still kept, a run that does nothing is still killed, the wall-clock limit still holds
+ I1-I6  the invariants of the CPU accounting in docs/howto.d/cw-quiet-lane-walk.md"""
 import os, json, random, shutil, tempfile, itertools, subprocess, importlib.util
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 home = tempfile.mkdtemp(prefix="bqwalk-")
@@ -141,140 +142,132 @@ W[0] = sw_dead
 rc_dead = A.wait_agent_process(sw_dead, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=5.0, watch_transcripts=True)
 check(f"walk without CPU growth still triggers inactivity kill (got rc={rc_dead})", rc_dead == 124)
 
-# Regression for disappearing child CPU: child does CPU work during a pre-deadline walk (tick 18), then exits before tick 19.
-class TransientChildWorld(World):
-    def __init__(self, ticks, burst_tick):
-        super().__init__(ticks); self.burst_tick = burst_tick; self.burst_active = False
-    def wait(self, timeout=None):
-        if self.burst_active:
-            self.cpu -= A.CPU_PROGRESS_NSEC; self.burst_active = False
-        return super().wait(timeout)
-    def walk(self, wt):
-        self.walks += 1; self.quiet.append(self.n); self.now += 0.2
-        if self.n == self.burst_tick:
-            self.cpu += A.CPU_PROGRESS_NSEC; self.burst_active = True
-        return self.wt
-
-tc = TransientChildWorld([(0, 0, 0, 0)] * 21, burst_tick=18)
-W[0] = tc
-rc_tc = A.wait_agent_process(tc, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=5.0, watch_transcripts=True)
-check(f"transient child CPU growth during pre-deadline walk is credited before child exits (got rc={rc_tc})", rc_tc == 0)
-A.time = REAL_TIME
-
-
-# Regression for B2: a CPU-heavy child exits, then the parent keeps using 100 ms per poll for longer than the limit.
+# ---- Invariants of the CPU accounting (docs/howto.d/cw-quiet-lane-walk.md) ----
 MS = 1_000_000
-class GroupWorld(World):
-    def __init__(self, ticks, step):
-        super().__init__(ticks); self.step = step; self.group = {(1, 100): 0}
-    def wait(self, timeout=None):
-        n = self.n + 1
-        if n == 4: self.group[(2, 500)] = 10_000 * MS
-        if n == 5: self.group.pop((2, 500), None)
-        if n >= 5: self.group[(1, 100)] += self.step
-        self.cpu = sum(self.group.values())
-        return super().wait(timeout)
-    def walk(self, wt): self.now += 0.2; return super().walk(wt)
+STEP = A.CPU_PROGRESS_NSEC
 A.time = type("Clock", (), {"time": staticmethod(lambda: W[0].now)})
-A._systemd_cpu_nsec = lambda id=None, sandboxed=False: None
-REAL_UPTIME = A._uptime_ticks
-A._uptime_ticks = lambda: 150 + W[0].n * 100
-A._group_cpu = lambda p: (dict(W[0].group), True)
 A.SETTINGS["agent_timeout_min"] = 60.0
-for sb in (False, True):
-    g = W[0] = GroupWorld([(0, 0, 0, 0)] * 100, 100 * MS)
-    rc_g = A.wait_agent_process(g, "o.json", "wt", id="x", sandboxed=sb, poll_s=15.0, inactivity_min=20.0)
-    check(f"B2 a departed child's CPU does not hide later growth (sandboxed={sb}, rc={rc_g})", rc_g == 0 and g.n == 100)
-    g = W[0] = GroupWorld([(0, 0, 0, 0)] * 100, 0)
-    rc_g = A.wait_agent_process(g, "o.json", "wt", id="x", sandboxed=sb, poll_s=15.0, inactivity_min=20.0)
-    check(f"B2 a departed child and then no CPU is still killed (sandboxed={sb}, rc={rc_g})", rc_g == 124 and 80 <= g.n <= 84)
-    g = W[0] = GroupWorld([(0, 0, 0, 0)] * 100, 0.1 * MS)
-    rc_g = A.wait_agent_process(g, "o.json", "wt", id="x", sandboxed=sb, poll_s=15.0, inactivity_min=20.0)
-    check(f"B2 CPU noise below the step after a departed child is still killed (sandboxed={sb}, rc={rc_g})", rc_g == 124)
+def guard(w, idle=300.0, sandboxed=True, tx=True):
+    W[0] = w
+    return A.wait_agent_process(w, "o.json", "wt", id="x", sandboxed=sandboxed, poll_s=POLL, inactivity_min=idle / 60, watch_transcripts=tx)
+quiet = lambda n: [(0, 0, 0, 0)] * n
+def scripted(samples, sandboxed):
+    """The answers of one meter over samples; the other source must never be read."""
+    it = iter(samples)
+    other = lambda *a, **k: (_ for _ in ()).throw(AssertionError("the other source was read"))
+    A._systemd_cpu_nsec = (lambda id=None, sandboxed=False: next(it)) if sandboxed else other
+    A._group_cpu = other if sandboxed else (lambda p: next(it))
+    m = A._CpuProgress(World([]), id="x", sandboxed=sandboxed)
+    return [m() for _ in samples[1:]]
+L1, L2 = (1, 100), (2, 200)
 
-# B3: systemd fails once just before the deadline, and the agent then uses CPU.
-class FlakyWorld(World):
-    def __init__(self, ticks, burst):
-        super().__init__(ticks); self.burst = burst; self.sd = 1000 * MS
-    def wait(self, timeout=None):
-        if self.n + 1 == 79: self.sd += self.burst
-        return super().wait(timeout)
-    def walk(self, wt): self.now += 0.2; return super().walk(wt)
-A._systemd_cpu_nsec = lambda id=None, sandboxed=False: None if W[0].n == 78 else W[0].sd
-A._group_cpu = lambda p: ({(1, 100): 10 * MS}, True)
-f = W[0] = FlakyWorld([(0, 0, 0, 0)] * 90, 100 * MS)
-rc_f = A.wait_agent_process(f, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=20.0)
-check(f"B3 systemd growth across one failed reading is credited (rc={rc_f})", rc_f == 0 and f.n == 90)
-f = W[0] = FlakyWorld([(0, 0, 0, 0)] * 90, 0)
-rc_f = A.wait_agent_process(f, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=20.0)
-check(f"B3 one failed systemd reading without growth still kills (rc={rc_f})", rc_f == 124)
+# 1 one source per run
+check("I1 a sandboxed run reads only systemd", scripted([0, None, 0, STEP], True) == [True, True, True])
+check("I1 another run reads only /proc", scripted([{L1: 0}, None, {L1: 0}, {L1: STEP}], False) == [True, True, True])
 
-# B10: progress made while a slow CPU query crosses the deadline is seen before the agent is stopped.
-class SlowQueryWorld(World):
-    def __init__(self, ticks, kind):
-        super().__init__(ticks); self.kind = kind; self.done = False
+# 2 uncertainty is progress
+check("I2 a failed systemd reading and the one after it", scripted([0, None, 0, 0], True) == [True, True, False])
+check("I2 an uncertain start", scripted([None, 100 * MS, 100 * MS], True) == [True, False])
+check("I2 an unset systemd counter", scripted([0, 2 ** 64 - 1], True) == [True])
+check("I2 a counter that went back", scripted([100, 50, 50], True) == [True, False])
+check("I2 an incomplete /proc scan", scripted([{L1: 0}, None, {L1: 0}, {L1: 0}], False) == [True, True, False])
+check("I2 a new child", scripted([{L1: 0}, {L1: 0, L2: 0}, {L1: 0, L2: 0}], False) == [True, False])
+check("I2 a child that left", scripted([{L1: 0, L2: 9 * STEP}, {L1: 0}, {L1: STEP}], False) == [True, True])
+check("I2 a reused pid", scripted([{L1: 0, L2: 5}, {L1: 0, (2, 300): 5}], False) == [True])
+A._systemd_cpu_nsec = lambda id=None, sandboxed=False: None
+w = World(quiet(40)); check("I2 a run whose CPU cannot be read is not stopped for inactivity", guard(w) == 0 and w.n == 40)
+
+# 3 measured growth
+check("I3 small growth adds up", scripted([0, STEP // 2, STEP, STEP], True) == [False, True, False])
+check("I3 growth of two processes adds up", scripted([{L1: 0, L2: 0}, {L1: STEP // 2, L2: STEP - STEP // 2}], False) == [True])
+
+# 4 an exited process keeps its exit status
+class ExitWorld(World):
+    def __init__(self, ticks, at, rc=0): super().__init__(ticks); self.at, self.rc, self.gone = at, rc, False
+    def poll(self): return self.rc if self.gone else None
+def exiting(id=None, sandboxed=False):
+    w = W[0]
+    if w.n == w.at and not w.gone: w.gone = True; w.now += 20.0
+    return w.cpu
+A._systemd_cpu_nsec = exiting
+for rc in (0, 3):
+    check(f"I4 exit {rc} during sampling at the inactivity limit", guard(ExitWorld(quiet(30), 19, rc)) == rc)
+    A.SETTINGS["agent_timeout_min"] = 5.0
+    check(f"I4 exit {rc} during sampling at the wall-clock limit", guard(ExitWorld(quiet(30), 19, rc), idle=0) == rc)
+    A.SETTINGS["agent_timeout_min"] = 60.0
+check("I4 a running idle process is still stopped", guard(ExitWorld(quiet(30), -1)) == 124)
+
+# 5 every signal is read again before an inactivity stop
+class FinalWorld(World):
+    def __init__(self, ticks, kind): super().__init__(ticks); self.kind = kind; self.order = []
+    def walk(self, wt):
+        r = super().walk(wt)
+        if self.n == 20:
+            self.order.append("wt")
+            if self.order.count("wt") == 2:
+                self.now += 0.1
+                if self.kind == "cpu": self.cpu += STEP
+                elif self.kind == "wt": r = self.wt = self.now
+                elif self.kind: setattr(self, self.kind, self.now)
+        return r
+def rec(name, f):
+    def g(*a, **k):
+        if W[0].n == 20: W[0].order.append(name)
+        return f(*a, **k)
+    return g
+A._systemd_cpu_nsec = rec("cpu", lambda id=None, sandboxed=False: W[0].cpu)
+A.claude_transcript_mtime = rec("tx", lambda sids=None: W[0].tx)
+A._file_mtime = rec("io", lambda path: W[0].io)
+for kind in ("cpu", "wt", "tx", "io"):
+    check(f"I5 {kind} progress during the final walk is seen", guard(FinalWorld(quiet(22), kind)) == 0)
+w = FinalWorld(quiet(22), None)
+check("I5 no progress on the final read stops it", guard(w) == 124)
+check(f"I5 the final read ends with CPU and then output ({w.order[-5:]})", w.order[-5:] == ["wt", "tx", "cpu", "io", "io"])
+A._systemd_cpu_nsec = lambda id=None, sandboxed=False: W[0].cpu
+A.claude_transcript_mtime = lambda sids=None: W[0].tx
+A._file_mtime = lambda path: W[0].io
 for kind, want in (("io", 0), ("wt", 0), ("tx", 0), (None, 124)):
-    sq = W[0] = SlowQueryWorld([(0, 0, 0, 0)] * 21, kind)
-    def slow(id=None, sandboxed=False, sq=sq):
-        if sq.n == 20 and not sq.done:
-            sq.done = True; sq.now += 5.0
-            if sq.kind: setattr(sq, sq.kind, sq.now - 1.0)
+    sq = World(quiet(22)); sq.done = False
+    def slow(id=None, sandboxed=False, sq=sq, kind=kind):
+        if sq.n == 19 and not sq.done:
+            sq.done = True; sq.now += 16.0
+            if kind: setattr(sq, kind, sq.now - 1.0)
         return 0
     A._systemd_cpu_nsec = slow
-    rc_sq = A.wait_agent_process(sq, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=5.0, watch_transcripts=True)
-    check(f"B10 {kind} progress during a slow CPU query (rc={rc_sq})", rc_sq == want)
+    check(f"I5 {kind} progress during a slow CPU query", guard(sq) == want)
 
-# The meter itself: only CPU that was used is credited.
-S = {"sd": None, "g": None, "up": 0, "ok": True}
-A._systemd_cpu_nsec = lambda id=None, sandboxed=False: S["sd"]
-A._group_cpu = lambda p: ({}, False) if S["g"] is None else (dict(S["g"]), S["ok"])
-A._uptime_ticks = lambda: S["up"]
-def meter(samples):
-    m, out = A._MonotonicAgentCpu(World([]), id="x", sandboxed=True), []
-    for i, smp in enumerate(samples):
-        S["sd"], S["g"], S["ok"], S["up"] = smp[0], smp[1], (smp[2] if len(smp) > 2 else True), 1000 + 100 * i; out.append(m())
-    return out
-L = (1, 100)
-check("meter: the first sample is a baseline", meter([(None, {L: 500})]) == [0])
-check("meter: growth per process", meter([(None, {L: 500}), (None, {L: 600, (2, 1050): 50}), (None, {L: 700})]) == [0, 150, 250])
-check("meter: B6 a child started in the same tick as the scan is credited", meter([(None, {L: 0}), (None, {L: 0, (2, 1000): 100})]) == [0, 100])
-check("meter: B7 a partial scan keeps the evidence that a child is new",
-      meter([(None, {L: 0}), (None, {L: 0}, False), (None, {L: 0, (2, 1050): 100})]) == [0, 0, 100])
-check("meter: a reused pid is a new process", meter([(None, {L: 0, (2, 150): 900}), (None, {L: 0, (2, 1050): 20})]) == [0, 20])
-check("meter: a process that is briefly unreadable is not credited twice",
-      meter([(None, {L: 0, (2, 150): 900}), (None, {L: 0}, False), (None, {L: 0, (2, 150): 900})]) == [0, 0, 0])
-check("meter: a process missed by a partial first scan adds only its growth",
-      meter([(None, {L: 0}, False), (None, {L: 0, (2, 150): 900}), (None, {L: 0, (2, 150): 910})]) == [0, 0, 10])
-check("meter: a failed scan changes nothing", meter([(None, None), (None, {L: 500}), (None, None), (None, {L: 500})]) == [0, 0, 0, 0])
-check("meter: a lower reading of one process is not credited later", meter([(None, {L: 500}), (None, {L: 0}), (None, {L: 500})]) == [0, 0, 0])
-check("meter: systemd growth", meter([(1000, None), (1100, None), (1100, None)]) == [0, 100, 100])
-check("meter: a lower systemd reading is not credited later", meter([(1000, None), (0, None), (1000, None)]) == [0, 0, 0])
-check("meter: systemd growth across a failed reading is credited",
-      meter([(1000, None), (None, {L: 800}), (None, {L: 810}), (1100, None), (1110, None)]) == [0, 0, 0, 100, 110])
-check("meter: B8 launcher CPU is not counted once systemd answers",
-      meter([(None, {L: 10}), (1000, None), (None, {L: 110}), (1100, None)]) == [0, 0, 0, 100])
-check("meter: B9 a child seen again after systemd answers is not counted",
-      meter([(None, {L: 0, (2, 150): 0}), (5000, None), (5100, None), (None, {L: 0}, False), (None, {L: 0, (2, 150): 100})]) == [0, 0, 100, 100, 100])
-A._uptime_ticks = REAL_UPTIME
+# 6 reliable idleness and the wall clock
+A._systemd_cpu_nsec = lambda id=None, sandboxed=False: W[0].cpu
+A._group_cpu = lambda p: {L1: W[0].cpu}
+for sb in (True, False):
+    w = World(quiet(30)); check(f"I6 idle is stopped at the limit (sandboxed={sb})", guard(w, sandboxed=sb) == 124 and w.n == 20)
+    w = World([(0, 2, 0, 0)] * 30); check(f"I6 noise below the step adds up only as measured (sandboxed={sb})", guard(w, idle=120.0, sandboxed=sb) == 124)
+    w = World([(0, 1, 0, 0)] * 30); check(f"I6 busy is kept (sandboxed={sb})", guard(w, sandboxed=sb) == 0)
+A._systemd_cpu_nsec = lambda id=None, sandboxed=False: None
+A.SETTINGS["agent_timeout_min"] = 5.0
+w = World(quiet(30)); check("I6 the wall clock ends a run whose CPU cannot be read", guard(w) == 124 and w.n == 20)
 A._systemd_cpu_nsec, A._group_cpu = REAL_SYSTEMD, REAL_GROUP
 A.time = REAL_TIME
 
 # The real /proc scan sees a live process group and its growth.
 live = subprocess.Popen(["python3", "-c", "import time\nt=time.process_time()\nwhile time.process_time()-t<0.4: pass\ntime.sleep(5)"], start_new_session=True)
 try:
-    m = A._MonotonicAgentCpu(live); m()
+    m = A._CpuProgress(live)
+    check("live: the group is read", m.base is not None and any(k[0] == live.pid for k in m.base))
+    seen = False
     for _ in range(100):
-        if m() >= A.CPU_PROGRESS_NSEC: break
+        if m(): seen = True; break
         A.time.sleep(0.05)
-    check("meter: a live process group's CPU growth is seen", m.total >= A.CPU_PROGRESS_NSEC and any(k[0] == live.pid for k in m.seen))
+    check("live: CPU growth is seen", seen)
     real_listdir = A.os.listdir
     def no_list(path): raise PermissionError(path)
     A.os.listdir = no_list
-    try: only, whole = A._group_cpu(live)
+    try: check("live: an unlistable /proc is unknown", A._group_cpu(live) is None)
     finally: A.os.listdir = real_listdir
-    check("B5 the leader is still read when /proc cannot be listed", bool(only) and not whole and set(only) <= set(m.seen) and [k[0] for k in only] == [live.pid])
+    check("live: a running process has no exit status", A._exited(live) is None)
 finally:
     live.kill(); live.wait()
+check("live: an ended process has its exit status", A._exited(live) == live.returncode)
 
 if fails:
     print("FAIL"); [print(" -", f) for f in fails]; raise SystemExit(1)
