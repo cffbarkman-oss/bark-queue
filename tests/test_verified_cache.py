@@ -335,7 +335,7 @@ try:
     tdir = bq.agent_tmpdir("verify-vc-a"); step = REAL_STEP
     r = step("vc-a", tdir + "/wt", "true", 10)
     check("run step: unit bqv-verify-<id>, /tmp/wt, affinity before --", r == (0, "out\n", "") and seen["id"] == "verify-vc-a" and seen["prefix"] == "bqv"
-          and seen["wt"] == "/tmp/wt" and seen["cmd"][:4] == ["systemd-run", "-p", "CPUAffinity=3 4", "--"])
+          and seen["wt"] == "/tmp/wt" and seen["cmd"][:6] == ["systemd-run", "-p", "Environment=BARK_TEST_CONCURRENCY=2", "-p", "CPUAffinity=3 4", "--"])
     seen["block"] = True; ev = threading.Event(); threading.Timer(0.3, ev.set).start(); t0 = time.time()
     r = step("vc-a", tdir + "/wt", "true", 30, ev)
     check("run step: cancel stops the unit within seconds", stopped == ["bqv-verify-vc-a"] and time.time() - t0 < 10 and r[0] != 0)

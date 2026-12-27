@@ -259,6 +259,17 @@ def least_used_window(start, k, n, windows):
         u = [use[(s + i) % n] for i in range(k)]
         return max(u), sum(u), s % k != 0, (s - start) % n
     return min(range(n), key=cost)
+def with_cpu_budget(cmd, cpus):
+    """Pin a sandbox command to cpus and set its test concurrency from that same list."""
+    i = cmd.index("--"); head = cmd[:i]; out = []
+    j = 0
+    while j < len(head):
+        if head[j] == "-p" and j + 1 < len(head) and head[j + 1].startswith("Environment=BARK_TEST_CONCURRENCY="): j += 2; continue
+        out.append(head[j]); j += 1
+    if cpus:
+        out += ["-p", f"Environment=BARK_TEST_CONCURRENCY={min(len(cpus.split(',')), 8)}"]
+        out += ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"]
+    return out + cmd[i:]
 def agent_cpus(id):
     """CPU list for one agent lane (settings agent_cpus = how many CPUs, 0 = no limit). node --test and other tools size their
     worker pools from the affinity, so one lane's test burst no longer starts a process per CPU (audit 9 Dec: 15 per lane).
@@ -477,7 +488,7 @@ def run_cmd(cmd, wt, json_out, env_extra=None, use_token=False, id=None, stdin_t
                                **({"codex_home": CODEX_HOME_AGENT} if codex else {}))
         except AgentTokenRefused as e: return refuse_call(id, json_out, f"agent token check failed: {e} (queue-28, Q8); no agent session started")
         except SandboxRefused as e: return refuse_call(id, json_out, f"sandbox binds refused: {e} (queue-20, agent_user.own_worktree_only); no agent session started")
-        if cpus: cmd = cmd[:cmd.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + cmd[cmd.index("--"):]
+        cmd = with_cpu_budget(cmd, cpus)
         pf = P("state", id, "agent.pid")
         with open(json_out, "w") as out, open(json_out[:-5] + ".err", "w") as err:
             p = subprocess.Popen(cmd, cwd="/", stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
@@ -2865,11 +2876,13 @@ def vc_set_status(repo, key, state, root=None, **info):
         return True
     except OSError as e:
         if state not in ("queued", "running"): vc_drop_pending(repo, key, root)
-        log(f"verified cache {repo} {key[:12]}: status not written ({str(e)[:120]})")
+        try: log(f"verified cache {repo} {key[:12]}: status not written ({str(e)[:120]})")
+        except Exception: pass
         return False
 def vc_drop_pending(repo, key, root=None):
     """Remove a queued or running status record that no check owns any more."""
     try:
+        if vc_ready(repo, key, root): return   # a published result stays discoverable through this record
         s = vc_status(repo, key, root)
         if isinstance(s, dict) and s.get("state") in ("queued", "running"): os.unlink(vc_status_path(repo, key, root))
     except Exception: pass
@@ -3053,11 +3066,21 @@ def vc_run_step(id, wt, cmd, timeout, cancel=None, **kw):
     cache's binds (BcPlan.kw), nothing without it."""
     uid = f"verify-{id}"; tdir = agent_tmpdir(uid)
     full = sandbox_cmd(uid, "/tmp" + wt[len(tdir):] if wt.startswith(tdir + "/") else wt, ["bash", "-c", cmd], "bqv", **kw)
-    cpus = vc_cpus(uid)
-    if cpus: full = full[:full.index("--")] + ["-p", f"CPUAffinity={cpus.replace(',', ' ')}"] + full[full.index("--"):]
+    full = with_cpu_budget(full, vc_cpus(uid))
     p = subprocess.Popen(full, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
     box = {}
-    reader = threading.Thread(target=lambda: box.update(zip(("o", "e"), p.communicate())), daemon=True); reader.start()
+    try:
+        reader = threading.Thread(target=lambda: box.update(zip(("o", "e"), p.communicate())), daemon=True); reader.start()
+    except BaseException:
+        # The unit must be gone before the caller releases this check's CPU reservation.
+        while p.poll() is None:
+            try: stop_unit(f"bqv-{uid}")
+            except Exception: pass
+            try: p.wait(5)
+            except subprocess.TimeoutExpired:
+                try: kill_group(p.pid)
+                except Exception: pass
+        raise
     end = time.time() + timeout
     while reader.is_alive():
         reader.join(min(5, max(0.05, end - time.time())))
@@ -3147,7 +3170,7 @@ def vc_compute(id, inp, cancel=None, cold=False):
     finally: plan.close(); clear()
     return vc_compute(id, inp, cancel, cold=True)
 _vc = {"lock": threading.Lock(), "cond": threading.Condition(), "threads": {}, "by_item": {}, "tries": {}, "running": 0, "line": [], "spec": set(),
-       "shutdown": False}
+       "shutdown": False, "cancels": {}}
 
 def vc_slots():
     """How many verify checks run at once: verified_cache.max_running, held so that slots x verify CPUs fit the host's CPUs."""
@@ -3161,7 +3184,8 @@ def vc_shutdown(on=True):
 def _vc_turn(key):
     """True when key may take a free slot. A check a lane is waiting on goes before speculative checks started during an
     agent run; within each class, the earliest queued check goes first."""
-    line = _vc["line"]
+    cancels = _vc.get("cancels") or {}
+    line = [k for k in _vc["line"] if not (k in cancels and cancels[k].is_set())]   # a cancelled check never holds the line
     if key not in line: return False
     ready = [k for k in line if k not in _vc["spec"]]
     pick = ready[0] if ready else line[0]
@@ -3195,19 +3219,26 @@ def _vc_work(id, inp, cancel, prev):
         if owned and not cancel.is_set():
             try: res = vc_compute(id, inp, cancel)
             except Exception as e:
-                res = "error"; log(f"{id}: runner check (queue-51) at {inp['head'][:8]} failed: {type(e).__name__}: {scrub(str(e)[:200])}")
+                res = "error"
+                try: log(f"{id}: runner check (queue-51) at {inp['head'][:8]} failed: {type(e).__name__}: {scrub(str(e)[:200])}")
+                except Exception: pass
     finally:
         with _vc["cond"]:
             if owned: _vc["running"] -= 1; VC_CPU_HELD.pop(uid, None)
             if key in _vc["line"]: _vc["line"].remove(key)
             _vc["spec"].discard(key)
+            if _vc.setdefault("cancels", {}).get(key) is cancel: _vc["cancels"].pop(key, None)
             _vc["cond"].notify_all()
     if res == "withheld":
         with _vc["lock"]: _vc["tries"][inp["head"]] = c["max_attempts"]   # never retried, like the baseline
     info = {k: inp[k] for k in ("head", "tree", "base", "node")}   # vc_find matches a head's records by these (review fix round 2)
     if res != "published" or not vc_ready(repo, key, c["root"]):
-        vc_set_status(repo, key, "superseded" if res == "superseded" else "not-published", c["root"], why=res, item=id, **info)
-        if res == "superseded": log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: stopped, a newer head of the item replaces it")
+        try: wrote = vc_set_status(repo, key, "superseded" if res == "superseded" else "not-published", c["root"], why=res, item=id, **info) is not False
+        except Exception: wrote = False
+        if not wrote: vc_drop_pending(repo, key, c["root"])
+        if res == "superseded":
+            try: log(f"{id}: runner check (queue-51) at {inp['head'][:8]}: stopped, a newer head of the item replaces it")
+            except Exception: pass
     else:
         try: history = json.load(open(os.path.join(vc_dir(repo, key, c["root"]), "inputs.json"), encoding="utf-8")).get("history_key")
         except (OSError, ValueError, AttributeError): history = None
@@ -3246,9 +3277,10 @@ def vc_start(id, inp, wt=None, speculative=False):
         th = None
         try:
             th = threading.Thread(target=_vc_work, args=(id, inp, cancel, prev), daemon=True, name=f"verify-{id}")
-            vc_set_status(inp["repo"], key, "queued", c["root"], item=id, **info)
+            if vc_set_status(inp["repo"], key, "queued", c["root"], item=id, **info) is False: raise OSError("queued status not written")
             _vc["threads"][key] = th; _vc["by_item"][id] = (key, th, cancel, head)
             with _vc["cond"]:
+                _vc.setdefault("cancels", {})[key] = cancel
                 if speculative: _vc["spec"].add(key)
                 else: _vc["spec"].discard(key)
                 if key not in _vc["line"]: _vc["line"].append(key)
@@ -3263,6 +3295,7 @@ def vc_start(id, inp, wt=None, speculative=False):
             with _vc["cond"]:
                 if key in _vc["line"]: _vc["line"].remove(key)
                 _vc["spec"].discard(key)
+                if _vc.setdefault("cancels", {}).get(key) is cancel: _vc["cancels"].pop(key, None)
                 _vc["cond"].notify_all()
             try: wrote = vc_set_status(inp["repo"], key, "not-published", c["root"], why="start-failed", item=id, **info) is not False
             except Exception: wrote = False
@@ -3278,7 +3311,10 @@ def vc_start(id, inp, wt=None, speculative=False):
 def vc_cancel(id):
     """Stop the item's queued or running check (its unit stops within seconds; nothing is published). True when one was running."""
     with _vc["lock"]: old = _vc["by_item"].get(id)
-    if old and old[1].is_alive(): old[2].set(); return True
+    if old and old[1].is_alive():
+        old[2].set()
+        with _vc["cond"]: _vc["cond"].notify_all()
+        return True
     return False
 def vc_wait(id, head, timeout):
     """Wait for the item's check of `head` (whatever base it was pinned to). True when none is left running.
@@ -3400,7 +3436,7 @@ def vc_agent_note(it, wt):
 VC_NOTE_RE = re.compile(r"\n*Runner note \(queue-51\): the runner runs this repo's full check[^\n]*")
 def vc_live_prompt(id, role, wt, p, resuming=False):
     """The prompt of an implement or fix call with the verified-cache instructions that hold at the moment the call starts."""
-    if DRY or role not in ("implement", "fix") or not isinstance(p, str): return p
+    if DRY or role not in ("implement", "fix", "pre-review-fix") or not isinstance(p, str): return p
     try:
         it = queue_row(id)
         if not it or kind_of(it) == "research" or not in_agent_root(wt): return p

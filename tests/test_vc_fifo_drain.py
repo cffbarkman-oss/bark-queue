@@ -108,6 +108,7 @@ def prompt_of(role, p, resuming=False): return bq.agent_cmd("it-a", role, cl, cl
 check("a resumed implementer gets the current cache note", "do not run the full" in prompt_of("implement", "x", True))
 check("a fix prompt built while the cache was off gets the note at invocation", prompt_of("fix", "fix body").count("Runner note (queue-51)") == 1)
 check("the note is not doubled", prompt_of("implement", "body\n\n" + note).count("Runner note (queue-51)") == 1)
+check("pre-review fix calls get the current cache note", "do not run the full" in prompt_of("pre-review-fix", "x", True) and "do not run the full" in prompt_of("pre-review-fix", "x"))
 check("reviewers get no implement note", "Runner note (queue-51)" not in prompt_of("review", "rev"))
 VC["enabled"] = False
 check("a stale note is dropped when the cache is off at invocation", prompt_of("fix", "fix body\n\n" + note) == "fix body")
@@ -268,6 +269,48 @@ w_ = inp("b", "f" * 40)
 try: r = AG.vc_start("iw", w_)
 finally: AG.threading.Thread = real_thread; AG._tb_write = real_w; AG.vc_set_status = rec_status
 check("a failed rollback write leaves no phantom queued record", r == "off" and AG.vc_status("BLOOM", w_["key"], VROOT) is None)
+
+# the initial queued write fails on disk
+reset(); started.clear()
+def no_queue(d, name, text):
+    if '"queued"' in text: raise OSError(28, "No space left on device")
+    return real_w(d, name, text)
+AG.vc_set_status = real_set_status; AG._tb_write = no_queue
+q_ = inp("c", "9" * 40)
+try: r = AG.vc_start("iq", q_)
+finally: AG._tb_write = real_w; AG.vc_set_status = rec_status
+check("a failed queued write is a failed start", r == "off" and AG._vc["tries"].get(q_["head"], 0) == 0 and q_["key"] not in started)
+
+# a published result keeps its record when the published status cannot be written
+pk = inp("d", "8" * 40)
+real_ready = AG.vc_ready
+real_set_status("BLOOM", pk["key"], "running", VROOT, item="ip", head=pk["head"], tree="t", base="b", node=22)
+AG.vc_ready = lambda *a, **k: True
+def no_write(*a, **k): raise OSError(28, "No space left on device")
+AG._tb_write = no_write
+try: real_set_status("BLOOM", pk["key"], "published", VROOT, item="ip")
+finally: AG._tb_write = real_w; AG.vc_ready = real_ready
+check("a published result keeps its status record after a failed write", (AG.vc_status("BLOOM", pk["key"], VROOT) or {}).get("head") == pk["head"])
+
+# a cancelled replacement waiting on its predecessor does not hold the line
+reset(); started.clear()
+VC["max_running"] = 2
+pa, pb, pc = inp("e", "7" * 40), inp("f", "6" * 40), inp("1", "5" * 40)
+hold = threading.Event()
+def slow_compute(id, inp, cancel=None, cold=False):
+    if inp is pa:
+        started.append(inp["key"]); hold.wait(10); return "superseded"
+    return fake_compute(id, inp, cancel, cold)
+AG.vc_compute = slow_compute
+AG.vc_start("ip2", pa); until(lambda: pa["key"] in started)
+AG.vc_start("ip2", pb); AG.vc_cancel("ip2")
+AG.vc_start("ip3", pc)
+check("a cancelled replacement does not stall the line", until(lambda: pc["key"] in started))
+hold.set(); finish(); AG.vc_compute = fake_compute; VC["max_running"] = 1
+
+# affinity and concurrency come from one list
+u = AG.with_cpu_budget(["x", "-p", "Environment=BARK_TEST_CONCURRENCY=8", "--", "true"], "0,1")
+check("concurrency follows the pinned CPUs", "Environment=BARK_TEST_CONCURRENCY=2" in u and "Environment=BARK_TEST_CONCURRENCY=8" not in u and "CPUAffinity=0 1" in u)
 os.cpu_count = real_count
 print("FAILED" if fails else "all probes passed")
 sys.exit(1 if fails else 0)
