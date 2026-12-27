@@ -31,6 +31,9 @@ A failed shard job is now accepted when all of this holds:
 - every job and step of a sharded run completed, and no step contradicts its job: a successful job has only successful or
   skipped steps, a cleanup step is successful or skipped, and every shard and gates job that ran has its own gate step.
 
+A sharded pull request run is `stale-only` only when the PR's own diff leaves the five aggregates untouched, also when its
+diagnostics are in main mode. The event comes from `BARK_SECRET_SCAN_EVENT` in each failed shard's runner header.
+
 A run without shard jobs whose CI result names shards, or whose jobs, steps or log show BLOOM's gate-shards runner (colour codes included), is `not`. The nightly PR-mode diagnostic is read only on a
 sharded run.
 

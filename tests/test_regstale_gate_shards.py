@@ -143,17 +143,24 @@ def runner_log(name, lines, done=(DONE,)):
 
 def v(jobs, text=None, pr_paths=None):
     base = log() if text is None else text
+    heavy = any(j.get("name") == "unit" for j in jobs)
+    EVENT[0] = "pull_request" if heavy else "push"
+    if heavy and pr_paths is None: pr_paths = []
     extra = ci_result_log(jobs)
     if extra and "CI result	" not in base:
         base = base + "\n" + extra
     if "shards (" not in base:
         base = base + "\n" + shard_logs(jobs, base)
+    elif heavy: base = base.replace("BARK_SECRET_SCAN_EVENT: push", "BARK_SECRET_SCAN_EVENT: pull_request")
     return rs.verdict(jobs, base, pr_paths=pr_paths)
 
+EVENT = ["push"]
 def shard_log(node, shard, body, done=(DONE,)):
     name = "Run node scripts/gate-shards.mjs run " + shard
+    echo = runner_echo(name)
+    echo.insert(-1, "  BARK_SECRET_SCAN_EVENT: " + EVENT[0])
     return "\n".join("shards (%s, %s)	%s	2026-12-25T18:00:00.0000000Z %s" % (node, shard, name, l)
-                     for l in runner_echo(name) + list(body) + list(done))
+                     for l in echo + list(body) + list(done))
 
 def shard_body(text, node, shard):
     blocks, _ = rs.gate_blocks(rs.job_lines(text, "gates (%s)" % node))
@@ -480,6 +487,41 @@ for tier, mk, nodes in (("full", run_full, (22, 24)), ("heavy", run_heavy, (22,)
           vv(full, edit_step(jobs, "shards (22, audit)", "Run node scripts/gate-shards.mjs run audit", conclusion="skipped")) == "not")
     check(tier + " successful job without steps is rejected",
           vv(full, [dict(j, steps=[]) if j["name"] == "changes" else j for j in jobs]) == "not")
+
+for trace in ("  pattern: gate-shard-node-24-*", "Unable to download artifact(s): gate-shard-node-24-unit-1",
+              "the unit test parts do not add up to one complete file list", "no shard ran this gate", "from shard unit-1 of 4:",
+              "^[[36;1mgate-shard-node-22-pool^[[0m"):
+    check("'" + trace + "' without shard jobs is rejected", v(legacy, llog() + fault + "\nCI result\tUNKNOWN STEP\t2026-12-25T18:00:00.0000000Z " + trace)[0] == "not")
+check("a coloured gate-shards step without shard jobs is rejected",
+      v(legacy + [job("build (22)", steps=[S("Run node scripts/gate-^[[1mshards.mjs run pool")])], llog())[0] == "not")
+check("a coloured shards job without shard jobs is rejected", v(legacy + [job("^[[1msh^[[0mards (22, pool)")], llog())[0] == "not")
+check("a branch named gate-shards is no shard evidence",
+      not rs._shard_evidence(legacy, llog() + "\ngates (22)\tUNKNOWN STEP\t2026-12-25T18:00:00.0000000Z  * [new branch] queue/ci-30-gate-shards-2026-12-25"))
+for tier, mk, nodes in (("full", run_full, (22, 24)), ("heavy", run_heavy, (22,))):
+    jobs = mk(); base = log(nodes=nodes)
+    EVENT[0] = "pull_request"
+    full = base + "\n" + shard_logs(jobs, base) + "\n" + ci_result_log(jobs)
+    rv = lambda text, paths=(), js=jobs: rs.verdict(js, text, pr_paths=list(paths))[0]
+    check(tier + " main-mode output of a pull request with an untouched diff is stale-only", rv(full) == "stale-only")
+    check(tier + " main-mode output of a pull request that changes an aggregate is rejected", rv(full, ["docs/package-index.md"]) == "not")
+    check(tier + " a shard header without its event is rejected", rv(full.replace("BARK_SECRET_SCAN_EVENT", "OTHER")) == "not")
+    check(tier + " shards naming two events are rejected", rv(full.replace("EVENT: pull_request", "EVENT: push", 1)) == "not")
+    check(tier + " an unknown event is rejected", rv(full.replace("EVENT: pull_request", "EVENT: other")) == "not")
+    for jn in ("gates (22)", "shards (22, pool)"):
+        rows = full.split("\n")
+        at = next(i for i, r in enumerate(rows) if r.startswith(jn + "\t") and "Z failed: " in r)
+        pre, rest = rows[at].split("Z failed: ")
+        for bad in ("privacy data map\t\tfailed: " + rest, rest + ", " + rest.split(", ")[0], rest + ",", rest.replace(", ", ",")):
+            if bad == rest: continue
+            check(tier + " summary %r in %s is rejected" % (bad, jn), rv("\n".join(rows[:at] + [pre + "Z failed: " + bad] + rows[at + 1:])) == "not")
+    check(tier + " a skipped build step is rejected", rv(full, js=edit_step(jobs, "build (22)", "Run", conclusion="skipped")) == "not")
+    if tier == "heavy":
+        check("heavy run of a push is rejected", rv(full.replace("EVENT: pull_request", "EVENT: push")) == "not")
+        check("heavy run with a skipped classifier is rejected", rv(full, js=edit_step(jobs, "changes", "Run", conclusion="skipped")) == "not")
+    else:
+        check("full run of a push needs no diff", rs.verdict(jobs, full.replace("EVENT: pull_request", "EVENT: push"))[0] == "stale-only")
+        check("full run with a skipped system step is rejected", rv(full, js=edit_step(jobs, "system (22)", "Run", conclusion="skipped")) == "not")
+EVENT[0] = "push"
 
 if fails: print("FAIL:", *fails, sep="\n  "); sys.exit(1)
 print("all probes pass")

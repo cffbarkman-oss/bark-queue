@@ -153,7 +153,11 @@ def _ci_result_text(jobs, log_text=""):
 # Any mention of shards in the evaluator's command or output ("shards=...", "shards: ...", "CI result: no result given for
 # shards", ...), and any trace of BLOOM's gate-shards runner in a job, step or log line, read without colour codes.
 SHARDED_EVAL_RE = re.compile(r"\bshards\b")
-SHARD_LOG_RE = re.compile(r"^shards(?: \(|\t)|scripts/gate-shards\.mjs|dist/gate-shard|gate shard (?:runner|\S+ \(Node )|unknown gate shard|BARK_TEST_SHARD", re.M)
+SHARD_LOG_RE = re.compile(
+    r"^shards(?: \(|\t)|gate-shards\.mjs|gate-shard\.json|gate-shard-node-|dist/gate-shard|gate-shards merge|test-shards\.mjs|"
+    r"gate shard (?:runner|\S+ \(Node )|unknown gate shard|BARK_TEST_SHARD|from shard unit-\d+ of |no shard ran this gate|"
+    r"the unit test parts do not add up|the result belongs to another|this shard's gates|a gate result does not match the schema|"
+    r"the result synthetic flag does not match|the result has an invalid revision or run id|invalid or missing GITHUB_(?:SHA|RUN_ID)", re.M)
 
 
 def _shard_evidence(jobs, log_text=""):
@@ -161,10 +165,10 @@ def _shard_evidence(jobs, log_text=""):
     if SHARDED_EVAL_RE.search(_ANSI_RE.sub("", _ci_result_text(jobs, log_text))): return True
     if SHARD_LOG_RE.search(_ANSI_RE.sub("", log_text or "")): return True
     for j in jobs:
-        n = str(j.get("name", ""))
-        if n == "shards" or n.startswith("shards (") or n == "matrix.check": return True
+        n = _ANSI_RE.sub("", str(j.get("name", "")))
+        if n == "shards" or n.startswith("shards (") or n == "matrix.check" or SHARD_LOG_RE.search(n): return True
         steps = j.get("steps")
-        if isinstance(steps, list) and any(isinstance(st, dict) and SHARD_LOG_RE.search(str(st.get("name", ""))) for st in steps):
+        if isinstance(steps, list) and any(isinstance(st, dict) and SHARD_LOG_RE.search(_ANSI_RE.sub("", str(st.get("name", "")))) for st in steps):
             return True
     return False
 
@@ -320,6 +324,11 @@ def _sharded_steps_reason(jobs, tier):
             c = s.get("conclusion")
             if s.get("status") != "completed" or not (c in ("success", "skipped") or (failed and c == "failure")):
                 return name + ": step " + str(s.get("name", "?"))[:80] + " is " + str(c) + " in a " + str(job.get("conclusion")) + " job"
+        if name == "build (22)" or (name == "build (24)" and tier == "full") or name.startswith("system (") or (name == "changes" and tier == "heavy"):
+            for s in steps:
+                sn = str(s.get("name", "?"))
+                if s.get("conclusion") == "skipped" and not sn.startswith("Post ") and not (name.startswith("system (") and sn == "Run npm run test:system"):
+                    return name + ": step " + sn[:80] + " was skipped"
         m = SHARD_JOB_RE.match(name)
         if m:
             gate = "Run node scripts/gate-shards.mjs run " + m.group(2)
@@ -669,6 +678,7 @@ def _summary_last(log_text):
             if why: return "", job + ": " + why
             start = body.index("##[endgroup]") + 1
             fin = [i for i in range(start, len(body) - 1) if FINAL_LINE_RE.match(body[i])]
+            if any("\t" in body[i] for i in fin): return "", job + ": a tab in its failed: line"
             if len(fin) == 1:
                 g = g[:fin[0]] + g[fin[0] + 1:-1] + [g[fin[0]], g[-1]]
         lines += g
@@ -702,6 +712,15 @@ def _step_log(log_text, job, step, echo=None):
     return lines, ""
 
 
+def _summary_gates(line):
+    """The gates one extracted 'failed:' line names, or None when it is not exactly a list of distinct gate names."""
+    m = FINAL_LINE_RE.match(line)
+    if not m or "\t" in line: return None
+    names = m.group(1).split(", ")
+    if len(set(names)) != len(names) or any(not n or n != n.strip() or "," in n for n in names): return None
+    return set(names)
+
+
 def _details(blocks, gate):
     return [l for l in blocks.get(gate, []) if l.strip()]
 
@@ -718,6 +737,9 @@ def shard_logs_reason(jobs, log_text, gates_by_node):
         if why: return name + ": " + why
         merged, why = gate_blocks(lines)
         if why: return name + ": " + why
+        mfinals = [l for l in lines if FINAL_LINE_RE.match(l)]
+        if len(mfinals) != 1 or _summary_gates(mfinals[0]) != set(merged) or set(merged) != gates:
+            return name + ": its failed: line does not name exactly its failed gates"
         seen = set()
         for job in sorted(jobs, key=lambda j: str(j.get("name", ""))):
             jn = str(job.get("name", ""))
@@ -728,7 +750,8 @@ def shard_logs_reason(jobs, log_text, gates_by_node):
             if why: return jn + ": " + why
             finals = [l for l in slines if FINAL_LINE_RE.match(l)]
             if len(finals) != 1: return jn + ": not exactly one check-all 'failed:' line"
-            got = failed_gates(finals[0])
+            got = _summary_gates(finals[0])
+            if got is None: return jn + ": its failed: line is malformed"
             if got != owned: return jn + ": its log fails " + ", ".join(sorted(got)) + ", not " + ", ".join(sorted(owned))
             blocks, why = gate_blocks(slines)
             if why: return jn + ": " + why
@@ -746,6 +769,28 @@ def shard_logs_reason(jobs, log_text, gates_by_node):
                 if val == "0": continue
                 if val != "1" or k not in gates: return name + ": selftest " + kv + " is not a stale gate of this run"
     return ""
+
+
+EVENT_RE = re.compile(r"^  BARK_SECRET_SCAN_EVENT: ([a-z_]+)$")
+MAIN_EVENTS = ("push", "schedule", "workflow_dispatch")
+
+
+def _sharded_event(jobs, log_text):
+    """(event, '') named once in the runner header of every failed shard, else (None, why)."""
+    events = set()
+    for job in jobs:
+        jn = str(job.get("name", ""))
+        m = SHARD_JOB_RE.match(jn)
+        if not m or job.get("conclusion") != "failure": continue
+        lines, why = _step_log(log_text, jn, "Run node scripts/gate-shards.mjs run " + m.group(2))
+        if why: return None, jn + ": " + why
+        header = lines[:lines.index("##[endgroup]")]
+        named = [l for l in header if l.startswith("  BARK_SECRET_SCAN_EVENT:")]
+        e = EVENT_RE.match(named[0]) if len(named) == 1 else None
+        if not e: return None, jn + ": its runner header does not name the event"
+        events.add(e.group(1))
+    if len(events) != 1: return None, "the shards name no single event"
+    return events.pop(), ""
 
 
 def verdict(jobs, log_text, pr_paths=None):
@@ -791,7 +836,21 @@ def verdict(jobs, log_text, pr_paths=None):
     # The PR-mode notes built here and in pr_own_aggregates keep every variable part to a single word, while the stale-only
     # note stays long. So no real value gives a note whose length has the seed-phrase shape.
     note = "failed gates: " + ", ".join(sorted(allg)) + " (aggregate staleness only"
-    if modes == {"main"}: return "stale-only", note + ")"
+    if modes == {"main"}:
+        if not sharded: return "stale-only", note + ")"
+        # BLOOM falls back to main mode when Git cannot place the checkout, so a pull request's diff is checked either way.
+        event, why = _sharded_event(jobs, log_text)
+        if why: return "not", why
+        if event in MAIN_EVENTS and len(jobs) == len(EXPECTED_FULL_JOBS): return "stale-only", note + ")"
+        if event != "pull_request": return "not", "unexpected event " + event + " for this run"
+        if pr_paths is None:
+            run = run_of(jobs)
+            if run is None: return "not", "pull request run: the failed gates jobs do not name one run"
+            pr_paths, why = pr_own_aggregates(*run)
+            if pr_paths is None: return "not", "pull request run: " + why
+        touched = sorted(({pr_paths} if isinstance(pr_paths, str) else set(pr_paths)) & set(AGGREGATES))
+        if touched: return "not", "pull request run: the PR itself changes " + ",".join(touched)
+        return "stale-only", note + "; a pull request run whose own diff leaves all five aggregate registers untouched)"
     if modes != {"pr"}: return "not", "the gates mix BLOOM's main-mode and PR-mode forms"
     if len(bases) != 1: return "not", "PR mode: the lines name more than one base (" + "/".join(sorted(x[:8] for x in bases)) + ")"
     base = min(bases)
