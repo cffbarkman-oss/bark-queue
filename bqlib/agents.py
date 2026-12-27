@@ -730,6 +730,14 @@ def _run_agent(id, role, runner, wt, prompt, tag, resume_note, report=None):
         p = prompt if attempt == 0 else prompt + "\n\n" + resume_note
         if etherscan_item(id): p += ETHERSCAN_NOTE
         sid = sget(id, skey) if runner.get("runner") == "claude" else None
+        hkey = f"review-head-{tag}"
+        if role == "review" and runner.get("runner") == "claude":
+            # A review conversation resumes only on the clean head it started on.
+            head_now = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
+            if sid and (sget(id, hkey) != head_now or head_now.startswith("dirty:")):
+                log(f"{id}: the interrupted {tag} session began on another head; starting a fresh review session")
+                sdel(id, skey); sid = None
+            if not sid: sset(id, hkey, head_now)
         resuming = bool(sid)
         if runner.get("runner") == "claude" and not sid:
             sid = str(uuid.uuid4()); sset(id, skey, sid)
@@ -932,6 +940,10 @@ def bark_run_reason(it, now=None):
     ok, why = sandbox_plan(it, now)
     return None if ok else (f"waits for the sandbox: {why}; its agents would run as bark, and agent_user.require_sandbox is on "
                             "(queue-28, Q8: no agent session as bark)")
+def review_xhigh(rev):
+    """Every Opus review runs at xhigh (Charlie 23 Dec 2026). Other reviewers are returned as they are."""
+    if rev.get("dual") or rev.get("runner") != "claude" or "opus" not in str(rev.get("model")): return rev
+    return dict(rev, effort="xhigh", need_xhigh=True)
 def dual_review_blocked(rev, wt):
     """True for the required Astra seat of a dual review when the worktree is outside the bark-agent sandbox (codex runs only there)."""
     return bool(rev.get("dual") and rev.get("runner") == "codex" and not DRY and not in_agent_root(wt))
@@ -1773,7 +1785,7 @@ def run_item(it):
             if not DRY and os.path.isdir(agent_tmpdir(id)) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", id):
                 subprocess.run(["sudo", "-n", "-u", AGENT_USER, "rm", "-rf", "--", agent_tmpdir(id)], cwd="/", capture_output=True)
             sdel(id, "review-round"); sdel(id, "fix-pending.json"); sdel(id, VERDICTS_FILE)   # fix-rounds stays: the cap is per item (queue-02)
-            for f in glob.glob(P("state", id, "session-*")):
+            for f in glob.glob(P("state", id, "session-*")) + glob.glob(P("state", id, "review-head-*")):
                 try: os.remove(f)
                 except Exception: pass
         sset(id, "end", now_s()); sync_md()
@@ -2027,14 +2039,26 @@ def _run_item(it):
             texts = []; verdicts = []; seat_ok = False; reviewed = []
             rsha = ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip()
             sset(id, "reviewed-sha", rsha)   # rev-bq-04 bq1-002 (c)
-            rev_runners = reviewers_for(it, runner)
-            if any(r.get("dual") for r in rev_runners): sdel(id, "dual-reviewed-sha")
-            done_ri = []; vnote = None; prior = None; unrun = None
+            rev_runners = [review_xhigh(r) for r in reviewers_for(it, runner)]
+            dual = any(r.get("dual") for r in rev_runners)
+            if dual: sset(id, "dual-required", "1")   # kept for the label step even if the queue row goes away
+            sdel(id, "dual-reviewed-sha")
+            if sget(id, "cleared"):   # an earlier clearance never covers a new review
+                log(f"{id}: dropping the earlier clearance before review round {rnd}")
+                sdel(id, "cleared")
+            done_ri = []; vnote = None; prior = None; unrun = None; opus_file = None; moved = False
+            def same_head(): return ("dirty:" if is_dirty(wt) else "") + git(wt, "rev-parse", "HEAD").stdout.strip() == rsha
             for ri in review_order(rev_runners):   # queue-03 F2: reviewers whose pool is not paused go first; a paused one waits last
                 rev_runner = rev_runners[ri]; done_ri.append(ri)
                 tag0 = f"review{rnd}" + ("" if ri == 0 else f"-r{ri+1}")
+                strict = bool(rev_runner.get("dual") or rev_runner.get("need_xhigh"))
+                second = bool(rev_runner.get("dual") and rev_runner.get("runner") == "codex")
+                if second and not opus_file:
+                    done_ri.pop(); break   # no Astra review without its preceding Opus xhigh verdict
                 saved = saved_review(id, rnd, rsha, ri, rev_runner["key"])
-                if saved and rev_runner.get("dual") and saved.get("effort") != "xhigh": saved = None
+                if saved and strict and saved.get("effort") != "xhigh": saved = None
+                if saved and second and saved.get("after") != opus_file: saved = None   # belongs to a replaced Opus verdict
+                if saved and rev_runner.get("dual") and not second: opus_file = saved.get("file")
                 if saved:   # queue-02: this reviewer already reviewed this head in this round before the restart: not paid twice
                     v = tuple(saved["verdict"]); text = str(saved.get("text", ""))
                     log(f"{id}: review round {rnd} reviewer {ri+1} ({rev_runner['key']}) kept from before the restart: {saved.get('file')}")
@@ -2058,9 +2082,14 @@ def _run_item(it):
                     setstatus(id, ("reviewing" if rnd == 0 else f"re-review-{rnd}") + ("" if ri == 0 else f" ({rev_runner['key']})"))
                     prompt = rev_t + ("\n\n" + vnote if vnote else "") + f"\n\nReview round: {rnd}.\n\n---\n\n# ITEM PROMPT (what was asked)\n\n" + item_prompt + prior
                     rtags.append(tag0 + ("" if attempt == 0 else "b"))
+                    if not same_head():
+                        moved = True; v = None; text = "(discarded: the worktree left the reviewed head)"; break
+                    LAST_EFF.pop(id, None)
                     ok, text = run_agent(id, "review", rev_runner, wt, prompt, rtags[-1], resume_note)
                     v = parse_review(text) if ok else None
-                    if v and rev_runner.get("dual") and effective_effort(LAST_EFF.get(id) or {}) != "xhigh":
+                    if not same_head():
+                        moved = True; v = None; text = (text or "") + "\n\n(discarded: the worktree left the reviewed head)"; break
+                    if v and strict and effective_effort(LAST_EFF.get(id) or {}) != "xhigh":
                         log(f"{id}: required {rev_runner['key']} review did not run at xhigh; verdict discarded")
                         v = None; text = (text or "") + "\n\n(discarded: the required review did not run at xhigh)"
                     if v: break
@@ -2077,13 +2106,18 @@ def _run_item(it):
                 entry = {"key": rev_runner["key"], "model": rev_runner["model"], "verdict": list(v) if v else None, "text": text,
                          "file": relhome(rf), "tags": rtags, "seat": seat, "posted": False, "at": now_s(),
                          "effort": effective_effort(LAST_EFF.get(id) or {})}
+                if second: entry["after"] = opus_file
+                elif v and rev_runner.get("dual"): opus_file = entry["file"]
                 if v: save_verdict(id, rnd, rsha, ri, entry)   # recorded before posting, so a restart neither re-runs nor re-writes it
                 # queue-08: a review whose file or transcript had a secret-shaped hit is never posted to GitHub
                 posted = post_agent_text(id, pr, rf, [P("logs", id, t + x) for t in rtags for x in (".json", ".err")])
                 if v: save_verdict(id, rnd, rsha, ri, dict(entry, posted=True if posted else "withheld"))
                 texts.append(f"## Reviewer {ri+1}: {rev_runner['model']}\n\n{text}"); verdicts.append(v); reviewed.append((ri, v, text))
+                if moved or (dual and v is None): break
             texts = [t for _, t in sorted(zip(done_ri, texts))]   # back in reviewer order for the fix prompt
             text = "\n\n".join(texts) if len(texts) > 1 else (texts[0].split("\n\n", 1)[1] if texts else ""); last_review = text
+            if moved or (dual and not same_head()):
+                setstatus(id, "done-blocked", f"the worktree left the reviewed head {str(rsha)[:8]} during review round {rnd}; PR left draft for a fresh review"); return
             if any(v is None for v in verdicts):
                 setstatus(id, "done-blocked", "review output unparsable; PR left draft for a human"); return
             if unrun:
@@ -2092,8 +2126,6 @@ def _run_item(it):
                           f"sandbox, where codex cannot run (other reviews: blocking={b} high={h} owner-decision={o}); PR left draft until "
                           "T3 runs that Astra 6.3 xhigh review on this head")
                 return
-            if any(r.get("dual") for r in rev_runners) and re.fullmatch(r"[0-9a-f]{40}", rsha):
-                sset(id, "dual-reviewed-sha", rsha)   # both mandatory seats reviewed this head at xhigh
             verdict = tuple(sum(v[k] for v in verdicts) for k in range(3))  # combined: every reviewer must be clean
             blocking, high, owner_dec = verdict
             if runner.get("key") == "money-astra":
@@ -2101,6 +2133,11 @@ def _run_item(it):
                 except Exception as e: log(f"{id}: c5 shadow tracker write failed: {str(e)[:120]}")
             if blocking == 0 and high == 0 and owner_dec == 0:
                 if seat_ok and re.fullmatch(r"[0-9a-f]{40}", rsha): sset(id, "fable-reviewed-sha", rsha)   # read by the label step (bq7-005)
+                if dual and re.fullmatch(r"[0-9a-f]{40}", rsha) and len(reviewed) == len(rev_runners):
+                    sset(id, "dual-reviewed-sha", rsha)   # both mandatory seats reviewed this head cleanly at xhigh
+                if sget(id, "needs-fable-review") and re.fullmatch(r"[0-9a-f]{40}", rsha) and any(r.get("dual") or r.get("need_xhigh") for r in rev_runners):
+                    sdel(id, "needs-fable-review")   # a fresh clean review on the current route retires the obsolete P4 hold
+                    log(f"{id}: obsolete needs-fable-review hold retired after a clean review of {rsha[:8]}")
                 setstatus(id, "done", f"clean after review round {rnd}"); return
             if owner_dec > 0:   # queue-55: test-file widen-areas lines only: the runner widens the areas, the fix round below adds the tests
                 auto = auto_test_areas(it, rnd, rounds, rsha, [(v, t) for _ri, v, t in sorted(reviewed, key=lambda x: x[0])])

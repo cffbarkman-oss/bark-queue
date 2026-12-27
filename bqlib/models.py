@@ -572,6 +572,7 @@ def run_effort(id, eff):
     if not eff or eff.get("runner") != "claude" or "haiku" in str(eff.get("model")): return None, ""
     if high_capped(eff.get("model"), eff.get("runner")): return None, ""
     if eff.get("dual"): return "xhigh", "dual review"   # the mandatory Opus seat is always xhigh
+    if eff.get("need_xhigh"): return "xhigh", "review"   # every Opus review runs at xhigh
     key = eff.get("key")   # Master Scaling Plan (Charlie, 22 Dec 2026): a models.json route that itself says xhigh (C3 sonnet-xhigh,
     if key in MODELS and str((MODELS.get(key) or {}).get("effort") or "").lower() == "xhigh":   # the C4/C6 opus-xhigh reviewer)
         return "xhigh", f"route {key}"   # runs at xhigh; an ad-hoc claude:<model> row is not a route and gets nothing here
@@ -1384,7 +1385,8 @@ def sync_merge_label(id, want=None):
                                  f"Then T3 writes the new head into state/{id}/pushed-sha (HOWTO.md, Review binding).")
                 try: os.remove(os.path.join(sdir(id), "attention-commented"))
                 except Exception: pass
-    if want == "ready-to-merge" and not owner and dual_item(row) and (not head or sget(id, "dual-reviewed-sha") != head):
+    need_dual = dual_item(row) or bool(sget(id, "dual-required")) or (row is None and dual_item({"id": id}))
+    if want == "ready-to-merge" and not owner and need_dual and (not head or sget(id, "dual-reviewed-sha") != head):
         # The mandatory pair is bound to one head. T3's cleared note does not lift this; a dated owner approval does.
         want = "needs-attention"
         if sget(id, "attention-reason") != f"dual-{head}":
@@ -1462,6 +1464,15 @@ def sync_merge_label(id, want=None):
         want, snote, stag = stale_base_gate(id, row, head)
         stale_base_note(id, want, snote, stag)
         sb_wait = want == "in-progress"   # only a wait: the PR keeps its draft state below (leaving draft again would start a CI run, t240)
+    def head_moved():
+        """The PR head read again right around a promotion; an unreadable head counts as moved."""
+        again = pr_info(url)
+        now_head = (again or {}).get("headRefOid") or ""
+        if again is not None and again.get("state") == "OPEN" and now_head == head: return False
+        log(f"{id}: merge-label: {url} head is {now_head[:8] or 'unknown'}, not {head[:8]}; no green label for it")
+        return True
+    if want == "ready-to-merge" and head and head_moved():
+        want = "in-progress"   # the next sync judges the new head
     pmode = ci_mode(row["repo"]) if policy and head else ""
     trunk = pmode == "trunk"
     # fix round 2: a manual-mode record is no trunk-mode request. fix1: at an unknown mode (main's ci.yml unreadable) a runner
@@ -1505,6 +1516,12 @@ def sync_merge_label(id, want=None):
         r = sh(cmd, timeout=60)
         if r.returncode != 0: log(f"{id}: merge-label edit failed on {url}: {r.stderr.strip()[:200]}")
         else: log(f"{id}: merge label -> {want} on {url}")
+        if want == "ready-to-merge" and head and head_moved():
+            # A push landed while the label was being set: take the green label back.
+            want = "in-progress"
+            r = sh(["gh", "pr", "edit", url, "--add-label", want, "--remove-label", "ready-to-merge"], timeout=60)
+            if r.returncode != 0: log(f"{id}: merge-label withdrawal failed on {url}: {r.stderr.strip()[:200]}")
+            have = set(have) | {"ready-to-merge"}
     # queue-18 (rev-bq-04 bq4-010): a PR out of draft under any other label goes back to draft too (made ready by hand, or a label
     # edit that failed after `gh pr ready`). Not where leaving draft starts a full CI run (trunk mode, or a mode not known yet):
     # there a PR out of draft by hand keeps its one full run (the trunk step above counts it), as before queue-18.
