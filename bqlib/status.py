@@ -15,7 +15,7 @@ from bqlib.overlap import _pr_state, blocker_first, blocker_label, fan_ctx, fan_
 from bqlib.models import (codex_login_needed, fable_pace_mode, fable_rank, item_provider, item_runner, label_owners, opencode_usage_note, resolve_model,
     setstatus, sync_merge_label)
 from bqlib.mainred import diag_status_note, main_red_autodiagnose_tick
-from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, tb_status_line, trunk_baseline_tick
+from bqlib.agents import COST_COLS, adopt_own_pr, kill_leftover_agents, run_item, sweep_tmp, tb_status_line, trunk_baseline_tick, vc_shutdown
 from bqlib.scheduler import (STALL_STATE, SUPPLY_LOW_FILE, _HOST, _pace, brake_counts, check_stall, clear_alert_key, cloud_lane_counts, cloud_overflow_ready,
     drain_deadline_passed, drain_requested,
     emit_alert, fan_in_track, global_reason, host_cfg, host_hold_reason, owner_decision_count,
@@ -386,11 +386,12 @@ def restart_runner():
 def drain_complete_restart(pending):
     """0 active workers and state/drain-restart present: remove the sentinel, release the lock, execv. pending may be non-empty."""
     log("drain-restart complete (0 active workers); execv-restarting cleanly")
+    vc_shutdown(True)   # no queued verify check may start once the sentinel is gone
     try:
         if os.path.exists(DRAINFILE): os.remove(DRAINFILE)
     except OSError as e: log(f"drain-restart: could not remove {DRAINFILE}: {e}")
     release_runner_lock()
-    if DRY: return True
+    if DRY: vc_shutdown(False); return True
     restart_runner()
     return True
 def run_loop():
@@ -528,7 +529,9 @@ def _loop_once(workers, running):
                     claims = {**running, **parked} if parked and it["id"] not in parked else running   # queue-60: see parked above
                     with pool_scope(pick[0] if pick else None): r = item_reason(it, items, claims, prs_by_repo)   # queue-60: on the pool it would run on
                     passed_gates = not r   # overlap, max 1 PR/package, areas: cloud overflow must not bypass these
-                if not r and full: r = f"ready: waiting for a free {pool} lane ({cap} in use)"   # audit 2026-12-08: stale reasons stayed in the status
+                if not r and full:   # audit 2026-12-08: stale reasons stayed in the status
+                    r = (f"ready: waiting for a free {pool} lane ({cap} in use)" if pool_used[pool] >= cap
+                         else f"ready: waiting for a free {pool} lane ({pool_used[pool]} of {cap} in use; one start per loop)")
                 if not r and pick and pick[2]: r = pick[2]   # queue-60: the Claude pools it can use are full, though the total is not
                 host_held = False
                 if not r:

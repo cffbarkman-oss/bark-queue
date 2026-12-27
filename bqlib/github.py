@@ -199,6 +199,10 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
              "RuntimeMaxSec=" + str(SETTINGS["agent_timeout_min"] * 60 + 120),
              *(BOX_CPU_PROPS if prefix in BOX_PREFIXES else AGENT_CPU_PROPS)] + (box_extra if box else list)(
                  (no_box_priority if prefix in BOX_PREFIXES else list)(cfg.get("extra_properties", [])))
+    # BARK_TEST_CONCURRENCY: scripts/with-tmpdir.mjs rewrites --test-concurrency to this value (default 4).
+    # Agent units match agent_cpus; verify units match the verify CPU budget.
+    conc = unit_cpu_budget(id, prefix)
+    if conc: props.append(f"Environment=BARK_TEST_CONCURRENCY={conc}")
     if claude_dir is not None: props += ["Environment=CLAUDE_CONFIG_DIR=" + claude_dir, "UnsetEnvironment=" + " ".join(CLAUDE_TOKEN_VARS)]
     if codex_home is not None:
         # queue-65: the ChatGPT login in codex_home is the only one codex may use; an API key would bill OpenAI API spend instead
@@ -215,6 +219,29 @@ def sandbox_cmd(id, wt, cmd, prefix="bqa", etherscan=False, claude_dir=None, cod
     out = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec", f"--unit={prefix}-{id}"]
     for pr in props: out += ["-p", pr]
     return out + ["--"] + list(cmd)
+TEST_CONCURRENCY_MAX = 8   # BLOOM scripts/test-concurrency.mjs clamps BARK_TEST_CONCURRENCY to 1..8
+VC_CPU_HELD = {}   # verify-<id> -> the CPUs reserved for that check when it was admitted
+def vc_cpu_want():
+    """CPUs one verify check asks for now: verified_cache.cpus (default 4), held to TEST_CONCURRENCY_MAX and the host's CPUs.
+    Never 0, so verify checks always have a capacity limit."""
+    vc = SETTINGS.get("verified_cache")   # read once: a settings reload may replace or drop it
+    vc = vc if isinstance(vc, dict) else {}
+    try: k = int(vc.get("cpus", 4))
+    except (TypeError, ValueError, OverflowError): k = 4
+    if k <= 0: k = 4
+    return max(1, min(k, TEST_CONCURRENCY_MAX, os.cpu_count() or 1))
+def unit_cpu_budget(id, prefix):
+    """The CPU count one unit is pinned to and the test concurrency it gets: one number for both. Agent lanes: agent_cpus.
+    Verify units (bqv-verify-*): the budget reserved at admission, else vc_cpu_want(). Both are held to TEST_CONCURRENCY_MAX, so the
+    affinity and the test workers agree. 0: no limit (other units, agent_cpus 0 or unset, or an agent budget of the whole host)."""
+    try:
+        if prefix == "bqv" and str(id).startswith("verify-"): return VC_CPU_HELD.get(str(id)) or vc_cpu_want()
+        elif prefix == "bqa": k = int(SETTINGS.get("agent_cpus", 0) or 0)
+        else: return 0
+    except (TypeError, ValueError, OverflowError): return 0
+    n = os.cpu_count() or 1
+    if k <= 0 or k >= n: return 0
+    return min(k, TEST_CONCURRENCY_MAX)
 def stop_unit(unit):
     subprocess.run(["sudo", "-n", "systemctl", "stop", unit if unit.endswith(".service") else unit + ".service"], cwd="/", capture_output=True, timeout=120)
 # ---------- the codex unit (queue-65; owner 19 Dec 2026 17:26, Money/ToS Gate #3) ----------

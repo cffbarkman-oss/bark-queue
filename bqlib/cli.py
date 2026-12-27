@@ -554,7 +554,7 @@ def verified_lookup(id, wt=None):
     wt = os.path.abspath(wt or sget(id, "wt-started") or f"{AGENT_ROOT}/wt/bq-{id}")
     c = vc_cfg()
     inp, why = vc_inputs(it["repo"], wt, trunk, c)
-    if not inp: return 1, f"none: {why}; run the full check yourself"
+    if not inp: return 1, f"none: {why}; do not start the full check yourself while the verified cache is on; run only the affected tests and typecheck"
     f = vc_find(inp, wt, c)
     key, base, s = (f["key"], f["base"], f["status"]) if f else (inp["key"], inp["base"], {})
     d = vc_dir(inp["repo"], key, c["root"])
@@ -568,9 +568,9 @@ def verified_lookup(id, wt=None):
         return 0, f"done {d} check exit code {rc}: read check.txt, exit-code and gate-summary.json there {tail}"
     if f and f["state"] == "pending": return 3, f"{s['state']} {d} since {s.get('at', '?')} {tail}"
     if f and f["state"] == "stale":
-        return 1, f"none: the runner's {s['state']} record from {s.get('at', '?')} is stale (its runner is gone); run the full check yourself {tail}"
+        return 1, f"none: the runner's {s['state']} record from {s.get('at', '?')} is stale (its runner is gone); do not start the full check yourself while the verified cache is on; run only the affected tests and typecheck {tail}"
     if f and f["state"] == "ended":
-        return 1, f"none: the runner's check for this commit ended without a usable result ({s.get('why') or s.get('state')}); run the full check yourself {tail}"
+        return 1, f"none: the runner's check for this commit ended without a usable result ({s.get('why') or s.get('state')}); do not start the full check yourself while the verified cache is on; run only the affected tests and typecheck {tail}"
     return 1, f"none: the runner has no check for this commit yet {tail}"
 def cmd_verified(a):
     """`bqueue verified <id> [--wt PATH] [--wait S]`: prints the status and folder of the runner's check for the item's current

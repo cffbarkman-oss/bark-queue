@@ -328,14 +328,15 @@ class FakePopen:
     def communicate(self, timeout=None):
         if seen.get("block"): rel.wait(20)
         self.returncode = 0 if not seen.get("block") else -15; return "out\n", ""
-saved = (AG.sandbox_cmd, AG.agent_cpus, AG.subprocess.Popen, AG.stop_unit, AG.vc_run_step)
-AG.sandbox_cmd, AG.agent_cpus, AG.subprocess.Popen = fake_sandbox, (lambda id: "3,4"), FakePopen
+saved = (AG.sandbox_cmd, AG.vc_cpus, AG.subprocess.Popen, AG.stop_unit, AG.vc_run_step, AG.vc_unit_gone)
+AG.vc_unit_gone = lambda u: True
+AG.sandbox_cmd, AG.vc_cpus, AG.subprocess.Popen = fake_sandbox, (lambda id: "3,4"), FakePopen
 AG.stop_unit = lambda u: (stopped.append(u), rel.set())
 try:
     tdir = bq.agent_tmpdir("verify-vc-a"); step = REAL_STEP
     r = step("vc-a", tdir + "/wt", "true", 10)
     check("run step: unit bqv-verify-<id>, /tmp/wt, affinity before --", r == (0, "out\n", "") and seen["id"] == "verify-vc-a" and seen["prefix"] == "bqv"
-          and seen["wt"] == "/tmp/wt" and seen["cmd"][:4] == ["systemd-run", "-p", "CPUAffinity=3 4", "--"])
+          and seen["wt"] == "/tmp/wt" and seen["cmd"][:6] == ["systemd-run", "-p", "Environment=BARK_TEST_CONCURRENCY=2", "-p", "CPUAffinity=3 4", "--"])
     seen["block"] = True; ev = threading.Event(); threading.Timer(0.3, ev.set).start(); t0 = time.time()
     r = step("vc-a", tdir + "/wt", "true", 30, ev)
     check("run step: cancel stops the unit within seconds", stopped == ["bqv-verify-vc-a"] and time.time() - t0 < 10 and r[0] != 0)
@@ -343,7 +344,7 @@ try:
     r = step("vc-a", tdir + "/wt", "true", 1)
     check("run step: a timeout stops the unit and returns 124", r[0] == 124 and stopped == ["bqv-verify-vc-a"] and time.time() - t0 < 10)
 finally:
-    AG.sandbox_cmd, AG.agent_cpus, AG.subprocess.Popen, AG.stop_unit, AG.vc_run_step = saved
+    AG.sandbox_cmd, AG.vc_cpus, AG.subprocess.Popen, AG.stop_unit, AG.vc_run_step, AG.vc_unit_gone = saved
 
 # _run_item wiring (source): the watch around implement and fix, a kick after each, the review note once per round
 src = open(os.path.join(ROOT, "bqlib", "agents.py"), encoding="utf-8").read()
@@ -397,6 +398,8 @@ check("origin/main moved (review fix round 2): verified still hands out the head
       code == 0 and line.startswith(f"done {bq.vc_dir('vr', ip['key'])} ") and f"BARK_COMMIT_SCOPE_BASE={TIP} " in line and f"now {TIP2[:12]}" in line)
 STEPS.clear()
 check("origin/main moved: the kick does not check this head a second time", bq.vc_kick(it, WT, "main", "push") and STEPS == [] and not bq.vc_ready("vr", im["key"]))
+prev_th = AG._vc["threads"].get(ip["key"])
+if prev_th: prev_th.join(30)   # wait_ready can see the result before that check's thread has ended
 STEPS.clear(); run_once(im)
 check("origin/main moved: the new run is pinned to the new tip", STEPS and all(s[3] == (TIP2, TIP2) for s in STEPS) and bq.vc_ready("vr", im["key"]))
 # a status from a runner that died
