@@ -460,6 +460,44 @@ try:
 finally:
     sched.subprocess = _sub; bq.DRY = True
 
+
+# ---- (9) pace.promo_end: from pool1's week of 31 Dec 2026 07:00 CET, plan the hours after 4 Jan 2027 01:00 CET at the normal rate ----
+import datetime
+from zoneinfo import ZoneInfo
+_orig_pace = dict(bq.SETTINGS.get("pace") or {})
+try:
+    _promo = json.load(open(os.path.join(ROOT, "settings.json")))["pace"]["promo_end"]
+    bq.SETTINGS["pace"] = dict(_orig_pace, promo_end=_promo)
+    _z = ZoneInfo("Europe/Stockholm")
+    def _at(*a): return datetime.datetime(*a, tzinfo=_z).timestamp()
+    def _u(reset): return {"week": 0, "session": 0, "reset": reset, "fable": None, "fable_reset": None}
+    _now = _at(2026, 12, 30, 7, 0)
+    _w = bq.pace_step(_u(_at(2026, 12, 31, 7, 0)), now=_now, dry=True)["why"]
+    check("9 before pool1's next week the discount is not counted twice", "24.0 h to reset" in _w and "promo" not in _w)
+    _now = _at(2026, 12, 31, 7, 0); _reset = _at(2027, 1, 7, 7, 0)
+    _w = bq.pace_step(_u(_reset), now=_now, dry=True)["why"]
+    # 94 h from 31 Dec 07:00 to 4 Jan 01:00 discounted + 74 h after it at 2x = 242 weighted h; 100% / 242 h = 0.41%/h
+    check("9 pool1's next week plans the hours after 4 Jan 01:00 at 2x", "need 0.41%/h" in _w and "promo end planned at 2x (246.0 weighted h)" in _w)
+    _w = bq.pace_apply(_u(_reset), now=_now, dry=True, pool={"name": "pool2", "config_dir": "/x/pool2"})["why"]
+    check("9 the promo plan is pool1's only", "promo" not in _w)
+    _now = _at(2027, 1, 4, 1, 0)
+    _w = bq.pace_step(_u(_reset), now=_now, dry=True)["why"]
+    check("9 after the promo ends pacing is plain again", "78.0 h to reset, need 1.28%/h" in _w and "promo" not in _w)
+    _p2 = {"name": "pool2", "config_dir": "/x/pool2"}
+    _end = _at(2027, 1, 4, 1, 0)
+    with bq.pool_scope(_p2):
+        bq.pace_save({"samples": [[_end - 2 * 3600, 0, 0, 3]], "reset": _reset, "lanes": 6})
+    _w = bq.pace_apply({"week": 6, "session": 0, "reset": _reset, "fable": None, "fable_reset": None}, now=_end + 60, dry=True, pool=_p2)["why"]
+    bq.SETTINGS["pace"] = dict(_orig_pace, promo_end=None)
+    _w0 = bq.pace_apply({"week": 6, "session": 0, "reset": _reset, "fable": None, "fable_reset": None}, now=_end + 60, dry=True, pool=_p2)["why"]
+    check("9 pool1's promo end keeps pool2's burn samples", _w == _w0)
+    check("9 promo_end null switches the plan off", bq.pace_cfg()["promo_end"] is None)
+    for _bad in ({"plan_from": "2026-12-31T07:00:00"}, {"pool": "pool1"}, "x", {"plan_from": "2026-12-31T07:00:00+01:00", "ends": "2027-01-04T01:00:00+01:00", "factor": 9}):
+        bq.SETTINGS["pace"] = dict(_orig_pace, promo_end=_bad)
+        check(f"9 unreadable promo_end {_bad!r} switches the plan off", bq.pace_cfg()["promo_end"] is None)
+finally:
+    bq.SETTINGS["pace"] = _orig_pace
+
 shutil.rmtree(home, ignore_errors=True); shutil.rmtree(wdir, ignore_errors=True)
 if fails:
     print("FAIL:", *fails, sep="\n  "); sys.exit(1)

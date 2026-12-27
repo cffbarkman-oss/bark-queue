@@ -36,7 +36,7 @@ def bc_cfg():
         try: return max(1, int(c.get(k, d)))
         except Exception: return d
     return {"enabled": c.get("enabled") is True, "root": str(c.get("root") or BC_ROOT), "seed": c.get("seed", True) is True,
-            "keep": num("keep", 3), "timeout_s": num("timeout_s", 1800),
+            "keep": num("keep", 3), "seed_keep": num("seed_keep", 24), "timeout_s": num("timeout_s", 1800),
             "repos": [r for r in (c.get("repos") if isinstance(c.get("repos"), list) else ["BLOOM"]) if isinstance(r, str)]}
 def git_raw(wt, *a):
     """git output as bytes, without replace refs: what a hash is made of (sh decodes, and turns \\r\\n into \\n)."""
@@ -180,7 +180,8 @@ class BcPlan:
     def build(self, cmd): return f"tar -xf {self.seed}/seed.tar --no-same-owner --no-same-permissions && {cmd}" if self.seed else cmd
     def setup(self, cmd):
         """bqs: the seed first (only into a worktree without any ignored file, and taken out again when it does not unpack), then the
-        install."""
+        install. Only a seed of exactly this commit is used here (bc_plan with build None): the agent setup never builds, so it never
+        starts from an earlier commit's dist/."""
         if not self.seed: return self.install(cmd)
         t = f"{self.seed}/seed.tar"
         return (f"if out=$(git ls-files -o -i --exclude-standard) && [ -z \"$out\" ]; then tar -xf {t} --no-same-owner --no-same-permissions || "
@@ -189,6 +190,7 @@ class BcPlan:
         return {"golden": os.path.basename(self.golden) if self.golden else None, "mounted": bool(self.golden and self.mount),
                 "seed": os.path.basename(os.path.dirname(self.seed)) if self.seed else None, "npm_cache": os.path.basename(self.npm) if self.npm else None,
                 "cold_because": self.why}
+BC_OUTPUT = r"git ls-files -z -o -i --exclude-standard | grep -zE '(^|/)dist/|\.tsbuildinfo$' | grep -zvE '(^|/)node_modules/'"   # ignored build output, never node_modules
 def _bc_take(plan, d, **want):
     """Hold the entry, then check it, so it cannot be removed in between."""
     fd = bc_hold(d)
@@ -210,12 +212,31 @@ def bc_seed_fits(wt, head, sha):
         if st not in (b"A", b"M"): return f"{p[:120]} was deleted or changed type"
         if BC_SEED_STOP_RE.fullmatch(p.rsplit("/", 1)[-1]): return f"{p[:120]} changed"
     return ""
+def bc_seed_tracked_hit(wt, tar_path):
+    """Why unpacking the ancestor seed `tar_path` would overwrite a path tracked in the checkout `wt`, or "". A member collides when it
+    is a tracked file, lies below a tracked file, or is a folder on the way to a tracked file. Fails closed when either list cannot be read."""
+    try: r = git_raw(wt, "ls-files", "-z")
+    except (OSError, subprocess.SubprocessError): return "the tracked files cannot be listed"
+    if r.returncode != 0: return "the tracked files cannot be listed"
+    tracked = {os.fsdecode(x) for x in r.stdout.split(b"\0") if x}
+    try:
+        with tarfile.open(tar_path) as t: members = [m.name for m in t.getmembers()]
+    except (OSError, tarfile.TarError) as e: return f"seed.tar cannot be listed ({type(e).__name__})"
+    for name in members:
+        p = name[2:] if name.startswith("./") else name
+        p = p.rstrip("/")
+        if not p or p == ".": continue
+        if p.startswith("/") or ".." in p.split("/"): return f"seed.tar names {p[:120]}, which is not a relative path"
+        parts = p.split("/")
+        if any("/".join(parts[:i]) in tracked for i in range(1, len(parts) + 1)): return f"seed.tar would overwrite the tracked path {p[:120]}"
+        if any(x.startswith(p + "/") for x in tracked): return f"seed.tar would replace the folder of tracked files {p[:120]}"
+    return ""
 def bc_file_sha256(p):
     h = hashlib.sha256()
     with open(p, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
     return h.hexdigest()
-def bc_plan(repo, wt, node, install, build=None, mount=True, seed=True):
+def bc_plan(repo, wt, node, install, build=None, mount=True, seed=True, who=""):
     """The plan for the commit checked out in `wt`. Never raises: whatever does not fit is left out and the reason logged and kept
     in plan.why. `build` None: the seed is only for exactly this commit (bqs; the agent may run dist/ before it builds)."""
     c = bc_cfg()
@@ -245,25 +266,33 @@ def bc_plan(repo, wt, node, install, build=None, mount=True, seed=True):
         if seed and c["seed"]: plan.seed = _bc_seed_pick(plan, c["root"], repo, wt, head, node, tree["lock_sha256"], build)
     except (BcRefused, OSError, ValueError, subprocess.SubprocessError) as e: plan.why.append(scrub(str(e)[:200]))
     log(f"build cache {repo}: node_modules {'golden ' + os.path.basename(plan.golden)[:12] if plan.golden else 'npm ci'}, "
-        f"build {'seed ' + plan.record()['seed'][:12] if plan.seed else 'cold'}" + (f" ({'; '.join(plan.why)})" if plan.why else ""))
+        f"build {'seed ' + plan.record()['seed'][:12] if plan.seed else 'cold'}" + (f" ({'; '.join(plan.why)})" if plan.why else "") + (f" [{who}]" if who else ""))
     return plan
 def _bc_mtime(p):
     try: return os.lstat(p).st_mtime
     except OSError: return 0
 def _bc_seed_pick(plan, root, repo, wt, head, node, lock_sha256, build):
     if not UNIT_REPO_RE.fullmatch(str(repo)): return None
-    top = os.path.join(root, "seeds", repo); why = "no seed of an earlier trunk commit"
-    for sha in sorted(_bc_children(top, BC_SHA_RE), key=lambda s: _bc_mtime(f"{top}/{s}/node{node}/manifest.json"), reverse=True):
+    top = os.path.join(root, "seeds", repo); whys = []
+    try: shas = [n for n in os.listdir(top) if BC_SHA_RE.fullmatch(n)]
+    except OSError as e: shas = []; whys.append(f"{top} is missing" if isinstance(e, FileNotFoundError) else f"{top} cannot be read ({type(e).__name__})")
+    shas.sort(key=lambda s: (s == head, _bc_mtime(f"{top}/{s}/node{node}/manifest.json")), reverse=True)   # HEAD's own first, then the newest
+    if not shas: whys.append(f"no seed of {repo} was published")
+    elif build is None and head not in shas: whys.append(f"{len(shas)} seed(s), none of this commit {head[:12]}, and this setup takes no other because it does not build")
+    for sha in shas:
         d = f"{top}/{sha}/node{node}"
         if build is None and sha != head: continue
         try:
             why = bc_seed_fits(wt, head, sha)
-            if why: continue
+            if why: whys.append(f"{sha[:12]} {why}"); continue
             m = _bc_take(plan, d, repo=repo, sha=sha, node=node, lock_sha256=lock_sha256, **({"build": build} if build is not None else {}))
             if not _bc_closed(os.lstat(f"{d}/seed.tar"), stat.S_ISREG) or bc_file_sha256(f"{d}/seed.tar") != m.get("tar_sha256"): raise BcRefused("seed.tar is not the published one")
+            if sha != head:
+                hit = bc_seed_tracked_hit(wt, f"{d}/seed.tar")
+                if hit: whys.append(f"{sha[:12]} {hit}"); continue
             return d
-        except (BcRefused, OSError) as e: why = str(e)
-    plan.why.append(f"seed: {why}"); return None
+        except (BcRefused, OSError) as e: whys.append(str(e))
+    plan.why.append(f"seed: {', '.join(whys[:2])}" + (f", and {len(whys) - 2} more" if len(whys) > 2 else "")); return None
 def bc_mountpoint(p):
     """An empty folder for the mount, made as bark-agent in its own worktree; False when anything is there already."""
     if in_agent_root(p): return as_agent(["mkdir", "-m", "755", "--", p]).returncode == 0
@@ -349,8 +378,7 @@ def bc_seed_tar(src, dst, skip=()):
             b.addfile(t, a.extractfile(m))
     if not seen: raise BcRefused("the build left no dist/ and no .tsbuildinfo")
     return len(seen)
-BC_SEED_PACK = (r"set -o pipefail; git ls-files -z -o -i --exclude-standard | grep -zE '(^|/)dist/|\.tsbuildinfo$' | grep -zvE '(^|/)node_modules/' | "
-                "tar --null --no-recursion -T - -cf -")
+BC_SEED_PACK = f"set -o pipefail; {BC_OUTPUT} | tar --null --no-recursion -T - -cf -"
 def bc_run_step(uid, cmd, timeout, out=None, **kw):
     """One command in the seed worktree as bark-agent (unit bqv-<uid>). With `out`, stdout goes to that file, cut at BC_TAR_MAX."""
     p = subprocess.Popen(sandbox_cmd(uid, "/tmp/wt", ["bash", "-c", cmd], "bqv", **kw), cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -387,7 +415,7 @@ def bc_build_seed(root, repo, trunk, sha, tree, node, build, timeout, skip=()):
         if bc_cfg()["enabled"]: plan = bc_plan(repo, wt, node, BC_INSTALL, build, seed=False)
         for cmd in (plan.install(BC_INSTALL), build):
             rc, o, e = bc_run_step(uid, cmd, timeout, **plan.kw())
-            if rc != 0: raise BcRefused(f"`{cmd[:80]}` failed rc={rc}: {scrub(' '.join((e or o).split())[-300:])}")
+            if rc != 0: raise BcRefused(f"`{cmd[:80]}` failed rc={rc}: {scrub(' '.join((e + ' ' + o).split())[-300:])}")   # tsc writes its errors to stdout, npm its notices to stderr
         for d in (f"{root}/seeds/{repo}", f"{root}/seeds/{repo}/{sha}"): bc_sudo("install", "-d", "-m", "755", "-o", "root", "-g", "root", "--", d)
         stage = _bc_stage(f"{root}/seeds/{repo}"); entry = f"{stage}/entry"; os.mkdir(entry, 0o755)
         rc, _, e = bc_run_step(uid, BC_SEED_PACK, timeout, out=f"{stage}/raw.tar", **plan.kw())
@@ -402,11 +430,11 @@ def bc_build_seed(root, repo, trunk, sha, tree, node, build, timeout, skip=()):
     finally:
         plan.close(); clear()
         if stage: bc_sudo("rm", "-rf", "--", stage)
-def bc_prune(root, repo, keep, current):
-    """Remove all but the newest `keep` golden entries and seeds of the repo (newest by manifest.json, which a refresh touches while
+def bc_prune(root, repo, keep, seed_keep, current):
+    """Remove all but the newest `keep` golden entries and `seed_keep` seeds of the repo (newest by manifest.json, which a refresh touches while
     the trunk uses it). Never one in `current`, never one a run is using. Returns the removed paths."""
     gone = []
-    for top, rx, seeds in ((f"{root}/node_modules", re.compile(r"[0-9a-f]{64}-node\d{1,3}"), False), (f"{root}/seeds/{repo}", BC_SHA_RE, True)):
+    for top, rx, seeds, keep in ((f"{root}/node_modules", re.compile(r"[0-9a-f]{64}-node\d{1,3}"), False, keep), (f"{root}/seeds/{repo}", BC_SHA_RE, True, seed_keep)):
         def entries(n): return [f"{top}/{n}/{s}" for s in _bc_children(f"{top}/{n}", re.compile(r"node\d{1,3}"))] if seeds else [f"{top}/{n}"]
         def when(n): return max([_bc_mtime(f"{e}/manifest.json") for e in entries(n)] or [0])
         for n in sorted(_bc_children(top, rx), key=lambda n: (when(n), n), reverse=True)[keep:]:
@@ -444,11 +472,12 @@ def bc_refresh(repo, node, node_path, build=None, skip=()):
         tree = bc_tree(path, sha); out.append(f"{repo}: trunk {sha}, package-lock.json sha256 {tree['lock_sha256']}, node {node}")
         jobs = [("node_modules", lambda: bc_build_golden(root, path, repo, sha, tree, node, node_path, c["timeout_s"]))]
         if c["seed"] and build: jobs.append(("seed", lambda: bc_build_seed(root, repo, trunk, sha, tree, node, build, c["timeout_s"], skip)))
+        else: out.append("seed: not built: " + ("build_cache.seed is off" if build else f"verified_cache.repos has no build command for {repo}"))
         for what, job in jobs:
             t = time.time()
             try: how, d = job(); current.append(d); out.append(f"{what}: {how} in {time.time() - t:.0f} s: {d}")
             except (RuntimeError, OSError, subprocess.SubprocessError) as e: ok = False; out.append(f"{what}: not built, runs stay cold: {scrub(str(e)[:400])}")
-        gone = bc_prune(root, repo, c["keep"], current)
+        gone = bc_prune(root, repo, c["keep"], c["seed_keep"], current)
         if gone: out.append(f"removed {len(gone)} old: " + " ".join(gone))
     except (BcRefused, OSError, subprocess.SubprocessError) as e: ok = False; out.append(f"{repo}: {scrub(str(e)[:400])}")
     finally: lock.close()

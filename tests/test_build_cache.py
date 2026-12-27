@@ -69,6 +69,7 @@ script("node", "echo v22.4.1\n")
 # npm ci: one folder per registry package, a link per workspace; npm run build: src/*.ts -> dist/, like tsc
 script("npm", f"""echo "$* HOME=$HOME EXTRA=$SECRET_THING" >> {T}/npm.log
 [ -e {T}/npm-fails ] && {{ echo boom >&2; exit 1; }}
+[ "$1" = run ] && [ -e {T}/build-fails ] && {{ echo "x.ts(1,1): error TS2304: no name"; echo "npm notice" >&2; exit 2; }}
 if [ "$1" = ci ]; then
   rm -rf node_modules; mkdir -p node_modules/lib node_modules/@w; echo lib > node_modules/lib/i.js; echo '{{}}' > node_modules/.package-lock.json
   for w in packages/*/; do w=${{w%/}}; ln -s ../../$w node_modules/@w/$(basename $w); done
@@ -276,12 +277,29 @@ AG.agent_mode_for = lambda it: True
 def prep(id): UNITS.clear(); LOG.clear(); return AG.prepare_wt({"id": id, "repo": "vr", "adopt": "-", "base": "@trunk"}, "main", False)[0]
 n = npm_calls(); wt = prep("p-warm")
 check("prepare_wt: node_modules copied from the store in unit bqs-<id>, no npm ci", UNITS[0][0] == "bqs-p-warm" and len(UNITS) == 1 and npm_calls() == n and os.path.isfile(os.path.join(wt, "node_modules/lib/i.js")) and os.path.isdir(os.path.join(wt, "dist")) and os.path.isfile(os.path.join(wt, "packages/a/dist/x.js")))
-_setup = BC.BcPlan.setup; BC.BcPlan.setup = lambda self, cmd: "exit 3" if self.warm else cmd; n = npm_calls(); wt = prep("p-fail"); BC.BcPlan.setup = _setup
+_setup = BC.BcPlan.setup; BC.BcPlan.setup = lambda self, cmd, build=None: "exit 3" if self.warm else cmd; n = npm_calls(); wt = prep("p-fail"); BC.BcPlan.setup = _setup
 check("prepare_wt: a failed setup on the cache runs npm ci", len(UNITS) == 2 and UNITS[1][2][-1] == INSTALL + " && mkdir -p dist" and UNITS[1][3] == {} and npm_calls() == n + 1 and os.path.isfile(os.path.join(wt, "node_modules/lib/i.js")))
 bq.SETTINGS["build_cache"]["enabled"] = False; prep("p-off"); check("prepare_wt off: the unit of before", [u[2:] for u in UNITS] == [(["bash", "-c", "npm ci --no-audit --no-fund && mkdir -p dist"], {})]); setting()
 
+# (8) the agent setup and an earlier trunk commit's seed: what the log says, and build_cache.agent_build
+SEEDS = os.path.join(STORE, "seeds", "vr"); DIST = "packages/a/dist/x.js"
+def whyof(wt, **kw): return " ".join(plan(wt, **dict(dict(build=None, mount=False), **kw)).why)
+M4 = main_commit({"packages/a/src/x.ts": "four\n"}, "four"); wt = worktree("why"); w = whyof(wt)
+check(f"(8) bqs one merge later: the reason counts the seeds and names the rule, not 'no seed' {w}", f"2 seed(s), none of this commit {M4[:12]}" in w and "does not build" in w and "earlier trunk commit" not in w)
+check("(8) the same commit with a build takes the earlier seed", plan(wt, mount=False).seed == os.path.join(SEEDS, M2, "node22"))
+os.rename(SEEDS, SEEDS + ".x"); w = whyof(wt); check(f"(8) no seed folder is told apart {w}", "seeds/vr is missing" in w and "no seed of vr was published" in w); os.rename(SEEDS + ".x", SEEDS)
+os.chmod(SEEDS, 0); w = whyof(wt); check(f"(8) an unreadable seed folder is told apart {w}", os.getuid() == 0 or "cannot be read" in w); os.chmod(SEEDS, 0o755)
+wt = worktree("why-new", rm=["packages/a/src/x.ts"]); w = whyof(wt, build="npm run build"); check(f"(8) the newest seed's reason comes first {w}", 0 <= w.find(M2[:12]) < w.find(M1[:12]))
+LOG.clear(); prep("p-off2"); check("(8) agent setup: no seed of an earlier commit and no build, and the log names the caller", "tar -xf" not in UNITS[0][2][-1] and "run build" not in UNITS[0][2][-1] and any(x.endswith("[agent setup p-off2]") for x in LOG))
+setting(agent_build=True); wt = prep("p-anc")
+check("(8) the removed agent_build setting does nothing: an earlier commit seed is not unpacked into the agent setup", "tar -xf" not in UNITS[0][2][-1] and "run build" not in UNITS[0][2][-1] and not os.path.exists(os.path.join(wt, DIST)) and os.path.isfile(os.path.join(wt, "node_modules/lib/i.js")))
+check("(8) agent_build is no longer a setting", "agent_build" not in BC.bc_cfg())
+open(os.path.join(T, "build-fails"), "w").close(); M5 = main_commit({"packages/a/src/x.ts": "five\n"}, "five"); ok, lines = refresh(); check(f"(8) a failed seed build shows the compiler's error {lines}", not ok and any("error TS2304" in x for x in lines))
+os.remove(os.path.join(T, "build-fails")); ok, _ = refresh(); wt = prep("p-exact"); check("(8) agent setup: HEAD own seed is still unpacked, with no build", ok and "tar -xf" in UNITS[0][2][-1] and "run build" not in UNITS[0][2][-1] and open(os.path.join(wt, DIST)).read() == "five\n")
+ok, lines = refresh(None); check(f"(8) a refresh without a build command says that no seed is made {lines}", any("no build command for vr" in x for x in lines)); setting()
+
 # (7) prune
-setting(keep=1); wt = worktree("hold", at=M1); held = BC.bc_plan("vr", wt, 22, INSTALL, "npm run build"); check("(7) an older commit's run holds the older seed", held.seed == S1)
+setting(keep=1, seed_keep=1); wt = worktree("hold", at=M1); held = BC.bc_plan("vr", wt, 22, INSTALL, "npm run build"); check("(7) an older commit's run holds the older seed", held.seed == S1)
 M3 = main_commit(dict(lock_with(packages={"node_modules/l3": LOCK["packages"]["node_modules/lib"]}), **{"packages/a/src/q.ts": "q\n"}), "three"); ok, lines = refresh()
 G3 = [d for d in os.listdir(os.path.join(STORE, "node_modules")) if d != os.path.basename(G1)]
 check(f"(7) prune keeps what a run is using {lines}", ok and os.path.isdir(G1) and os.path.isdir(S1) and len(G3) == 1 and not os.path.exists(os.path.join(STORE, "seeds", "vr", M2)))
