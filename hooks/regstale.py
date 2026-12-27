@@ -150,16 +150,21 @@ def _ci_result_text(jobs, log_text=""):
     return "\n".join(parts)
 
 
+SHARDED_EVAL_RE = re.compile(r"ci-tier\.mjs --result[^\n]* shards=|^CI result\t[^\n]* shards: ", re.M)
+
+
 def _allowed_skips(jobs, log_text=""):
     """Positive inventory allowlist: returns (skip_ok_jobs, '') for legacy, exact 29-job ci-30 full, or exact 17-job
     ci-30 heavy runs with consistent CI result tier evidence; else (None, why)."""
     names = [str(j.get("name", "")) for j in jobs]
-    if len(names) != len(set(names)):
-        return None, "duplicate job names in run inventory"
     name_set = frozenset(names)
     has_shards = any(SHARD_JOB_RE.match(n) for n in names)
     if not has_shards:
+        if SHARDED_EVAL_RE.search(_ci_result_text(jobs, log_text)):
+            return None, "CI result evaluates gate shards, but the run has no shard jobs"
         return LEGACY_SKIP_OK_JOBS, ""
+    if len(names) != len(set(names)):
+        return None, "duplicate job names in run inventory"
     ci_txt = _ci_result_text(jobs, log_text)
     if name_set == EXPECTED_FULL_JOBS:
         for bad_tok in ("tier=light", "tier=heavy", "unit=skipped", "system=skipped"):
@@ -585,6 +590,62 @@ def pr_own_aggregates(slug, rid):
     return sorted(touched_aggregates(diff)), ""
 
 
+MERGE_ECHO = "Run node scripts/gate-shards.mjs merge dist/gate-shards"   # what the gates job's CHECK_STEP runs on ci-30
+
+
+def _step_log(log_text, job, step, echo=None):
+    """(lines, '') of one failed step's log, which must be attributed to that step, open with the runner's echo of it
+    and end with one exit-code-1 completion. Else ([], why)."""
+    lines = []
+    for raw in (log_text or "").splitlines():
+        if not raw.startswith(job + "\t"): continue
+        parts = raw.split("\t", 2)
+        if len(parts) < 3 or parts[1] != step: return [], "log is not attributed to '" + step + "'"
+        lines.append(_TS.sub("", parts[2], count=1).lstrip("\ufeff").rstrip())
+    if not lines: return [], "no log"
+    echo = echo or step
+    if lines[0] != "##[group]" + echo: return [], "log does not open with the runner's echo of '" + echo + "'"
+    if lines[-1] != CI_RESULT_DONE or sum(1 for l in lines if PROCESS_DONE_RE.match(l)) != 1:
+        return [], "log does not end with one exit code 1"
+    return lines, ""
+
+
+def _details(blocks, gate):
+    return [l for l in blocks.get(gate, []) if l.strip()]
+
+
+def shard_logs_reason(jobs, log_text, gates_by_node):
+    """'' when each failed shard's own check-all log shows exactly the stale gates it owns that its gates job reports,
+    with the same details, and every stale gate a gates job reports comes from a failed shard. Else why not."""
+    for node, gates in sorted(gates_by_node.items()):
+        name = "gates (" + node + ")"
+        lines, why = _step_log(log_text, name, CHECK_STEP, MERGE_ECHO)
+        if why: return name + ": " + why
+        merged, why = gate_blocks(lines)
+        if why: return name + ": " + why
+        seen = set()
+        for job in sorted(jobs, key=lambda j: str(j.get("name", ""))):
+            jn = str(job.get("name", ""))
+            m = SHARD_JOB_RE.match(jn)
+            if not m or m.group(1) != node or job.get("conclusion") != "failure": continue
+            owned = STALE_SHARD_GATES.get(m.group(2), frozenset()) & gates
+            slines, why = _step_log(log_text, jn, "Run node scripts/gate-shards.mjs run " + m.group(2))
+            if why: return jn + ": " + why
+            finals = [l for l in slines if FINAL_LINE_RE.match(l)]
+            if len(finals) != 1: return jn + ": not exactly one check-all 'failed:' line"
+            got = failed_gates(finals[0])
+            if got != owned: return jn + ": its log fails " + ", ".join(sorted(got)) + ", not " + ", ".join(sorted(owned))
+            blocks, why = gate_blocks(slines)
+            if why: return jn + ": " + why
+            if set(blocks) != got: return jn + ": its FAIL lines do not match its failed: line"
+            for g in sorted(got):
+                if _details(blocks, g) != _details(merged, g): return jn + ": its " + g + " output differs from " + name
+            seen |= got
+        missing = sorted(gates - seen)
+        if missing: return name + ": no failed shard accounts for " + ", ".join(missing)
+    return ""
+
+
 def verdict(jobs, log_text, pr_paths=None):
     """('stale-only', note) when only the gates jobs failed, each one only on aggregate staleness; else ('not', why).
 
@@ -616,6 +677,11 @@ def verdict(jobs, log_text, pr_paths=None):
         expected = STALE_SHARD_GATES.get(shard, frozenset())
         if not (gates_by_node.get(node, set()) & expected):
             return "not", job["name"] + ": failed shard has no matching stale gate failure in gates (" + node + ")"
+    if frozenset(str(j.get("name", "")) for j in jobs) in (EXPECTED_FULL_JOBS, EXPECTED_HEAVY_JOBS):
+        why = shard_logs_reason(jobs, log_text, gates_by_node)
+        if why: return "not", why
+    elif any(PR_PROBLEM_NIGHTLY_RE.match(l) for l in job_lines(log_text)):
+        return "not", "the nightly PR-mode diagnostic is read only on a sharded run"
     # The PR-mode notes built here and in pr_own_aggregates keep every variable part to a single word, while the stale-only
     # note stays long. So no real value gives a note whose length has the seed-phrase shape.
     note = "failed gates: " + ", ".join(sorted(allg)) + " (aggregate staleness only"

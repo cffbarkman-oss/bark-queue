@@ -23,6 +23,11 @@ A failed shard job is now accepted when all of this holds:
   stale gates/shards failure: it opens with the runner's echo of the same command, its stdout and stderr lines are each
   complete and in order (the two streams may interleave), and it ends with one exit-code-1 completion. A log that gh
   attributes to another step, or to `UNKNOWN STEP`, is `not`.
+- each failed shard's own log shows exactly the stale gates it owns that its gates job reports, with the same details and
+  one exit-code-1 completion, and every stale gate of a gates job comes from a failed shard.
+
+A run without shard jobs whose CI result evaluates shards is `not`. The nightly PR-mode diagnostic is read only on a
+sharded run.
 
 Runs without shards read as before. Merge and deploy this before BLOOM's ci-30 pull request. Undo: revert the commit.
 Test: `python3 -I tests/test_regstale_gate_shards.py`.
