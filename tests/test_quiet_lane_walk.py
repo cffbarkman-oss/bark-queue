@@ -113,6 +113,32 @@ check("4 the wall-clock limit still ends a busy run", run("new", [(1, 1, 1, 1)] 
 A.time = REAL_TIME
 
 shutil.rmtree(home, ignore_errors=True)
+
+# Regression for B1: agent resumes CPU activity during an expensive worktree walk across the inactivity boundary.
+class SlowWalkWorld(World):
+    def __init__(self, ticks, walk_dt, walk_cpu_at_tick):
+        super().__init__(ticks); self.walk_dt = walk_dt; self.walk_cpu_at_tick = walk_cpu_at_tick
+    def walk(self, wt):
+        self.walks += 1; self.quiet.append(self.n); self.now += self.walk_dt
+        if self.n == self.walk_cpu_at_tick: self.cpu += A.CPU_PROGRESS_NSEC
+        return self.wt
+
+# idle=300s (5 min), poll=15s: 19 quiet ticks bring elapsed to 285s + walk_dt; tick 20 crosses 300s during walk.
+quiet_20 = [(0, 0, 0, 0)] * 20
+sw = SlowWalkWorld(quiet_20, walk_dt=1.0, walk_cpu_at_tick=19)
+A.time = type("Clock", (), {"time": staticmethod(lambda: W[0].now)})
+W[0] = sw
+A.SETTINGS["agent_timeout_min"] = 30.0
+rc_sw = A.wait_agent_process(sw, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=5.0, watch_transcripts=True)
+check(f"CPU growth during worktree walk prevents false inactivity kill (got rc={rc_sw})", rc_sw == 0)
+
+# Same walk without CPU growth still kills on inactivity.
+sw_dead = SlowWalkWorld(quiet_20, walk_dt=1.0, walk_cpu_at_tick=-1)
+W[0] = sw_dead
+rc_dead = A.wait_agent_process(sw_dead, "o.json", "wt", id="x", sandboxed=True, poll_s=15.0, inactivity_min=5.0, watch_transcripts=True)
+check(f"walk without CPU growth still triggers inactivity kill (got rc={rc_dead})", rc_dead == 124)
+A.time = REAL_TIME
+
 if fails:
     print("FAIL"); [print(" -", f) for f in fails]; raise SystemExit(1)
 print("all probes pass")

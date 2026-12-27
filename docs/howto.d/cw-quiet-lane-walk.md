@@ -13,3 +13,5 @@ and the new one on the same scripted ticks and compares the outcome.
 The guard of the local later gates (bqlib/models.py) reads no CPU time and is unchanged.
 
 Rollback: revert the PR. There is no setting.
+
+Before issuing an inactivity kill after a worktree walk, CPU is rechecked once so an agent that resumed CPU work during traversal is credited rather than killed on a stale sample.
