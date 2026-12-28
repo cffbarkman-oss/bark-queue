@@ -143,9 +143,7 @@ def pace_promo(c, now):
     return p if pace_promo_pool(p) else None
 def pace_promo_pool(p):
     """True when this thread's Claude pool is the one the promo-end plan names."""
-    cur = current_pool()
-    if p["pool"] == "pool1": return not cur.get("config_dir")
-    return cur.get("name") == p["pool"]
+    return current_pool().get("name") == p["pool"]
 def pace_plan_hours(p, now, hours_left):
     """hours_left weighted for the end of a promotion: each hour after it ends costs factor times an hour before it."""
     if not p: return hours_left

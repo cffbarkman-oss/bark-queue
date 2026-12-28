@@ -38,7 +38,7 @@ Context: /home/bark/bark-context (README, DECISIONS, VISION, STATE) is already l
 Write 5-10 lines:
 - What you built.
 - The test that proves each DONE criterion.
-- The `{check}` result.
+- The `{check}` result from the runner (`bqueue verified`) when it is available, otherwise pending or unavailable.
 - What you deliberately left out, and why.
 - The single most ambitious follow-up worth queueing next.
 

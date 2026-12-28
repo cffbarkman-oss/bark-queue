@@ -1924,6 +1924,7 @@ def _run_item(it):
                    "run `git status` and `git diff` first and continue from it instead of starting over.")
     if resume: impl_t_full = impl_t + "\n\n" + resume_note + "\n\n" + item_prompt
     else: impl_t_full = impl_t + "\n\n---\n\n# ITEM PROMPT\n\n" + item_prompt
+    impl_t_full = with_full_check_override(impl_t_full, it)
     # implement (skip if a previous run already left commits and a PR exists)
     pr = sget(id, "pr"); text = ""
     cloud_done = False
@@ -1969,6 +1970,7 @@ def _run_item(it):
             setstatus(id, "pre-review-fix", f"fixing local pre-review gate failure ({_gstep})")
             _fp = (fix_t + f"\n\n# LOCAL PRE-REVIEW GATE FAILURE ({_gstep})\n\n"
                    f"Fix this local gate failure and commit your fix before push/review:\n\n~~~\n{_gout}\n~~~\n\n---\n\n# ITEM PROMPT\n\n" + item_prompt)
+            _fp = with_full_check_override(_fp, it)
             _fok, _ftxt = run_agent(id, "pre-review-fix", runner, wt, _fp, f"prereview-fix{_attempt + 1}", resume_note)
             if is_dirty(wt):
                 git(wt, "reset", "--hard", "HEAD"); git(wt, "clean", "-fd")
@@ -2095,6 +2097,7 @@ def _run_item(it):
         log(f"{id}: fix round {rnd+1} of {rounds} (blocking={blocking} high={high})")
         fprompt = fix_t + f"\n\nFix round {rnd+1} of {rounds}.\n\n{FIX_BATCH_NOTE}\n\n" + (auto_test_note(auto) + "\n\n" if auto else "") + \
                   f"# REVIEW FINDINGS TO FIX\n\n{text}\n\n---\n\n# ITEM PROMPT\n\n{item_prompt}"
+        fprompt = with_full_check_override(fprompt, it)
         if before is None: before = commits_ahead(wt, base)
         # fix-pending first, then the count: a restart in between finds the record and finishes this same fix round
         tmp = P("state", id, "fix-pending.json.tmp")
@@ -3258,6 +3261,16 @@ def vc_agent_note(it, wt):
             "origin/<trunk> tip that check was pinned to; to compare a gate you re-run with it, set `BARK_BASE_REF` and "
             "`BARK_COMMIT_SCOPE_BASE` to that SHA. `none: ...`: leave the full check to the runner; do not run it yourself. Run the affected tests and `npm run typecheck`.")
 
+FULL_CHECK_OVERRIDE = ("\n\n---\n\nRunner override (implement and fix only): leave the full check (`npm run check`, `{check}`) to the runner; "
+    "do not run it yourself. This overrides any instruction in the item prompt above, including its numbered steps, DONE criteria and "
+    "verification section, that asks you to run the full check, to make it green, or to report its result. Run the affected tests "
+    "(`node scripts/affected.mjs` and the tests it names), scoped package tests and `npm run typecheck` instead. In your final answer, "
+    "report the runner's full-check result from `bqueue verified` when it is available, otherwise say it is pending or unavailable.")
+def with_full_check_override(prompt, it):
+    """Implement and fix prompts end with this override, after the item text, so an item-level full-check instruction never wins.
+    The item text itself is not edited, and review prompts do not get the override (reviewer behavior stays as on main)."""
+    if kind_of(it) == "research": return prompt
+    return prompt + FULL_CHECK_OVERRIDE
 def adopt_own_pr(it, prs):
     """If an open PR's head is this item's own queue branch (queue/<id>-...), e.g. a manual session did the item,
     adopt it: the runner reviews and labels that PR instead of waiting on it forever."""

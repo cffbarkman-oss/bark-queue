@@ -281,6 +281,13 @@ check("verified: not published is none with the reason", code == 1 and "(changed
 open(os.path.join(WT, "g"), "w").write("dirty\n"); code, line = CLI.verified_lookup("vc-a", WT)
 check("verified: a dirty tree is none", code == 1 and "uncommitted" in line); g(WT, "checkout", "-q", "--", "g")
 check("verified: an unknown item is none", CLI.verified_lookup("nope", WT)[0] == 1)
+# PR #97 follow-up: none results keep their status and reason but no longer tell the implementer to run the full check
+open(os.path.join(WT, "g"), "w").write("dirty\n"); _dirty = CLI.verified_lookup("vc-a", WT)[1]; g(WT, "checkout", "-q", "--", "g")
+for _name, _line in (("dirty", _dirty), ("unknown", CLI.verified_lookup("nope", WT)[1])):
+    check(f"verified: {_name} none never says run the full check yourself", _line.startswith("none: ") and "run the full check yourself" not in _line)
+open(os.path.join(WT, "g"), "w").write("dirty\n"); _c, _l = CLI.verified_lookup("vc-a", WT)
+check("verified: a dirty tree names its reason and leaves the full check to the runner", _c == 1 and _l.startswith("none: ") and "uncommitted" in _l and "leave the full check to the runner" in _l)
+g(WT, "checkout", "-q", "--", "g")
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     try: CLI.cmd_verified(type("A", (), {"id": "vc-a", "wt": WT, "wait": 0})()); rc = None
