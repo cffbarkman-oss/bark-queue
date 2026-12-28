@@ -140,7 +140,8 @@ def cmd_worktrees(a):
     if not a.all: plan = [p for p in plan if p["action"] != "keep" or p["why"] in ("settings worktree_keep", "uncommitted or untracked files", "git status failed")]
     for p in plan: print(f"{p['action']}\t{p['id']}\t{p['wt']}\t{p['why']}")
     n = sum(p["action"] in ("remove", "removed") for p in plan)
-    print(f"{n} worktree(s) {'removed' if a.apply and not DRY else 'would be removed (dry run; --apply removes them)'}")
+    t = sum(p["action"] in ("remove-temp", "removed-temp") for p in plan)
+    print(f"{n} worktree(s){f' and {t} temp folder(s)' if t else ''} {'removed' if a.apply and not DRY else 'would be removed (dry run; --apply removes them)'}")
 def cmd_start(a):
     if subprocess.run(TMUX + ["has-session", "-t", "bqueue"], capture_output=True).returncode == 0: print("runner already running (tmux -L bqueue session bqueue)"); return
     tmux = TMUX + ["new-session", "-d", "-s", "bqueue", f"cd {HOME} && ./bqueue run 2>&1 | tee -a logs/runner-tmux.log"]
