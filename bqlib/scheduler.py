@@ -136,6 +136,21 @@ def _fable_bookkeeping(st, u, now, dry):
 def pace_apply(u, now=None, dry=False, agents=None, pool=None):
     """pace_step for one Claude pool (queue-60; default: the first pool): its /usage reading `u`, its state entry, its lanes."""
     with pool_scope(pool or first_pool()): return pace_step(u, now, dry, agents)
+def pace_promo(c, now):
+    """The promo-end plan for this thread's Claude pool while it applies (plan_from <= now < ends), else None."""
+    p = c.get("promo_end")
+    if not p or not (p["plan_from"] <= now < p["ends"]): return None
+    return p if pace_promo_pool(p) else None
+def pace_promo_pool(p):
+    """True when this thread's Claude pool is the one the promo-end plan names."""
+    cur = current_pool()
+    if p["pool"] == "pool1": return not cur.get("config_dir")
+    return cur.get("name") == p["pool"]
+def pace_plan_hours(p, now, hours_left):
+    """hours_left weighted for the end of a promotion: each hour after it ends costs factor times an hour before it."""
+    if not p: return hours_left
+    before = max(0.0, min(hours_left, (p["ends"] - now) / 3600))
+    return before + p["factor"] * (hours_left - before)
 def pace_step(u, now=None, dry=False, agents=None):
     """One pacing step on a /usage reading `u` (parse_usage). Updates state/usage-pace.json and returns it, with `why` and `changed`
     (dry=True: decides and returns, writes and logs nothing; `bqueue pace --dry`).
@@ -175,7 +190,12 @@ def pace_step(u, now=None, dry=False, agents=None):
         hours_left = max((u["reset"] - now) / 3600, 0.25)
         bu = boost_until() if first else 0   # owner 10 Dec t179u/t189u: during T3's boost the target is the boost end, not the weekly reset
         if bu: hours_left = max(min(hours_left, (bu - now) / 3600), 0.25)
-        need = max(100 - u["week"], 0) / hours_left
+        promo = pace_promo(c, now)
+        plan_h = pace_plan_hours(promo, now, hours_left)
+        need = max(100 - u["week"], 0) / plan_h
+        pe = c.get("promo_end")
+        if pe and now >= pe["ends"] and pace_promo_pool(pe):
+            samples = [x for x in samples if x[0] >= pe["ends"]]
         # burn since the last lane change only (a cut is judged on the new lane count), over at least 60 minutes
         last = float(st.get("last_change") or 0)
         old = [x for x in samples if x[0] >= last and now - x[0] >= 3600]
@@ -197,7 +217,8 @@ def pace_step(u, now=None, dry=False, agents=None):
         why = f"week {u['week']}%, 5h {u.get('session')}%, {hours_left:.1f} h to reset, need {need:.2f}%/h, burn " + \
               (f"{rate:.2f}+-{err:.2f}%/h" if rate is not None else "n/a (too few samples)") + \
               (f" over {run_avg:.1f} Claude lanes held" if run_avg is not None else "") + (" (new week: samples cleared)" if new_week else "") + \
-              (f"; T3 boost claude_slots: lanes set to {slots}" if seeded else "")
+              (f"; T3 boost claude_slots: lanes set to {slots}" if seeded else "") + \
+              (f"; promo end planned at {promo['factor']:g}x ({plan_h:.1f} weighted h)" if promo and plan_h > hours_left else "")
         if too_fast or too_slow:
             # lanes = needed rate / burn per item holding a lane; without a count, per lane as before (lanes x needed / burn)
             per = max(run_avg, 1.0) if run_avg is not None else slots

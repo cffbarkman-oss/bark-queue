@@ -498,7 +498,18 @@ def pace_cfg():
     lo = max(1, num(c.get("min_slots"), 3), num(SETTINGS.get("pace_min_slots"), 0))
     hi = max(lo, num(c.get("max_slots"), 10))
     return {"enabled": c.get("enabled") is True, "min_slots": lo, "max_slots": hi, "minutes": max(5, num(c.get("minutes"), 30)),
-            "critical_xhigh": c.get("critical_xhigh", True) is not False}
+            "critical_xhigh": c.get("critical_xhigh", True) is not False, "promo_end": pace_promo_end(c.get("promo_end"))}
+# Claude holiday promotion ends 4 Jan 2027 01:00 CET. Observed burn already includes the discount.
+# From pool1 week starting 31 Dec 2026 07:00 CET, hours after the promotion ends are planned at the normal rate.
+def pace_promo_end(v):
+    """{pool, plan_from, ends, factor} with epoch times, or None when off or unreadable."""
+    if not isinstance(v, dict): return None
+    try:
+        a = datetime.datetime.fromisoformat(str(v["plan_from"])); b = datetime.datetime.fromisoformat(str(v["ends"]))
+        f = float(v.get("factor", 2.0))
+        if a.tzinfo is None or b.tzinfo is None or not (1.0 <= f <= 4.0) or b <= a: return None
+        return {"pool": str(v.get("pool") or "pool1"), "plan_from": a.timestamp(), "ends": b.timestamp(), "factor": f}
+    except (KeyError, TypeError, ValueError, OverflowError): return None
 def pace_file(): return P("state", "usage-pace.json")
 def pace_doc():
     try:

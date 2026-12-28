@@ -3256,7 +3256,7 @@ def vc_agent_note(it, wt):
             "`done <folder>`: that folder's `check.txt`, `exit-code` and `gate-summary.json` are the full check of your HEAD; read them "
             "instead of running the check again, fix what is red and commit (a new commit gets a new check). The line names the "
             "origin/<trunk> tip that check was pinned to; to compare a gate you re-run with it, set `BARK_BASE_REF` and "
-            "`BARK_COMMIT_SCOPE_BASE` to that SHA. `none: ...`: run the full check yourself. Targeted tests stay yours to run at any time.")
+            "`BARK_COMMIT_SCOPE_BASE` to that SHA. `none: ...`: leave the full check to the runner; do not run it yourself. Run the affected tests and `npm run typecheck`.")
 
 def adopt_own_pr(it, prs):
     """If an open PR's head is this item's own queue branch (queue/<id>-...), e.g. a manual session did the item,
