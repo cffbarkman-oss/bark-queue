@@ -90,6 +90,17 @@ Now the runner runs it once per key and every agent reads that one result.
 | `repos` | BLOOM | `{repo: {install, build, check, summary}}`; a repo without all three commands gets no runner check |
 | `root` | `/srv/bark-queue/verified` | result root |
 | `timeout_s`, `settle_s`, `poll_s`, `max_running`, `max_attempts` | 5400, 60, 20, 4, 2 | as above |
+| `order` | `fifo` | TCW: checks waiting for one of the `max_running` slots run in the order they were queued; `any` = the old loop (whichever waiting thread woke first) |
+| `review_wait_from_start` | `true` | TCW: the review's `timeout_s + 900` s wait starts when the check gets its slot (hard cap four times that), so a long queue no longer sends reviewers back to running the check themselves; `false` = the clock starts when the review asks |
+| `green_answers_point4` | `false` | TCW (needs Charlie's call on the 9 Dec P12 rule before it is turned on): the reviewer note says a green published check (exit code 0) answers review point 4 (no trunk clone, no trunk `check-protected` / `check-all --from audit-status`, no second branch run); a red one limits the trunk comparison to the gates that are not `pass`, at the check's own base; `false` = the old note |
+| `handoff` | `false` | TCW: `true` = implement and fix agents commit and end instead of waiting in `bqueue verified --wait`; before each review round the runner waits for the check with no agent session and, when it is red, runs up to `handoff_fixes` fix sessions (`checkfix<round>[-n]`, not review fix rounds) that get the folder and the failing gates, then pushes |
+| `handoff_fixes` | `1` | TCW: 0 to 3 check-fix sessions per review round in hand-off mode; 0 = a red check goes to the reviewers |
+| `cpus` | unset | TCW: unset = the check unit's CPU list is `agent_cpus` of `verify-<id>` (a crc32 window, so two checks can share CPUs); `0` = no pin; `n` = n CPUs from the check's slot, disjoint between the checks that run at once |
+| `cpu_weight`, `nice` | unset | TCW: `CPUWeight` (1-10000) and `Nice` (0-19) of the check unit, applied after every other property; unset = the unit's properties as before (PR-BQ-A box props, then `agent_user.extra_properties`) |
+| `env` | `{}` | TCW: `BARK_GATE_JOBS` and/or `BARK_TEST_CONCURRENCY` (1-99) exported for every step next to the pinned base; a non-empty `env` joins the key through the version (`1+env:...`), so a result made with other settings is never read as this one |
+
+`inputs.json` of a published result also has `step_seconds` (node, install, build, check, summary), `queued_seconds` (from
+`vc_start` to the slot) and `cpus` (the unit's CPU list, "" for none) since TCW.
 
 Old status files of pruned keys go after two time-outs. Only 64-hex folder names are ever removed.
 
