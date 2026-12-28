@@ -541,8 +541,7 @@ def cmd_dispatch_full(a):
 def verified_lookup(id, wt=None):
     """queue-51: (code, line) for item `id`'s worktree as it is now. 0 `done <folder>` (the runner's published check of exactly this
     clean commit, node and command); 3 `running`/`queued` (the runner's check of it has not finished; a `running` record older than
-    the check time-out is left from a runner that died and counts as none); 1 `none: <why>` (no usable result: run the full check
-    yourself). Review fix round 2: the check is the head's whatever origin/<trunk> tip it was pinned to when it started (vc_find:
+    the check time-out is left from a runner that died and counts as none); 1 `none: <why>` (no usable result: the implementer leaves the full check to the runner). Review fix round 2: the check is the head's whatever origin/<trunk> tip it was pinned to when it started (vc_find:
     still on origin/<trunk> and not older than the fork point), so a moved tip does not turn a running or published check into
     `none`; the line names that base. Read-only: computes the inputs the way the runner does and writes nothing, so it also works
     inside the agent sandbox, where state/ is hidden (the worktree then defaults to the item's own under /srv)."""
@@ -554,7 +553,7 @@ def verified_lookup(id, wt=None):
     wt = os.path.abspath(wt or sget(id, "wt-started") or f"{AGENT_ROOT}/wt/bq-{id}")
     c = vc_cfg()
     inp, why = vc_inputs(it["repo"], wt, trunk, c)
-    if not inp: return 1, f"none: {why}; run the full check yourself"
+    if not inp: return 1, f"none: {why}; leave the full check to the runner; do not run it yourself"
     f = vc_find(inp, wt, c)
     key, base, s = (f["key"], f["base"], f["status"]) if f else (inp["key"], inp["base"], {})
     d = vc_dir(inp["repo"], key, c["root"])
@@ -568,9 +567,9 @@ def verified_lookup(id, wt=None):
         return 0, f"done {d} check exit code {rc}: read check.txt, exit-code and gate-summary.json there {tail}"
     if f and f["state"] == "pending": return 3, f"{s['state']} {d} since {s.get('at', '?')} {tail}"
     if f and f["state"] == "stale":
-        return 1, f"none: the runner's {s['state']} record from {s.get('at', '?')} is stale (its runner is gone); run the full check yourself {tail}"
+        return 1, f"none: the runner's {s['state']} record from {s.get('at', '?')} is stale (its runner is gone); leave the full check to the runner; do not run it yourself {tail}"
     if f and f["state"] == "ended":
-        return 1, f"none: the runner's check for this commit ended without a usable result ({s.get('why') or s.get('state')}); run the full check yourself {tail}"
+        return 1, f"none: the runner's check for this commit ended without a usable result ({s.get('why') or s.get('state')}); leave the full check to the runner; do not run it yourself {tail}"
     return 1, f"none: the runner has no check for this commit yet {tail}"
 def cmd_verified(a):
     """`bqueue verified <id> [--wt PATH] [--wait S]`: prints the status and folder of the runner's check for the item's current

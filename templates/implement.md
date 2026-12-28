@@ -7,7 +7,7 @@ Context: /home/bark/bark-context (README, DECISIONS, VISION, STATE) is already l
 ## Definition of done (the reviewer checks exactly this)
 1. Every numbered step and DONE criterion in the item prompt is met, and for each one you can name the test or command that proves it.
 2. Tests cover normal, edge, adversarial and failure cases. At least one test fails on `origin/{base}` without your change. Tests are offline and deterministic: no vacuous asserts, no sleeps.
-3. `{check}` is green on your final commit. Every gate that passes on `origin/{base}` still passes.
+3. Affected tests and `npm run typecheck` are green on your final commit. The runner runs the full `{check}`. Every gate that passes on `origin/{base}` still passes.
 4. Money, fee, signing and authority code uses exact integer/bigint maths, fails closed on unknown input, charges Bark fee 0 bps, and stays devnet/localnet only.
 5. The worktree is clean: everything is committed, and `node_modules/` and `dist/` stay untracked.
 
@@ -32,13 +32,13 @@ Context: /home/bark/bark-context (README, DECISIONS, VISION, STATE) is already l
 - To read CI, use `gh run list --commit <sha>` and `gh run view <id> --log-failed`. Set a variable as `NAME=value command`.
 - Lanes share CPUs, so never busy-wait or poll tightly. Run long commands in the foreground with a Bash timeout of up to 10 minutes. To wait for a file, use `timeout 600 bash -c 'until grep -q PATTERN FILE; do sleep 10; done'`.
 
-- During edit-test loops, run `node scripts/affected.mjs` and the tests it names (it fails closed to ALL on root, scripts/, workflow or unclassified files). Also run scoped package tests and `npm run typecheck`. Full `{check}` / `npm run check` stays mandatory once before PR open/update (via `bqv-verify-*` and GH CI), or read `bqueue verified {id}` when available.
+- During edit-test loops, run `node scripts/affected.mjs` and the tests it names (it fails closed to ALL on root, scripts/, workflow or unclassified files). Also run scoped package tests and `npm run typecheck`. Leave the full `{check}` / `npm run check` to the runner; do not run it yourself.
 
 ## Final answer
 Write 5-10 lines:
 - What you built.
 - The test that proves each DONE criterion.
-- The `{check}` result.
+- The `{check}` result from the runner (`bqueue verified`) when it is available, otherwise pending or unavailable.
 - What you deliberately left out, and why.
 - The single most ambitious follow-up worth queueing next.
 

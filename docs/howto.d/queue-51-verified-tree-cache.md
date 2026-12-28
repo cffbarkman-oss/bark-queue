@@ -72,7 +72,7 @@ Now the runner runs it once per key and every agent reads that one result.
   - It prints `done <folder>` (exit 0): read the result there. The line names the base the check was pinned to (and the
     current tip when that has moved since).
   - Or `running|queued <folder>` (exit 3): run it again to keep waiting.
-  - Or `none: <why>` (exit 1): run the full check yourself.
+  - Or `none: <why>` (exit 1): leave the full check to the runner; do not run it yourself. Run the affected tests and `npm run typecheck`.
   - The helper is read-only and looks up the head's check exactly as the runner does (`vc_find`), so a tip that moves while
     the check runs still reports `running`, then `done`. It works inside the sandbox, where `state/` is
     hidden. It also waits through the short `settle_s` window before the watch has picked up a fresh commit.

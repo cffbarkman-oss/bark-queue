@@ -128,9 +128,10 @@ class CpuPriority(unittest.TestCase):
             self.assertIn("scripts/affected.mjs", text, name)
             self.assertIn("fails closed to ALL", text, name)
             self.assertTrue("{check}" in text or "npm run check" in text, name)
-            self.assertIn("mandatory", text, name)
+            self.assertIn("Leave the full", text, name)
+            self.assertIn("do not run it yourself", text, name)
         self.assertIn("{check}", impl)
-        self.assertIn("bqv-verify-*", impl)
+        self.assertIn("The runner runs the full", impl)
         self.assertIn("{check}", fix)
 
     def test_sandbox_commands_and_timeouts_unchanged(self):

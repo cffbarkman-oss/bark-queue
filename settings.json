@@ -47,6 +47,7 @@
   },
   "claude_slots": 5,
   "pace": {
+    "promo_end": {"pool": "pool1", "plan_from": "2026-12-31T07:00:00+01:00", "ends": "2027-01-04T01:00:00+01:00", "factor": 2.0},
     "enabled": true,
     "min_slots": 3,
     "max_slots": 10,
